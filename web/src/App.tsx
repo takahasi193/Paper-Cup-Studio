@@ -10,7 +10,11 @@ import { ConfirmDialog } from '@/components/dialogs/ConfirmDialog.js';
 import { SettingsDialog } from '@/components/dialogs/SettingsDialog.js';
 import { WorkspaceDialog } from '@/components/dialogs/WorkspaceDialog.js';
 import { EngineeringPanel } from '@/components/engineering/EngineeringPanel.js';
-import { OtherWorkspaceSessionsState, Sidebar } from '@/components/layout/Sidebar.js';
+import {
+  OtherWorkspaceSessionsState,
+  Sidebar,
+  WorkspaceAlertStatus,
+} from '@/components/layout/Sidebar.js';
 import { TopBar } from '@/components/layout/TopBar.js';
 import { SubagentTaskView } from '@/components/subagent/SubagentTaskView.js';
 import { Drawer } from '@/components/ui/Drawer.js';
@@ -37,8 +41,10 @@ import {
   fetchWorkbenchState,
   fetchWorkspaces,
   fetchWorkspaceSessions,
+  indexWorkspaceRuntimes,
   ModelOption,
   ModelsState,
+  normalizeWorkspaceKey,
   openWorkspaceSession,
   ProviderStatusInfo,
   QueuedMessageItem,
@@ -52,6 +58,7 @@ import {
   selectWorkspace,
   SessionHistoryState,
   SessionSummary,
+  setClientWorkspace,
   startTurn,
   submitChatForm,
   SubmitChatFormItemPayload,
@@ -61,13 +68,44 @@ import {
   updateThinkingLevel,
   WorkbenchState,
   WorkbenchTranslateJobState,
+  WorkspaceRuntimeStatus,
+  WorkspaceState,
 } from '@/lib/api.js';
+import { getPathBase } from '@/lib/paths.js';
 import { getActiveSubagentRoles } from '@/lib/toolLabels.js';
 import { gsap, prefersReducedMotion } from '@/lib/gsap.js';
 import { cn } from '@/lib/utils.js';
 
 const ENGINEERING_PANEL_KEY = 'papercup:engineering-panel';
 const SIDEBAR_PINNED_KEY = 'papercup:sidebar-pinned';
+const TAB_WORKSPACE_KEY = 'papercup:tab-workspace';
+
+function readInitialTabWorkspaceHint(): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const fromQuery = params.get('workspace')?.trim();
+    if (fromQuery) return fromQuery;
+  } catch {
+    // Ignore URL parse error
+  }
+  try {
+    const fromSession = window.sessionStorage.getItem(TAB_WORKSPACE_KEY)?.trim();
+    if (fromSession) return fromSession;
+  } catch {
+    // Ignore sessionStorage read error
+  }
+  return null;
+}
+
+function persistTabWorkspace(wsPath: string): void {
+  if (typeof window === 'undefined' || !wsPath.trim()) return;
+  try {
+    window.sessionStorage.setItem(TAB_WORKSPACE_KEY, wsPath);
+  } catch {
+    // Ignore sessionStorage write error
+  }
+}
 
 function readEngineeringPinned(): boolean {
   if (typeof window === 'undefined') return true;
@@ -94,6 +132,13 @@ function isAbortError(err: unknown): boolean {
 export function App() {
   const [activeWorkspace, setActiveWorkspace] = React.useState('');
   const [recentWorkspaces, setRecentWorkspaces] = React.useState<string[]>([]);
+  const [workspaceRuntimes, setWorkspaceRuntimes] = React.useState<
+    Record<string, WorkspaceRuntimeStatus>
+  >({});
+  const [unreadWorkspaceAlerts, setUnreadWorkspaceAlerts] = React.useState<
+    Record<string, WorkspaceAlertStatus>
+  >({});
+  const prevWorkspaceRuntimesRef = React.useRef<Record<string, WorkspaceRuntimeStatus>>({});
   const [engineeringStatus, setEngineeringStatus] = React.useState<EngineeringStatus | null>(null);
   const [workbenchState, setWorkbenchState] = React.useState<WorkbenchState | null>(null);
   const [models, setModels] = React.useState<ModelOption[]>([]);
@@ -262,8 +307,92 @@ export function App() {
   const handleSmokeConfigUpdated = React.useCallback(() => {
     void refreshEngineeringStatus(true);
   }, [refreshEngineeringStatus]);
+  const clearWorkspaceAlert = React.useCallback((wsPath: string) => {
+    const key = normalizeWorkspaceKey(wsPath);
+    if (!key) return;
+    setUnreadWorkspaceAlerts((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
+
+  const bindActiveWorkspace = React.useCallback(
+    (nextWorkspace: string) => {
+      const trimmed = nextWorkspace.trim();
+      if (!trimmed) return;
+      setClientWorkspace(trimmed);
+      persistTabWorkspace(trimmed);
+      activeWorkspaceRef.current = trimmed;
+      setActiveWorkspace(trimmed);
+      clearWorkspaceAlert(trimmed);
+      if (typeof document !== 'undefined') {
+        const base = getPathBase(trimmed) || trimmed;
+        document.title = `${base} · Paper Cup Studio`;
+      }
+    },
+    [clearWorkspaceAlert]
+  );
+
+  const applyWorkspacesOverview = React.useCallback(
+    (overview: WorkspaceState, options?: { syncActive?: boolean }) => {
+      const recentList =
+        Array.isArray(overview.recent) && overview.recent.length > 0
+          ? overview.recent
+          : overview.active
+            ? [overview.active]
+            : [];
+      if (recentList.length > 0) {
+        setRecentWorkspaces(recentList);
+      }
+      if (options?.syncActive && overview.active) {
+        bindActiveWorkspace(overview.active);
+      }
+      if (Array.isArray(overview.runtimes)) {
+        const nextMap = indexWorkspaceRuntimes(overview.runtimes);
+        const prevMap = prevWorkspaceRuntimesRef.current;
+        const currentKey = normalizeWorkspaceKey(activeWorkspaceRef.current);
+        for (const [key, nextRt] of Object.entries(nextMap)) {
+          if (key === currentKey) continue;
+          const prevRt = prevMap[key];
+          if (prevRt?.busy && !nextRt.busy) {
+            const label = getPathBase(nextRt.workspace) || nextRt.workspace;
+            if (nextRt.lastTerminalStatus === 'completed') {
+              setUnreadWorkspaceAlerts((prev) => ({ ...prev, [key]: 'completed' }));
+              pushToast({
+                tone: 'success',
+                title: `工作区「${label}」已完成`,
+                message: '后台会话已处理完成，点击左侧工作区可随时查看结果。',
+                durationMs: 5200,
+              });
+            } else if (nextRt.lastTerminalStatus === 'error') {
+              setUnreadWorkspaceAlerts((prev) => ({ ...prev, [key]: 'error' }));
+              pushToast({
+                tone: 'warning',
+                title: `工作区「${label}」执行出错`,
+                message: nextRt.lastError || '后台会话遇到错误，点击左侧工作区查看详情。',
+                durationMs: 6400,
+              });
+            }
+          }
+        }
+        prevWorkspaceRuntimesRef.current = nextMap;
+        setWorkspaceRuntimes(nextMap);
+      }
+    },
+    [bindActiveWorkspace, pushToast]
+  );
+
+  const handleWorkspacesStatus = React.useCallback(
+    (overview: WorkspaceState) => {
+      applyWorkspacesOverview(overview, { syncActive: false });
+    },
+    [applyWorkspacesOverview]
+  );
+
   const handleExternalWorkspaceChanged = React.useCallback((workspace: string) => {
-    if (workspace.trim().toLowerCase() !== activeWorkspaceRef.current.trim().toLowerCase()) {
+    if (normalizeWorkspaceKey(workspace) !== normalizeWorkspaceKey(activeWorkspaceRef.current)) {
       setActiveSubagentView(null);
       loadWorkspaceDataRef.current(true);
     }
@@ -325,11 +454,13 @@ export function App() {
     removeMessage,
     addErrorMessage,
   } = useAgentStream({
+    workspace: activeWorkspace,
     onReconnect: handleStreamReconnect,
     onBatchProgress: handleBatchProgress,
     onSkillsUpdated: handleSkillsUpdated,
     onSmokeConfigUpdated: handleSmokeConfigUpdated,
     onWorkspaceChanged: handleExternalWorkspaceChanged,
+    onWorkspacesStatus: handleWorkspacesStatus,
     onSessionReady: handleSessionReady,
     onCompactionEnd: handleCompactionEnd,
     onWorkbenchTranslateState: handleWorkbenchTranslateState,
@@ -384,15 +515,15 @@ export function App() {
   const applySessionState = React.useCallback(
     (state: SessionHistoryState) => {
       hydrateSessionState(state);
-      if (state.workspace) {
-        setActiveWorkspace(state.workspace);
+      if (state.workspace && !activeWorkspaceRef.current) {
+        bindActiveWorkspace(state.workspace);
       }
       setActiveSessionId(state.sessionId);
       if (Array.isArray(state.sessions)) {
         setSessions(state.sessions);
       }
     },
-    [hydrateSessionState]
+    [bindActiveWorkspace, hydrateSessionState]
   );
 
   const beginWorkspaceFetchBatch = React.useCallback(() => {
@@ -450,20 +581,8 @@ export function App() {
   const scrollRef = React.useRef<HTMLDivElement>(null);
   const bottomRef = React.useRef<HTMLDivElement>(null);
 
-  const loadWorkspaceData = React.useCallback(
-    (forceRefreshEngineering = false) => {
-      const { epoch, signal } = beginWorkspaceFetchBatch();
-
-      fetchWorkspaces(signal)
-        .then((ws) => {
-          if (workspaceFetchEpochRef.current !== epoch) return;
-          setActiveWorkspace(ws.active);
-          setRecentWorkspaces(ws.recent || [ws.active]);
-        })
-        .catch((err) => {
-          if (!isAbortError(err)) console.error('Failed to load workspaces:', err);
-        });
-
+  const fetchCurrentWorkspaceResources = React.useCallback(
+    (epoch: number, signal: AbortSignal, forceRefreshEngineering = false) => {
       fetchSessionHistory(signal)
         .then((state) => {
           if (workspaceFetchEpochRef.current !== epoch) return;
@@ -501,7 +620,52 @@ export function App() {
           if (!isAbortError(err)) console.error('Failed to load workbench state:', err);
         });
     },
-    [applyModelsState, applySessionState, beginWorkspaceFetchBatch]
+    [applyModelsState, applySessionState]
+  );
+
+  const loadWorkspaceData = React.useCallback(
+    (forceRefreshEngineering = false) => {
+      const { epoch, signal } = beginWorkspaceFetchBatch();
+
+      void (async () => {
+        try {
+          const ws = await fetchWorkspaces(signal);
+          if (workspaceFetchEpochRef.current !== epoch) return;
+          applyWorkspacesOverview(ws, { syncActive: false });
+
+          const tabHint = activeWorkspaceRef.current || readInitialTabWorkspaceHint();
+          let resolvedTarget = ws.active;
+          if (tabHint) {
+            const matchedRecent = (ws.recent || []).find(
+              (p) => normalizeWorkspaceKey(p) === normalizeWorkspaceKey(tabHint)
+            );
+            if (matchedRecent) {
+              resolvedTarget = matchedRecent;
+            } else {
+              try {
+                const validated = await selectWorkspace(tabHint, { updateGlobalActive: false });
+                if (workspaceFetchEpochRef.current !== epoch) return;
+                applyWorkspacesOverview(validated, { syncActive: false });
+                resolvedTarget = validated.active || tabHint;
+              } catch {
+                resolvedTarget = ws.active;
+              }
+            }
+          }
+
+          bindActiveWorkspace(resolvedTarget);
+          fetchCurrentWorkspaceResources(epoch, signal, forceRefreshEngineering);
+        } catch (err) {
+          if (!isAbortError(err)) console.error('Failed to load workspaces:', err);
+        }
+      })();
+    },
+    [
+      applyWorkspacesOverview,
+      beginWorkspaceFetchBatch,
+      bindActiveWorkspace,
+      fetchCurrentWorkspaceResources,
+    ]
   );
   loadWorkspaceDataRef.current = loadWorkspaceData;
 
@@ -634,45 +798,27 @@ export function App() {
     });
   }, []);
 
-  const handleWorkspaceChanged = (newActive: string, recent: string[]) => {
+  const handleWorkspaceChanged = (
+    newActive: string,
+    recent: string[],
+    runtimes?: WorkspaceRuntimeStatus[]
+  ) => {
+    const prevWorkspace = activeWorkspaceRef.current;
     const { epoch, signal } = beginWorkspaceFetchBatch();
-    setActiveWorkspace(newActive);
+    bindActiveWorkspace(newActive);
     setRecentWorkspaces(recent);
+    if (Array.isArray(runtimes)) {
+      const nextMap = indexWorkspaceRuntimes(runtimes);
+      prevWorkspaceRuntimesRef.current = nextMap;
+      setWorkspaceRuntimes(nextMap);
+    }
     setActiveSubagentView(null);
+    setMainDraftInjection(null);
+    setEngineeringStatus(null);
+    setWorkbenchState(null);
     invalidateOtherWorkspaceCache(newActive);
-    fetchWorkbenchState(false, signal)
-      .then((wb) => {
-        if (workspaceFetchEpochRef.current !== epoch) return;
-        setWorkbenchState(wb);
-        if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
-      })
-      .catch((err) => {
-        if (!isAbortError(err)) console.error(err);
-      });
-    fetchSessionHistory(signal)
-      .then((state) => {
-        if (workspaceFetchEpochRef.current !== epoch) return;
-        applySessionState(state);
-      })
-      .catch((err) => {
-        if (!isAbortError(err)) console.error(err);
-      });
-    fetchModels(signal)
-      .then((state) => {
-        if (workspaceFetchEpochRef.current !== epoch) return;
-        applyModelsState(state);
-      })
-      .catch((err) => {
-        if (!isAbortError(err)) console.error(err);
-      });
-    fetchTranslatorConfig(signal)
-      .then((cfg) => {
-        if (workspaceFetchEpochRef.current !== epoch) return;
-        setTranslatorConfig(cfg);
-      })
-      .catch((err) => {
-        if (!isAbortError(err)) console.error(err);
-      });
+    if (prevWorkspace) invalidateOtherWorkspaceCache(prevWorkspace);
+    fetchCurrentWorkspaceResources(epoch, signal, false);
   };
 
   const handleExpandOtherWorkspace = React.useCallback((wsPath: string, force = false) => {
@@ -718,14 +864,36 @@ export function App() {
   }, []);
 
   const handleOpenWorkspaceSession = async (wsPath: string, sessionId: string) => {
-    if (isStreaming || isCompacting || Boolean(activeDirectSubagentTaskId)) return;
+    const targetRuntime = workspaceRuntimes[normalizeWorkspaceKey(wsPath)];
+    if (targetRuntime?.busy) {
+      if (targetRuntime.sessionId === sessionId) {
+        await handleQuickSwitchWorkspace(wsPath);
+        return;
+      }
+      pushToast({
+        tone: 'info',
+        title: '目标工作区正在运行',
+        message: '请先切换到该工作区，待当前回合完成后再切换其历史会话。',
+      });
+      return;
+    }
     try {
+      const prevWorkspace = activeWorkspaceRef.current;
       const res = await openWorkspaceSession(wsPath, sessionId);
       const { epoch, signal } = beginWorkspaceFetchBatch();
-      setActiveWorkspace(res.workspaces.active);
+      bindActiveWorkspace(res.workspaces.active);
       setRecentWorkspaces(res.workspaces.recent || [res.workspaces.active]);
+      if (Array.isArray(res.workspaces.runtimes)) {
+        const nextMap = indexWorkspaceRuntimes(res.workspaces.runtimes);
+        prevWorkspaceRuntimesRef.current = nextMap;
+        setWorkspaceRuntimes(nextMap);
+      }
       setActiveSubagentView(null);
+      setMainDraftInjection(null);
+      setEngineeringStatus(null);
+      setWorkbenchState(null);
       invalidateOtherWorkspaceCache(res.workspaces.active);
+      if (prevWorkspace) invalidateOtherWorkspaceCache(prevWorkspace);
       applySessionState(res.session);
       fetchWorkbenchState(false, signal)
         .then((wb) => {
@@ -754,18 +922,25 @@ export function App() {
         });
     } catch (err) {
       console.error('Failed to open workspace session:', err);
-      addErrorMessage(err instanceof Error ? err.message : '打开历史工作区对话失败');
+      pushToast({
+        tone: 'warning',
+        title: '打开历史工作区对话失败',
+        message: err instanceof Error ? err.message : '操作失败',
+      });
     }
   };
 
   const handleQuickSwitchWorkspace = async (wsPath: string) => {
-    if (isStreaming || isCompacting || Boolean(activeDirectSubagentTaskId)) return;
     try {
       const res = await selectWorkspace(wsPath);
-      handleWorkspaceChanged(res.active, res.recent);
+      handleWorkspaceChanged(res.active, res.recent, res.runtimes);
     } catch (err) {
       console.error('Failed to switch workspace:', err);
-      addErrorMessage(err instanceof Error ? err.message : '切换工作区失败');
+      pushToast({
+        tone: 'warning',
+        title: '切换工作区失败',
+        message: err instanceof Error ? err.message : '操作失败',
+      });
     }
   };
 
@@ -1246,6 +1421,11 @@ export function App() {
     Boolean(activeDirectSubagentTaskId) ||
     workbenchState?.translateJob.status === 'running';
 
+  const isAnyWorkspaceBusy = React.useMemo(
+    () => isAnyTurnBusy || Object.values(workspaceRuntimes).some((rt) => rt.busy),
+    [isAnyTurnBusy, workspaceRuntimes]
+  );
+
   const topStatusLabel = isCompacting
     ? '正在压缩上下文'
     : !isStreaming
@@ -1303,6 +1483,8 @@ export function App() {
     activeWorkspace,
     engineLabel,
     recentWorkspaces,
+    workspaceRuntimes,
+    unreadWorkspaceAlerts,
     onOpenWorkspaceSwitcher: () => setIsSwitcherOpen(true),
     sessions,
     activeSessionId,
@@ -1605,8 +1787,9 @@ export function App() {
         onClose={() => setIsSwitcherOpen(false)}
         activeWorkspace={activeWorkspace}
         recentWorkspaces={recentWorkspaces}
-        busy={isAnyTurnBusy}
+        workspaceRuntimes={workspaceRuntimes}
         onWorkspaceChanged={handleWorkspaceChanged}
+        onWorkspacesListUpdated={(overview) => applyWorkspacesOverview(overview, { syncActive: false })}
       />
 
       <ApiKeyDialog
@@ -1614,7 +1797,7 @@ export function App() {
         onClose={() => setIsApiKeyModalOpen(false)}
         providers={providers}
         currentModel={selectedModel}
-        busy={isAnyTurnBusy}
+        busy={isAnyWorkspaceBusy}
         onModelsUpdated={applyModelsState}
       />
 

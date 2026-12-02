@@ -5,11 +5,41 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { AgentService, AgentEvent, AppError } from '../agent/agent-service.js';
+import { AgentService, AgentEvent, AppError, type WorkspaceAgentRuntime } from '../agent/agent-service.js';
 import { parseSlashCompactCommand } from '../agent/compaction.js';
 import { validateAndNormalizeImageAttachments } from '../agent/image-attachments.js';
 import type { QueuedMessageMode } from '../agent/message-queue.js';
 import { registerWorkbenchRoutes } from './workbench-routes.js';
+
+export function resolveRequestWorkspace(c: any): string | undefined {
+  const queryWs = c.req.query('workspace');
+  if (typeof queryWs === 'string' && queryWs.trim()) {
+    return queryWs.trim();
+  }
+  const rawHeader = c.req.header('x-papercup-workspace');
+  if (typeof rawHeader === 'string' && rawHeader.trim()) {
+    const trimmed = rawHeader.trim();
+    try {
+      const decoded = decodeURIComponent(trimmed).trim();
+      return decoded || undefined;
+    } catch {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+export function resolveRequestRuntime(
+  c: any,
+  agentService: AgentService,
+  explicitWorkspace?: string
+): WorkspaceAgentRuntime {
+  const target =
+    typeof explicitWorkspace === 'string' && explicitWorkspace.trim()
+      ? explicitWorkspace.trim()
+      : resolveRequestWorkspace(c);
+  return agentService.resolveRuntime(target);
+}
 
 function resolvePackageVersion(): string {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -99,7 +129,7 @@ export function createApiRouter(agentService: AgentService): Hono {
   app.use('*', cors({
     origin: '*',
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization'],
+    allowHeaders: ['Content-Type', 'Authorization', 'X-PaperCup-Workspace'],
   }));
 
   app.get('/health', (c) => {
@@ -107,49 +137,47 @@ export function createApiRouter(agentService: AgentService): Hono {
   });
 
   app.get('/api/workspaces', (c) => {
-    return c.json(agentService.getWorkspaces());
+    return c.json(agentService.getWorkspacesWithRuntimes());
   });
 
   app.post('/api/workspaces/select', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot switch workspace while a turn is in progress.' }, 409);
-    }
     const body = await readJsonBody(c);
     if (!body || typeof body.workspace !== 'string' || !body.workspace.trim()) {
       return c.json({ error: 'Missing workspace parameter' }, 400);
     }
+    const updateGlobalActive = body.updateGlobalActive !== false;
     try {
-      agentService.setWorkspace(body.workspace);
-      return c.json({ ok: true, ...agentService.getWorkspaces() });
+      const selected = agentService.setWorkspace(body.workspace, { updateGlobalActive });
+      const overview = agentService.getWorkspacesWithRuntimes();
+      return c.json({
+        ok: true,
+        ...overview,
+        ...(updateGlobalActive ? {} : { active: selected }),
+      });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
   });
 
   app.post('/api/workspaces/remove', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot remove workspace while a turn is in progress.' }, 409);
-    }
     const body = await readJsonBody(c);
     if (!body || typeof body.workspace !== 'string' || !body.workspace.trim()) {
       return c.json({ error: 'Missing workspace parameter' }, 400);
     }
     try {
-      const updated = agentService.removeWorkspace(body.workspace);
-      return c.json({ ok: true, ...updated });
+      agentService.removeWorkspace(body.workspace);
+      return c.json({ ok: true, ...agentService.getWorkspacesWithRuntimes() });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
   });
 
   app.post('/api/workspaces/pick', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot pick workspace folder while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => ({}));
     const initialDir = typeof body?.initialDir === 'string' ? body.initialDir : undefined;
     try {
-      const res = await agentService.pickWorkspaceFolder(initialDir);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const res = await runtime.pickWorkspaceFolder(initialDir);
       return c.json({ ok: true, canceled: res.canceled, path: res.path });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -176,9 +204,6 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!workspace || !sessionId) {
       return c.json({ error: 'Missing workspace or sessionId parameter' }, 400);
     }
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot switch workspace or session while a turn is in progress.' }, 409);
-    }
     try {
       const result = await agentService.openWorkspaceSession(workspace, sessionId);
       return c.json({ ok: true, ...result });
@@ -189,19 +214,21 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   const handleSessionHistory = async (c: any) => {
     try {
-      const history = await agentService.getSessionHistory();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const history = await runtime.getSessionHistory();
       return c.json(history);
     } catch (err: any) {
-      return c.json({ error: err.message }, 500);
+      return sendErrorResponse(c, err, 500);
     }
   };
 
   const handleNewSession = async (c: any) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot start a new session while a turn is in progress.' }, 409);
-    }
     try {
-      const history = await agentService.createNewSession();
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot start a new session while a turn is in progress.' }, 409);
+      }
+      const history = await runtime.createNewSession();
       return c.json({ ok: true, ...history });
     } catch (err: any) {
       return sendErrorResponse(c, err, 500);
@@ -218,7 +245,8 @@ export function createApiRouter(agentService: AgentService): Hono {
     const body = await c.req.json().catch(() => ({}));
     const focus = typeof body?.focus === 'string' ? body.focus : undefined;
     try {
-      const result = await agentService.compactMainSession(focus);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.compactMainSession(focus);
       return c.json(result, result.status === 'queued' ? 202 : 200);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to compact session');
@@ -231,11 +259,12 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!sessionId) {
       return c.json({ error: 'Missing sessionId parameter' }, 400);
     }
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot switch session while a turn is in progress.' }, 409);
-    }
     try {
-      const history = await agentService.selectSession(sessionId);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot switch session while a turn is in progress.' }, 409);
+      }
+      const history = await runtime.selectSession(sessionId);
       return c.json({ ok: true, ...history });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -248,11 +277,12 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!sessionId) {
       return c.json({ error: 'Missing sessionId parameter' }, 400);
     }
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot delete session while a turn is in progress.' }, 409);
-    }
     try {
-      const history = await agentService.deleteSession(sessionId);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot delete session while a turn is in progress.' }, 409);
+      }
+      const history = await runtime.deleteSession(sessionId);
       return c.json({ ok: true, ...history });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -261,10 +291,11 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.get('/api/models', async (c) => {
     try {
-      const state = await agentService.getModelsState();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const state = await runtime.getModelsState();
       return c.json(state);
     } catch (err: any) {
-      return c.json({ error: err.message }, 500);
+      return sendErrorResponse(c, err, 500);
     }
   });
 
@@ -274,11 +305,12 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!model) {
       return c.json({ error: 'Missing model parameter' }, 400);
     }
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot switch model while a turn is in progress.' }, 409);
-    }
     try {
-      const state = await agentService.selectModel(model);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot switch model while a turn is in progress.' }, 409);
+      }
+      const state = await runtime.selectModel(model);
       return c.json({ ok: true, ...state });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -300,11 +332,12 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!provider) {
       return c.json({ error: 'Missing provider parameter' }, 400);
     }
-    if (agentService.isBusy()) {
+    if (agentService.isAnyWorkspaceBusy()) {
       return c.json({ error: 'Cannot update API key while a turn is in progress.' }, 409);
     }
     try {
-      const state = await agentService.setProviderApiKey(provider, apiKey, customModel, {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const state = await runtime.setProviderApiKey(provider, apiKey, customModel, {
         useStored,
         ...(baseUrl !== undefined ? { baseUrl } : {}),
         ...(clear ? { clear: true } : {}),
@@ -321,11 +354,12 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!apiKey.trim()) {
       return c.json({ error: 'Missing apiKey parameter' }, 400);
     }
-    if (agentService.isBusy()) {
+    if (agentService.isAnyWorkspaceBusy()) {
       return c.json({ error: 'Cannot detect provider while a turn is in progress.' }, 409);
     }
     try {
-      const result = await agentService.detectApiKeyProvider(apiKey);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.detectApiKeyProvider(apiKey);
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -338,11 +372,12 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!thinkingLevel) {
       return c.json({ error: 'Missing thinkingLevel parameter' }, 400);
     }
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot change thinking level while a turn is in progress.' }, 409);
-    }
     try {
-      const state = await agentService.setThinkingLevel(thinkingLevel);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot change thinking level while a turn is in progress.' }, 409);
+      }
+      const state = await runtime.setThinkingLevel(thinkingLevel);
       return c.json({ ok: true, ...state });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -351,22 +386,24 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.get('/api/translator/config', (c) => {
     try {
-      return c.json(agentService.getTranslatorConfigState());
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getTranslatorConfigState());
     } catch (err: any) {
       return sendErrorResponse(c, err, 500);
     }
   });
 
   app.post('/api/translator/config', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot update translator configuration while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'Invalid translator configuration payload.' }, 400);
     }
     try {
-      const state = await agentService.updateTranslatorConfig(body);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot update translator configuration while a turn is in progress.' }, 409);
+      }
+      const state = await runtime.updateTranslatorConfig(body);
       return c.json({ ok: true, ...state });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -384,7 +421,8 @@ export function createApiRouter(agentService: AgentService): Hono {
       return c.json({ error: 'Missing baseUrl parameter' }, 400);
     }
     try {
-      const result = await agentService.probeLocalTranslator(baseUrl, apiKey, {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.probeLocalTranslator(baseUrl, apiKey, {
         ollamaPath,
         autoStartOllama,
         concurrency,
@@ -396,13 +434,14 @@ export function createApiRouter(agentService: AgentService): Hono {
   });
 
   app.post('/api/translator/ollama/pick', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot pick Ollama executable while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => ({}));
     const initialPath = typeof body?.initialPath === 'string' ? body.initialPath : undefined;
     try {
-      const result = await agentService.pickOllamaBinary(initialPath);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot pick Ollama executable while a turn is in progress.' }, 409);
+      }
+      const result = await runtime.pickOllamaBinary(initialPath);
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -413,7 +452,8 @@ export function createApiRouter(agentService: AgentService): Hono {
     const baseUrl = c.req.query('baseUrl') || undefined;
     const ollamaPath = c.req.query('ollamaPath') ?? undefined;
     try {
-      const status = await agentService.getLocalOllamaStatus({ baseUrl, ollamaPath });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const status = await runtime.getLocalOllamaStatus({ baseUrl, ollamaPath });
       return c.json(status);
     } catch (err: any) {
       return sendErrorResponse(c, err, 500);
@@ -421,16 +461,17 @@ export function createApiRouter(agentService: AgentService): Hono {
   });
 
   app.post('/api/translator/ollama/start', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot start or restart Ollama while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => ({}));
     const baseUrl = typeof body?.baseUrl === 'string' ? body.baseUrl : undefined;
     const ollamaPath = typeof body?.ollamaPath === 'string' ? body.ollamaPath : undefined;
     const concurrency = typeof body?.concurrency === 'number' ? body.concurrency : undefined;
     const forceRestart = typeof body?.forceRestart === 'boolean' ? body.forceRestart : false;
     try {
-      const result = await agentService.startLocalOllama({
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot start or restart Ollama while a turn is in progress.' }, 409);
+      }
+      const result = await runtime.startLocalOllama({
         baseUrl,
         ollamaPath,
         concurrency,
@@ -444,22 +485,24 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.get('/api/smoke/config', (c) => {
     try {
-      return c.json(agentService.getSmokeConfigState());
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getSmokeConfigState());
     } catch (err: any) {
       return sendErrorResponse(c, err, 500);
     }
   });
 
   app.post('/api/smoke/config', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot update smoke test configuration while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'Invalid smoke test configuration payload.' }, 400);
     }
     try {
-      const state = agentService.updateSmokeConfig(body);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot update smoke test configuration while a turn is in progress.' }, 409);
+      }
+      const state = runtime.updateSmokeConfig(body);
       return c.json({ ok: true, ...state });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -467,14 +510,15 @@ export function createApiRouter(agentService: AgentService): Hono {
   });
 
   app.post('/api/smoke/pick', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot pick smoke test executable while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => ({}));
     const tool = body?.tool === 'locale_emulator' ? 'locale_emulator' : 'textractor';
     const initialPath = typeof body?.initialPath === 'string' ? body.initialPath : undefined;
     try {
-      const result = await agentService.pickSmokeToolBinary(tool, initialPath);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot pick smoke test executable while a turn is in progress.' }, 409);
+      }
+      const result = await runtime.pickSmokeToolBinary(tool, initialPath);
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -483,33 +527,36 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.get('/api/smoke/report', (c) => {
     try {
+      const runtime = resolveRequestRuntime(c, agentService);
       return c.json({
-        config: agentService.getSmokeConfigState(),
-        report: agentService.getLatestSmokeReport(),
+        config: runtime.getSmokeConfigState(),
+        report: runtime.getLatestSmokeReport(),
       });
     } catch (err: any) {
-      return c.json({ error: err.message }, 500);
+      return sendErrorResponse(c, err, 500);
     }
   });
 
   app.get('/api/qa-enhance/config', (c) => {
     try {
-      return c.json(agentService.getQaEnhanceConfigState());
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getQaEnhanceConfigState());
     } catch (err: any) {
       return sendErrorResponse(c, err, 500);
     }
   });
 
   app.post('/api/qa-enhance/config', async (c) => {
-    if (agentService.isBusy()) {
-      return c.json({ error: 'Cannot update QA enhance configuration while a turn is in progress.' }, 409);
-    }
     const body = await c.req.json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return c.json({ error: 'Invalid QA enhance configuration payload.' }, 400);
     }
     try {
-      const state = agentService.updateQaEnhanceConfig(body);
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot update QA enhance configuration while a turn is in progress.' }, 409);
+      }
+      const state = runtime.updateQaEnhanceConfig(body);
       return c.json({ ok: true, ...state });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
@@ -517,21 +564,36 @@ export function createApiRouter(agentService: AgentService): Hono {
   });
 
   app.get('/api/turns/status', (c) => {
-    return c.json(agentService.getTurnSyncState());
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getTurnSyncState());
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
   });
 
   app.get('/api/subagents/tasks', (c) => {
     const sessionId = c.req.query('sessionId') || undefined;
-    return c.json({ tasks: agentService.listSubagentTasks(sessionId) });
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json({ tasks: runtime.listSubagentTasks(sessionId) });
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
   });
 
   app.get('/api/subagents/tasks/:taskId', (c) => {
     const taskId = c.req.param('taskId');
-    const task = agentService.getSubagentTask(taskId);
-    if (!task) {
-      return c.json({ error: 'Subagent task not found' }, 404);
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const task = runtime.getSubagentTask(taskId);
+      if (!task) {
+        return c.json({ error: 'Subagent task not found' }, 404);
+      }
+      return c.json(task);
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
     }
-    return c.json(task);
   });
 
   app.post('/api/subagents/tasks/:taskId/message', async (c) => {
@@ -552,14 +614,16 @@ export function createApiRouter(agentService: AgentService): Hono {
     const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawMessage) : null;
     if (parsedCompact) {
       try {
-        const result = await agentService.compactSubagent(taskId, parsedCompact.focus);
+        const runtime = resolveRequestRuntime(c, agentService);
+        const result = await runtime.compactSubagent(taskId, parsedCompact.focus);
         return c.json(result, result.status === 'queued' ? 202 : 200);
       } catch (err: any) {
         return sendErrorResponse(c, err, 400, 'Failed to compact subagent session');
       }
     }
     try {
-      const result = await agentService.startDirectSubagentMessage(taskId, rawMessage, images);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.startDirectSubagentMessage(taskId, rawMessage, images);
       return c.json({ ok: true, ...result }, 202);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to message subagent task');
@@ -571,7 +635,8 @@ export function createApiRouter(agentService: AgentService): Hono {
     const body = await c.req.json().catch(() => ({}));
     const focus = typeof body?.focus === 'string' ? body.focus : undefined;
     try {
-      const result = await agentService.compactSubagent(taskId, focus);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.compactSubagent(taskId, focus);
       return c.json(result, result.status === 'queued' ? 202 : 200);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to compact subagent session');
@@ -599,7 +664,8 @@ export function createApiRouter(agentService: AgentService): Hono {
     const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawMessage) : null;
     if (parsedCompact) {
       try {
-        const result = await agentService.compactSubagent(taskId, parsedCompact.focus);
+        const runtime = resolveRequestRuntime(c, agentService);
+        const result = await runtime.compactSubagent(taskId, parsedCompact.focus);
         return c.json(result, result.status === 'queued' ? 202 : 200);
       } catch (err: any) {
         return sendErrorResponse(c, err, 400, 'Failed to compact subagent session');
@@ -610,7 +676,8 @@ export function createApiRouter(agentService: AgentService): Hono {
       return c.json({ error: 'Invalid queue mode; expected "steer" or "followUp".' }, 400);
     }
     try {
-      const result = await agentService.enqueueSubagentMessage(taskId, rawMessage, mode, images);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.enqueueSubagentMessage(taskId, rawMessage, mode, images);
       return c.json({ ok: true, ...result }, 202);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to queue subagent message');
@@ -626,7 +693,8 @@ export function createApiRouter(agentService: AgentService): Hono {
       return c.json({ error: 'Missing or invalid mode; expected "steer" or "followUp".' }, 400);
     }
     try {
-      const result = await agentService.switchSubagentQueueItemMode(taskId, itemId, mode);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.switchSubagentQueueItemMode(taskId, itemId, mode);
       if (!result.found) {
         return c.json(
           {
@@ -647,7 +715,8 @@ export function createApiRouter(agentService: AgentService): Hono {
     const taskId = c.req.param('taskId');
     const itemId = c.req.param('itemId');
     try {
-      const result = await agentService.removeSubagentQueueItem(taskId, itemId);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.removeSubagentQueueItem(taskId, itemId);
       if (!result.found) {
         return c.json(
           {
@@ -668,7 +737,8 @@ export function createApiRouter(agentService: AgentService): Hono {
   app.delete('/api/subagents/tasks/:taskId/queue', async (c) => {
     const taskId = c.req.param('taskId');
     try {
-      const result = await agentService.clearSubagentQueue(taskId);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.clearSubagentQueue(taskId);
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to clear subagent queue');
@@ -677,24 +747,31 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.post('/api/subagents/tasks/:taskId/abort', (c) => {
     const taskId = c.req.param('taskId');
-    const result = agentService.abortDirectSubagentTaskWithResult(taskId);
-    return c.json({ ok: true, aborted: result.aborted, restoredDraft: result.restoredDraft });
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = runtime.abortDirectSubagentTaskWithResult(taskId);
+      return c.json({ ok: true, aborted: result.aborted, restoredDraft: result.restoredDraft });
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
   });
 
   app.get('/api/engineering/status', async (c) => {
     const refreshParam = c.req.query('refresh') ?? c.req.query('force');
     const forceRefresh = refreshParam === '1' || refreshParam === 'true';
     try {
-      const status = await agentService.getEngineeringStatus({ forceRefresh });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const status = await runtime.getEngineeringStatus({ forceRefresh });
       return c.json(status);
     } catch (err: any) {
-      return c.json({ error: err.message }, 500);
+      return sendErrorResponse(c, err, 500);
     }
   });
 
   app.get('/api/vn/forms', (c) => {
     try {
-      return c.json(agentService.getChatFormsState());
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getChatFormsState());
     } catch (err: any) {
       return sendErrorResponse(c, err, 500, 'Failed to list chat forms');
     }
@@ -712,7 +789,8 @@ export function createApiRouter(agentService: AgentService): Hono {
       ? body.dismissedNames.map((v: unknown) => String(v ?? '').trim()).filter(Boolean)
       : undefined;
     try {
-      const result = await agentService.submitCharacterForm(formId, {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.submitCharacterForm(formId, {
         items: body.items,
         ...(dismissedNames ? { dismissedNames } : {}),
         autoContinue,
@@ -727,7 +805,8 @@ export function createApiRouter(agentService: AgentService): Hono {
   app.post('/api/vn/forms/:formId/cancel', (c) => {
     const formId = c.req.param('formId');
     try {
-      const form = agentService.cancelWorkspaceChatForm(formId);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const form = runtime.cancelWorkspaceChatForm(formId);
       return c.json({ ok: true, form });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to cancel chat form');
@@ -735,8 +814,20 @@ export function createApiRouter(agentService: AgentService): Hono {
   });
 
   app.get('/api/turns/stream', (c) => {
+    const explicitWs = resolveRequestWorkspace(c);
+    let boundRuntime: WorkspaceAgentRuntime | null = null;
+    if (explicitWs) {
+      try {
+        boundRuntime = agentService.getWorkspaceRuntime(explicitWs);
+      } catch (err: any) {
+        return sendErrorResponse(c, err, 400);
+      }
+    }
+
     return streamSSE(c, async (stream) => {
+      let closed = false;
       const safeWrite = (event: string, data: string) => {
+        if (closed) return;
         try {
           void Promise.resolve(stream.writeSSE({ event, data })).catch(() => {
             // Ignore closed SSE stream write failures
@@ -746,12 +837,71 @@ export function createApiRouter(agentService: AgentService): Hono {
         }
       };
 
+      const isSameWorkspace = (a: string | undefined, b: string | undefined): boolean => {
+        if (!a || !b) return false;
+        const ra = path.resolve(a);
+        const rb = path.resolve(b);
+        return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+      };
+
       const listener = (event: AgentEvent) => {
         safeWrite(event.type, JSON.stringify(event.data));
       };
 
-      agentService.on('agent_event', listener);
-      safeWrite('sync_state', JSON.stringify(agentService.getTurnSyncState()));
+      const globalListener = (event: { type: string; data: any }) => {
+        if (closed) return;
+        const targetRuntime = boundRuntime ?? agentService.getActiveRuntime();
+        const targetWs = targetRuntime.getWorkspace();
+        if (event.type === 'workspaces_status_changed') {
+          safeWrite('workspaces_status', JSON.stringify(agentService.getWorkspacesWithRuntimes()));
+          return;
+        }
+        if (event.type === 'global_models_updated') {
+          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
+            void targetRuntime
+              .getModelsState()
+              .then((state) => {
+                safeWrite('models_updated', JSON.stringify(state));
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+        if (event.type === 'global_translator_config_updated') {
+          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
+            safeWrite('translator_config_updated', JSON.stringify(targetRuntime.getTranslatorConfigState()));
+          }
+          return;
+        }
+        if (event.type === 'global_translator_sync_status') {
+          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs) && event.data?.payload) {
+            safeWrite('translator_sync_status', JSON.stringify(event.data.payload));
+          }
+          return;
+        }
+        if (event.type === 'global_smoke_config_updated') {
+          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
+            safeWrite('smoke_config_updated', JSON.stringify(targetRuntime.getSmokeConfigState()));
+          }
+          return;
+        }
+        if (event.type === 'global_qa_enhance_config_updated') {
+          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
+            safeWrite('qa_enhance_config_updated', JSON.stringify(targetRuntime.getQaEnhanceConfigState()));
+          }
+        }
+      };
+
+      if (boundRuntime) {
+        boundRuntime.on('agent_event', listener);
+      } else {
+        agentService.on('agent_event', listener);
+      }
+      agentService.onGlobalEvent(globalListener);
+
+      const initialRuntime = boundRuntime ?? agentService.getActiveRuntime();
+      safeWrite('sync_state', JSON.stringify(initialRuntime.getTurnSyncState()));
+      safeWrite('workspaces_status', JSON.stringify(agentService.getWorkspacesWithRuntimes()));
 
       // 15秒ごとのキープアライブハートビート
       const timer = setInterval(() => {
@@ -760,7 +910,13 @@ export function createApiRouter(agentService: AgentService): Hono {
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
-          agentService.off('agent_event', listener);
+          closed = true;
+          if (boundRuntime) {
+            boundRuntime.off('agent_event', listener);
+          } else {
+            agentService.off('agent_event', listener);
+          }
+          agentService.offGlobalEvent(globalListener);
           clearInterval(timer);
           resolve();
         });
@@ -783,21 +939,27 @@ export function createApiRouter(agentService: AgentService): Hono {
     if (!rawPrompt.trim() && images.length === 0) {
       return c.json({ error: 'Missing prompt' }, 400);
     }
+    let runtime: WorkspaceAgentRuntime;
+    try {
+      runtime = resolveRequestRuntime(c, agentService);
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
     const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawPrompt) : null;
     if (parsedCompact) {
       try {
-        const result = await agentService.compactMainSession(parsedCompact.focus);
+        const result = await runtime.compactMainSession(parsedCompact.focus);
         return c.json(result, result.status === 'queued' ? 202 : 200);
       } catch (err: any) {
         return sendErrorResponse(c, err, 400, 'Failed to compact session');
       }
     }
-    if (agentService.isBusy()) {
+    if (runtime.isBusy()) {
       return c.json({ error: 'A turn is already in progress.' }, 409);
     }
     const requestedModel = typeof body.model === 'string' ? body.model.trim() : undefined;
     try {
-      await agentService.startTurn(rawPrompt, {
+      await runtime.startTurn(rawPrompt, {
         model: requestedModel,
         ...(images.length > 0 ? { images } : {}),
       });
@@ -822,10 +984,16 @@ export function createApiRouter(agentService: AgentService): Hono {
     } catch (err: any) {
       return c.json({ error: String(err?.message || err || 'Invalid image attachments') }, 400);
     }
+    let runtime: WorkspaceAgentRuntime;
+    try {
+      runtime = resolveRequestRuntime(c, agentService);
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
     const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawPrompt) : null;
     if (parsedCompact) {
       try {
-        const result = await agentService.compactMainSession(parsedCompact.focus);
+        const result = await runtime.compactMainSession(parsedCompact.focus);
         return c.json(result, result.status === 'queued' ? 202 : 200);
       } catch (err: any) {
         return sendErrorResponse(c, err, 400, 'Failed to compact session');
@@ -836,7 +1004,7 @@ export function createApiRouter(agentService: AgentService): Hono {
       return c.json({ error: 'Invalid queue mode; expected "steer" or "followUp".' }, 400);
     }
     try {
-      const result = await agentService.enqueueMainTurnMessage(rawPrompt, mode, images);
+      const result = await runtime.enqueueMainTurnMessage(rawPrompt, mode, images);
       return c.json({ ok: true, ...result }, 202);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to queue message');
@@ -851,7 +1019,8 @@ export function createApiRouter(agentService: AgentService): Hono {
       return c.json({ error: 'Missing or invalid mode; expected "steer" or "followUp".' }, 400);
     }
     try {
-      const result = await agentService.switchMainQueueItemMode(itemId, mode);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.switchMainQueueItemMode(itemId, mode);
       if (!result.found) {
         return c.json(
           {
@@ -871,7 +1040,8 @@ export function createApiRouter(agentService: AgentService): Hono {
   app.delete('/api/turns/queue/:itemId', async (c) => {
     const itemId = c.req.param('itemId');
     try {
-      const result = await agentService.removeMainQueueItem(itemId);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.removeMainQueueItem(itemId);
       if (!result.found) {
         return c.json(
           {
@@ -891,7 +1061,8 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.delete('/api/turns/queue', async (c) => {
     try {
-      const result = await agentService.clearMainQueue();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.clearMainQueue();
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to clear queue');
@@ -900,10 +1071,11 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.post('/api/turns/abort', async (c) => {
     try {
-      const result = await agentService.abortTurnWithResult();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.abortTurnWithResult();
       return c.json({ ok: true, aborted: result.aborted, restoredDraft: result.restoredDraft });
     } catch (err: any) {
-      return c.json({ error: err.message }, 500);
+      return sendErrorResponse(c, err, 500);
     }
   });
 

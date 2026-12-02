@@ -234,7 +234,7 @@ describe('Invariant #4: Workspace removal never deletes user game files & honors
     });
   });
 
-  test('POST /api/workspaces/remove and AgentService.removeWorkspace return 409 while a turn is busy', async () => {
+  test('Multi-workspace busy gate: removing busy workspace returns 409, switching/removing idle workspace returns 200 without interrupting busy turn or deleting disk files', async () => {
     await withIsolatedSandbox(async ({ root, workspace }) => {
       const otherWs = path.join(root, 'other-ws');
       fs.mkdirSync(otherWs, { recursive: true });
@@ -253,6 +253,10 @@ describe('Invariant #4: Workspace removal never deletes user game files & honors
       });
 
       try {
+        // Register both workspaces so otherWs is present and idle while workspace runs a turn
+        svc.setWorkspace(otherWs);
+        svc.setWorkspace(workspace);
+
         await svc.initSession();
         const faux = createFauxCore({ tokensPerSecond: 10000 });
         faux.setResponses([() => fauxAssistantMessage('done')]);
@@ -276,35 +280,66 @@ describe('Invariant #4: Workspace removal never deletes user game files & honors
         const turnPromise = svc.executeTurn('hold busy lock');
         await started;
         assert.equal(svc.isBusy(), true, 'Service must report isBusy() === true during active turn');
+        assert.equal(svc.isWorkspaceBusy(workspace), true, 'Busy workspace must report isWorkspaceBusy === true');
+        assert.equal(svc.isWorkspaceBusy(otherWs), false, 'Idle otherWs must report isWorkspaceBusy === false');
 
-        // Direct API must throw AppError(409)
+        // 1. Removing the busy workspace itself MUST still fail with 409 (both direct API and HTTP)
         assert.throws(
-          () => svc.removeWorkspace(otherWs),
+          () => svc.removeWorkspace(workspace),
           (err: unknown) => err instanceof AppError && err.status === 409
         );
-
-        // HTTP /api/workspaces/remove and /api/workspaces/select must both return 409
-        const httpRm = await app.request('/api/workspaces/remove', {
+        const httpRmBusy = await app.request('/api/workspaces/remove', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ workspace: otherWs }),
+          body: JSON.stringify({ workspace }),
         });
-        assert.equal(httpRm.status, 409);
+        assert.equal(httpRmBusy.status, 409, 'Removing busy workspace via HTTP must return 409');
 
+        // 2. Switching to idle otherWs while workspace is busy MUST succeed (200) without interrupting workspace
         const httpSel = await app.request('/api/workspaces/select', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ workspace: otherWs }),
         });
-        assert.equal(httpSel.status, 409);
+        assert.equal(httpSel.status, 200, 'Switching to idle otherWs while workspace is busy must return 200');
+        assert.equal(
+          path.resolve(svc.getActiveWorkspace()).toLowerCase(),
+          path.resolve(otherWs).toLowerCase(),
+          'Active workspace must advance to otherWs'
+        );
+        assert.equal(
+          svc.isWorkspaceBusy(workspace),
+          true,
+          'Switching to otherWs must NOT interrupt the running turn in workspace'
+        );
+
+        // 3. Removing idle otherWs MUST succeed (200), keep workspace busy, and NEVER delete otherWs/Game.exe on disk
+        const httpRmIdle = await app.request('/api/workspaces/remove', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workspace: otherWs }),
+        });
+        assert.equal(httpRmIdle.status, 200, 'Removing idle otherWs must return 200');
+        assert.equal(fs.existsSync(otherWs), true, 'Idle otherWs directory must remain intact on disk');
+        assert.equal(
+          fs.readFileSync(path.join(otherWs, 'Game.exe'), 'utf8'),
+          'MZ-KEEP',
+          'Game.exe inside removed otherWs must NEVER be deleted or modified'
+        );
+        assert.equal(
+          svc.isWorkspaceBusy(workspace),
+          true,
+          'Busy workspace must stay busy until gate is released'
+        );
 
         releaseGate();
         await turnPromise;
-        assert.equal(svc.isBusy(), false);
+        assert.equal(svc.isWorkspaceBusy(workspace), false);
+        assert.equal(svc.isAnyWorkspaceBusy(), false);
         assert.equal(fs.readFileSync(path.join(otherWs, 'Game.exe'), 'utf8'), 'MZ-KEEP');
       } finally {
         releaseGate?.();
-        (svc as any).currentSession?.dispose?.();
+        svc.disposeAllRuntimes();
       }
     });
   });

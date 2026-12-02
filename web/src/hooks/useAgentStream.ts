@@ -6,6 +6,7 @@ import {
   CompactionMessageMeta,
   CompactionReason,
   CompactionSummaryInfo,
+  getWorkspaceStreamUrl,
   ModelsState,
   PendingQueueState,
   QueuedCompactionInfo,
@@ -23,6 +24,7 @@ import {
   TranslatorConfigState,
   TurnPhase,
   WorkbenchTranslateJobState,
+  WorkspaceState,
 } from '@/lib/api.js';
 
 export interface ToolCallItem {
@@ -113,11 +115,13 @@ export function shouldSkipEmptyTurnFinish(params: {
 }
 
 export interface UseAgentStreamOptions {
+  workspace?: string;
   onReconnect?: () => void;
   onBatchProgress?: () => void;
   onSkillsUpdated?: (skills: string[]) => void;
   onSmokeConfigUpdated?: (config: SmokeConfigState) => void;
   onWorkspaceChanged?: (workspace: string) => void;
+  onWorkspacesStatus?: (overview: WorkspaceState) => void;
   onSessionReady?: (sessionId: string | null) => void;
   onCompactionEnd?: (ev: CompactionEndEvent) => void;
   onWorkbenchTranslateState?: (job: WorkbenchTranslateJobState) => void;
@@ -205,12 +209,15 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   onSmokeConfigUpdatedRef.current = options?.onSmokeConfigUpdated;
   const onWorkspaceChangedRef = useRef(options?.onWorkspaceChanged);
   onWorkspaceChangedRef.current = options?.onWorkspaceChanged;
+  const onWorkspacesStatusRef = useRef(options?.onWorkspacesStatus);
+  onWorkspacesStatusRef.current = options?.onWorkspacesStatus;
   const onSessionReadyRef = useRef(options?.onSessionReady);
   onSessionReadyRef.current = options?.onSessionReady;
   const onCompactionEndRef = useRef(options?.onCompactionEnd);
   onCompactionEndRef.current = options?.onCompactionEnd;
   const onWorkbenchTranslateStateRef = useRef(options?.onWorkbenchTranslateState);
   onWorkbenchTranslateStateRef.current = options?.onWorkbenchTranslateState;
+  const boundWorkspace = (options?.workspace || '').trim();
 
   const nextId = () => `${Date.now()}-${++msgSeqRef.current}`;
 
@@ -258,7 +265,27 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   }, []);
 
   useEffect(() => {
-    const es = new EventSource('/api/turns/stream');
+    // Wait until a workspace is resolved before opening a workspace-scoped SSE stream
+    if (!boundWorkspace) {
+      return undefined;
+    }
+
+    hasOpenedSseRef.current = false;
+    isStreamingRef.current = false;
+    turnErroredRef.current = false;
+    segmentCommittedInTurnRef.current = false;
+    activeSessionIdRef.current = null;
+    setIsStreaming(false);
+    setIsThinking(false);
+    setIsCompacting(false);
+    setQueuedCompaction(null);
+    setPendingQueue(EMPTY_QUEUE);
+    setActiveDirectSubagentTaskId(null);
+    setSubagentTasks([]);
+    setChatForms({});
+    resetStreaming();
+
+    const es = new EventSource(getWorkspaceStreamUrl(boundWorkspace));
 
     es.onopen = () => {
       if (hasOpenedSseRef.current) {
@@ -267,6 +294,13 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
         hasOpenedSseRef.current = true;
       }
     };
+
+    es.addEventListener('workspaces_status', (e) => {
+      const data = parseSseJson<WorkspaceState>(e.data);
+      if (data && typeof data.active === 'string') {
+        onWorkspacesStatusRef.current?.(data);
+      }
+    });
 
     es.addEventListener('sync_state', (e) => {
       const data = parseSseJson(e.data);
@@ -587,6 +621,8 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     });
 
     es.addEventListener('workspace_changed', (e) => {
+      // Workspace-bound tabs manage their own active workspace independently
+      if (boundWorkspace) return;
       const data = parseSseJson<{ workspace?: unknown }>(e.data);
       if (typeof data?.workspace === 'string' && data.workspace) {
         onWorkspaceChangedRef.current?.(data.workspace);
@@ -909,7 +945,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     return () => {
       es.close();
     };
-  }, [applyActiveTurnSnapshot, resetStreaming]);
+  }, [boundWorkspace, applyActiveTurnSnapshot, resetStreaming]);
 
   const addUserMessage = useCallback(
     (prompt: string, images?: ChatImageAttachment[]): string => {

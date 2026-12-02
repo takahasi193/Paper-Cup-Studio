@@ -3614,10 +3614,19 @@ async function runTests() {
         `Expected canceled folder pick result, got ${JSON.stringify(pickCancelJson)}`
       );
 
+      pickerMode = 'pick';
       (u21PickSvc as any).isRunningTurn = true;
       const pickBusyRes = await u21PickRouter.request('/api/workspaces/pick', { method: 'POST', body: '{}' });
+      assert(pickBusyRes.status === 200, `Expected 200 from /api/workspaces/pick while a workspace is busy, got ${pickBusyRes.status}`);
+      const pickBusyJson = await pickBusyRes.json();
+      assert(
+        pickBusyJson.ok === true &&
+          pickBusyJson.canceled === false &&
+          path.resolve(pickBusyJson.path) === path.resolve(u21WsB) &&
+          u21PickSvc.isWorkspaceBusy(u21WsA) === true,
+        `Expected /api/workspaces/pick while busy to return picked path without disrupting busy workspace, got ${JSON.stringify(pickBusyJson)}`
+      );
       (u21PickSvc as any).isRunningTurn = false;
-      assert(pickBusyRes.status === 409, `Expected 409 from /api/workspaces/pick while busy, got ${pickBusyRes.status}`);
 
       // 2) Cross-workspace lazy session listing + atomic open-session + large toolResult history truncation + warmup() contract
       fs.writeFileSync(path.join(u21WsA, 'big.txt'), 'X'.repeat(9500), 'utf-8');
@@ -9773,21 +9782,45 @@ async function runTests() {
       const turn35aPromise = svc35.executeTurn('初始分析请求');
       await step1Started35a;
 
-      // Verify busy workspace select & remove are rejected with 409 while a turn is active
+      // Multi-workspace contract: removing the busy workspace itself MUST still return 409,
+      // while selecting an idle workspace returns 200 without interrupting ws35's in-flight turn.
       const altWs35 = path.join(root35, 'alt-ws-35');
       fs.mkdirSync(altWs35, { recursive: true });
-      const busySelWsRes = await router35.request('/api/workspaces/select', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ workspace: altWs35 }),
-      });
-      assert(busySelWsRes.status === 409, `Expected 409 on /api/workspaces/select while busy, got ${busySelWsRes.status}`);
       const busyRemWsRes = await router35.request('/api/workspaces/remove', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ workspace: ws35 }),
       });
-      assert(busyRemWsRes.status === 409, `Expected 409 on /api/workspaces/remove while busy, got ${busyRemWsRes.status}`);
+      assert(busyRemWsRes.status === 409, `Expected 409 on /api/workspaces/remove for busy ws35, got ${busyRemWsRes.status}`);
+
+      const busySelWsRes = await router35.request('/api/workspaces/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: altWs35 }),
+      });
+      assert(busySelWsRes.status === 200, `Expected 200 on /api/workspaces/select to idle altWs35 while ws35 is busy, got ${busySelWsRes.status}`);
+      assert(
+        svc35.isWorkspaceBusy(ws35) === true && svc35.isWorkspaceBusy(altWs35) === false,
+        'Switching to idle altWs35 must NOT interrupt running turn in ws35'
+      );
+      const ws35StatusWhileSwitched = await (
+        await router35.request('/api/turns/status', {
+          headers: { 'X-PaperCup-Workspace': encodeURIComponent(ws35) },
+        })
+      ).json();
+      assert(
+        ws35StatusWhileSwitched.isRunning === true && Boolean(ws35StatusWhileSwitched.activeTurn),
+        `Expected ws35 to remain running via X-PaperCup-Workspace after selecting altWs35, got ${JSON.stringify(ws35StatusWhileSwitched)}`
+      );
+
+      // Switch back to ws35 so the remaining queue/event assertions target ws35 seamlessly
+      const switchBackWs35Res = await router35.request('/api/workspaces/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: ws35 }),
+      });
+      assert(switchBackWs35Res.status === 200, `Expected 200 switching back to ws35, got ${switchBackWs35Res.status}`);
+      assert(svc35.isWorkspaceBusy(ws35) === true, 'ws35 must still be busy after switching back');
 
       const s1Res = await router35.request('/api/turns/queue', {
         method: 'POST',
@@ -12069,6 +12102,528 @@ async function runTests() {
     } finally {
       (svc39 as any)?.disposeCurrentSessionState?.(true);
       (svc39Reload as any)?.disposeCurrentSessionState?.(true);
+    }
+  });
+
+  console.log('\n40. Verifying multi-workspace parallel sessions, per-workspace model/thinking isolation, global auth guard, SSE physical isolation & workspaces_status live broadcast...');
+  await withIsolatedHomeAndEnv('papercup-multi-ws-40-', async ({ root: root40 }) => {
+    const wsA = path.join(root40, '游戏A_中文工作区');
+    const wsB = path.join(root40, 'game-b');
+    const wsC = path.join(root40, 'game-c');
+    fs.mkdirSync(wsA, { recursive: true });
+    fs.mkdirSync(wsB, { recursive: true });
+    fs.mkdirSync(wsC, { recursive: true });
+    // Distinct disk footprints so engineering/workbench isolation is verifiable
+    packDeltaXp3([['scenario/first.ks', encodeText('*start\r\nこんにちは[p]\r\n', 'cp932')]], path.join(wsA, 'data.xp3'));
+    fs.writeFileSync(path.join(wsB, 'readme-b.txt'), 'game-b-only\n', 'utf8');
+    fs.writeFileSync(path.join(wsC, 'GameC.exe'), 'MZ-KEEP-C', 'utf8');
+
+    const samePath = (a: string | null | undefined, b: string | null | undefined): boolean => {
+      if (!a || !b) return false;
+      const ra = path.resolve(a);
+      const rb = path.resolve(b);
+      return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+    };
+
+    const wsHeader = (wsPath: string): Record<string, string> => ({
+      'X-PaperCup-Workspace': encodeURIComponent(wsPath),
+    });
+
+    const probeFetch40: typeof fetch = (async (input: any) => {
+      const url = String(input);
+      if (url.includes('deepseek')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'deepseek-chat' }, { id: 'deepseek-reasoner' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('openai')) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: 'o1' }, { id: 'o3-mini' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response(JSON.stringify({ error: 'unexpected probe url' }), {
+        status: 404,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    const svc40 = new AgentService(wsA, {
+      sessionMode: 'persist',
+      probeFetch: probeFetch40,
+    });
+    const router40 = createApiRouter(svc40);
+
+    let httpServer40: ReturnType<typeof serve> | null = null;
+    const sseAbortA = new AbortController();
+    const sseAbortB = new AbortController();
+    let ssePumpA: Promise<void> | null = null;
+    let ssePumpB: Promise<void> | null = null;
+    let releaseGateA: (() => void) | null = null;
+    let releaseGateB: (() => void) | null = null;
+
+    const waitUntil = async (pred: () => boolean, label: string, timeoutMs = 8000) => {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (pred()) return;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      throw new Error(`Step 40 timed out waiting for: ${label}`);
+    };
+
+    try {
+      // 1) Register wsB and wsC alongside non-ASCII wsA, then return active default to wsA
+      for (const target of [wsB, wsC, wsA]) {
+        const selRes = await router40.request('/api/workspaces/select', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ workspace: target }),
+        });
+        assert(selRes.status === 200, `Failed to register workspace ${target}: ${selRes.status}`);
+      }
+
+      // 2) Configure shared global OpenAI key offline and set independent model + thinkingLevel per workspace
+      const initKeyRes = await router40.request('/api/models/key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsA) },
+        body: JSON.stringify({ provider: 'openai', apiKey: 'sk-test-openai-multiws-40' }),
+      });
+      assert(initKeyRes.status === 200, `Expected 200 setting initial global openai key, got ${initKeyRes.status}`);
+
+      const selModelARes = await router40.request('/api/models/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsA) },
+        body: JSON.stringify({ model: 'openai/o1' }),
+      });
+      assert(selModelARes.status === 200, `Expected 200 selecting model for wsA, got ${selModelARes.status}`);
+      const selThinkARes = await router40.request('/api/models/thinking', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsA) },
+        body: JSON.stringify({ thinkingLevel: 'low' }),
+      });
+      assert(selThinkARes.status === 200, `Expected 200 setting thinkingLevel for wsA, got ${selThinkARes.status}`);
+
+      const selModelBRes = await router40.request('/api/models/select', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsB) },
+        body: JSON.stringify({ model: 'openai/o3-mini' }),
+      });
+      assert(selModelBRes.status === 200, `Expected 200 selecting model for wsB, got ${selModelBRes.status}`);
+      const selThinkBRes = await router40.request('/api/models/thinking', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsB) },
+        body: JSON.stringify({ thinkingLevel: 'high' }),
+      });
+      assert(selThinkBRes.status === 200, `Expected 200 setting thinkingLevel for wsB, got ${selThinkBRes.status}`);
+
+      const modelsA = await (await router40.request('/api/models', { headers: wsHeader(wsA) })).json();
+      const modelsB = await (await router40.request('/api/models', { headers: wsHeader(wsB) })).json();
+      assert(
+        modelsA.current === 'openai/o1' && modelsA.thinkingLevel === 'low',
+        `Expected wsA independent model/thinking openai/o1 + low, got ${JSON.stringify({ current: modelsA.current, thinkingLevel: modelsA.thinkingLevel })}`
+      );
+      assert(
+        modelsB.current === 'openai/o3-mini' && modelsB.thinkingLevel === 'high',
+        `Expected wsB independent model/thinking openai/o3-mini + high, got ${JSON.stringify({ current: modelsB.current, thinkingLevel: modelsB.thinkingLevel })}`
+      );
+
+      // 3) Install independent gated faux stream functions on wsA and wsB runtimes
+      const rtA = svc40.getWorkspaceRuntime(wsA);
+      const rtB = svc40.getWorkspaceRuntime(wsB);
+      await rtA.initSession();
+      await rtB.initSession();
+
+      const fauxA = createFauxCore({ tokensPerSecond: 10000 });
+      const fauxB = createFauxCore({ tokensPerSecond: 10000 });
+      fauxA.setResponses([() => fauxAssistantMessage('ALPHA_ONLY_MARKER_40')]);
+      fauxB.setResponses([() => fauxAssistantMessage('BETA_ONLY_MARKER_40')]);
+
+      let notifyStartedA!: () => void;
+      const startedA = new Promise<void>((r) => (notifyStartedA = r));
+      const gateA = new Promise<void>((r) => (releaseGateA = r));
+
+      let notifyStartedB!: () => void;
+      const startedB = new Promise<void>((r) => (notifyStartedB = r));
+      const gateB = new Promise<void>((r) => (releaseGateB = r));
+
+      const sessA = (rtA as any).currentSession;
+      const sessB = (rtB as any).currentSession;
+      sessA.agent.streamFunction = (_model: any, ctx: any, opts: any) => {
+        const inner = fauxA.streamSimple(fauxA.getModel(), ctx, opts);
+        const wrapped = (async function* () {
+          notifyStartedA();
+          await gateA;
+          for await (const ev of inner) {
+            yield ev;
+          }
+        })();
+        (wrapped as any).result = () => inner.result();
+        return wrapped;
+      };
+      sessB.agent.streamFunction = (_model: any, ctx: any, opts: any) => {
+        const inner = fauxB.streamSimple(fauxB.getModel(), ctx, opts);
+        const wrapped = (async function* () {
+          notifyStartedB();
+          await gateB;
+          for await (const ev of inner) {
+            yield ev;
+          }
+        })();
+        (wrapped as any).result = () => inner.result();
+        return wrapped;
+      };
+
+      // 4) Start real ephemeral HTTP server and open two workspace-bound SSE streams (wsA & wsB)
+      httpServer40 = serve({ fetch: router40.fetch, port: 0, hostname: '127.0.0.1' });
+      await new Promise<void>((resolve) => httpServer40!.once('listening', resolve));
+      const addr40 = httpServer40.address();
+      const port40 = typeof addr40 === 'object' && addr40 ? addr40.port : 0;
+      assert(port40 > 0, `Expected ephemeral port > 0 for Step 40, got ${port40}`);
+      const baseUrl40 = `http://127.0.0.1:${port40}`;
+
+      const openSseClient = async (wsPath: string, abortCtrl: AbortController) => {
+        const frames: Array<{ event: string; data: any }> = [];
+        const res = await fetch(`${baseUrl40}/api/turns/stream?workspace=${encodeURIComponent(wsPath)}`, {
+          signal: abortCtrl.signal,
+        });
+        assert(res.status === 200 && res.body, `Failed to open SSE stream for ${wsPath}: ${res.status}`);
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const pump = (async () => {
+          try {
+            while (true) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const chunks = buffer.split(/\r?\n\r?\n/);
+              buffer = chunks.pop() ?? '';
+              for (const rawChunk of chunks) {
+                let eventName = 'message';
+                const dataLines: string[] = [];
+                for (const line of rawChunk.split(/\r?\n/)) {
+                  if (line.startsWith('event:')) eventName = line.slice(6).trim();
+                  else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+                }
+                if (dataLines.length > 0) {
+                  const rawData = dataLines.join('\n');
+                  let parsed: any = rawData;
+                  try {
+                    parsed = JSON.parse(rawData);
+                  } catch {
+                    // keep string payload (e.g. ping heartbeat)
+                  }
+                  frames.push({ event: eventName, data: parsed });
+                }
+              }
+            }
+          } catch {
+            // Expected on abort during teardown
+          }
+        })();
+        return { frames, pump };
+      };
+
+      const sseA = await openSseClient(wsA, sseAbortA);
+      ssePumpA = sseA.pump;
+      const sseB = await openSseClient(wsB, sseAbortB);
+      ssePumpB = sseB.pump;
+
+      await waitUntil(
+        () =>
+          sseA.frames.some((f) => f.event === 'sync_state') &&
+          sseA.frames.some((f) => f.event === 'workspaces_status') &&
+          sseB.frames.some((f) => f.event === 'sync_state') &&
+          sseB.frames.some((f) => f.event === 'workspaces_status'),
+        'initial sync_state & workspaces_status on both SSE streams'
+      );
+
+      // 5) True concurrent turns on wsA & wsB + per-workspace mutex (409 on same busy ws)
+      const [startARes, startBRes] = await Promise.all([
+        fetch(`${baseUrl40}/api/turns/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...wsHeader(wsA) },
+          body: JSON.stringify({ prompt: '在中文目录 wsA 执行并发任务' }),
+        }),
+        fetch(`${baseUrl40}/api/turns/start`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...wsHeader(wsB) },
+          body: JSON.stringify({ prompt: '在 wsB 执行并发任务' }),
+        }),
+      ]);
+      assert(startARes.status === 200, `Expected 200 starting turn on wsA, got ${startARes.status}`);
+      assert(startBRes.status === 200, `Expected 200 starting turn on wsB, got ${startBRes.status}`);
+
+      await Promise.all([startedA, startedB]);
+
+      assert(
+        svc40.isWorkspaceBusy(wsA) === true &&
+          svc40.isWorkspaceBusy(wsB) === true &&
+          svc40.isWorkspaceBusy(wsC) === false,
+        'wsA and wsB must be concurrently busy while wsC remains idle'
+      );
+
+      const [statusA, statusB, overviewConcurrent] = await Promise.all([
+        fetch(`${baseUrl40}/api/turns/status`, { headers: wsHeader(wsA) }).then((r) => r.json()),
+        fetch(`${baseUrl40}/api/turns/status`, { headers: wsHeader(wsB) }).then((r) => r.json()),
+        fetch(`${baseUrl40}/api/workspaces`).then((r) => r.json()),
+      ]);
+      assert(
+        statusA.isRunning === true &&
+          Boolean(statusA.activeTurn) &&
+          statusB.isRunning === true &&
+          Boolean(statusB.activeTurn),
+        `Both wsA and wsB /api/turns/status must report isRunning=true, got A=${JSON.stringify(statusA)} B=${JSON.stringify(statusB)}`
+      );
+      const rtStatusA = (overviewConcurrent.runtimes || []).find((r: any) => samePath(r.workspace, wsA));
+      const rtStatusB = (overviewConcurrent.runtimes || []).find((r: any) => samePath(r.workspace, wsB));
+      const rtStatusC = (overviewConcurrent.runtimes || []).find((r: any) => samePath(r.workspace, wsC));
+      assert(
+        rtStatusA?.busy === true &&
+          rtStatusA?.isStreaming === true &&
+          rtStatusB?.busy === true &&
+          rtStatusB?.isStreaming === true &&
+          rtStatusC?.busy === false,
+        `GET /api/workspaces runtimes must reflect wsA & wsB concurrently busy and wsC idle, got ${JSON.stringify(overviewConcurrent.runtimes)}`
+      );
+
+      // Same-workspace mutex: second turn on busy wsA MUST return 409 without disturbing wsB
+      const dupStartARes = await fetch(`${baseUrl40}/api/turns/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsA) },
+        body: JSON.stringify({ prompt: 'duplicate turn on busy wsA' }),
+      });
+      assert(dupStartARes.status === 409, `Expected 409 for duplicate turn on busy wsA, got ${dupStartARes.status}`);
+      assert(svc40.isWorkspaceBusy(wsB) === true, '409 on wsA must not disrupt running wsB');
+
+      // Multi-tab isolation: selecting wsC globally must NOT emit workspace_changed to explicitly bound SSE streams
+      const selectCWhileBusy = await fetch(`${baseUrl40}/api/workspaces/select`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: wsC }),
+      });
+      assert(selectCWhileBusy.status === 200, `Expected 200 selecting wsC while wsA & wsB run, got ${selectCWhileBusy.status}`);
+      assert(
+        svc40.isWorkspaceBusy(wsA) === true && svc40.isWorkspaceBusy(wsB) === true,
+        'Selecting wsC must not interrupt running wsA or wsB'
+      );
+
+      // Engineering & Workbench endpoints must stay strictly isolated per X-PaperCup-Workspace
+      const [engA, engB, wbA, wbB] = await Promise.all([
+        fetch(`${baseUrl40}/api/engineering/status?refresh=1`, { headers: wsHeader(wsA) }).then((r) => r.json()),
+        fetch(`${baseUrl40}/api/engineering/status?refresh=1`, { headers: wsHeader(wsB) }).then((r) => r.json()),
+        fetch(`${baseUrl40}/api/workbench/state?refresh=1`, { headers: wsHeader(wsA) }).then((r) => r.json()),
+        fetch(`${baseUrl40}/api/workbench/state?refresh=1`, { headers: wsHeader(wsB) }).then((r) => r.json()),
+      ]);
+      assert(
+        samePath(engA.workspace, wsA) &&
+          engA.engineKnown === true &&
+          engA.engineId === 'kirikiri' &&
+          samePath(engB.workspace, wsB) &&
+          engB.engineKnown === false &&
+          engB.engineId === null,
+        `Engineering status must be isolated per workspace: A=${JSON.stringify(engA)} B=${JSON.stringify(engB)}`
+      );
+      assert(
+        samePath(wbA.workspace, wsA) &&
+          samePath(wbA.engineeringStatus?.workspace, wsA) &&
+          wbA.engineeringStatus?.engineId === 'kirikiri' &&
+          samePath(wbB.workspace, wsB) &&
+          samePath(wbB.engineeringStatus?.workspace, wsB) &&
+          wbB.engineeringStatus?.engineId === null,
+        `Workbench state must be isolated per workspace: A=${JSON.stringify(wbA.workspace)} B=${JSON.stringify(wbB.workspace)}`
+      );
+
+      // Removing busy wsA MUST return 409; removing idle wsC MUST return 200, dispose runtime & keep disk file intact
+      const rmBusyARes = await fetch(`${baseUrl40}/api/workspaces/remove`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: wsA }),
+      });
+      assert(rmBusyARes.status === 409, `Expected 409 removing busy wsA, got ${rmBusyARes.status}`);
+
+      const wsCKey = process.platform === 'win32' ? path.resolve(wsC).toLowerCase() : path.resolve(wsC);
+      assert((svc40 as any).shared.runtimes.has(wsCKey) === true, 'Expected wsC runtime to exist before removal');
+      const rmIdleCRes = await fetch(`${baseUrl40}/api/workspaces/remove`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: wsC }),
+      });
+      assert(rmIdleCRes.status === 200, `Expected 200 removing idle wsC, got ${rmIdleCRes.status}`);
+      assert(
+        (svc40 as any).shared.runtimes.has(wsCKey) === false,
+        'Removing idle wsC must dispose and evict its WorkspaceAgentRuntime from the pool'
+      );
+      assert(
+        fs.readFileSync(path.join(wsC, 'GameC.exe'), 'utf8') === 'MZ-KEEP-C',
+        'Removing idle wsC must never delete its files on disk'
+      );
+
+      // 6) Release wsB first while wsA stays busy -> verify global auth 409 & cross-workspace open-session 200
+      // Wait for SSE B to have already observed wsA busy=true before finishing wsA later
+      await waitUntil(
+        () =>
+          sseB.frames.some(
+            (f) =>
+              f.event === 'workspaces_status' &&
+              Array.isArray(f.data?.runtimes) &&
+              f.data.runtimes.some((r: any) => samePath(r.workspace, wsA) && r.busy === true)
+          ),
+        'SSE B receiving workspaces_status with wsA busy=true'
+      );
+
+      releaseGateB!();
+      releaseGateB = null;
+      await waitUntil(
+        () => !svc40.isWorkspaceBusy(wsB) && sseB.frames.some((f) => f.event === 'turn_finished'),
+        'wsB turn completion and SSE B turn_finished'
+      );
+      assert(svc40.isWorkspaceBusy(wsA) === true, 'wsA must still be busy after wsB completes');
+
+      // Global auth protection: updating API key via idle wsB while wsA is busy MUST return 409
+      const keyWhileABusyRes = await fetch(`${baseUrl40}/api/models/key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsB) },
+        body: JSON.stringify({ provider: 'deepseek', apiKey: 'sk-test-deepseek-blocked-40' }),
+      });
+      assert(
+        keyWhileABusyRes.status === 409,
+        `Expected 409 on POST /api/models/key via idle wsB while wsA is running, got ${keyWhileABusyRes.status}`
+      );
+
+      // Cross-workspace open-session on idle wsB while wsA is running MUST succeed (200) without interrupting wsA
+      const wsBHist1 = await (await fetch(`${baseUrl40}/api/session/history`, { headers: wsHeader(wsB) })).json();
+      const wsBSession1Id = wsBHist1.sessionId as string;
+      assert(Boolean(wsBSession1Id), `Expected persisted wsB sessionId after turn, got ${JSON.stringify(wsBHist1)}`);
+
+      const wsBNewSessRes = await fetch(`${baseUrl40}/api/session/new`, {
+        method: 'POST',
+        headers: wsHeader(wsB),
+      });
+      assert(wsBNewSessRes.status === 200, `Expected 200 creating new session on idle wsB, got ${wsBNewSessRes.status}`);
+      const wsBNewSess = await wsBNewSessRes.json();
+      assert(wsBNewSess.sessionId && wsBNewSess.sessionId !== wsBSession1Id, 'Expected distinct new sessionId on wsB');
+
+      const openOldWsBRes = await fetch(`${baseUrl40}/api/workspaces/open-session`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ workspace: wsB, sessionId: wsBSession1Id }),
+      });
+      assert(
+        openOldWsBRes.status === 200,
+        `Expected 200 opening historical session on idle wsB while wsA is busy, got ${openOldWsBRes.status}`
+      );
+      const openOldWsBBody = await openOldWsBRes.json();
+      assert(
+        openOldWsBBody.ok === true &&
+          openOldWsBBody.session?.sessionId === wsBSession1Id &&
+          openOldWsBBody.session?.messages?.some((m: any) => String(m.content || '').includes('BETA_ONLY_MARKER_40')),
+        `Expected opened historical wsB session to contain BETA_ONLY_MARKER_40, got ${JSON.stringify(openOldWsBBody.session)}`
+      );
+      assert(
+        svc40.isWorkspaceBusy(wsA) === true,
+        'Opening historical session on wsB must NOT interrupt running turn on wsA'
+      );
+
+      // 7) Release wsA and verify SSE physical isolation + live workspaces_status transition on SSE B
+      const sseBWorkspacesCountBeforeAFinal = sseB.frames.filter((f) => f.event === 'workspaces_status').length;
+      releaseGateA!();
+      releaseGateA = null;
+      await waitUntil(
+        () => !svc40.isWorkspaceBusy(wsA) && sseA.frames.some((f) => f.event === 'turn_finished'),
+        'wsA turn completion and SSE A turn_finished'
+      );
+
+      await waitUntil(
+        () =>
+          sseB.frames
+            .slice(sseBWorkspacesCountBeforeAFinal)
+            .some(
+              (f) =>
+                f.event === 'workspaces_status' &&
+                Array.isArray(f.data?.runtimes) &&
+                f.data.runtimes.some(
+                  (r: any) =>
+                    samePath(r.workspace, wsA) &&
+                    r.busy === false &&
+                    r.lastTerminalStatus === 'completed'
+                )
+            ),
+        'SSE B receiving workspaces_status transition for wsA -> busy: false, completed'
+      );
+
+      // Strict SSE physical isolation checks
+      const textDeltasA = sseA.frames
+        .filter((f) => f.event === 'text_delta')
+        .map((f) => String(f.data?.delta || ''))
+        .join('');
+      const textDeltasB = sseB.frames
+        .filter((f) => f.event === 'text_delta')
+        .map((f) => String(f.data?.delta || ''))
+        .join('');
+      assert(
+        textDeltasA.includes('ALPHA_ONLY_MARKER_40') && !textDeltasA.includes('BETA_ONLY_MARKER_40'),
+        `SSE A text_delta isolation violated: ${JSON.stringify(textDeltasA)}`
+      );
+      assert(
+        textDeltasB.includes('BETA_ONLY_MARKER_40') && !textDeltasB.includes('ALPHA_ONLY_MARKER_40'),
+        `SSE B text_delta isolation violated: ${JSON.stringify(textDeltasB)}`
+      );
+      assert(
+        sseA.frames.filter((f) => f.event === 'turn_finished').length === 1 &&
+          sseB.frames.filter((f) => f.event === 'turn_finished').length === 1,
+        `Expected exactly 1 turn_finished on each isolated SSE stream, got A=${sseA.frames.filter((f) => f.event === 'turn_finished').length} B=${sseB.frames.filter((f) => f.event === 'turn_finished').length}`
+      );
+      assert(
+        !sseA.frames.some((f) => f.event === 'workspace_changed') &&
+          !sseB.frames.some((f) => f.event === 'workspace_changed'),
+        'Explicitly bound workspace SSE streams must NEVER receive workspace_changed from other tabs/select calls'
+      );
+
+      // 8) Once all workspaces are idle, updating global API key succeeds and shares new provider across both wsA & wsB
+      assert(svc40.isAnyWorkspaceBusy() === false, 'All workspaces must be idle before global API key update');
+      const sharedKeyRes = await fetch(`${baseUrl40}/api/models/key`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...wsHeader(wsB) },
+        body: JSON.stringify({ provider: 'deepseek', apiKey: 'sk-test-deepseek-shared-40' }),
+      });
+      assert(
+        sharedKeyRes.status === 200,
+        `Expected 200 updating global API key once all workspaces are idle, got ${sharedKeyRes.status}`
+      );
+
+      const [modelsAAfterKey, modelsBAfterKey] = await Promise.all([
+        fetch(`${baseUrl40}/api/models`, { headers: wsHeader(wsA) }).then((r) => r.json()),
+        fetch(`${baseUrl40}/api/models`, { headers: wsHeader(wsB) }).then((r) => r.json()),
+      ]);
+      const dsProviderA = (modelsAAfterKey.providers || []).find((p: any) => p.id === 'deepseek');
+      const dsProviderB = (modelsBAfterKey.providers || []).find((p: any) => p.id === 'deepseek');
+      assert(
+        dsProviderA?.configured === true &&
+          dsProviderB?.configured === true &&
+          (modelsAAfterKey.models || []).some((m: any) => m.key === 'deepseek/deepseek-chat') &&
+          (modelsBAfterKey.models || []).some((m: any) => m.key === 'deepseek/deepseek-chat') &&
+          String(modelsAAfterKey.current || '').startsWith('deepseek/') &&
+          String(modelsBAfterKey.current || '').startsWith('deepseek/'),
+        `Both wsA and wsB must share updated deepseek provider after global key update: A=${JSON.stringify({ current: modelsAAfterKey.current, ds: dsProviderA })} B=${JSON.stringify({ current: modelsBAfterKey.current, ds: dsProviderB })}`
+      );
+
+      console.log('Step 40 passed (multi-workspace concurrent turns, non-ASCII X-PaperCup-Workspace URI encoding, per-workspace model/thinking isolation, global auth 409->200 sharing, SSE physical isolation + workspaces_status broadcast + multi-tab workspace_changed immunity, cross-workspace open-session & engineering/workbench isolation).');
+    } finally {
+      releaseGateA?.();
+      releaseGateB?.();
+      sseAbortA.abort();
+      sseAbortB.abort();
+      await Promise.allSettled([ssePumpA, ssePumpB]);
+      if (httpServer40) {
+        await new Promise<void>((resolve) => httpServer40!.close(() => resolve()));
+      }
+      svc40.disposeAllRuntimes();
     }
   });
 

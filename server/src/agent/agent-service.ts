@@ -239,7 +239,41 @@ function createKeylessFetchWrapper(baseFetch?: typeof fetch): typeof fetch {
 export interface AgentEvent {
   type: string;
   data: any;
+  workspace?: string;
   timestamp: string;
+}
+
+export type WorkspaceRuntimePhase =
+  | 'idle'
+  | 'connecting'
+  | 'retrying'
+  | 'thinking'
+  | 'tool'
+  | 'generating'
+  | 'compacting'
+  | 'subagent'
+  | 'translating';
+
+export interface WorkspaceRuntimeStatus {
+  workspace: string;
+  busy: boolean;
+  isStreaming: boolean;
+  isCompacting: boolean;
+  phase: WorkspaceRuntimePhase;
+  activeDirectSubagentTaskId: string | null;
+  runningSubagentCount: number;
+  translating: boolean;
+  sessionId: string | null;
+  model: string | null;
+  thinkingLevel: ThinkingLevel | null;
+  lastActivityAt: string | null;
+  lastTerminalStatus: 'idle' | 'completed' | 'error' | 'aborted';
+  lastTerminalAt: string | null;
+  lastError?: string;
+}
+
+export interface WorkspacesOverview extends WorkspaceRegistry {
+  runtimes: WorkspaceRuntimeStatus[];
 }
 
 export interface ModelOption {
@@ -864,6 +898,7 @@ export interface SessionTokenUsageSnapshot {
 }
 
 export interface TurnSyncState {
+  workspace?: string;
   isRunning: boolean;
   isCompacting: boolean;
   queuedCompaction: { focus?: string } | null;
@@ -916,7 +951,78 @@ interface CachedSessionFileMeta {
   summary: SessionSummary;
 }
 
-export class AgentService extends EventEmitter {
+interface SharedAgentContext {
+  host: AgentService | null;
+  workspaceManager: WorkspaceManager;
+  sessionMode: SessionMode;
+  folderPicker: FolderPickerFn;
+  filePicker: FilePickerFn;
+  probeFetch?: ProviderProbeFetch;
+  localTranslatorFetch?: typeof fetch;
+  ollamaSyncer?: OllamaSyncFn;
+  smokeDriver?: SmokeExecutionDriver;
+  translatorConfig: LocalTranslatorConfig;
+  smokeConfig: SmokeTestConfig;
+  qaEnhanceConfig: QaEnhanceConfig;
+  pickFolderInFlight: Promise<FolderPickResult> | null;
+  pickOllamaInFlight: Promise<FolderPickResult> | null;
+  pickSmokeToolInFlight: Promise<FolderPickResult> | null;
+  ollamaEnsureInFlight: Promise<OllamaSyncResult> | null;
+  syncSeq: number;
+  lastOllamaRuntime: {
+    origin: string;
+    running: boolean;
+    version?: string;
+    managedByPaperCup: boolean;
+    concurrency?: number;
+    checkedAt: number;
+  } | null;
+  sharedModelRuntime: any;
+  sharedModelRuntimePromise: Promise<any> | null;
+  customProvidersInitialized: boolean;
+  persistedAuth: PersistedApiAuthState;
+  defaultPreferredModelKey: string | null;
+  defaultPreferredThinkingLevel: ThinkingLevel | null;
+  runtimeApiKeys: Map<string, string>;
+  keylessRuntimeProviders: Set<string>;
+  customProviderBaseUrls: Map<CustomOpenAIProviderId, string>;
+  clearedProviders: Set<string>;
+  liveCustomProviderModels: Map<CustomOpenAIProviderId, any[]>;
+  customProviderModels: Map<CustomOpenAIProviderId, Map<string, any>>;
+  liveProviderModelAllowlist: Map<string, Set<string>>;
+  liveDynamicProviderModels: Map<string, any[]>;
+  memorySessions: Map<string, Map<string, MemorySessionRecord>>;
+  wrappedSessionManagers: WeakSet<SessionManager>;
+  engineeringStatusCache: Map<string, { value: any; cachedAt: number }>;
+  sessionFileMetaCache: Map<string, CachedSessionFileMeta>;
+  memorySeq: number;
+  runtimes: Map<string, WorkspaceAgentRuntime>;
+  globalEvents: EventEmitter;
+  isAnyBusy: () => boolean;
+  isHostActiveWorkspace: (workspace: string) => boolean;
+  emitGlobal: (type: string, data: any) => void;
+  syncOtherRuntimesAfterGlobalAuthChange: (excludeWorkspace: string) => Promise<void>;
+}
+
+const RUNTIME_STATUS_EVENT_TYPES = new Set<string>([
+  'turn_started',
+  'turn_finished',
+  'turn_error',
+  'turn_retry',
+  'compaction_start',
+  'compaction_end',
+  'subagent_task_updated',
+  'workbench_translate_state',
+  'session_changed',
+  'session_reset',
+  'session_ready',
+  'model_changed',
+  'thinking_changed',
+  'sync_state',
+]);
+
+export class WorkspaceAgentRuntime extends EventEmitter {
+  private readonly shared: SharedAgentContext;
   private workspaceManager: WorkspaceManager;
   private activeWorkspace: string;
   private sessionMode: SessionMode;
@@ -926,29 +1032,96 @@ export class AgentService extends EventEmitter {
   private localTranslatorFetch?: typeof fetch;
   private ollamaSyncer?: OllamaSyncFn;
   private smokeDriver?: SmokeExecutionDriver;
-  private translatorConfig: LocalTranslatorConfig = { ...DEFAULT_LOCAL_TRANSLATOR_CONFIG };
-  private smokeConfig: SmokeTestConfig = { ...DEFAULT_SMOKE_CONFIG };
-  private qaEnhanceConfig: QaEnhanceConfig = { ...DEFAULT_QA_ENHANCE_CONFIG };
-  private pickFolderInFlight: Promise<FolderPickResult> | null = null;
-  private pickOllamaInFlight: Promise<FolderPickResult> | null = null;
-  private pickSmokeToolInFlight: Promise<FolderPickResult> | null = null;
-  private ollamaEnsureInFlight: Promise<OllamaSyncResult> | null = null;
-  private syncSeq = 0;
-  private lastOllamaRuntime: {
-    origin: string;
-    running: boolean;
-    version?: string;
-    managedByPaperCup: boolean;
-    concurrency?: number;
-    checkedAt: number;
-  } | null = null;
+
+  private get translatorConfig(): LocalTranslatorConfig {
+    return this.shared.translatorConfig;
+  }
+  private set translatorConfig(value: LocalTranslatorConfig) {
+    this.shared.translatorConfig = value;
+  }
+  private get smokeConfig(): SmokeTestConfig {
+    return this.shared.smokeConfig;
+  }
+  private set smokeConfig(value: SmokeTestConfig) {
+    this.shared.smokeConfig = value;
+  }
+  private get qaEnhanceConfig(): QaEnhanceConfig {
+    return this.shared.qaEnhanceConfig;
+  }
+  private set qaEnhanceConfig(value: QaEnhanceConfig) {
+    this.shared.qaEnhanceConfig = value;
+  }
+  private get pickFolderInFlight(): Promise<FolderPickResult> | null {
+    return this.shared.pickFolderInFlight;
+  }
+  private set pickFolderInFlight(value: Promise<FolderPickResult> | null) {
+    this.shared.pickFolderInFlight = value;
+  }
+  private get pickOllamaInFlight(): Promise<FolderPickResult> | null {
+    return this.shared.pickOllamaInFlight;
+  }
+  private set pickOllamaInFlight(value: Promise<FolderPickResult> | null) {
+    this.shared.pickOllamaInFlight = value;
+  }
+  private get pickSmokeToolInFlight(): Promise<FolderPickResult> | null {
+    return this.shared.pickSmokeToolInFlight;
+  }
+  private set pickSmokeToolInFlight(value: Promise<FolderPickResult> | null) {
+    this.shared.pickSmokeToolInFlight = value;
+  }
+  private get ollamaEnsureInFlight(): Promise<OllamaSyncResult> | null {
+    return this.shared.ollamaEnsureInFlight;
+  }
+  private set ollamaEnsureInFlight(value: Promise<OllamaSyncResult> | null) {
+    this.shared.ollamaEnsureInFlight = value;
+  }
+  private get syncSeq(): number {
+    return this.shared.syncSeq;
+  }
+  private set syncSeq(value: number) {
+    this.shared.syncSeq = value;
+  }
+  private get lastOllamaRuntime() {
+    return this.shared.lastOllamaRuntime;
+  }
+  private set lastOllamaRuntime(value) {
+    this.shared.lastOllamaRuntime = value;
+  }
+  private get sharedModelRuntime(): any {
+    return this.shared.sharedModelRuntime;
+  }
+  private set sharedModelRuntime(value: any) {
+    this.shared.sharedModelRuntime = value;
+  }
+  private get sharedModelRuntimePromise(): Promise<any> | null {
+    return this.shared.sharedModelRuntimePromise;
+  }
+  private set sharedModelRuntimePromise(value: Promise<any> | null) {
+    this.shared.sharedModelRuntimePromise = value;
+  }
+  private get customProvidersInitialized(): boolean {
+    return this.shared.customProvidersInitialized;
+  }
+  private set customProvidersInitialized(value: boolean) {
+    this.shared.customProvidersInitialized = value;
+  }
+  private get persistedAuth(): PersistedApiAuthState {
+    return this.shared.persistedAuth;
+  }
+  private set persistedAuth(value: PersistedApiAuthState) {
+    this.shared.persistedAuth = value;
+  }
+  private get memorySeq(): number {
+    return this.shared.memorySeq;
+  }
+  private set memorySeq(value: number) {
+    this.shared.memorySeq = value;
+  }
+
   private currentSession: any = null;
   private initSessionPromise: Promise<void> | null = null;
   private sessionEpoch = 0;
   private sessionManager: SessionManager | null = null;
-  private sharedModelRuntime: any = null;
-  private sharedModelRuntimePromise: Promise<any> | null = null;
-  private customProvidersInitialized = false;
   private resourceLoader: DefaultResourceLoader | null = null;
   private settingsManager: SettingsManager | null = null;
   private subagentManager = new SubagentManager();
@@ -984,22 +1157,20 @@ export class AgentService extends EventEmitter {
     modelKey: string;
   } | null = null;
   private pendingSkillReload = false;
-  private persistedAuth: PersistedApiAuthState = createEmptyPersistedAuthState();
   private preferredModelKey: string | null = null;
   private preferredThinkingLevel: ThinkingLevel | null = null;
-  private runtimeApiKeys = new Map<string, string>();
-  private keylessRuntimeProviders = new Set<string>();
-  private customProviderBaseUrls = new Map<CustomOpenAIProviderId, string>();
-  private clearedProviders = new Set<string>();
-  private liveCustomProviderModels = new Map<CustomOpenAIProviderId, any[]>();
-  private customProviderModels = new Map<CustomOpenAIProviderId, Map<string, any>>();
-  private liveProviderModelAllowlist = new Map<string, Set<string>>();
-  private liveDynamicProviderModels = new Map<string, any[]>();
-  private memorySessions = new Map<string, Map<string, MemorySessionRecord>>();
-  private wrappedSessionManagers = new WeakSet<SessionManager>();
-  private engineeringStatusCache = new Map<string, { value: any; cachedAt: number }>();
-  private sessionFileMetaCache = new Map<string, CachedSessionFileMeta>();
-  private memorySeq = 0;
+  private runtimeApiKeys: Map<string, string>;
+  private keylessRuntimeProviders: Set<string>;
+  private customProviderBaseUrls: Map<CustomOpenAIProviderId, string>;
+  private clearedProviders: Set<string>;
+  private liveCustomProviderModels: Map<CustomOpenAIProviderId, any[]>;
+  private customProviderModels: Map<CustomOpenAIProviderId, Map<string, any>>;
+  private liveProviderModelAllowlist: Map<string, Set<string>>;
+  private liveDynamicProviderModels: Map<string, any[]>;
+  private memorySessions: Map<string, Map<string, MemorySessionRecord>>;
+  private wrappedSessionManagers: WeakSet<SessionManager>;
+  private engineeringStatusCache: Map<string, { value: any; cachedAt: number }>;
+  private sessionFileMetaCache: Map<string, CachedSessionFileMeta>;
   private lastTurnError: string | undefined;
   private turnUsageStartEntryIndex = 0;
   private inFlightMainStreamText = '';
@@ -1015,6 +1186,9 @@ export class AgentService extends EventEmitter {
     summary: null,
     error: null,
   };
+  private lastActivityAt: string | null = null;
+  private lastTerminalStatus: 'idle' | 'completed' | 'error' | 'aborted' = 'idle';
+  private lastTerminalAt: string | null = null;
 
   private workspaceKey(workspace: string): string {
     const resolved = path.resolve(workspace);
@@ -1031,7 +1205,7 @@ export class AgentService extends EventEmitter {
     return map;
   }
 
-  private disposeCurrentSessionState(clearManager: boolean): void {
+  disposeCurrentSessionState(clearManager: boolean): void {
     this.sessionEpoch += 1;
     this.initSessionPromise = null;
     this.turnUsageStartEntryIndex = 0;
@@ -1134,6 +1308,59 @@ export class AgentService extends EventEmitter {
     );
   }
 
+  getRuntimeStatus(): WorkspaceRuntimeStatus {
+    const sessionId = this.sessionManager?.getSessionId?.() ?? null;
+    const subagentTasks = this.listSubagentTasks(sessionId, SUBAGENT_TASKS_HISTORY_LIMIT);
+    const runningSubagentCount = subagentTasks.filter((t) => t.status === 'running').length;
+    const translating = this.workbenchTranslateJob.status === 'running';
+    const busy = this.isBusy();
+
+    let phase: WorkspaceRuntimePhase = 'idle';
+    if (this.isCompacting) {
+      phase = 'compacting';
+    } else if (this.isRunningTurn) {
+      phase =
+        this.activeTurnSnapshot?.phase ??
+        (this.activeTurnSnapshot?.isThinking
+          ? 'thinking'
+          : this.activeTurnSnapshot?.response
+            ? 'generating'
+            : 'connecting');
+    } else if (this.activeDirectSubagentTaskId || runningSubagentCount > 0) {
+      phase = 'subagent';
+    } else if (translating) {
+      phase = 'translating';
+    } else if (busy) {
+      phase = 'connecting';
+    }
+
+    const activeModel = this.currentSession?.model
+      ? `${this.currentSession.model.provider}/${this.currentSession.model.id}`
+      : this.preferredModelKey;
+    const thinkingLevel =
+      (this.currentSession?.thinkingLevel as ThinkingLevel | undefined) ??
+      this.preferredThinkingLevel ??
+      null;
+
+    return {
+      workspace: this.activeWorkspace,
+      busy,
+      isStreaming: this.isRunningTurn,
+      isCompacting: this.isCompacting,
+      phase,
+      activeDirectSubagentTaskId: this.activeDirectSubagentTaskId,
+      runningSubagentCount,
+      translating,
+      sessionId,
+      model: activeModel,
+      thinkingLevel,
+      lastActivityAt: this.lastActivityAt,
+      lastTerminalStatus: this.lastTerminalStatus,
+      lastTerminalAt: this.lastTerminalAt,
+      ...(this.lastTurnError ? { lastError: this.lastTurnError } : {}),
+    };
+  }
+
   private collectSkillPaths(): string[] {
     const globalConfigDir = this.resolveGlobalConfigDir();
     const skillDirs = collectDeduplicatedSkillDirs(this.activeWorkspace, { homeDir: globalConfigDir });
@@ -1149,11 +1376,11 @@ export class AgentService extends EventEmitter {
     return skillDirs;
   }
 
-  private invalidateEngineeringStatusCache(workspace?: string): void {
-    if (workspace) {
-      this.engineeringStatusCache.delete(this.workspaceKey(workspace));
-    } else {
+  private invalidateEngineeringStatusCache(workspace?: string, clearAll = false): void {
+    if (clearAll) {
       this.engineeringStatusCache.clear();
+    } else {
+      this.engineeringStatusCache.delete(this.workspaceKey(workspace ?? this.activeWorkspace));
     }
   }
 
@@ -1179,31 +1406,36 @@ export class AgentService extends EventEmitter {
     return Array.from(names).sort();
   }
 
-  constructor(initialWorkspace?: string, options?: AgentServiceOptions) {
+  constructor(workspace: string, shared: SharedAgentContext) {
     super();
-    this.sessionMode = options?.sessionMode ?? 'persist';
-    this.folderPicker = options?.folderPicker ?? pickFolderNative;
-    this.filePicker = options?.filePicker ?? pickFileNative;
-    this.probeFetch = options?.probeFetch;
-    this.localTranslatorFetch = options?.localTranslatorFetch;
-    this.ollamaSyncer = options?.ollamaSyncer;
-    this.smokeDriver = options?.smokeDriver;
-    this.translatorConfig = this.loadPersistedTranslatorConfig();
-    this.smokeConfig =
-      this.sessionMode === 'persist'
-        ? loadGlobalSmokeConfig(this.resolveGlobalConfigDir())
-        : { ...DEFAULT_SMOKE_CONFIG };
-    this.qaEnhanceConfig =
-      this.sessionMode === 'persist'
-        ? loadGlobalQaEnhanceConfig(this.resolveGlobalConfigDir())
-        : { ...DEFAULT_QA_ENHANCE_CONFIG };
-    this.persistedAuth = this.loadPersistedAuth();
-    if (this.persistedAuth.preferredThinkingLevel) {
-      this.preferredThinkingLevel = this.persistedAuth.preferredThinkingLevel;
-    }
-    if (this.persistedAuth.preferredModel) {
-      this.preferredModelKey = this.persistedAuth.preferredModel;
-    }
+    this.shared = shared;
+    this.activeWorkspace = path.resolve(workspace);
+    this.workspaceManager = shared.workspaceManager;
+    this.sessionMode = shared.sessionMode;
+    this.folderPicker = shared.folderPicker;
+    this.filePicker = shared.filePicker;
+    this.probeFetch = shared.probeFetch;
+    this.localTranslatorFetch = shared.localTranslatorFetch;
+    this.ollamaSyncer = shared.ollamaSyncer;
+    this.smokeDriver = shared.smokeDriver;
+    this.runtimeApiKeys = shared.runtimeApiKeys;
+    this.keylessRuntimeProviders = shared.keylessRuntimeProviders;
+    this.customProviderBaseUrls = shared.customProviderBaseUrls;
+    this.clearedProviders = shared.clearedProviders;
+    this.liveCustomProviderModels = shared.liveCustomProviderModels;
+    this.customProviderModels = shared.customProviderModels;
+    this.liveProviderModelAllowlist = shared.liveProviderModelAllowlist;
+    this.liveDynamicProviderModels = shared.liveDynamicProviderModels;
+    this.memorySessions = shared.memorySessions;
+    this.wrappedSessionManagers = shared.wrappedSessionManagers;
+    this.engineeringStatusCache = shared.engineeringStatusCache;
+    this.sessionFileMetaCache = shared.sessionFileMetaCache;
+    // Inherit global defaults as initial per-workspace selection; subsequent changes stay isolated per workspace
+    this.preferredModelKey = shared.defaultPreferredModelKey;
+    this.preferredThinkingLevel = shared.defaultPreferredThinkingLevel;
+  }
+
+  bootstrapSharedCustomModelsFromPersistedAuth(): void {
     for (const [pid, rec] of Object.entries(this.persistedAuth.providers)) {
       if (isCustomOpenAIProviderId(pid)) {
         const spec = CUSTOM_OPENAI_PROVIDERS[pid];
@@ -1225,24 +1457,55 @@ export class AgentService extends EventEmitter {
         }
       }
     }
-    const resolvedInitial = initialWorkspace ? path.resolve(initialWorkspace) : undefined;
-    this.workspaceManager = new WorkspaceManager({
-      configDir: this.resolveGlobalConfigDir(),
-      persist: this.sessionMode === 'persist',
-      initialWorkspace: resolvedInitial,
-    });
-    if (resolvedInitial) {
-      if (
-        this.sessionMode === 'persist' &&
-        fs.existsSync(resolvedInitial) &&
-        fs.statSync(resolvedInitial).isDirectory()
-      ) {
-        this.activeWorkspace = this.workspaceManager.switchWorkspace(resolvedInitial);
-      } else {
-        this.activeWorkspace = resolvedInitial;
+  }
+
+  async syncModelAfterGlobalAuthChange(): Promise<void> {
+    if (!this.currentSession || this.isBusy()) {
+      return;
+    }
+    const runtime = this.currentSession.modelRuntime;
+    const available = this.getAvailableModels(runtime);
+    const current = this.currentSession.model;
+    const currentKey = current ? `${current.provider}/${current.id}` : null;
+    const isCurrentValid = Boolean(
+      current &&
+        currentKey &&
+        !this.clearedProviders.has(String(current.provider)) &&
+        available.some((m) => `${m.provider}/${m.id}` === currentKey)
+    );
+    if (isCurrentValid) {
+      return;
+    }
+    const fallback =
+      (this.shared.defaultPreferredModelKey
+        ? available.find((m) => `${m.provider}/${m.id}` === this.shared.defaultPreferredModelKey)
+        : undefined) ??
+      this.pickDefaultProviderModel(available) ??
+      available[0];
+    if (fallback) {
+      try {
+        await this.currentSession.setModel(fallback);
+        this.syncMainCompactionSettings();
+        if (this.preferredThinkingLevel && typeof this.currentSession.setThinkingLevel === 'function') {
+          try {
+            this.currentSession.setThinkingLevel(this.preferredThinkingLevel);
+          } catch {
+            // Ignore model clamping edge errors
+          }
+        }
+        const nextKey = `${fallback.provider}/${fallback.id}`;
+        this.preferredModelKey = nextKey;
+        this.emitEvent('model_changed', {
+          model: nextKey,
+          provider: fallback.provider,
+          id: fallback.id,
+          name: fallback.name || fallback.id,
+        });
+      } catch {
+        // Ignore non-fatal sync error on idle background workspace
       }
-    } else {
-      this.activeWorkspace = this.workspaceManager.getRegistry().active;
+    } else if (current) {
+      this.clearActiveSessionModel(true);
     }
   }
 
@@ -1396,9 +1659,12 @@ export class AgentService extends EventEmitter {
     if (this.sessionMode === 'persist') {
       saveGlobalSmokeConfig(next, this.resolveGlobalConfigDir());
     }
-    this.invalidateEngineeringStatusCache();
+    this.invalidateEngineeringStatusCache(undefined, true);
     const state = this.getSmokeConfigState();
     this.emitEvent('smoke_config_updated', state);
+    this.shared.emitGlobal('global_smoke_config_updated', {
+      sourceWorkspace: this.activeWorkspace,
+    });
     return state;
   }
 
@@ -1453,9 +1719,12 @@ export class AgentService extends EventEmitter {
     if (this.sessionMode === 'persist') {
       saveGlobalQaEnhanceConfig(next, this.resolveGlobalConfigDir());
     }
-    this.invalidateEngineeringStatusCache();
+    this.invalidateEngineeringStatusCache(undefined, true);
     const state = this.getQaEnhanceConfigState();
     this.emitEvent('qa_enhance_config_updated', state);
+    this.shared.emitGlobal('global_qa_enhance_config_updated', {
+      sourceWorkspace: this.activeWorkspace,
+    });
     return state;
   }
 
@@ -1469,10 +1738,15 @@ export class AgentService extends EventEmitter {
     origin?: string;
   }): number {
     const seq = ++this.syncSeq;
-    this.emitEvent('translator_sync_status', {
+    const body = {
       seq,
       target: 'ollama',
       ...payload,
+    };
+    this.emitEvent('translator_sync_status', body);
+    this.shared.emitGlobal('global_translator_sync_status', {
+      sourceWorkspace: this.activeWorkspace,
+      payload: body,
     });
     return seq;
   }
@@ -1729,7 +2003,7 @@ export class AgentService extends EventEmitter {
 
     this.translatorConfig = next;
     this.savePersistedTranslatorConfig(next);
-    this.invalidateEngineeringStatusCache();
+    this.invalidateEngineeringStatusCache(undefined, true);
     const state = this.getTranslatorConfigState();
 
     let ollamaSync: OllamaSyncResult;
@@ -1752,6 +2026,9 @@ export class AgentService extends EventEmitter {
     }
 
     this.emitEvent('translator_config_updated', state);
+    this.shared.emitGlobal('global_translator_config_updated', {
+      sourceWorkspace: this.activeWorkspace,
+    });
     this.emitEvent('token_usage', this.getSessionTokenUsage());
     return {
       ...state,
@@ -2451,6 +2728,7 @@ export class AgentService extends EventEmitter {
           }
         : null;
     return {
+      workspace: this.activeWorkspace,
       isRunning: this.isRunningTurn,
       isCompacting: this.isCompacting,
       queuedCompaction: this.queuedMainCompaction ? { ...this.queuedMainCompaction } : null,
@@ -2895,9 +3173,6 @@ export class AgentService extends EventEmitter {
   }
 
   async pickWorkspaceFolder(initialDir?: string): Promise<FolderPickResult> {
-    if (this.isBusy()) {
-      throw new AppError('Cannot pick workspace folder while a turn is in progress.', 409);
-    }
     if (this.pickFolderInFlight) {
       return this.pickFolderInFlight;
     }
@@ -3674,6 +3949,7 @@ export class AgentService extends EventEmitter {
     }
     const resolved = (this.currentSession?.thinkingLevel as ThinkingLevel) || normalized;
     this.preferredThinkingLevel = resolved;
+    this.shared.defaultPreferredThinkingLevel = resolved;
     if (this.sessionMode === 'persist') {
       this.persistedAuth.preferredThinkingLevel = resolved;
       this.savePersistedAuth();
@@ -3969,7 +4245,7 @@ export class AgentService extends EventEmitter {
     customModelId?: string,
     options?: { useStored?: boolean; baseUrl?: string; clear?: boolean }
   ): Promise<ApiKeyUpdateResult> {
-    if (this.isBusy()) {
+    if (this.shared.isAnyBusy()) {
       throw new AppError('Cannot update API key while a turn is in progress.', 409);
     }
     const requestedClear = options?.clear === true;
@@ -4316,8 +4592,13 @@ export class AgentService extends EventEmitter {
     }
 
     const nextState = await this.getModelsState();
+    this.shared.defaultPreferredModelKey = this.preferredModelKey ?? nextState.current ?? null;
+    await this.shared.syncOtherRuntimesAfterGlobalAuthChange(this.activeWorkspace);
     void this.warmProviderApi(this.currentSession?.model?.api);
     this.emitEvent('models_updated', nextState);
+    this.shared.emitGlobal('global_models_updated', {
+      sourceWorkspace: this.activeWorkspace,
+    });
     return {
       ...nextState,
       ...detectionMeta,
@@ -4614,6 +4895,7 @@ export class AgentService extends EventEmitter {
     }
     void this.warmProviderApi(target?.api);
     this.preferredModelKey = targetKey;
+    this.shared.defaultPreferredModelKey = targetKey;
     if (this.sessionMode === 'persist') {
       this.persistedAuth.preferredModel = targetKey;
       if (isCustomOpenAIProviderId(target.provider) && this.isUserCustomModel(target.provider, target.id)) {
@@ -6675,7 +6957,7 @@ export class AgentService extends EventEmitter {
               step: s.step,
               filename,
               kind,
-              url: `/api/workbench/smoke/frame/${kind}/${encodeURIComponent(filename)}`,
+              url: `/api/workbench/smoke/frame/${kind}/${encodeURIComponent(filename)}?workspace=${encodeURIComponent(this.activeWorkspace)}`,
               width: s.width,
               height: s.height,
             };
@@ -6915,12 +7197,810 @@ export class AgentService extends EventEmitter {
     return report;
   }
 
+  hasSessionId(sessionId: string): boolean {
+    const targetId = sessionId.trim();
+    if (!targetId) return false;
+    if (this.sessionMode === 'memory') {
+      return this.getWorkspaceMemoryMap(this.activeWorkspace).has(targetId);
+    }
+    const sessionDir = this.resolveSessionDir(this.activeWorkspace);
+    return Boolean(SessionManager.findById(this.activeWorkspace, targetId, sessionDir));
+  }
+
   emitEvent(type: string, data: any): void {
+    const now = new Date().toISOString();
+    if (
+      type === 'turn_started' ||
+      type === 'compaction_start' ||
+      type === 'text_delta' ||
+      type === 'thinking_delta' ||
+      type === 'tool_start' ||
+      type === 'tool_end' ||
+      type === 'subagent_task_updated' ||
+      type === 'workbench_translate_state'
+    ) {
+      this.lastActivityAt = now;
+    }
+    if (type === 'turn_started') {
+      this.lastTerminalStatus = 'idle';
+      this.lastTurnError = undefined;
+    } else if (type === 'turn_finished') {
+      const aborted = Boolean(data?.aborted);
+      this.lastTerminalStatus = aborted ? 'aborted' : 'completed';
+      this.lastTerminalAt = now;
+      this.lastActivityAt = now;
+    } else if (type === 'turn_error') {
+      this.lastTerminalStatus = 'error';
+      this.lastTerminalAt = now;
+      this.lastActivityAt = now;
+      if (typeof data?.error === 'string' && data.error) {
+        this.lastTurnError = data.error;
+      }
+    } else if (type === 'workbench_translate_state' && data && typeof data.status === 'string') {
+      if (data.status === 'running') {
+        this.lastTerminalStatus = 'idle';
+      } else if (data.status === 'completed' || data.status === 'error' || data.status === 'aborted') {
+        this.lastTerminalStatus = data.status;
+        this.lastTerminalAt = now;
+      }
+    } else if (type === 'session_changed' || type === 'session_reset') {
+      this.lastTerminalStatus = 'idle';
+      this.lastTurnError = undefined;
+    }
+
     const envelope: AgentEvent = {
       type,
       data,
-      timestamp: new Date().toISOString(),
+      workspace: this.activeWorkspace,
+      timestamp: now,
     };
     this.emit('agent_event', envelope);
+    if (this.shared.host && this.shared.isHostActiveWorkspace(this.activeWorkspace)) {
+      this.shared.host.emit('agent_event', envelope);
+    }
+    if (RUNTIME_STATUS_EVENT_TYPES.has(type)) {
+      this.shared.emitGlobal('workspaces_status_changed', {
+        workspace: this.activeWorkspace,
+        reason: type,
+      });
+    }
+  }
+}
+
+export class AgentService extends EventEmitter {
+  private readonly shared: SharedAgentContext;
+  private activeWorkspace: string;
+
+  private workspaceKey(workspace: string): string {
+    const resolved = path.resolve(workspace);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  private resolveGlobalConfigDir(): string {
+    return resolvePapercupConfigDir();
+  }
+
+  private loadInitialTranslatorConfig(sessionMode: SessionMode): LocalTranslatorConfig {
+    if (sessionMode !== 'persist') {
+      return { ...DEFAULT_LOCAL_TRANSLATOR_CONFIG };
+    }
+    const cfgPath = path.join(this.resolveGlobalConfigDir(), 'translator.json');
+    try {
+      if (!fs.existsSync(cfgPath)) {
+        return { ...DEFAULT_LOCAL_TRANSLATOR_CONFIG };
+      }
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+      return normalizeTranslatorConfig(parsed, DEFAULT_LOCAL_TRANSLATOR_CONFIG);
+    } catch {
+      return { ...DEFAULT_LOCAL_TRANSLATOR_CONFIG };
+    }
+  }
+
+  constructor(initialWorkspace?: string, options?: AgentServiceOptions) {
+    super();
+    const sessionMode: SessionMode = options?.sessionMode ?? 'persist';
+    const resolvedInitial = initialWorkspace ? path.resolve(initialWorkspace) : undefined;
+    const workspaceManager = new WorkspaceManager({
+      configDir: this.resolveGlobalConfigDir(),
+      persist: sessionMode === 'persist',
+      initialWorkspace: resolvedInitial,
+    });
+
+    let activeWorkspace: string;
+    if (resolvedInitial) {
+      if (
+        sessionMode === 'persist' &&
+        fs.existsSync(resolvedInitial) &&
+        fs.statSync(resolvedInitial).isDirectory()
+      ) {
+        activeWorkspace = workspaceManager.switchWorkspace(resolvedInitial);
+      } else {
+        activeWorkspace = resolvedInitial;
+      }
+    } else {
+      activeWorkspace = workspaceManager.getRegistry().active;
+    }
+
+    const persistedAuth =
+      sessionMode === 'persist'
+        ? loadPersistedAuthState(path.join(this.resolveGlobalConfigDir(), 'auth.json'))
+        : createEmptyPersistedAuthState();
+
+    const globalEvents = new EventEmitter();
+    globalEvents.setMaxListeners(100);
+    const runtimes = new Map<string, WorkspaceAgentRuntime>();
+
+    this.activeWorkspace = activeWorkspace;
+    this.shared = {
+      host: this,
+      workspaceManager,
+      sessionMode,
+      folderPicker: options?.folderPicker ?? pickFolderNative,
+      filePicker: options?.filePicker ?? pickFileNative,
+      probeFetch: options?.probeFetch,
+      localTranslatorFetch: options?.localTranslatorFetch,
+      ollamaSyncer: options?.ollamaSyncer,
+      smokeDriver: options?.smokeDriver,
+      translatorConfig: this.loadInitialTranslatorConfig(sessionMode),
+      smokeConfig:
+        sessionMode === 'persist'
+          ? loadGlobalSmokeConfig(this.resolveGlobalConfigDir())
+          : { ...DEFAULT_SMOKE_CONFIG },
+      qaEnhanceConfig:
+        sessionMode === 'persist'
+          ? loadGlobalQaEnhanceConfig(this.resolveGlobalConfigDir())
+          : { ...DEFAULT_QA_ENHANCE_CONFIG },
+      pickFolderInFlight: null,
+      pickOllamaInFlight: null,
+      pickSmokeToolInFlight: null,
+      ollamaEnsureInFlight: null,
+      syncSeq: 0,
+      lastOllamaRuntime: null,
+      sharedModelRuntime: null,
+      sharedModelRuntimePromise: null,
+      customProvidersInitialized: false,
+      persistedAuth,
+      defaultPreferredModelKey: persistedAuth.preferredModel ?? null,
+      defaultPreferredThinkingLevel: persistedAuth.preferredThinkingLevel ?? null,
+      runtimeApiKeys: new Map<string, string>(),
+      keylessRuntimeProviders: new Set<string>(),
+      customProviderBaseUrls: new Map<CustomOpenAIProviderId, string>(),
+      clearedProviders: new Set<string>(),
+      liveCustomProviderModels: new Map<CustomOpenAIProviderId, any[]>(),
+      customProviderModels: new Map<CustomOpenAIProviderId, Map<string, any>>(),
+      liveProviderModelAllowlist: new Map<string, Set<string>>(),
+      liveDynamicProviderModels: new Map<string, any[]>(),
+      memorySessions: new Map<string, Map<string, MemorySessionRecord>>(),
+      wrappedSessionManagers: new WeakSet<SessionManager>(),
+      engineeringStatusCache: new Map<string, { value: any; cachedAt: number }>(),
+      sessionFileMetaCache: new Map<string, CachedSessionFileMeta>(),
+      memorySeq: 0,
+      runtimes,
+      globalEvents,
+      isAnyBusy: () => this.isAnyWorkspaceBusy(),
+      isHostActiveWorkspace: (ws) => this.workspaceKey(ws) === this.workspaceKey(this.activeWorkspace),
+      emitGlobal: (type, data) => {
+        globalEvents.emit('global_event', {
+          type,
+          data,
+          timestamp: new Date().toISOString(),
+        });
+      },
+      syncOtherRuntimesAfterGlobalAuthChange: async (excludeWorkspace) => {
+        const excludeKey = this.workspaceKey(excludeWorkspace);
+        const tasks: Promise<void>[] = [];
+        for (const [key, rt] of runtimes.entries()) {
+          if (key === excludeKey) continue;
+          tasks.push(rt.syncModelAfterGlobalAuthChange());
+        }
+        await Promise.allSettled(tasks);
+      },
+    };
+
+    const initialRuntime = new WorkspaceAgentRuntime(activeWorkspace, this.shared);
+    initialRuntime.bootstrapSharedCustomModelsFromPersistedAuth();
+    runtimes.set(this.workspaceKey(activeWorkspace), initialRuntime);
+  }
+
+  getWorkspaceRuntime(workspacePath: string): WorkspaceAgentRuntime {
+    const trimmed = workspacePath.trim();
+    if (!trimmed) {
+      throw new AppError('Workspace parameter cannot be empty.', 400);
+    }
+    const resolved = path.resolve(trimmed);
+    const key = this.workspaceKey(resolved);
+    const existing = this.shared.runtimes.get(key);
+    if (existing) {
+      return existing;
+    }
+    if (!fs.existsSync(resolved)) {
+      throw new AppError(`Directory does not exist: ${resolved}`, 404, 'NOT_FOUND');
+    }
+    if (!fs.statSync(resolved).isDirectory()) {
+      throw new AppError(`Path is not a directory: ${resolved}`, 400);
+    }
+    const runtime = new WorkspaceAgentRuntime(resolved, this.shared);
+    this.shared.runtimes.set(key, runtime);
+    return runtime;
+  }
+
+  getActiveRuntime(): WorkspaceAgentRuntime {
+    const key = this.workspaceKey(this.activeWorkspace);
+    const existing = this.shared.runtimes.get(key);
+    if (existing) {
+      return existing;
+    }
+    const runtime = new WorkspaceAgentRuntime(this.activeWorkspace, this.shared);
+    this.shared.runtimes.set(key, runtime);
+    return runtime;
+  }
+
+  resolveRuntime(workspacePath?: string | null): WorkspaceAgentRuntime {
+    const trimmed = typeof workspacePath === 'string' ? workspacePath.trim() : '';
+    if (!trimmed) {
+      return this.getActiveRuntime();
+    }
+    return this.getWorkspaceRuntime(trimmed);
+  }
+
+  isAnyWorkspaceBusy(): boolean {
+    for (const rt of this.shared.runtimes.values()) {
+      if (rt.isBusy()) return true;
+    }
+    return false;
+  }
+
+  isWorkspaceBusy(workspacePath: string): boolean {
+    const key = this.workspaceKey(workspacePath);
+    const rt = this.shared.runtimes.get(key);
+    return Boolean(rt?.isBusy());
+  }
+
+  getAllWorkspaceRuntimeStatuses(): WorkspaceRuntimeStatus[] {
+    const reg = this.getWorkspaces();
+    const orderedKeys: string[] = [];
+    const pathByKey = new Map<string, string>();
+    const addPath = (p: string) => {
+      if (!p || !p.trim()) return;
+      const resolved = path.resolve(p);
+      const key = this.workspaceKey(resolved);
+      if (!pathByKey.has(key)) {
+        pathByKey.set(key, resolved);
+        orderedKeys.push(key);
+      }
+    };
+    addPath(reg.active);
+    for (const p of reg.recent) addPath(p);
+    for (const rt of this.shared.runtimes.values()) {
+      addPath(rt.getWorkspace());
+    }
+
+    return orderedKeys.map((key) => {
+      const rt = this.shared.runtimes.get(key);
+      if (rt) {
+        return rt.getRuntimeStatus();
+      }
+      return {
+        workspace: pathByKey.get(key)!,
+        busy: false,
+        isStreaming: false,
+        isCompacting: false,
+        phase: 'idle',
+        activeDirectSubagentTaskId: null,
+        runningSubagentCount: 0,
+        translating: false,
+        sessionId: null,
+        model: this.shared.defaultPreferredModelKey,
+        thinkingLevel: this.shared.defaultPreferredThinkingLevel,
+        lastActivityAt: null,
+        lastTerminalStatus: 'idle',
+        lastTerminalAt: null,
+      };
+    });
+  }
+
+  getWorkspacesWithRuntimes(): WorkspacesOverview {
+    return {
+      ...this.getWorkspaces(),
+      runtimes: this.getAllWorkspaceRuntimeStatuses(),
+    };
+  }
+
+  onGlobalEvent(listener: (event: { type: string; data: any; timestamp: string }) => void): void {
+    this.shared.globalEvents.on('global_event', listener);
+  }
+
+  offGlobalEvent(listener: (event: { type: string; data: any; timestamp: string }) => void): void {
+    this.shared.globalEvents.off('global_event', listener);
+  }
+
+  disposeAllRuntimes(): void {
+    for (const rt of this.shared.runtimes.values()) {
+      rt.disposeCurrentSessionState(true);
+    }
+    this.shared.runtimes.clear();
+  }
+
+  // Compatibility accessors forwarding to the currently active default workspace runtime
+  get currentSession(): any {
+    return (this.getActiveRuntime() as any).currentSession;
+  }
+  set currentSession(value: any) {
+    (this.getActiveRuntime() as any).currentSession = value;
+  }
+  get subagentManager(): SubagentManager {
+    return (this.getActiveRuntime() as any).subagentManager;
+  }
+  get sessionManager(): SessionManager | null {
+    return (this.getActiveRuntime() as any).sessionManager;
+  }
+  set sessionManager(value: SessionManager | null) {
+    (this.getActiveRuntime() as any).sessionManager = value;
+  }
+  get resourceLoader(): DefaultResourceLoader | null {
+    return (this.getActiveRuntime() as any).resourceLoader;
+  }
+  get settingsManager(): SettingsManager | null {
+    return (this.getActiveRuntime() as any).settingsManager;
+  }
+  get sharedModelRuntime(): any {
+    return this.shared.sharedModelRuntime;
+  }
+  set sharedModelRuntime(value: any) {
+    this.shared.sharedModelRuntime = value;
+  }
+  get isRunningTurn(): boolean {
+    return (this.getActiveRuntime() as any).isRunningTurn;
+  }
+  set isRunningTurn(value: boolean) {
+    (this.getActiveRuntime() as any).isRunningTurn = value;
+  }
+  get activeTurnSnapshot(): ActiveTurnSnapshot | null {
+    return (this.getActiveRuntime() as any).activeTurnSnapshot;
+  }
+  set activeTurnSnapshot(value: ActiveTurnSnapshot | null) {
+    (this.getActiveRuntime() as any).activeTurnSnapshot = value;
+  }
+  get activeTurnRestoredDraft(): RestoredDraftPayload | null {
+    return (this.getActiveRuntime() as any).activeTurnRestoredDraft;
+  }
+  set activeTurnRestoredDraft(value: RestoredDraftPayload | null) {
+    (this.getActiveRuntime() as any).activeTurnRestoredDraft = value;
+  }
+  get lastTurnError(): string | undefined {
+    return (this.getActiveRuntime() as any).lastTurnError;
+  }
+  set lastTurnError(value: string | undefined) {
+    (this.getActiveRuntime() as any).lastTurnError = value;
+  }
+  getAllKnownSecrets(): Iterable<string> {
+    return (this.getActiveRuntime() as any).getAllKnownSecrets();
+  }
+  getAvailableModels(runtime: any): any[] {
+    return (this.getActiveRuntime() as any).getAvailableModels(runtime);
+  }
+  resolveSessionDir(workspace: string): string {
+    return (this.getActiveRuntime() as any).resolveSessionDir(workspace);
+  }
+  handlePiSessionEvent(event: any): void {
+    (this.getActiveRuntime() as any).handlePiSessionEvent(event);
+  }
+  disposeCurrentSessionState(clearManager: boolean): void {
+    this.getActiveRuntime().disposeCurrentSessionState(clearManager);
+  }
+
+  // Workspace registry & multi-workspace coordination
+  getWorkspace(): string {
+    return this.activeWorkspace;
+  }
+
+  getActiveWorkspace(): string {
+    return this.activeWorkspace;
+  }
+
+  getGlobalHomeDir(): string | null {
+    return this.getActiveRuntime().getGlobalHomeDir();
+  }
+
+  getWorkspaces(): WorkspaceRegistry {
+    const reg = this.shared.workspaceManager.getRegistry();
+    const isSame = this.workspaceKey(reg.active) === this.workspaceKey(this.activeWorkspace);
+    if (isSame) {
+      return reg;
+    }
+    const recent = [
+      this.activeWorkspace,
+      ...reg.recent.filter((p) => this.workspaceKey(p) !== this.workspaceKey(this.activeWorkspace)),
+    ];
+    return { active: this.activeWorkspace, recent };
+  }
+
+  setWorkspace(newPath: string, options?: { updateGlobalActive?: boolean }): string {
+    const resolved = path.resolve(newPath);
+    const switched = this.shared.workspaceManager.switchWorkspace(resolved);
+    // Ensure target workspace runtime exists without disposing any previous workspace's running session!
+    this.getWorkspaceRuntime(switched);
+    if (options?.updateGlobalActive !== false) {
+      this.activeWorkspace = switched;
+      this.emit('agent_event', {
+        type: 'workspace_changed',
+        data: { workspace: this.activeWorkspace },
+        workspace: this.activeWorkspace,
+        timestamp: new Date().toISOString(),
+      } satisfies AgentEvent);
+    }
+    this.shared.emitGlobal('workspaces_status_changed', {
+      workspace: switched,
+      reason: 'workspace_selected',
+    });
+    return switched;
+  }
+
+  removeWorkspace(targetPath: string): WorkspaceRegistry {
+    const resolved = path.resolve(targetPath);
+    const targetKey = this.workspaceKey(resolved);
+    const existingRuntime = this.shared.runtimes.get(targetKey);
+    if (existingRuntime?.isBusy()) {
+      throw new AppError('Cannot remove workspace while a turn is in progress.', 409);
+    }
+    if (existingRuntime) {
+      existingRuntime.disposeCurrentSessionState(true);
+      this.shared.runtimes.delete(targetKey);
+    }
+    this.shared.workspaceManager.removeWorkspace(resolved);
+    const reg = this.shared.workspaceManager.getRegistry();
+    if (this.workspaceKey(reg.active) !== this.workspaceKey(this.activeWorkspace)) {
+      this.activeWorkspace = reg.active;
+      this.emit('agent_event', {
+        type: 'workspace_changed',
+        data: { workspace: this.activeWorkspace },
+        workspace: this.activeWorkspace,
+        timestamp: new Date().toISOString(),
+      } satisfies AgentEvent);
+    }
+    this.shared.emitGlobal('workspaces_status_changed', {
+      workspace: resolved,
+      reason: 'workspace_removed',
+    });
+    return this.getWorkspaces();
+  }
+
+  async pickWorkspaceFolder(initialDir?: string): Promise<FolderPickResult> {
+    return this.getActiveRuntime().pickWorkspaceFolder(initialDir);
+  }
+
+  async listRegisteredWorkspaceSessions(
+    workspacePath: string
+  ): Promise<{ workspace: string; sessions: SessionSummary[] }> {
+    const trimmed = workspacePath.trim();
+    if (!trimmed) {
+      throw new AppError('Workspace parameter cannot be empty.', 400);
+    }
+    const resolved = path.resolve(trimmed);
+    const targetKey = this.workspaceKey(resolved);
+    const reg = this.getWorkspaces();
+    const matched = reg.recent.find((p) => this.workspaceKey(p) === targetKey);
+    if (!matched) {
+      throw new AppError(`Workspace is not registered: ${resolved}`, 404, 'NOT_FOUND');
+    }
+    const existingRuntime = this.shared.runtimes.get(targetKey);
+    const sessions = existingRuntime
+      ? await existingRuntime.listWorkspaceSessions()
+      : await this.getActiveRuntime().listSessionsForWorkspace(matched);
+    return { workspace: matched, sessions };
+  }
+
+  async openWorkspaceSession(
+    workspacePath: string,
+    sessionId: string
+  ): Promise<{ workspaces: WorkspacesOverview; session: SessionHistoryState }> {
+    const trimmedWs = workspacePath.trim();
+    const targetId = sessionId.trim();
+    if (!trimmedWs) {
+      throw new AppError('Workspace parameter cannot be empty.', 400);
+    }
+    if (!targetId) {
+      throw new AppError('Session identifier cannot be empty.', 400);
+    }
+    const resolvedWs = path.resolve(trimmedWs);
+    if (!fs.existsSync(resolvedWs) || !fs.statSync(resolvedWs).isDirectory()) {
+      throw new AppError(`Directory does not exist: ${resolvedWs}`, 404, 'NOT_FOUND');
+    }
+
+    const targetRuntime = this.getWorkspaceRuntime(resolvedWs);
+    if (targetRuntime.isBusy()) {
+      throw new AppError('Cannot switch workspace or session while a turn is in progress.', 409);
+    }
+    if (!targetRuntime.hasSessionId(targetId)) {
+      throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+    }
+
+    const switched = this.shared.workspaceManager.switchWorkspace(resolvedWs);
+    const prevKey = this.workspaceKey(this.activeWorkspace);
+    this.activeWorkspace = switched;
+    if (prevKey !== this.workspaceKey(switched)) {
+      this.emit('agent_event', {
+        type: 'workspace_changed',
+        data: { workspace: this.activeWorkspace },
+        workspace: this.activeWorkspace,
+        timestamp: new Date().toISOString(),
+      } satisfies AgentEvent);
+    }
+
+    const state = await targetRuntime.selectSession(targetId);
+    this.shared.emitGlobal('workspaces_status_changed', {
+      workspace: switched,
+      reason: 'workspace_session_opened',
+    });
+    return {
+      workspaces: this.getWorkspacesWithRuntimes(),
+      session: state,
+    };
+  }
+
+  // Delegated single-workspace operations (defaulting to current activeWorkspace runtime)
+  isBusy(): boolean {
+    return this.getActiveRuntime().isBusy();
+  }
+  getEffectiveTranslatorConfig(cwd?: string): LocalTranslatorConfig {
+    return this.getActiveRuntime().getEffectiveTranslatorConfig(cwd ?? this.activeWorkspace);
+  }
+  getTranslatorConfigState(): TranslatorConfigState {
+    return this.getActiveRuntime().getTranslatorConfigState();
+  }
+  async pickOllamaBinary(initialPath?: string): Promise<FolderPickResult> {
+    return this.getActiveRuntime().pickOllamaBinary(initialPath);
+  }
+  getSmokeConfigState(cwd?: string): SmokeConfigState {
+    return this.getActiveRuntime().getSmokeConfigState(cwd ?? this.activeWorkspace);
+  }
+  updateSmokeConfig(patch: Partial<SmokeTestConfig>): SmokeConfigState {
+    return this.getActiveRuntime().updateSmokeConfig(patch);
+  }
+  async pickSmokeToolBinary(
+    tool: 'textractor' | 'locale_emulator',
+    initialPath?: string
+  ): Promise<FolderPickResult> {
+    return this.getActiveRuntime().pickSmokeToolBinary(tool, initialPath);
+  }
+  getLatestSmokeReport(cwd?: string): SmokeReport | null {
+    return this.getActiveRuntime().getLatestSmokeReport(cwd ?? this.activeWorkspace);
+  }
+  getQaEnhanceConfigState(cwd?: string): QaEnhanceConfigState {
+    return this.getActiveRuntime().getQaEnhanceConfigState(cwd ?? this.activeWorkspace);
+  }
+  updateQaEnhanceConfig(patch: Partial<QaEnhanceConfig>): QaEnhanceConfigState {
+    return this.getActiveRuntime().updateQaEnhanceConfig(patch);
+  }
+  async getLocalOllamaStatus(options?: {
+    baseUrl?: string;
+    ollamaPath?: string;
+  }): Promise<OllamaStatusResult> {
+    return this.getActiveRuntime().getLocalOllamaStatus(options);
+  }
+  async startLocalOllama(options?: {
+    baseUrl?: string;
+    ollamaPath?: string;
+    concurrency?: number;
+    forceRestart?: boolean;
+  }): Promise<{
+    ok: boolean;
+    ollamaSync: OllamaSyncResult;
+    status: OllamaStatusResult;
+    models: LocalProbeModel[];
+    suggestedModel: string | null;
+  }> {
+    return this.getActiveRuntime().startLocalOllama(options);
+  }
+  async updateTranslatorConfig(patch: TranslatorConfigUpdateInput): Promise<TranslatorConfigUpdateResult> {
+    return this.getActiveRuntime().updateTranslatorConfig(patch);
+  }
+  async probeLocalTranslator(
+    baseUrl: string,
+    apiKey?: string,
+    options?: { ollamaPath?: string; autoStartOllama?: boolean; concurrency?: number }
+  ): Promise<LocalProbeResult> {
+    return this.getActiveRuntime().probeLocalTranslator(baseUrl, apiKey, options);
+  }
+  async listSessionsForWorkspace(workspacePath: string): Promise<SessionSummary[]> {
+    return this.getActiveRuntime().listSessionsForWorkspace(workspacePath);
+  }
+  async listWorkspaceSessions(): Promise<SessionSummary[]> {
+    return this.getActiveRuntime().listWorkspaceSessions();
+  }
+  listSubagentTasks(sessionId?: string | null, limit?: number): SubagentTaskSummary[] {
+    return this.getActiveRuntime().listSubagentTasks(sessionId, limit);
+  }
+  getSubagentTask(taskId: string): SubagentTaskSnapshot | null {
+    return this.getActiveRuntime().getSubagentTask(taskId);
+  }
+  getMainQueueState(): PendingQueueState {
+    return this.getActiveRuntime().getMainQueueState();
+  }
+  getTurnSyncState(): TurnSyncState {
+    return this.getActiveRuntime().getTurnSyncState();
+  }
+  getSessionTokenUsage(): SessionTokenUsageSnapshot {
+    return this.getActiveRuntime().getSessionTokenUsage();
+  }
+  async getSessionHistory(): Promise<SessionHistoryState> {
+    return this.getActiveRuntime().getSessionHistory();
+  }
+  getChatFormsState(): { forms: ChatFormRecord[]; roster: CharacterRosterStore | null } {
+    return this.getActiveRuntime().getChatFormsState();
+  }
+  async submitCharacterForm(
+    formId: string,
+    payload: {
+      items: CharacterConfirmationSubmissionItem[];
+      dismissedNames?: string[];
+      autoContinue?: boolean;
+      model?: string;
+    }
+  ) {
+    return this.getActiveRuntime().submitCharacterForm(formId, payload);
+  }
+  cancelWorkspaceChatForm(formId: string): ChatFormRecord {
+    return this.getActiveRuntime().cancelWorkspaceChatForm(formId);
+  }
+  async createNewSession(): Promise<SessionHistoryState> {
+    return this.getActiveRuntime().createNewSession();
+  }
+  async resetSession(): Promise<SessionHistoryState> {
+    return this.getActiveRuntime().resetSession();
+  }
+  async selectSession(sessionId: string): Promise<SessionHistoryState> {
+    return this.getActiveRuntime().selectSession(sessionId);
+  }
+  async deleteSession(sessionId: string): Promise<SessionHistoryState> {
+    return this.getActiveRuntime().deleteSession(sessionId);
+  }
+  async getEngineeringStatus(options?: { forceRefresh?: boolean }): Promise<any> {
+    return this.getActiveRuntime().getEngineeringStatus(options);
+  }
+  async getModelsState(): Promise<ModelsState> {
+    return this.getActiveRuntime().getModelsState();
+  }
+  async setThinkingLevel(level: string): Promise<ModelsState> {
+    return this.getActiveRuntime().setThinkingLevel(level);
+  }
+  async detectApiKeyProvider(apiKey: string): Promise<ApiKeyDetectPreview> {
+    return this.getActiveRuntime().detectApiKeyProvider(apiKey);
+  }
+  async setProviderApiKey(
+    providerId: string,
+    apiKey: string,
+    customModelId?: string,
+    options?: { useStored?: boolean; baseUrl?: string; clear?: boolean }
+  ): Promise<ApiKeyUpdateResult> {
+    return this.getActiveRuntime().setProviderApiKey(providerId, apiKey, customModelId, options);
+  }
+  isCurrentModel(modelRef: string): boolean {
+    return this.getActiveRuntime().isCurrentModel(modelRef);
+  }
+  async warmProviderApi(apiName?: string): Promise<void> {
+    return this.getActiveRuntime().warmProviderApi(apiName);
+  }
+  async warmup(): Promise<void> {
+    return this.getActiveRuntime().warmup();
+  }
+  async selectModel(modelRef: string): Promise<ModelsState> {
+    return this.getActiveRuntime().selectModel(modelRef);
+  }
+  async initSession(): Promise<void> {
+    return this.getActiveRuntime().initSession();
+  }
+  async enqueueMainTurnMessage(
+    prompt: string,
+    mode: QueuedMessageMode,
+    images?: ChatImageAttachment[]
+  ) {
+    return this.getActiveRuntime().enqueueMainTurnMessage(prompt, mode, images);
+  }
+  async switchMainQueueItemMode(itemId: string, mode: QueuedMessageMode): Promise<QueueMutationResult> {
+    return this.getActiveRuntime().switchMainQueueItemMode(itemId, mode);
+  }
+  async removeMainQueueItem(itemId: string): Promise<QueueMutationResult> {
+    return this.getActiveRuntime().removeMainQueueItem(itemId);
+  }
+  async clearMainQueue() {
+    return this.getActiveRuntime().clearMainQueue();
+  }
+  async enqueueSubagentMessage(
+    taskId: string,
+    prompt: string,
+    mode: QueuedMessageMode,
+    images?: ChatImageAttachment[]
+  ) {
+    return this.getActiveRuntime().enqueueSubagentMessage(taskId, prompt, mode, images);
+  }
+  async switchSubagentQueueItemMode(
+    taskId: string,
+    itemId: string,
+    mode: QueuedMessageMode
+  ): Promise<QueueMutationResult> {
+    return this.getActiveRuntime().switchSubagentQueueItemMode(taskId, itemId, mode);
+  }
+  async removeSubagentQueueItem(taskId: string, itemId: string): Promise<QueueMutationResult> {
+    return this.getActiveRuntime().removeSubagentQueueItem(taskId, itemId);
+  }
+  async clearSubagentQueue(taskId: string) {
+    return this.getActiveRuntime().clearSubagentQueue(taskId);
+  }
+  async compactMainSession(focus?: string): Promise<CompactSessionResult> {
+    return this.getActiveRuntime().compactMainSession(focus);
+  }
+  async compactSubagent(taskId: string, focus?: string): Promise<SubagentCompactResult> {
+    return this.getActiveRuntime().compactSubagent(taskId, focus);
+  }
+  async abortTurnWithResult(): Promise<{ aborted: boolean; restoredDraft: RestoredDraftPayload | null }> {
+    return this.getActiveRuntime().abortTurnWithResult();
+  }
+  async abortTurn(): Promise<boolean> {
+    return this.getActiveRuntime().abortTurn();
+  }
+  abortDirectSubagentTaskWithResult(
+    taskId?: string,
+    reason?: string
+  ): { aborted: boolean; restoredDraft: RestoredDraftPayload | null } {
+    return this.getActiveRuntime().abortDirectSubagentTaskWithResult(taskId, reason);
+  }
+  abortDirectSubagentTask(taskId?: string, reason?: string): boolean {
+    return this.getActiveRuntime().abortDirectSubagentTask(taskId, reason);
+  }
+  async startDirectSubagentMessage(
+    taskId: string,
+    message: string,
+    images?: ChatImageAttachment[]
+  ) {
+    return this.getActiveRuntime().startDirectSubagentMessage(taskId, message, images);
+  }
+  async startTurn(prompt: string, options?: { model?: string; images?: unknown }): Promise<void> {
+    return this.getActiveRuntime().startTurn(prompt, options);
+  }
+  async executeTurn(prompt: string, options?: { model?: string; images?: unknown }): Promise<void> {
+    return this.getActiveRuntime().executeTurn(prompt, options);
+  }
+  invalidateWorkbenchCache(): void {
+    this.getActiveRuntime().invalidateWorkbenchCache();
+  }
+  async pickWorkbenchImportFolder(initialDir?: string): Promise<FolderPickResult> {
+    return this.getActiveRuntime().pickWorkbenchImportFolder(initialDir);
+  }
+  async pickWorkbenchToolFolder(initialDir?: string): Promise<FolderPickResult> {
+    return this.getActiveRuntime().pickWorkbenchToolFolder(initialDir);
+  }
+  getWorkbenchTranslateJobState(): WorkbenchTranslateJobState {
+    return this.getActiveRuntime().getWorkbenchTranslateJobState();
+  }
+  async getWorkbenchState(options?: { forceRefresh?: boolean }) {
+    return this.getActiveRuntime().getWorkbenchState(options);
+  }
+  prepareWorkbenchRoster() {
+    return this.getActiveRuntime().prepareWorkbenchRoster();
+  }
+  async runWorkbenchExtract(options?: { engine?: string }) {
+    return this.getActiveRuntime().runWorkbenchExtract(options);
+  }
+  runWorkbenchPlan(options?: { force?: boolean; generateBatches?: boolean }) {
+    return this.getActiveRuntime().runWorkbenchPlan(options);
+  }
+  startWorkbenchBatchTranslation(params: TranslateBatchesParams = {}) {
+    return this.getActiveRuntime().startWorkbenchBatchTranslation(params);
+  }
+  abortWorkbenchBatchTranslation() {
+    return this.getActiveRuntime().abortWorkbenchBatchTranslation();
+  }
+  runWorkbenchQa(options?: { track?: string }) {
+    return this.getActiveRuntime().runWorkbenchQa(options);
+  }
+  async runWorkbenchSmoke(options?: {
+    smokeMode?: 'boot' | 'direct_scene' | 'auto';
+    skipVision?: boolean;
+  }) {
+    return this.getActiveRuntime().runWorkbenchSmoke(options);
+  }
+  emitEvent(type: string, data: any): void {
+    this.getActiveRuntime().emitEvent(type, data);
   }
 }

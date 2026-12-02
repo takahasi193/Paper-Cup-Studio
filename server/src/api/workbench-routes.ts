@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
 import { AppError, type AgentService } from '../agent/agent-service.js';
+import { resolveRequestRuntime } from './routes.js';
 import {
   WorkbenchError,
   bindWorkbenchLocalToolDir,
@@ -49,7 +50,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const refreshParam = c.req.query('refresh') ?? c.req.query('force');
     const forceRefresh = refreshParam === '1' || refreshParam === 'true';
     try {
-      const state = await agentService.getWorkbenchState({ forceRefresh });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const state = await runtime.getWorkbenchState({ forceRefresh });
       return c.json(state);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to read workbench state');
@@ -58,10 +60,11 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
 
   app.post('/api/workbench/detect', async (c) => {
     try {
-      const workspace = agentService.getActiveWorkspace();
-      const homeDir = agentService.getGlobalHomeDir();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const workspace = runtime.getActiveWorkspace();
+      const homeDir = runtime.getGlobalHomeDir();
       const detection = detectWorkbenchPipeline(workspace, { homeDir });
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json({ ok: true, detection });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to run two-stage detection');
@@ -72,7 +75,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const body = await readJsonBody(c);
     const initialDir = typeof body?.initialDir === 'string' ? body.initialDir : undefined;
     try {
-      const picked = await agentService.pickWorkbenchToolFolder(initialDir);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const picked = await runtime.pickWorkbenchToolFolder(initialDir);
       return c.json({ ok: true, canceled: picked.canceled, path: picked.path });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to pick local tool directory');
@@ -89,9 +93,10 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
           ? body.path
           : '';
     try {
-      const homeDir = agentService.getGlobalHomeDir();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const homeDir = runtime.getGlobalHomeDir();
       const result = bindWorkbenchLocalToolDir({ toolId, dirPath, homeDir });
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to bind local tool directory');
@@ -101,9 +106,10 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
   app.delete('/api/workbench/tools/:toolId/bind-local', async (c) => {
     const toolId = String(c.req.param('toolId') || '').trim();
     try {
-      const homeDir = agentService.getGlobalHomeDir();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const homeDir = runtime.getGlobalHomeDir();
       const result = unbindWorkbenchLocalToolDir({ toolId, homeDir });
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to unbind local tool directory');
@@ -113,9 +119,10 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
   app.post('/api/workbench/tools/:toolId/install', async (c) => {
     const toolId = String(c.req.param('toolId') || '').trim();
     try {
-      const homeDir = agentService.getGlobalHomeDir();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const homeDir = runtime.getGlobalHomeDir();
       const result = await installWorkbenchCuratedTool(toolId, { homeDir });
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to install curated tool');
@@ -125,14 +132,15 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
   app.post('/api/workbench/tools/:toolId/run', async (c) => {
     const toolId = String(c.req.param('toolId') || '').trim();
     try {
-      const workspace = agentService.getActiveWorkspace();
-      const homeDir = agentService.getGlobalHomeDir();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const workspace = runtime.getActiveWorkspace();
+      const homeDir = runtime.getGlobalHomeDir();
       const result = await runWorkbenchHeadlessTool({
         workspace,
         toolId,
         homeDir,
       });
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to run tool');
@@ -142,8 +150,9 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
   app.post('/api/workbench/tools/:toolId/launch', async (c) => {
     const toolId = String(c.req.param('toolId') || '').trim();
     try {
-      const workspace = agentService.getActiveWorkspace();
-      const homeDir = agentService.getGlobalHomeDir();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const workspace = runtime.getActiveWorkspace();
+      const homeDir = runtime.getGlobalHomeDir();
       const result = launchWorkbenchAssistedGuiTool({
         workspace,
         toolId,
@@ -159,7 +168,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const body = await readJsonBody(c);
     const initialDir = typeof body?.initialDir === 'string' ? body.initialDir : undefined;
     try {
-      const picked = await agentService.pickWorkbenchImportFolder(initialDir);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const picked = await runtime.pickWorkbenchImportFolder(initialDir);
       return c.json({ ok: true, canceled: picked.canceled, path: picked.path });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to pick import directory');
@@ -170,9 +180,10 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const body = await readJsonBody(c);
     const sourceDir = typeof body?.sourceDir === 'string' ? body.sourceDir : '';
     try {
-      const workspace = agentService.getActiveWorkspace();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const workspace = runtime.getActiveWorkspace();
       const result = importExternalUnpackedDir(workspace, sourceDir);
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to import unpacked directory');
@@ -183,7 +194,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const body = await readJsonBody(c);
     const engine = typeof body?.engine === 'string' ? body.engine.trim() : undefined;
     try {
-      const result = await agentService.runWorkbenchExtract({ engine });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = await runtime.runWorkbenchExtract({ engine });
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to extract scripts');
@@ -192,7 +204,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
 
   app.post('/api/workbench/roster/prepare', async (c) => {
     try {
-      const result = agentService.prepareWorkbenchRoster();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = runtime.prepareWorkbenchRoster();
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to prepare character roster form');
@@ -204,7 +217,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const force = Boolean(body?.force);
     const generateBatches = body?.generateBatches !== false;
     try {
-      const result = agentService.runWorkbenchPlan({ force, generateBatches });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = runtime.runWorkbenchPlan({ force, generateBatches });
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to build batch plan');
@@ -214,7 +228,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
   app.post('/api/workbench/translate/start', async (c) => {
     const body = (await readJsonBody(c)) ?? {};
     try {
-      const result = agentService.startWorkbenchBatchTranslation(body);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = runtime.startWorkbenchBatchTranslation(body);
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to start batch translation');
@@ -223,7 +238,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
 
   app.post('/api/workbench/translate/abort', (c) => {
     try {
-      const result = agentService.abortWorkbenchBatchTranslation();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = runtime.abortWorkbenchBatchTranslation();
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to abort batch translation');
@@ -231,7 +247,12 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
   });
 
   app.get('/api/workbench/translate/status', (c) => {
-    return c.json({ ok: true, job: agentService.getWorkbenchTranslateJobState() });
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json({ ok: true, job: runtime.getWorkbenchTranslateJobState() });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to read translation job status');
+    }
   });
 
   app.get('/api/workbench/corpus', (c) => {
@@ -248,13 +269,14 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
         : 'all';
 
     try {
-      const result = queryWorkbenchCorpus(agentService.getActiveWorkspace(), {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = queryWorkbenchCorpus(runtime.getActiveWorkspace(), {
         track,
         filter,
         search,
         page: Number.isFinite(page) ? page : 1,
         pageSize: Number.isFinite(pageSize) ? pageSize : 50,
-        homeDir: agentService.getGlobalHomeDir(),
+        homeDir: runtime.getGlobalHomeDir(),
       });
       return c.json(result);
     } catch (err: any) {
@@ -272,13 +294,14 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
       return c.json({ error: 'Invalid track: must be scenario or ui' }, 400);
     }
     try {
-      const result = updateWorkbenchCorpusRow(agentService.getActiveWorkspace(), {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = updateWorkbenchCorpusRow(runtime.getActiveWorkspace(), {
         id: body.id,
         track,
         target: body.target,
-        homeDir: agentService.getGlobalHomeDir(),
+        homeDir: runtime.getGlobalHomeDir(),
       });
-      agentService.invalidateWorkbenchCache();
+      runtime.invalidateWorkbenchCache();
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to update corpus row');
@@ -289,7 +312,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const body = await readJsonBody(c);
     const track = typeof body?.track === 'string' ? body.track.trim() : undefined;
     try {
-      const result = agentService.runWorkbenchQa({ track });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = runtime.runWorkbenchQa({ track });
       return c.json(result);
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to run deterministic QA');
@@ -304,7 +328,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
         : undefined;
     const skipVision = typeof body?.skipVision === 'boolean' ? body.skipVision : undefined;
     try {
-      const report = await agentService.runWorkbenchSmoke({ smokeMode, skipVision });
+      const runtime = resolveRequestRuntime(c, agentService);
+      const report = await runtime.runWorkbenchSmoke({ smokeMode, skipVision });
       return c.json({ ok: true, report });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to run runtime smoke test');
@@ -315,7 +340,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const kind = String(c.req.param('kind') || '').trim();
     const filename = String(c.req.param('filename') || '').trim();
     try {
-      const filePath = resolveSafeSmokeFramePath(agentService.getActiveWorkspace(), kind, filename);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const filePath = resolveSafeSmokeFramePath(runtime.getActiveWorkspace(), kind, filename);
       const data = fs.readFileSync(filePath);
       return new Response(data, {
         status: 200,
@@ -331,8 +357,9 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
 
   app.post('/api/workbench/release/zip', (c) => {
     try {
-      const result = buildReleaseZip(agentService.getActiveWorkspace());
-      agentService.invalidateWorkbenchCache();
+      const runtime = resolveRequestRuntime(c, agentService);
+      const result = buildReleaseZip(runtime.getActiveWorkspace());
+      runtime.invalidateWorkbenchCache();
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to build release ZIP');
@@ -343,7 +370,8 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     const body = await readJsonBody(c);
     const target = typeof body?.target === 'string' ? body.target : 'workspace';
     try {
-      const dirPath = resolveSafeWorkbenchFolder(agentService.getActiveWorkspace(), target);
+      const runtime = resolveRequestRuntime(c, agentService);
+      const dirPath = resolveSafeWorkbenchFolder(runtime.getActiveWorkspace(), target);
       if (process.platform === 'win32') {
         const child = spawn('explorer.exe', [dirPath], { detached: true, stdio: 'ignore' });
         child.unref();

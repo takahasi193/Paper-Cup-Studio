@@ -1,6 +1,90 @@
+export type WorkspaceRuntimePhase =
+  | 'idle'
+  | 'connecting'
+  | 'retrying'
+  | 'thinking'
+  | 'tool'
+  | 'generating'
+  | 'compacting'
+  | 'subagent'
+  | 'translating';
+
+export interface WorkspaceRuntimeStatus {
+  workspace: string;
+  busy: boolean;
+  isStreaming: boolean;
+  isCompacting: boolean;
+  phase: WorkspaceRuntimePhase;
+  activeDirectSubagentTaskId: string | null;
+  runningSubagentCount: number;
+  translating: boolean;
+  sessionId: string | null;
+  model: string | null;
+  thinkingLevel: ThinkingLevel | null;
+  lastActivityAt: string | null;
+  lastTerminalStatus: 'idle' | 'completed' | 'error' | 'aborted';
+  lastTerminalAt: string | null;
+  lastError?: string;
+}
+
 export interface WorkspaceState {
   active: string;
   recent: string[];
+  runtimes?: WorkspaceRuntimeStatus[];
+}
+
+export function normalizeWorkspaceKey(workspace: string | null | undefined): string {
+  const trimmed = (workspace || '').trim().replace(/[\\/]+$/, '');
+  return trimmed.toLowerCase();
+}
+
+export function indexWorkspaceRuntimes(
+  runtimes: WorkspaceRuntimeStatus[] | undefined
+): Record<string, WorkspaceRuntimeStatus> {
+  const map: Record<string, WorkspaceRuntimeStatus> = {};
+  if (!Array.isArray(runtimes)) return map;
+  for (const item of runtimes) {
+    if (!item?.workspace) continue;
+    map[normalizeWorkspaceKey(item.workspace)] = item;
+  }
+  return map;
+}
+
+let clientWorkspace: string | null = null;
+
+export function setClientWorkspace(workspace: string | null): void {
+  const trimmed = typeof workspace === 'string' ? workspace.trim() : '';
+  clientWorkspace = trimmed || null;
+}
+
+export function getClientWorkspace(): string | null {
+  return clientWorkspace;
+}
+
+export function getWorkspaceStreamUrl(workspace?: string | null): string {
+  const target = (workspace ?? clientWorkspace ?? '').trim();
+  return target
+    ? `/api/turns/stream?workspace=${encodeURIComponent(target)}`
+    : '/api/turns/stream';
+}
+
+function apiFetch(
+  input: string,
+  init?: RequestInit,
+  workspaceOverride?: string | null
+): Promise<Response> {
+  const targetWs = (workspaceOverride !== undefined ? workspaceOverride : clientWorkspace)?.trim();
+  if (!targetWs) {
+    return fetch(input, init);
+  }
+  const headers = new Headers(init?.headers);
+  if (!headers.has('X-PaperCup-Workspace')) {
+    headers.set('X-PaperCup-Workspace', encodeURIComponent(targetWs));
+  }
+  return fetch(input, {
+    ...init,
+    headers,
+  });
 }
 
 export type ProviderAuthSource = 'runtime' | 'stored' | 'environment' | null;
@@ -779,11 +863,17 @@ export async function fetchWorkspaces(signal?: AbortSignal): Promise<WorkspaceSt
   return res.json();
 }
 
-export async function selectWorkspace(workspacePath: string): Promise<WorkspaceState> {
-  const res = await fetch('/api/workspaces/select', {
+export async function selectWorkspace(
+  workspacePath: string,
+  options?: { updateGlobalActive?: boolean }
+): Promise<WorkspaceState> {
+  const res = await apiFetch('/api/workspaces/select', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ workspace: workspacePath }),
+    body: JSON.stringify({
+      workspace: workspacePath,
+      ...(options?.updateGlobalActive === false ? { updateGlobalActive: false } : {}),
+    }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to switch workspace' }));
@@ -793,19 +883,22 @@ export async function selectWorkspace(workspacePath: string): Promise<WorkspaceS
 }
 
 export async function removeWorkspace(workspacePath: string): Promise<WorkspaceState> {
-  const res = await fetch('/api/workspaces/remove', {
+  const res = await apiFetch('/api/workspaces/remove', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ workspace: workspacePath }),
   });
-  if (!res.ok) throw new Error('Failed to remove workspace');
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: 'Failed to remove workspace' }));
+    throw new Error(err.error || 'Failed to remove workspace');
+  }
   return res.json();
 }
 
 export async function pickWorkspaceFolder(
   initialDir?: string
 ): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
-  const res = await fetch('/api/workspaces/pick', {
+  const res = await apiFetch('/api/workspaces/pick', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(initialDir ? { initialDir } : {}),
@@ -822,7 +915,7 @@ export async function fetchWorkspaceSessions(
   signal?: AbortSignal
 ): Promise<{ workspace: string; sessions: SessionSummary[] }> {
   const query = `?workspace=${encodeURIComponent(workspacePath)}`;
-  const res = await fetch(`/api/workspaces/sessions${query}`, { signal });
+  const res = await apiFetch(`/api/workspaces/sessions${query}`, { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to load workspace sessions' }));
     throw new Error(err.error || 'Failed to load workspace sessions');
@@ -834,7 +927,7 @@ export async function openWorkspaceSession(
   workspacePath: string,
   sessionId: string
 ): Promise<{ ok: boolean; workspaces: WorkspaceState; session: SessionHistoryState }> {
-  const res = await fetch('/api/workspaces/open-session', {
+  const res = await apiFetch('/api/workspaces/open-session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ workspace: workspacePath, sessionId }),
@@ -850,7 +943,7 @@ export async function fetchEngineeringStatus(
   forceRefresh = false,
   signal?: AbortSignal
 ): Promise<EngineeringStatus> {
-  const res = await fetch(
+  const res = await apiFetch(
     forceRefresh ? '/api/engineering/status?refresh=1' : '/api/engineering/status',
     { signal }
   );
@@ -863,7 +956,7 @@ export async function startTurn(
   model?: string,
   images?: ChatImageAttachment[]
 ): Promise<{ ok: boolean }> {
-  const res = await fetch('/api/turns/start', {
+  const res = await apiFetch('/api/turns/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -884,7 +977,7 @@ export async function abortTurn(): Promise<{
   aborted: boolean;
   restoredDraft?: RestoredDraftPayload | null;
 }> {
-  const res = await fetch('/api/turns/abort', {
+  const res = await apiFetch('/api/turns/abort', {
     method: 'POST',
   });
   if (!res.ok) {
@@ -899,7 +992,7 @@ export async function enqueueTurnMessage(
   mode: QueuedMessageMode,
   images?: ChatImageAttachment[]
 ): Promise<{ ok: boolean; item: QueuedMessageItem; queue: PendingQueueState }> {
-  const res = await fetch('/api/turns/queue', {
+  const res = await apiFetch('/api/turns/queue', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -919,7 +1012,7 @@ export async function switchTurnQueueItemMode(
   itemId: string,
   mode: QueuedMessageMode
 ): Promise<{ ok: boolean; found: boolean; item?: QueuedMessageItem | null; queue: PendingQueueState }> {
-  const res = await fetch(`/api/turns/queue/${encodeURIComponent(itemId)}`, {
+  const res = await apiFetch(`/api/turns/queue/${encodeURIComponent(itemId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode }),
@@ -940,7 +1033,7 @@ export async function removeTurnQueueItem(
   removedImages?: ChatImageAttachment[];
   queue: PendingQueueState;
 }> {
-  const res = await fetch(`/api/turns/queue/${encodeURIComponent(itemId)}`, {
+  const res = await apiFetch(`/api/turns/queue/${encodeURIComponent(itemId)}`, {
     method: 'DELETE',
   });
   const body = await res.json().catch(() => ({ error: '移除队列消息失败' }));
@@ -956,7 +1049,7 @@ export async function clearTurnQueue(): Promise<{
   restoredDraft: RestoredDraftPayload | null;
   queue: PendingQueueState;
 }> {
-  const res = await fetch('/api/turns/queue', {
+  const res = await apiFetch('/api/turns/queue', {
     method: 'DELETE',
   });
   const body = await res.json().catch(() => ({ error: '清空队列失败' }));
@@ -967,7 +1060,7 @@ export async function clearTurnQueue(): Promise<{
 }
 
 export async function fetchModels(signal?: AbortSignal): Promise<ModelsState> {
-  const res = await fetch('/api/models', { signal });
+  const res = await apiFetch('/api/models', { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to load models' }));
     throw new Error(err.error || 'Failed to load models');
@@ -976,7 +1069,7 @@ export async function fetchModels(signal?: AbortSignal): Promise<ModelsState> {
 }
 
 export async function selectModel(model: string): Promise<ModelsState & { ok: boolean }> {
-  const res = await fetch('/api/models/select', {
+  const res = await apiFetch('/api/models/select', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ model }),
@@ -994,7 +1087,7 @@ export async function updateProviderApiKey(
   customModel?: string,
   options?: { useStored?: boolean; baseUrl?: string; clear?: boolean }
 ): Promise<ModelsState & ApiKeyDetectionMeta & { ok: boolean }> {
-  const res = await fetch('/api/models/key', {
+  const res = await apiFetch('/api/models/key', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1014,7 +1107,7 @@ export async function updateProviderApiKey(
 }
 
 export async function detectApiKeyProvider(apiKey: string): Promise<ApiKeyDetectPreview> {
-  const res = await fetch('/api/models/key/detect', {
+  const res = await apiFetch('/api/models/key/detect', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ apiKey }),
@@ -1029,7 +1122,7 @@ export async function detectApiKeyProvider(apiKey: string): Promise<ApiKeyDetect
 export async function updateThinkingLevel(
   thinkingLevel: ThinkingLevel
 ): Promise<ModelsState & { ok: boolean }> {
-  const res = await fetch('/api/models/thinking', {
+  const res = await apiFetch('/api/models/thinking', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ thinkingLevel }),
@@ -1042,7 +1135,7 @@ export async function updateThinkingLevel(
 }
 
 export async function fetchTranslatorConfig(signal?: AbortSignal): Promise<TranslatorConfigState> {
-  const res = await fetch('/api/translator/config', { signal });
+  const res = await apiFetch('/api/translator/config', { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to load translator configuration' }));
     throw new Error(err.error || 'Failed to load translator configuration');
@@ -1053,7 +1146,7 @@ export async function fetchTranslatorConfig(signal?: AbortSignal): Promise<Trans
 export async function updateTranslatorConfig(
   payload: TranslatorConfigUpdatePayload
 ): Promise<TranslatorConfigUpdateResponse> {
-  const res = await fetch('/api/translator/config', {
+  const res = await apiFetch('/api/translator/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1070,7 +1163,7 @@ export async function probeLocalTranslator(
   options?: string | { apiKey?: string; ollamaPath?: string; autoStartOllama?: boolean; concurrency?: number }
 ): Promise<LocalTranslatorProbeResult> {
   const opts = typeof options === 'string' ? { apiKey: options } : options || {};
-  const res = await fetch('/api/translator/probe', {
+  const res = await apiFetch('/api/translator/probe', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1091,7 +1184,7 @@ export async function probeLocalTranslator(
 export async function pickOllamaBinary(
   initialPath?: string
 ): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
-  const res = await fetch('/api/translator/ollama/pick', {
+  const res = await apiFetch('/api/translator/ollama/pick', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(initialPath ? { initialPath } : {}),
@@ -1114,7 +1207,7 @@ export async function fetchLocalOllamaStatus(
   if (params?.baseUrl) search.set('baseUrl', params.baseUrl);
   if (params?.ollamaPath !== undefined) search.set('ollamaPath', params.ollamaPath);
   const qs = search.toString();
-  const res = await fetch(`/api/translator/ollama/status${qs ? `?${qs}` : ''}`, { signal });
+  const res = await apiFetch(`/api/translator/ollama/status${qs ? `?${qs}` : ''}`, { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to query local Ollama status' }));
     throw new Error(err.error || 'Failed to query local Ollama status');
@@ -1128,7 +1221,7 @@ export async function startLocalOllama(payload?: {
   concurrency?: number;
   forceRestart?: boolean;
 }): Promise<OllamaStartResult> {
-  const res = await fetch('/api/translator/ollama/start', {
+  const res = await apiFetch('/api/translator/ollama/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload || {}),
@@ -1141,7 +1234,7 @@ export async function startLocalOllama(payload?: {
 }
 
 export async function fetchSessionHistory(signal?: AbortSignal): Promise<SessionHistoryState> {
-  const res = await fetch('/api/session/history', { signal });
+  const res = await apiFetch('/api/session/history', { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to load session history' }));
     throw new Error(err.error || 'Failed to load session history');
@@ -1150,7 +1243,7 @@ export async function fetchSessionHistory(signal?: AbortSignal): Promise<Session
 }
 
 export async function resetSession(): Promise<SessionHistoryState & { ok: boolean }> {
-  const res = await fetch('/api/session/new', {
+  const res = await apiFetch('/api/session/new', {
     method: 'POST',
   });
   if (!res.ok) {
@@ -1162,7 +1255,7 @@ export async function resetSession(): Promise<SessionHistoryState & { ok: boolea
 
 export async function compactSession(focus?: string): Promise<CompactSessionResponse> {
   const trimmed = focus?.trim();
-  const res = await fetch('/api/session/compact', {
+  const res = await apiFetch('/api/session/compact', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(trimmed ? { focus: trimmed } : {}),
@@ -1175,7 +1268,7 @@ export async function compactSession(focus?: string): Promise<CompactSessionResp
 }
 
 export async function selectSession(sessionId: string): Promise<SessionHistoryState & { ok: boolean }> {
-  const res = await fetch('/api/sessions/select', {
+  const res = await apiFetch('/api/sessions/select', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId }),
@@ -1188,7 +1281,7 @@ export async function selectSession(sessionId: string): Promise<SessionHistorySt
 }
 
 export async function deleteSession(sessionId: string): Promise<SessionHistoryState & { ok: boolean }> {
-  const res = await fetch('/api/sessions/delete', {
+  const res = await apiFetch('/api/sessions/delete', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId }),
@@ -1202,7 +1295,7 @@ export async function deleteSession(sessionId: string): Promise<SessionHistorySt
 
 export async function fetchSubagentTasks(sessionId?: string | null): Promise<SubagentTaskSummary[]> {
   const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : '';
-  const res = await fetch(`/api/subagents/tasks${query}`);
+  const res = await apiFetch(`/api/subagents/tasks${query}`);
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to load subagent tasks' }));
     throw new Error(err.error || 'Failed to load subagent tasks');
@@ -1215,7 +1308,7 @@ export async function fetchSubagentTaskDetail(
   taskId: string,
   signal?: AbortSignal
 ): Promise<SubagentTaskSnapshot> {
-  const res = await fetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}`, { signal });
+  const res = await apiFetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}`, { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to load subagent task detail' }));
     throw new Error(err.error || 'Failed to load subagent task detail');
@@ -1228,7 +1321,7 @@ export async function sendSubagentMessage(
   message: string,
   images?: ChatImageAttachment[]
 ): Promise<{ ok: boolean; taskId: string; threadId: string; status: 'started' }> {
-  const res = await fetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/message`, {
+  const res = await apiFetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/message`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1246,7 +1339,7 @@ export async function sendSubagentMessage(
 export async function abortSubagentTask(
   taskId: string
 ): Promise<{ ok: boolean; aborted: boolean; restoredDraft?: RestoredDraftPayload | null }> {
-  const res = await fetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/abort`, {
+  const res = await apiFetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/abort`, {
     method: 'POST',
   });
   if (!res.ok) {
@@ -1262,7 +1355,7 @@ export async function enqueueSubagentMessage(
   mode: QueuedMessageMode,
   images?: ChatImageAttachment[]
 ): Promise<{ ok: boolean; taskId: string; threadId: string; item: QueuedMessageItem; queue: PendingQueueState }> {
-  const res = await fetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/queue`, {
+  const res = await apiFetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/queue`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -1283,7 +1376,7 @@ export async function switchSubagentQueueItemMode(
   itemId: string,
   mode: QueuedMessageMode
 ): Promise<{ ok: boolean; found: boolean; item?: QueuedMessageItem | null; queue: PendingQueueState }> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/subagents/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(itemId)}`,
     {
       method: 'PATCH',
@@ -1308,7 +1401,7 @@ export async function removeSubagentQueueItem(
   removedImages?: ChatImageAttachment[];
   queue: PendingQueueState;
 }> {
-  const res = await fetch(
+  const res = await apiFetch(
     `/api/subagents/tasks/${encodeURIComponent(taskId)}/queue/${encodeURIComponent(itemId)}`,
     {
       method: 'DELETE',
@@ -1329,7 +1422,7 @@ export async function clearSubagentQueue(taskId: string): Promise<{
   restoredDraft: RestoredDraftPayload | null;
   queue: PendingQueueState;
 }> {
-  const res = await fetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/queue`, {
+  const res = await apiFetch(`/api/subagents/tasks/${encodeURIComponent(taskId)}/queue`, {
     method: 'DELETE',
   });
   const body = await res.json().catch(() => ({ error: '清空子代理队列失败' }));
@@ -1344,7 +1437,7 @@ export async function compactSubagent(
   focus?: string
 ): Promise<CompactSubagentResponse> {
   const trimmed = focus?.trim();
-  const res = await fetch(`/api/subagents/${encodeURIComponent(taskId)}/compact`, {
+  const res = await apiFetch(`/api/subagents/${encodeURIComponent(taskId)}/compact`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(trimmed ? { focus: trimmed } : {}),
@@ -1393,7 +1486,7 @@ export interface SmokeConfigState {
 }
 
 export async function fetchSmokeConfig(): Promise<SmokeConfigState> {
-  const res = await fetch('/api/smoke/config');
+  const res = await apiFetch('/api/smoke/config');
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: '读取冒烟测试配置失败' }));
     throw new Error(err.error || '读取冒烟测试配置失败');
@@ -1404,7 +1497,7 @@ export async function fetchSmokeConfig(): Promise<SmokeConfigState> {
 export async function updateSmokeConfig(
   patch: Partial<SmokeTestConfig>
 ): Promise<SmokeConfigState & { ok: boolean }> {
-  const res = await fetch('/api/smoke/config', {
+  const res = await apiFetch('/api/smoke/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(patch),
@@ -1420,7 +1513,7 @@ export async function pickSmokeToolBinary(
   tool: 'textractor' | 'locale_emulator',
   initialPath?: string
 ): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
-  const res = await fetch('/api/smoke/pick', {
+  const res = await apiFetch('/api/smoke/pick', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tool, ...(initialPath ? { initialPath } : {}) }),
@@ -1453,7 +1546,7 @@ export interface QaEnhanceConfigState {
 }
 
 export async function fetchQaEnhanceConfig(signal?: AbortSignal): Promise<QaEnhanceConfigState> {
-  const res = await fetch('/api/qa-enhance/config', { signal });
+  const res = await apiFetch('/api/qa-enhance/config', { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: '读取翻译质量增强配置失败' }));
     throw new Error(err.error || '读取翻译质量增强配置失败');
@@ -1464,7 +1557,7 @@ export async function fetchQaEnhanceConfig(signal?: AbortSignal): Promise<QaEnha
 export async function updateQaEnhanceConfig(
   payload: Partial<QaEnhanceConfig>
 ): Promise<QaEnhanceConfigState & { ok: boolean }> {
-  const res = await fetch('/api/qa-enhance/config', {
+  const res = await apiFetch('/api/qa-enhance/config', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1479,7 +1572,7 @@ export async function updateQaEnhanceConfig(
 export async function fetchChatForms(
   signal?: AbortSignal
 ): Promise<{ forms: ChatFormRecord[]; roster: unknown }> {
-  const res = await fetch('/api/vn/forms', { signal });
+  const res = await apiFetch('/api/vn/forms', { signal });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: '读取角色确认表单失败' }));
     throw new Error(err.error || '读取角色确认表单失败');
@@ -1496,7 +1589,7 @@ export async function submitChatForm(
     model?: string;
   }
 ): Promise<SubmitChatFormResponse> {
-  const res = await fetch(`/api/vn/forms/${encodeURIComponent(formId)}/submit`, {
+  const res = await apiFetch(`/api/vn/forms/${encodeURIComponent(formId)}/submit`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -1511,7 +1604,7 @@ export async function submitChatForm(
 export async function cancelChatFormRequest(
   formId: string
 ): Promise<{ ok: boolean; form: ChatFormRecord }> {
-  const res = await fetch(`/api/vn/forms/${encodeURIComponent(formId)}/cancel`, {
+  const res = await apiFetch(`/api/vn/forms/${encodeURIComponent(formId)}/cancel`, {
     method: 'POST',
   });
   const body = await res.json().catch(() => ({ error: '取消角色确认表单失败' }));
@@ -1743,17 +1836,17 @@ export async function fetchWorkbenchState(
   forceRefresh = false,
   signal?: AbortSignal
 ): Promise<WorkbenchState> {
-  const res = await fetch(`/api/workbench/state${forceRefresh ? '?refresh=1' : ''}`, { signal });
+  const res = await apiFetch(`/api/workbench/state${forceRefresh ? '?refresh=1' : ''}`, { signal });
   return readApiResponse(res, '获取工作台状态失败');
 }
 
 export async function detectWorkbench(): Promise<{ ok: boolean; detection: WorkbenchDetectionReport }> {
-  const res = await fetch('/api/workbench/detect', { method: 'POST' });
+  const res = await apiFetch('/api/workbench/detect', { method: 'POST' });
   return readApiResponse(res, '执行两阶段引擎识别失败');
 }
 
 export async function installWorkbenchTool(toolId: string): Promise<{ ok: boolean; toolId: string }> {
-  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/install`, {
+  const res = await apiFetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/install`, {
     method: 'POST',
   });
   return readApiResponse(res, '安装开源工具失败');
@@ -1766,7 +1859,7 @@ export async function runWorkbenchTool(toolId: string): Promise<{
   outputDir: string;
   payload: WorkbenchDetectionReport['payload'];
 }> {
-  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/run`, {
+  const res = await apiFetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/run`, {
     method: 'POST',
   });
   return readApiResponse(res, '运行解包/解码工具失败');
@@ -1780,7 +1873,7 @@ export async function launchWorkbenchGuiTool(toolId: string): Promise<{
   outputDir: string;
   guideSteps: string[];
 }> {
-  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/launch`, {
+  const res = await apiFetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/launch`, {
     method: 'POST',
   });
   return readApiResponse(res, '拉起外部图形工具失败');
@@ -1789,7 +1882,7 @@ export async function launchWorkbenchGuiTool(toolId: string): Promise<{
 export async function pickWorkbenchToolDir(
   initialDir?: string
 ): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
-  const res = await fetch('/api/workbench/tools/pick-dir', {
+  const res = await apiFetch('/api/workbench/tools/pick-dir', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(initialDir ? { initialDir } : {}),
@@ -1807,7 +1900,7 @@ export async function bindWorkbenchLocalTool(
   boundDir: string;
   detectedExecutables: string[];
 }> {
-  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/bind-local`, {
+  const res = await apiFetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/bind-local`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ dirPath }),
@@ -1820,7 +1913,7 @@ export async function unbindWorkbenchLocalTool(toolId: string): Promise<{
   toolId: string;
   bindingGroup: string;
 }> {
-  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/bind-local`, {
+  const res = await apiFetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/bind-local`, {
     method: 'DELETE',
   });
   return readApiResponse(res, '解绑本机工具目录失败');
@@ -1829,7 +1922,7 @@ export async function unbindWorkbenchLocalTool(toolId: string): Promise<{
 export async function pickWorkbenchImportDir(
   initialDir?: string
 ): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
-  const res = await fetch('/api/workbench/unpack/pick-import', {
+  const res = await apiFetch('/api/workbench/unpack/pick-import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(initialDir ? { initialDir } : {}),
@@ -1845,7 +1938,7 @@ export async function importWorkbenchUnpackedDir(sourceDir: string): Promise<{
   totalBytes: number;
   payload: WorkbenchDetectionReport['payload'];
 }> {
-  const res = await fetch('/api/workbench/unpack/import', {
+  const res = await apiFetch('/api/workbench/unpack/import', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sourceDir }),
@@ -1858,7 +1951,7 @@ export async function extractWorkbenchScripts(engine?: string): Promise<{
   text: string;
   counts: { scenarioTotal: number; uiTotal: number; batchesTotal: number };
 }> {
-  const res = await fetch('/api/workbench/extract', {
+  const res = await apiFetch('/api/workbench/extract', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(engine ? { engine } : {}),
@@ -1871,12 +1964,12 @@ export async function prepareWorkbenchRoster(): Promise<{
   extracted: { status: string; totalCharacters: number; lockedCount: number };
   form: ChatFormRecord | null;
 }> {
-  const res = await fetch('/api/workbench/roster/prepare', { method: 'POST' });
+  const res = await apiFetch('/api/workbench/roster/prepare', { method: 'POST' });
   return readApiResponse(res, '生成角色确认表失败');
 }
 
 export async function planWorkbenchTranslation(force = false): Promise<{ ok: boolean }> {
-  const res = await fetch('/api/workbench/plan', {
+  const res = await apiFetch('/api/workbench/plan', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ force, generateBatches: true }),
@@ -1887,7 +1980,7 @@ export async function planWorkbenchTranslation(force = false): Promise<{ ok: boo
 export async function startWorkbenchTranslation(
   params: { track?: 'scenario' | 'ui'; includeFailed?: boolean; force?: boolean } = {}
 ): Promise<{ ok: boolean; started: boolean; job: WorkbenchTranslateJobState }> {
-  const res = await fetch('/api/workbench/translate/start', {
+  const res = await apiFetch('/api/workbench/translate/start', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -1900,7 +1993,7 @@ export async function abortWorkbenchTranslation(): Promise<{
   aborted: boolean;
   job: WorkbenchTranslateJobState;
 }> {
-  const res = await fetch('/api/workbench/translate/abort', { method: 'POST' });
+  const res = await apiFetch('/api/workbench/translate/abort', { method: 'POST' });
   return readApiResponse(res, '停止批译失败');
 }
 
@@ -1917,7 +2010,7 @@ export async function fetchWorkbenchCorpus(params: {
   if (params.search) q.set('search', params.search);
   if (params.page) q.set('page', String(params.page));
   if (params.pageSize) q.set('pageSize', String(params.pageSize));
-  const res = await fetch(`/api/workbench/corpus?${q.toString()}`);
+  const res = await apiFetch(`/api/workbench/corpus?${q.toString()}`);
   return readApiResponse(res, '获取双语对照语料失败');
 }
 
@@ -1926,7 +2019,7 @@ export async function updateWorkbenchCorpusRow(params: {
   track: 'scenario' | 'ui';
   target: string;
 }): Promise<{ ok: boolean; row: WorkbenchCorpusRow }> {
-  const res = await fetch('/api/workbench/corpus/row', {
+  const res = await apiFetch('/api/workbench/corpus/row', {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -1939,7 +2032,7 @@ export async function runWorkbenchQa(track?: 'scenario' | 'ui'): Promise<{
   stats: WorkbenchCorpusResponse['stats'];
   mergeNotice: string | null;
 }> {
-  const res = await fetch('/api/workbench/qa', {
+  const res = await apiFetch('/api/workbench/qa', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(track ? { track } : {}),
@@ -1951,7 +2044,7 @@ export async function runWorkbenchSmokeTest(params: {
   smokeMode?: 'boot' | 'direct_scene' | 'auto';
   skipVision?: boolean;
 } = {}): Promise<{ ok: boolean; report: WorkbenchSmokeReportSummary }> {
-  const res = await fetch('/api/workbench/smoke/run', {
+  const res = await apiFetch('/api/workbench/smoke/run', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
@@ -1966,14 +2059,14 @@ export async function buildWorkbenchReleaseZip(): Promise<{
   fileCount: number;
   totalBytes: number;
 }> {
-  const res = await fetch('/api/workbench/release/zip', { method: 'POST' });
+  const res = await apiFetch('/api/workbench/release/zip', { method: 'POST' });
   return readApiResponse(res, '打包发布 ZIP 失败');
 }
 
 export async function openWorkbenchFolder(
   target: 'workspace' | 'unpacked' | 'patch' | 'release'
 ): Promise<{ ok: boolean; path: string }> {
-  const res = await fetch('/api/workbench/open-folder', {
+  const res = await apiFetch('/api/workbench/open-folder', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target }),

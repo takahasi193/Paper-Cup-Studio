@@ -21,19 +21,28 @@ import {
   compactSession,
   compactSubagent,
   EngineeringStatus,
+  fetchEngineeringStatus,
   fetchQaEnhanceConfig,
   fetchWorkbenchCorpus,
+  getClientWorkspace,
+  getWorkspaceStreamUrl,
+  indexWorkspaceRuntimes,
   installWorkbenchTool,
+  normalizeWorkspaceKey,
   openWorkbenchFolder,
   parseSlashCompactCommand,
   pickWorkbenchToolDir,
   resolveEngineDisplay,
+  selectWorkspace,
+  setClientWorkspace,
   submitChatForm,
   unbindWorkbenchLocalTool,
   updateProviderApiKey,
   updateQaEnhanceConfig,
   updateWorkbenchCorpusRow,
+  WorkspaceRuntimeStatus,
 } from '@/lib/api.js';
+import { formatWorkspaceRuntimeBadge } from '@/components/layout/Sidebar.js';
 import {
   appendCompactionMessageIfMissing,
   ChatMessage,
@@ -1423,6 +1432,240 @@ describe('Single-track Agent convergence, Settings OSS Toolbox & EngineeringPane
         settingsSrc.includes('工作区覆写') &&
         settingsSrc.includes('保存增强配置'),
       'SettingsDialog.tsx must wire QA enhance toggles, optional model input, max chunk lines input, workspace override indicator, and save handler'
+    );
+  });
+});
+
+describe('Multi-workspace parallel sessions — helpers, X-PaperCup-Workspace routing & component contracts', () => {
+  it('verifies normalizeWorkspaceKey, setClientWorkspace/getClientWorkspace, getWorkspaceStreamUrl, indexWorkspaceRuntimes & formatWorkspaceRuntimeBadge', async () => {
+    // 1. normalizeWorkspaceKey: empty/nullish, trailing slashes/backslashes, case-insensitivity & non-ASCII
+    assert.equal(normalizeWorkspaceKey(null), '');
+    assert.equal(normalizeWorkspaceKey(undefined), '');
+    assert.equal(normalizeWorkspaceKey('   '), '');
+    assert.equal(normalizeWorkspaceKey('E:\\Games\\Demo\\'), 'e:\\games\\demo');
+    assert.equal(normalizeWorkspaceKey('  E:\\Games\\Demo\\\\\\  '), 'e:\\games\\demo');
+    assert.equal(normalizeWorkspaceKey('/opt/vn/Game///'), '/opt/vn/game');
+    assert.equal(
+      normalizeWorkspaceKey('E:\\视觉小说\\测试作品A\\'),
+      normalizeWorkspaceKey('e:\\视觉小说\\测试作品a')
+    );
+
+    // 2. setClientWorkspace / getClientWorkspace & getWorkspaceStreamUrl & apiFetch X-PaperCup-Workspace header
+    const origFetch = globalThis.fetch;
+    const capturedHeaders: Array<Headers | null> = [];
+    const capturedBodies: Array<Record<string, unknown> | null> = [];
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      capturedHeaders.push(init?.headers ? new Headers(init.headers) : null);
+      capturedBodies.push(init?.body ? JSON.parse(String(init.body)) : null);
+      return new Response(
+        JSON.stringify({
+          active: 'E:\\视觉小说\\游戏A',
+          recent: ['E:\\视觉小说\\游戏A'],
+          workspace: 'E:\\视觉小说\\游戏A',
+          engine: '未识别',
+          rawStatus: '',
+          hasUnpacked: false,
+          hasBuild: false,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      setClientWorkspace(null);
+      assert.equal(getClientWorkspace(), null);
+      assert.equal(getWorkspaceStreamUrl(), '/api/turns/stream');
+      assert.equal(getWorkspaceStreamUrl(null), '/api/turns/stream');
+
+      // Request without bound workspace must not attach X-PaperCup-Workspace
+      await fetchEngineeringStatus(false);
+      assert.equal(capturedHeaders[0]?.get('X-PaperCup-Workspace') ?? null, null);
+
+      // Setting workspace trims whitespace and encodes non-ASCII path into both SSE URL and X-PaperCup-Workspace header
+      const cjkWs = 'E:\\视觉小说\\游戏 A & B';
+      setClientWorkspace(`  ${cjkWs}  `);
+      assert.equal(getClientWorkspace(), cjkWs);
+      assert.equal(
+        getWorkspaceStreamUrl(),
+        `/api/turns/stream?workspace=${encodeURIComponent(cjkWs)}`
+      );
+      assert.equal(
+        getWorkspaceStreamUrl('E:\\Other\\Game'),
+        `/api/turns/stream?workspace=${encodeURIComponent('E:\\Other\\Game')}`
+      );
+      assert.equal(getWorkspaceStreamUrl(''), '/api/turns/stream');
+
+      await fetchEngineeringStatus(false);
+      assert.equal(
+        capturedHeaders[1]?.get('X-PaperCup-Workspace'),
+        encodeURIComponent(cjkWs),
+        'apiFetch must attach URI-encoded X-PaperCup-Workspace header when clientWorkspace is set'
+      );
+
+      // selectWorkspace forwards updateGlobalActive: false when requested (tab-local validation)
+      await selectWorkspace('E:\\Other\\Game', { updateGlobalActive: false });
+      assert.deepEqual(capturedBodies[2], {
+        workspace: 'E:\\Other\\Game',
+        updateGlobalActive: false,
+      });
+
+      // Resetting with whitespace clears clientWorkspace cleanly
+      setClientWorkspace('   ');
+      assert.equal(getClientWorkspace(), null);
+      assert.equal(getWorkspaceStreamUrl(), '/api/turns/stream');
+    } finally {
+      setClientWorkspace(null);
+      globalThis.fetch = origFetch;
+    }
+
+    // 3. indexWorkspaceRuntimes: undefined, empty entries, normalized keys
+    assert.deepEqual(indexWorkspaceRuntimes(undefined), {});
+    assert.deepEqual(indexWorkspaceRuntimes([]), {});
+    const mkRuntime = (
+      overrides: Partial<WorkspaceRuntimeStatus> & { workspace: string }
+    ): WorkspaceRuntimeStatus => ({
+      busy: false,
+      isStreaming: false,
+      isCompacting: false,
+      phase: 'idle',
+      activeDirectSubagentTaskId: null,
+      runningSubagentCount: 0,
+      translating: false,
+      sessionId: null,
+      model: null,
+      thinkingLevel: null,
+      lastActivityAt: null,
+      lastTerminalStatus: 'idle',
+      lastTerminalAt: null,
+      ...overrides,
+    });
+
+    const rtA = mkRuntime({ workspace: 'E:\\Games\\Alpha\\', busy: true, phase: 'thinking' });
+    const rtB = mkRuntime({ workspace: 'E:\\Games\\Beta', busy: false, phase: 'idle' });
+    const indexed = indexWorkspaceRuntimes([
+      rtA,
+      mkRuntime({ workspace: '' }),
+      rtB,
+    ]);
+    assert.deepEqual(Object.keys(indexed).sort(), ['e:\\games\\alpha', 'e:\\games\\beta']);
+    assert.equal(indexed[normalizeWorkspaceKey('e:\\games\\alpha')], rtA);
+    assert.equal(indexed[normalizeWorkspaceKey('E:\\Games\\Beta\\')], rtB);
+
+    // 4. formatWorkspaceRuntimeBadge: idle vs all busy phase badges
+    assert.equal(formatWorkspaceRuntimeBadge(undefined), null);
+    assert.equal(formatWorkspaceRuntimeBadge(mkRuntime({ workspace: 'E:\\A', busy: false, phase: 'thinking' })), null);
+
+    const expectedBadges: Array<[WorkspaceRuntimeStatus['phase'], string]> = [
+      ['compacting', '压缩中'],
+      ['translating', '批译中'],
+      ['subagent', '子代理'],
+      ['tool', '工具'],
+      ['thinking', '思考中'],
+      ['retrying', '重试中'],
+      ['idle', '运行中'],
+      ['connecting', '运行中'],
+      ['generating', '运行中'],
+    ];
+    for (const [phase, expected] of expectedBadges) {
+      assert.equal(
+        formatWorkspaceRuntimeBadge(mkRuntime({ workspace: 'E:\\A', busy: true, phase })),
+        expected,
+        `Unexpected badge for busy phase "${phase}"`
+      );
+    }
+  });
+
+  it('enforces multi-workspace static source contracts across api.ts, useAgentStream.ts, Sidebar.tsx, WorkspaceDialog.tsx & App.tsx', () => {
+    const apiSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'lib', 'api.ts'), 'utf8');
+    const streamSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'hooks', 'useAgentStream.ts'), 'utf8');
+    const sidebarSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components', 'layout', 'Sidebar.tsx'), 'utf8');
+    const wsDialogSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'dialogs', 'WorkspaceDialog.tsx'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'App.tsx'), 'utf8');
+
+    // 1. api.ts: automatic X-PaperCup-Workspace URI-encoded header & workspace stream URL builder
+    assert.ok(
+      apiSrc.includes("headers.set('X-PaperCup-Workspace', encodeURIComponent(targetWs))") &&
+        apiSrc.includes('export function setClientWorkspace(') &&
+        apiSrc.includes('export function getClientWorkspace(') &&
+        apiSrc.includes('export function getWorkspaceStreamUrl(') &&
+        apiSrc.includes('export function indexWorkspaceRuntimes(') &&
+        apiSrc.includes('export function normalizeWorkspaceKey('),
+      'api.ts must auto-attach URI-encoded X-PaperCup-Workspace header and export multi-workspace helpers'
+    );
+
+    // 2. useAgentStream.ts: workspace-scoped SSE stream + workspaces_status listener
+    assert.ok(
+      streamSrc.includes('if (!boundWorkspace)') &&
+        streamSrc.includes('new EventSource(getWorkspaceStreamUrl(boundWorkspace))') &&
+        streamSrc.includes("es.addEventListener('workspaces_status'") &&
+        streamSrc.includes('onWorkspacesStatusRef.current?.(data)'),
+      'useAgentStream.ts must bind EventSource per workspace via getWorkspaceStreamUrl and listen to workspaces_status'
+    );
+
+    // 3. Sidebar.tsx: other-workspace switching NOT disabled by current workspace busy; per-target busy badge & alert badges
+    assert.ok(
+      sidebarSrc.includes('backgroundRunningList') &&
+        sidebarSrc.includes('后台 {backgroundRunningList.length}') &&
+        sidebarSrc.includes('formatWorkspaceRuntimeBadge(wsRuntime)') &&
+        sidebarSrc.includes('切换到此工作区（查看实时进度）') &&
+        sidebarSrc.includes('targetSessionDisabled = Boolean(\n                              wsRuntime?.busy && wsRuntime.sessionId !== s.id'),
+      'Sidebar.tsx must render background running counts, per-workspace runtime badges, and per-target session guards'
+    );
+    // The "切换到此工作区" button inside otherWorkspaces must NOT be disabled by current workspace busy
+    const otherWsSection = sidebarSrc.slice(sidebarSrc.indexOf('otherWorkspaces.map'));
+    const switchOtherBtnMatch = /<button\b((?:(?!(?:<\/button>))[\s\S])*?)>[\s\S]*?切换到此工作区/.exec(
+      otherWsSection
+    );
+    assert.ok(switchOtherBtnMatch, 'Expected "切换到此工作区" button inside otherWorkspaces in Sidebar.tsx');
+    assert.equal(
+      /\bdisabled=/.test(switchOtherBtnMatch[1]),
+      false,
+      'Sidebar.tsx "切换到此工作区" button must NOT be disabled when current workspace is busy'
+    );
+
+    // 4. WorkspaceDialog.tsx: no current-workspace busy prop blocking browse/switch; only busy target workspace blocks remove
+    const wsDialogPropsBlock = /interface WorkspaceDialogProps\s*\{[\s\S]*?\}/.exec(wsDialogSrc)?.[0] ?? '';
+    assert.ok(wsDialogPropsBlock.length > 0, 'Expected WorkspaceDialogProps in WorkspaceDialog.tsx');
+    assert.equal(
+      /\bbusy\??\s*:\s*boolean/.test(wsDialogPropsBlock),
+      false,
+      'WorkspaceDialogProps must NOT accept a global/current-workspace busy prop that blocks switching or folder browsing'
+    );
+    assert.ok(
+      wsDialogSrc.includes('onClick={() => void handleBrowse()}') &&
+        wsDialogSrc.includes('disabled={loading || picking}') &&
+        wsDialogSrc.includes('disabled={Boolean(wsRuntime?.busy) || loading || picking}') &&
+        wsDialogSrc.includes('该工作区正在后台运行任务，请等待完成或中止后再移除。'),
+      'WorkspaceDialog.tsx must allow browsing/switching while current workspace is busy and only block removing a busy workspace'
+    );
+
+    // 5. App.tsx: sessionStorage per-tab workspace binding, workspace-scoped stream, background completion alerts & WorkspaceDialog/ApiKeyDialog wiring
+    assert.ok(
+      appSrc.includes("const TAB_WORKSPACE_KEY = 'papercup:tab-workspace';") &&
+        appSrc.includes('window.sessionStorage.getItem(TAB_WORKSPACE_KEY)') &&
+        appSrc.includes('window.sessionStorage.setItem(TAB_WORKSPACE_KEY, wsPath)') &&
+        appSrc.includes('setClientWorkspace(trimmed)') &&
+        appSrc.includes('persistTabWorkspace(trimmed)') &&
+        appSrc.includes('workspace: activeWorkspace') &&
+        appSrc.includes('onWorkspacesStatus: handleWorkspacesStatus') &&
+        appSrc.includes('unreadWorkspaceAlerts') &&
+        appSrc.includes('workspaceRuntimes={workspaceRuntimes}'),
+      'App.tsx must persist tab-scoped workspace in sessionStorage, bind clientWorkspace + SSE stream per workspace, and wire workspaceRuntimes'
+    );
+    const wsDialogTag = /<WorkspaceDialog\b[\s\S]*?\n\s*\/>/.exec(appSrc)?.[0] ?? '';
+    assert.ok(wsDialogTag.length > 0, 'Expected <WorkspaceDialog ... /> JSX element in App.tsx');
+    assert.equal(
+      /\bbusy=/.test(wsDialogTag),
+      false,
+      'App.tsx must NOT pass busy prop to WorkspaceDialog'
+    );
+    const apiKeyDialogTag = /<ApiKeyDialog\b[\s\S]*?\n\s*\/>/.exec(appSrc)?.[0] ?? '';
+    assert.ok(
+      apiKeyDialogTag.includes('busy={isAnyWorkspaceBusy}'),
+      'App.tsx must guard ApiKeyDialog with busy={isAnyWorkspaceBusy} across all parallel workspaces'
     );
   });
 });

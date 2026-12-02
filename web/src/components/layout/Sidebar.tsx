@@ -15,7 +15,12 @@ import {
 import { CupMark } from '@/components/brand/CupMark.js';
 import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
 import { ColorSchemePreference, ResolvedColorScheme } from '@/hooks/useColorScheme.js';
-import { SessionSummary, SubagentTaskSummary } from '@/lib/api.js';
+import {
+  normalizeWorkspaceKey,
+  SessionSummary,
+  SubagentTaskSummary,
+  WorkspaceRuntimeStatus,
+} from '@/lib/api.js';
 import { gsap } from '@/lib/gsap.js';
 import { getPathBase, splitPathTail } from '@/lib/paths.js';
 import { formatRelativeTime } from '@/lib/relativeTime.js';
@@ -28,10 +33,34 @@ export interface OtherWorkspaceSessionsState {
   sessions: SessionSummary[];
 }
 
+export type WorkspaceAlertStatus = 'completed' | 'error';
+
+export function formatWorkspaceRuntimeBadge(rt: WorkspaceRuntimeStatus | undefined): string | null {
+  if (!rt?.busy) return null;
+  switch (rt.phase) {
+    case 'compacting':
+      return '压缩中';
+    case 'translating':
+      return '批译中';
+    case 'subagent':
+      return '子代理';
+    case 'tool':
+      return '工具';
+    case 'thinking':
+      return '思考中';
+    case 'retrying':
+      return '重试中';
+    default:
+      return '运行中';
+  }
+}
+
 interface SidebarProps {
   activeWorkspace: string;
   engineLabel?: string | null;
   recentWorkspaces?: string[];
+  workspaceRuntimes?: Record<string, WorkspaceRuntimeStatus>;
+  unreadWorkspaceAlerts?: Record<string, WorkspaceAlertStatus>;
   onOpenWorkspaceSwitcher: () => void;
   sessions: SessionSummary[];
   activeSessionId: string | null;
@@ -85,6 +114,8 @@ export function Sidebar({
   activeWorkspace,
   engineLabel,
   recentWorkspaces = [],
+  workspaceRuntimes = {},
+  unreadWorkspaceAlerts = {},
   onOpenWorkspaceSwitcher,
   sessions,
   activeSessionId,
@@ -113,9 +144,12 @@ export function Sidebar({
   const otherWsHeadingId = React.useId();
   const { prefix: wsPrefix, base: wsBase } = splitPathTail(activeWorkspace);
   const fallbackBase = getPathBase(activeWorkspace);
-  const activeLower = activeWorkspace.toLowerCase();
+  const activeKey = normalizeWorkspaceKey(activeWorkspace);
   const otherWorkspaces = recentWorkspaces.filter(
-    (ws) => ws.trim() && ws.toLowerCase() !== activeLower
+    (ws) => ws.trim() && normalizeWorkspaceKey(ws) !== activeKey
+  );
+  const backgroundRunningList = otherWorkspaces.filter(
+    (ws) => workspaceRuntimes[normalizeWorkspaceKey(ws)]?.busy
   );
 
   const schemeSummary =
@@ -204,6 +238,15 @@ export function Sidebar({
               {engineLabel && (
                 <span className="shrink-0 rounded-full bg-well px-1.5 py-px font-mono text-[10px] font-medium text-ink-2">
                   {engineLabel}
+                </span>
+              )}
+              {backgroundRunningList.length > 0 && (
+                <span
+                  title={`后台运行中：${backgroundRunningList.map((p) => getPathBase(p) || p).join('、')}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full bg-string-soft px-1.5 py-px text-[10px] font-medium text-string-ink"
+                >
+                  <span className="size-1.5 rounded-full bg-string animate-pulse" aria-hidden="true" />
+                  <span>后台 {backgroundRunningList.length}</span>
                 </span>
               )}
             </span>
@@ -313,11 +356,24 @@ export function Sidebar({
 
         {otherWorkspaces.length > 0 && (
           <section aria-labelledby={otherWsHeadingId}>
-            <SectionLabel id={otherWsHeadingId}>其他工作区</SectionLabel>
+            <div className="flex items-center justify-between gap-2 pb-1.5 pr-0.5">
+              <SectionLabel id={otherWsHeadingId} inline>
+                其他工作区
+              </SectionLabel>
+              {backgroundRunningList.length > 0 && (
+                <span className="font-mono text-[10px] font-medium text-string-ink">
+                  {backgroundRunningList.length} 运行中
+                </span>
+              )}
+            </div>
             <div className="space-y-1">
               {otherWorkspaces.map((wsPath) => {
+                const wsKey = normalizeWorkspaceKey(wsPath);
                 const wsBaseName = getPathBase(wsPath) || wsPath;
                 const wsState = otherWorkspaceSessions[wsPath];
+                const wsRuntime = workspaceRuntimes[wsKey];
+                const wsRunningBadge = formatWorkspaceRuntimeBadge(wsRuntime);
+                const wsAlert = !wsRuntime?.busy ? unreadWorkspaceAlerts[wsKey] : undefined;
 
                 return (
                   <details
@@ -337,22 +393,48 @@ export function Sidebar({
                         className="pc-ws-chevron size-3.5 shrink-0 text-ink-3"
                         aria-hidden="true"
                       />
-                      <Folder className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+                      <Folder
+                        className={cn(
+                          'size-3.5 shrink-0',
+                          wsRuntime?.busy ? 'text-string' : 'text-ink-3'
+                        )}
+                        aria-hidden="true"
+                      />
                       <span className="min-w-0 flex-1 truncate font-medium">{wsBaseName}</span>
+                      {wsRunningBadge ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-string-soft px-1.5 py-px text-[10px] font-medium text-string-ink">
+                          <span
+                            className="size-1.5 rounded-full bg-string animate-pulse"
+                            aria-hidden="true"
+                          />
+                          <span>{wsRunningBadge}</span>
+                        </span>
+                      ) : wsAlert === 'completed' ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/12 px-1.5 py-px text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                          <span className="size-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
+                          <span>已完成</span>
+                        </span>
+                      ) : wsAlert === 'error' ? (
+                        <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-danger-soft px-1.5 py-px text-[10px] font-medium text-danger">
+                          <span className="size-1.5 rounded-full bg-danger" aria-hidden="true" />
+                          <span>出错</span>
+                        </span>
+                      ) : null}
                     </summary>
 
                     <div className="mt-1 ml-3 space-y-1 border-l border-line pl-2.5 pb-1">
                       <button
                         type="button"
-                        disabled={busy}
                         onClick={() => {
                           onSwitchWorkspace?.(wsPath);
                           onCloseDrawer?.();
                         }}
-                        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-string-ink transition-colors hover:bg-string-soft disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+                        className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-string-ink transition-colors hover:bg-string-soft cursor-pointer"
                       >
                         <ArrowRightLeft className="size-3 shrink-0" aria-hidden="true" />
-                        <span>切换到此工作区</span>
+                        <span>
+                          {wsRuntime?.busy ? '切换到此工作区（查看实时进度）' : '切换到此工作区'}
+                        </span>
                       </button>
 
                       {wsState?.loading ? (
@@ -374,27 +456,44 @@ export function Sidebar({
                         <ul className="pc-scroller max-h-44 space-y-0.5 overflow-y-auto">
                           {wsState.sessions.map((s) => {
                             const relTime = formatRelativeTime(s.updatedAt);
+                            const isRunningSession = Boolean(
+                              wsRuntime?.busy && wsRuntime.sessionId === s.id
+                            );
+                            const targetSessionDisabled = Boolean(
+                              wsRuntime?.busy && wsRuntime.sessionId !== s.id
+                            );
                             return (
                               <li key={s.id}>
                                 <button
                                   type="button"
-                                  disabled={busy}
-                                  title={`${wsBaseName} / ${s.title}`}
+                                  disabled={targetSessionDisabled}
+                                  title={
+                                    targetSessionDisabled
+                                      ? `${wsBaseName} 正在运行中，请先切换到该工作区`
+                                      : `${wsBaseName} / ${s.title}`
+                                  }
                                   onClick={() => {
-                                    onOpenWorkspaceSession?.(wsPath, s.id);
+                                    if (isRunningSession) {
+                                      onSwitchWorkspace?.(wsPath);
+                                    } else {
+                                      onOpenWorkspaceSession?.(wsPath, s.id);
+                                    }
                                     onCloseDrawer?.();
                                   }}
                                   className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-ink-2 transition-colors hover:bg-well hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                                 >
                                   <MessageSquare
-                                    className="size-3 shrink-0 text-ink-3"
+                                    className={cn(
+                                      'size-3 shrink-0',
+                                      isRunningSession ? 'text-string' : 'text-ink-3'
+                                    )}
                                     aria-hidden="true"
                                   />
                                   <span className="min-w-0 flex-1">
                                     <span className="block truncate text-xs">{s.title}</span>
                                     {relTime && (
                                       <span className="block truncate text-[10px] text-ink-3">
-                                        {relTime}
+                                        {isRunningSession ? '后台运行中' : relTime}
                                       </span>
                                     )}
                                   </span>
