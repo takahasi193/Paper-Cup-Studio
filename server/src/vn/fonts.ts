@@ -66,12 +66,23 @@ export interface PatchedFontEntry {
   remap_mode?: FontRemapMode;
   remapped_count?: number;
   remap_rel?: string;
+  private_family?: string;
+  requires_proxy_load?: boolean;
+  source_kind?: 'bundled' | 'system';
 }
 
 export interface PatchedFontManifest {
   schema: 1;
   updated_at: string;
   entries: PatchedFontEntry[];
+}
+
+export interface AdapterFontArtifactRef {
+  kind?: string;
+  patch_rel: string;
+  install_rel: string;
+  action?: string;
+  source_archive?: string;
 }
 
 /**
@@ -562,6 +573,14 @@ export function loadPatchedFontManifest(workspace: string): PatchedFontManifest 
           : undefined;
       const remapRel =
         typeof rec.remap_rel === 'string' && rec.remap_rel.trim() ? rec.remap_rel.trim() : undefined;
+      const privateFamily =
+        typeof rec.private_family === 'string' && rec.private_family.trim()
+          ? rec.private_family.trim()
+          : undefined;
+      const requiresProxyLoad =
+        typeof rec.requires_proxy_load === 'boolean' ? rec.requires_proxy_load : undefined;
+      const sourceKind: 'bundled' | 'system' | undefined =
+        rec.source_kind === 'bundled' || rec.source_kind === 'system' ? rec.source_kind : undefined;
       entries.push({
         install_rel: installRel,
         patched_rel: patchedRel,
@@ -576,6 +595,9 @@ export function loadPatchedFontManifest(workspace: string): PatchedFontManifest 
         ...(remapMode ? { remap_mode: remapMode } : {}),
         ...(remappedCount !== undefined ? { remapped_count: remappedCount } : {}),
         ...(remapRel ? { remap_rel: remapRel } : {}),
+        ...(privateFamily ? { private_family: privateFamily } : {}),
+        ...(requiresProxyLoad !== undefined ? { requires_proxy_load: requiresProxyLoad } : {}),
+        ...(sourceKind ? { source_kind: sourceKind } : {}),
       });
     }
     return {
@@ -768,6 +790,571 @@ export function scanWorkspaceBundledFonts(
   return results;
 }
 
+const ARCHIVE_PATCH_EXT_RE = /\.(?:xp3|rpa|pck|nsa|sar|ypf|cpk|arc|pak)$/i;
+const FONT_WEIGHT_STYLE_SUFFIX_RE =
+  /(?:^|[-_\s.]|(?<=[a-z0-9]))(regular|medium|bold|semibold|demibold|light|thin|black|heavy|italic)$/i;
+const FONT_CACHE_CONFIG_EXTS = new Set(['.tbl', '.ini', '.lua']);
+const FONT_CACHE_PATH_RE = /_font_cache|font_cache|(?:^|[^a-z0-9])fcache(?:$|[^a-z0-9])/i;
+const FONT_CACHE_KEY_RE = /(?:^|[\s,{[\]"'])(fcache_path|font_cache|_font_cache|fcache)(?:[\]"'\s]*)[=:](.+)$/i;
+const FONT_CACHE_ANY_TOKEN_RE = /(?:_font_cache|font_cache|\bfcache_path\b|\bfcache\b)/i;
+const PRE_RENDERED_FONT_EXTS = new Set(['.tft', '.fnt']);
+const PRE_RENDERED_FONT_NAME_RE = /(?:font_atlas|bitmap_font|glyph_atlas|font-atlas|bitmap-font|glyph-atlas)/i;
+const FONT_OVERRIDE_CONFIG_NAME_RE = /(?:font[-_]?(?:list|map|override|config)|fontlist|fontmap|fontconfig)/i;
+const FONT_OVERRIDE_CONFIG_EXTS = new Set([
+  '.tbl',
+  '.ini',
+  '.lua',
+  '.tjs',
+  '.ks',
+  '.cfg',
+  '.json',
+  '.xml',
+  '.txt',
+  '.csv',
+]);
+const TMP_SCAN_EXCLUDED_DIRS = new Set(['smoke', 'diagnostics', 're-trace', 'work', 'adapter-probe', 'probe']);
+const MAX_TMP_SCAN_DEPTH = 6;
+const MAX_TMP_SCAN_ENTRIES = 4000;
+const MAX_TMP_SCAN_FONTS = 32;
+const MAX_CONFIG_INSPECT_FILES = 200;
+const MAX_CONFIG_INSPECT_BYTES = 256 * 1024;
+
+export interface AuditAdapterFontCoverageOptions {
+  workspaceDir?: string;
+}
+
+interface BoundedScanEntry {
+  absPath: string;
+  relPosix: string;
+  isDir: boolean;
+}
+
+function readConfigTextBounded(filePath: string): string | null {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_CONFIG_INSPECT_BYTES) return null;
+    const buf = fs.readFileSync(filePath);
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+      return buf.subarray(2).toString('utf16le');
+    }
+    return buf.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+interface FontCacheConfigAnalysis {
+  hasEnabledSetting: boolean;
+  hasDisabledSetting: boolean;
+  hasCommentedOutSetting: boolean;
+  hasAnyToken: boolean;
+}
+
+function analyzeFontCacheConfigContent(text: string): FontCacheConfigAnalysis {
+  let hasEnabledSetting = false;
+  let hasDisabledSetting = false;
+  let hasCommentedOutSetting = false;
+  let hasAnyToken = false;
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const isComment =
+      trimmed.startsWith('--') || trimmed.startsWith(';') || trimmed.startsWith('#') || trimmed.startsWith('//');
+    if (isComment) {
+      if (FONT_CACHE_ANY_TOKEN_RE.test(trimmed)) {
+        hasCommentedOutSetting = true;
+      }
+      continue;
+    }
+    const m = FONT_CACHE_KEY_RE.exec(trimmed);
+    if (m) {
+      hasAnyToken = true;
+      const rhs = m[2].trim();
+      let valueLower = '';
+      const quoted = /^(['"])(.*?)\1/.exec(rhs);
+      if (quoted) {
+        valueLower = quoted[2].trim().toLowerCase();
+      } else {
+        const bare = /^([^\s,;}\]]+)/.exec(rhs);
+        valueLower = bare ? bare[1].toLowerCase() : '';
+      }
+      if (
+        valueLower === '' ||
+        valueLower === 'nil' ||
+        valueLower === 'null' ||
+        valueLower === 'none' ||
+        valueLower === 'false' ||
+        valueLower === '0' ||
+        valueLower === 'off'
+      ) {
+        hasDisabledSetting = true;
+      } else {
+        hasEnabledSetting = true;
+      }
+      continue;
+    }
+    if (FONT_CACHE_ANY_TOKEN_RE.test(trimmed)) {
+      hasAnyToken = true;
+    }
+  }
+
+  return { hasEnabledSetting, hasDisabledSetting, hasCommentedOutSetting, hasAnyToken };
+}
+
+function walkBoundedTree(
+  rootDir: string,
+  excludedDirNames: Set<string>,
+  maxDepth = MAX_TMP_SCAN_DEPTH,
+  maxEntries = MAX_TMP_SCAN_ENTRIES
+): BoundedScanEntry[] {
+  if (isSymlinkLocal(rootDir) || !fs.existsSync(rootDir)) return [];
+  let realRoot: string;
+  try {
+    if (!fs.statSync(rootDir).isDirectory()) return [];
+    realRoot = fs.realpathSync(rootDir);
+  } catch {
+    return [];
+  }
+
+  const out: BoundedScanEntry[] = [];
+  let visited = 0;
+
+  const walk = (dir: string, depth: number) => {
+    if (depth > maxDepth || visited >= maxEntries) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (visited >= maxEntries) return;
+      visited++;
+      const full = path.join(dir, ent.name);
+      if (isSymlinkLocal(full)) continue;
+      const relPosix = path.relative(rootDir, full).replace(/\\/g, '/');
+      if (!relPosix) continue;
+      if (ent.isDirectory()) {
+        const low = ent.name.toLowerCase();
+        if (ent.name.startsWith('.') || excludedDirNames.has(low)) continue;
+        out.push({ absPath: full, relPosix, isDir: true });
+        if (depth < maxDepth) {
+          walk(full, depth + 1);
+        }
+      } else if (ent.isFile()) {
+        try {
+          const realCand = fs.realpathSync(full);
+          if (!isInsideRoot(realRoot, realCand)) continue;
+        } catch {
+          continue;
+        }
+        out.push({ absPath: full, relPosix, isDir: false });
+      }
+    }
+  };
+
+  walk(rootDir, 0);
+  return out;
+}
+
+function detectFontCacheClueInDir(
+  rootDir: string,
+  excludedDirNames: Set<string>,
+  prefixLabel: string
+): string | null {
+  const entries = walkBoundedTree(rootDir, excludedDirNames);
+  let inspectedConfigs = 0;
+
+  for (const ent of entries) {
+    if (FONT_CACHE_PATH_RE.test(ent.relPosix)) {
+      return prefixLabel ? `${prefixLabel}/${ent.relPosix}` : ent.relPosix;
+    }
+  }
+
+  for (const ent of entries) {
+    if (ent.isDir) continue;
+    const ext = path.posix.extname(ent.relPosix).toLowerCase();
+    if (!FONT_CACHE_CONFIG_EXTS.has(ext)) continue;
+    if (inspectedConfigs >= MAX_CONFIG_INSPECT_FILES) break;
+    inspectedConfigs++;
+    const content = readConfigTextBounded(ent.absPath);
+    if (!content) continue;
+    const analysis = analyzeFontCacheConfigContent(content);
+    if (analysis.hasEnabledSetting || (analysis.hasAnyToken && !analysis.hasDisabledSetting)) {
+      return prefixLabel ? `${prefixLabel}/${ent.relPosix}` : ent.relPosix;
+    }
+  }
+
+  return null;
+}
+
+function detectPreRenderedFontAssetsInDir(
+  rootDir: string,
+  excludedDirNames: Set<string>,
+  prefixLabel: string
+): string[] {
+  const entries = walkBoundedTree(rootDir, excludedDirNames);
+  const hits: string[] = [];
+  for (const ent of entries) {
+    if (ent.isDir) continue;
+    const ext = path.posix.extname(ent.relPosix).toLowerCase();
+    if (PRE_RENDERED_FONT_EXTS.has(ext) || PRE_RENDERED_FONT_NAME_RE.test(ent.relPosix)) {
+      hits.push(prefixLabel ? `${prefixLabel}/${ent.relPosix}` : ent.relPosix);
+      if (hits.length >= 3) break;
+    }
+  }
+  return hits;
+}
+
+const ARCHIVE_CONTAINER_DIR_RE =
+  /\.(?:pfs|xp3|rpa|nsa|pak|arc|dat|bin|zip|7z|cpk|gar|ypf|gyu|pck|asar)(?:\.\d{3})?$/i;
+const GENERIC_UNPACK_CONTAINER_DIRS = new Set([
+  'main',
+  'root',
+  'archive',
+  'unpacked',
+  'extract',
+  'extracted',
+]);
+
+export function suggestInstallRelForTmpFont(relPosixUnderTmp: string): string {
+  const parts = relPosixUnderTmp.replace(/^\/+/, '').split('/').filter(Boolean);
+  if (parts.length >= 2 && parts[0].toLowerCase() === 'unpacked') {
+    parts.shift();
+  }
+  if (
+    parts.length >= 2 &&
+    (ARCHIVE_CONTAINER_DIR_RE.test(parts[0]) ||
+      GENERIC_UNPACK_CONTAINER_DIRS.has(parts[0].toLowerCase()))
+  ) {
+    parts.shift();
+  }
+  return parts.join('/');
+}
+
+/**
+ * Pure audit helper for Oracle 1: checks bundled `.ttf`/`.otf`/`.ttc` fonts in `cleanViewDir`
+ * (and unpacked fonts in `<workspaceDir>/.papercup/tmp` when no loose fonts exist), verifies
+ * shipped loose fonts in `probePatchDir` against Simplified Chinese probe coverage when
+ * `targetLang` is Chinese (`/^zh(?:[-_]|$)/i`), and emits a signal-driven `_font_cache`
+ * reminder when font-cache clues exist without companion archive or cache-disabling config.
+ */
+export function auditAdapterFontCoverage(
+  cleanViewDir: string,
+  probePatchDir: string,
+  artifacts: ReadonlyArray<AdapterFontArtifactRef>,
+  targetLang = 'zh-CN',
+  options?: AuditAdapterFontCoverageOptions
+): string[] {
+  const lang = (targetLang ?? '').trim();
+  if (!/^zh(?:[-_]|$)/i.test(lang)) return [];
+
+  const scProbeCodepoints: number[] = [];
+  for (const ch of ZH_SC_ONLY_PROBE_CHARS) {
+    const cp = ch.codePointAt(0);
+    if (cp !== undefined && cp >= 0x80) scProbeCodepoints.push(cp);
+  }
+
+  const absPatchDir = path.resolve(probePatchDir);
+  const patchDirValid =
+    !isSymlinkLocal(absPatchDir) && fs.existsSync(absPatchDir) && fs.statSync(absPatchDir).isDirectory();
+
+  let hasHookOrRemap = false;
+  let hasArchivePatch = false;
+  let hasShippedLooseFont = false;
+  let hasShippedPreRenderedFont = false;
+  let hasFontListOrOverrideConfig = false;
+  const shippedLooseFontsByRel = new Map<string, string>();
+  const coveredLooseInstallRels = new Set<string>();
+  const coveredLooseBasenames = new Set<string>();
+  const normalizeLooseFontRel = (relPath: string): string =>
+    relPath.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase();
+  const isCoveredByShippedLooseFont = (relPath: string): boolean => {
+    const norm = normalizeLooseFontRel(relPath);
+    if (!norm) return false;
+    if (coveredLooseInstallRels.has(norm)) return true;
+    const base = path.posix.basename(norm);
+    return Boolean(base && coveredLooseBasenames.has(base));
+  };
+  const incompleteShippedFonts: Array<{
+    relLabel: string;
+    familyName: string;
+    missingCount: number;
+    missingSamples: string[];
+  }> = [];
+  let shippedConfigDisablesCache = false;
+  let shippedConfigLeavesCacheEnabled = false;
+
+  for (const art of artifacts) {
+    const installRel = (art.install_rel || '').replace(/\\/g, '/');
+    const patchRel = (art.patch_rel || '').replace(/\\/g, '/');
+    const installBase = path.posix.basename(installRel.toLowerCase());
+    const patchBase = path.posix.basename(patchRel.toLowerCase());
+
+    if (
+      art.kind === 'hook_config' ||
+      installBase === 'papercup_patch.ini' ||
+      patchBase === 'papercup_patch.ini' ||
+      installBase === 'char_remap.json' ||
+      patchBase === 'char_remap.json'
+    ) {
+      hasHookOrRemap = true;
+    }
+
+    if (
+      art.kind === 'overlay_archive' ||
+      art.kind === 'replace_archive' ||
+      (typeof art.source_archive === 'string' && art.source_archive.trim().length > 0) ||
+      (art.action === 'add' && ARCHIVE_PATCH_EXT_RE.test(art.install_rel || ''))
+    ) {
+      hasArchivePatch = true;
+    }
+
+    const targetRel = installRel || patchRel;
+    const targetBase = path.posix.basename(targetRel.toLowerCase());
+    const ext = path.posix.extname(targetRel).toLowerCase();
+    if (PRE_RENDERED_FONT_EXTS.has(ext) || PRE_RENDERED_FONT_NAME_RE.test(targetRel)) {
+      hasShippedPreRenderedFont = true;
+    }
+    if (FONT_OVERRIDE_CONFIG_EXTS.has(ext) && FONT_OVERRIDE_CONFIG_NAME_RE.test(targetBase)) {
+      hasFontListOrOverrideConfig = true;
+    }
+    if (FONT_EXTS.has(ext)) {
+      hasShippedLooseFont = true;
+      const looseKey = normalizeLooseFontRel(installRel || patchRel);
+      const looseBase = path.posix.basename((installRel || patchRel).trim().replace(/\\/g, '/'));
+      if (looseKey && looseBase) {
+        shippedLooseFontsByRel.set(looseKey, looseBase);
+      }
+      if (patchDirValid && patchRel) {
+        const candidate = path.resolve(absPatchDir, patchRel);
+        if (isInsideRoot(absPatchDir, candidate) && !hasSymlinkSegmentUnder(absPatchDir, candidate)) {
+          try {
+            const st = fs.statSync(candidate);
+            if (st.isFile() && st.size > 12 && st.size <= MAX_FONT_BYTES) {
+              const info = inspectFontBuffer(fs.readFileSync(candidate));
+              const missingChars: string[] = [];
+              for (const cp of scProbeCodepoints) {
+                if (!info.mappedCodepoints.has(cp)) {
+                  missingChars.push(String.fromCodePoint(cp));
+                }
+              }
+              if (missingChars.length === 0) {
+                const normInstallRel = normalizeLooseFontRel(installRel);
+                if (normInstallRel) {
+                  coveredLooseInstallRels.add(normInstallRel);
+                  const base = path.posix.basename(normInstallRel);
+                  if (base) coveredLooseBasenames.add(base);
+                }
+              } else {
+                incompleteShippedFonts.push({
+                  relLabel: installRel || patchRel,
+                  familyName: info.familyName,
+                  missingCount: missingChars.length,
+                  missingSamples: missingChars.slice(0, 12),
+                });
+              }
+            }
+          } catch {
+            // ignore unreadable/invalid font artifact and continue checking others
+          }
+        }
+      }
+      continue;
+    }
+
+    if (FONT_CACHE_CONFIG_EXTS.has(ext) && patchDirValid && patchRel) {
+      const candidate = path.resolve(absPatchDir, patchRel);
+      if (isInsideRoot(absPatchDir, candidate) && !hasSymlinkSegmentUnder(absPatchDir, candidate)) {
+        const content = readConfigTextBounded(candidate);
+        if (content) {
+          const analysis = analyzeFontCacheConfigContent(content);
+          if (analysis.hasEnabledSetting) {
+            shippedConfigLeavesCacheEnabled = true;
+          } else if (analysis.hasDisabledSetting || analysis.hasCommentedOutSetting) {
+            shippedConfigDisablesCache = true;
+          }
+        }
+      }
+    }
+  }
+
+  const hasGlobalMitigation = hasHookOrRemap || hasArchivePatch;
+  const warnings: string[] = [];
+
+  const bundled = scanWorkspaceBundledFonts(cleanViewDir, lang);
+  const missingBundled = bundled.filter((f) => f.needsPatch);
+  if (missingBundled.length > 0 && !hasGlobalMitigation) {
+    for (const f of missingBundled) {
+      if (isCoveredByShippedLooseFont(f.relPath)) continue;
+      const label = f.familyName ? `${f.relPath} (${f.familyName})` : f.relPath;
+      const samples = f.missingSamples.slice(0, 12).join('');
+      warnings.push(
+        `字体简体中文缺字警告：内置字体 ${label} 缺少 ${f.probeMissingCount}/${f.probeTotalCount} 个简体探针字符` +
+          `（样本：${samples}），且补丁产物未提供覆盖简体字形的替换字体、papercup_patch.ini、char_remap.json 或增量封包；` +
+          `请使用 vn_patch_font 补字/重映射，并注意检查游戏是否存在预渲染字模缓存（如 _font_cache）。`
+      );
+    }
+  }
+
+  if (!hasGlobalMitigation && incompleteShippedFonts.length > 0) {
+    for (const f of incompleteShippedFonts) {
+      const label = f.familyName ? `${f.relLabel} (${f.familyName})` : f.relLabel;
+      const samples = f.missingSamples.join('');
+      warnings.push(
+        `字体简体中文缺字警告：补丁随附字体 ${label} 仍缺少 ${f.missingCount}/${scProbeCodepoints.length} 个简体探针字符` +
+          `（样本：${samples}），且补丁产物未提供覆盖简体字形的替换字体、papercup_patch.ini、char_remap.json 或增量封包；` +
+          `请使用 vn_patch_font 补全字形后再随补丁打包。`
+      );
+    }
+  }
+
+  const workspaceDir = options?.workspaceDir?.trim() ? path.resolve(options.workspaceDir) : '';
+  const tmpDir = workspaceDir ? path.join(workspaceDir, '.papercup', 'tmp') : '';
+
+  if (bundled.length === 0 && tmpDir && !hasGlobalMitigation) {
+    const tmpEntries = walkBoundedTree(tmpDir, TMP_SCAN_EXCLUDED_DIRS);
+    const seenTmpInstallRels = new Set<string>();
+    let fontsChecked = 0;
+    for (const ent of tmpEntries) {
+      if (ent.isDir) continue;
+      const ext = path.posix.extname(ent.relPosix).toLowerCase();
+      if (!FONT_EXTS.has(ext)) continue;
+      const installRelArg = suggestInstallRelForTmpFont(ent.relPosix);
+      const dedupeKey = normalizeLooseFontRel(installRelArg || ent.relPosix);
+      if (seenTmpInstallRels.has(dedupeKey)) continue;
+      seenTmpInstallRels.add(dedupeKey);
+      if (fontsChecked >= MAX_TMP_SCAN_FONTS) break;
+      fontsChecked++;
+      if (isCoveredByShippedLooseFont(installRelArg)) continue;
+      try {
+        const st = fs.statSync(ent.absPath);
+        if (!st.isFile() || st.size <= 12 || st.size > MAX_FONT_BYTES) continue;
+        const info = inspectFontBuffer(fs.readFileSync(ent.absPath));
+        const missingChars: string[] = [];
+        for (const cp of scProbeCodepoints) {
+          if (!info.mappedCodepoints.has(cp)) {
+            missingChars.push(String.fromCodePoint(cp));
+          }
+        }
+        if (missingChars.length > 0) {
+          const baseFontArg = `.papercup/tmp/${ent.relPosix}`;
+          const label = info.familyName ? `${baseFontArg} (${info.familyName})` : baseFontArg;
+          const samples = missingChars.slice(0, 12).join('');
+          warnings.push(
+            `字体简体中文缺字警告：解包目录发现字体 ${label} 缺少 ${missingChars.length}/${scProbeCodepoints.length} 个简体探针字符` +
+              `（样本：${samples}），且补丁产物未提供覆盖简体字形的替换字体、papercup_patch.ini、char_remap.json 或增量封包；` +
+              `请调用 vn_patch_font(baseFont="${baseFontArg}", installRel="${installRelArg}") 补全字形。`
+          );
+        }
+      } catch {
+        // ignore unreadable/invalid font file in tmp
+      }
+    }
+  }
+
+  if (hasShippedLooseFont && !hasArchivePatch && shippedLooseFontsByRel.size === 1) {
+    const [onlyLooseBase] = Array.from(shippedLooseFontsByRel.values());
+    const onlyLooseStem = path.posix.basename(onlyLooseBase, path.posix.extname(onlyLooseBase));
+    if (FONT_WEIGHT_STYLE_SUFFIX_RE.test(onlyLooseStem)) {
+      warnings.push(
+        `多字重字体完整性提示：当前补丁仅随附 1 个带字重/样式后缀的松散字体 ${onlyLooseBase}；` +
+          `请核查游戏封包与资源清单中是否引用了同家族其他字重变体（如 Bold / Regular / Medium 等），` +
+          `并通过 vn_patch_font 为所有被引用的字重分别补字打包。`
+      );
+    }
+  }
+
+  if (hasShippedLooseFont && !hasArchivePatch) {
+    const cacheDisabledByConfig = shippedConfigDisablesCache && !shippedConfigLeavesCacheEnabled;
+    if (!cacheDisabledByConfig) {
+      const cacheClue =
+        detectFontCacheClueInDir(cleanViewDir, EXCLUDED_SCAN_DIRS, '') ??
+        (tmpDir ? detectFontCacheClueInDir(tmpDir, TMP_SCAN_EXCLUDED_DIRS, '.papercup/tmp') : null);
+      if (cacheClue) {
+        const reasonDetail = shippedConfigLeavesCacheEnabled
+          ? '补丁随附配置中 fcache_path / font_cache 仍处于启用状态'
+          : '补丁产物未附带增量封包或明确禁用字体缓存的配置/表文件（如将 fcache_path 置空/nil/false）';
+        warnings.push(
+          `预渲染字模缓存提醒：在 ${cacheClue} 检测到字体缓存线索（_font_cache / fcache），且补丁随附了松散替换字体，但${reasonDetail}；` +
+            `若引擎优先读取预渲染字模缓存，新增简体字形可能无法生效，请确认并禁用/清空预渲染字模缓存（如 _font_cache）。`
+        );
+      }
+    }
+  }
+
+  const cacheDisabledByConfig = shippedConfigDisablesCache && !shippedConfigLeavesCacheEnabled;
+  const hasBitmapFontMitigation =
+    hasArchivePatch ||
+    hasShippedPreRenderedFont ||
+    hasFontListOrOverrideConfig ||
+    cacheDisabledByConfig;
+  if (!hasBitmapFontMitigation) {
+    const cleanBitmapHits = detectPreRenderedFontAssetsInDir(cleanViewDir, EXCLUDED_SCAN_DIRS, '');
+    const tmpBitmapHits =
+      tmpDir && cleanBitmapHits.length < 3
+        ? detectPreRenderedFontAssetsInDir(tmpDir, TMP_SCAN_EXCLUDED_DIRS, '.papercup/tmp')
+        : [];
+    const bitmapHits = [...cleanBitmapHits, ...tmpBitmapHits].slice(0, 3);
+    if (bitmapHits.length > 0) {
+      const hitList = bitmapHits.join('、');
+      const looseClause = hasShippedLooseFont
+        ? '，且当前补丁随附了松散 TTF/OTF/TTC 替换字体，但未附带增量封包、重建字模或字体列表/缓存覆盖配置'
+        : '，且补丁未附带增量封包、重建字模或字体列表/缓存覆盖配置';
+      warnings.push(
+        `预渲染点阵/图集字体警告：检测到预渲染位图字体或字形图集资源（${hitList}）${looseClause}；` +
+          `依赖预渲染点阵/图集字体的引擎可能会忽略松散 TTF 并渲染出豆腐块（tofu），` +
+          `请核查并通过字体列表/缓存配置覆盖、禁用预渲染字体，或重建对应的点阵/图集资源（如 .tft / .fnt / atlas）。`
+      );
+    }
+  }
+
+  if (workspaceDir && !hasArchivePatch && !hasHookOrRemap) {
+    const fontsManifestPath = path.join(workspaceDir, '.papercup', 'data', 'vn', 'fonts', 'manifest.json');
+    if (!isSymlinkLocal(fontsManifestPath)) {
+      const manifestRaw = readConfigTextBounded(fontsManifestPath);
+      if (manifestRaw) {
+        try {
+          const parsed = JSON.parse(manifestRaw) as { entries?: unknown };
+          const stagedEntries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+          const shippedInstallSet = new Set<string>();
+          for (const art of artifacts) {
+            const rel = (art.install_rel || '').replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase();
+            if (rel && FONT_EXTS.has(path.posix.extname(rel).toLowerCase())) {
+              shippedInstallSet.add(rel);
+            }
+          }
+          const missingStaged: string[] = [];
+          for (const item of stagedEntries) {
+            if (!item || typeof item !== 'object') continue;
+            const installRel =
+              typeof (item as { install_rel?: unknown }).install_rel === 'string'
+                ? (item as { install_rel: string }).install_rel.trim().replace(/\\/g, '/').replace(/^\.\//, '')
+                : '';
+            if (!installRel || !FONT_EXTS.has(path.posix.extname(installRel).toLowerCase())) continue;
+            if (!shippedInstallSet.has(installRel.toLowerCase())) {
+              missingStaged.push(installRel);
+            }
+          }
+          if (missingStaged.length > 0) {
+            const sampleList = missingStaged.slice(0, 4).join('、');
+            warnings.push(
+              `检测到 .papercup/data/vn/fonts/manifest.json 已生成 ${missingStaged.length} 个补字字体（${sampleList}），` +
+                `但 build_patch 产物未将其打包；请确认 build_patch 按 data["entries"] 数组的 install_rel 与 patched_rel` +
+                `（相对于 .papercup/data/vn/fonts/）读取并写入补丁。`
+            );
+          }
+        } catch {
+          // ignore malformed staged fonts/manifest.json
+        }
+      }
+    }
+  }
+
+  return warnings;
+}
+
 export function resolveFontPatchScriptPath(): string {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
@@ -790,13 +1377,180 @@ export function resolveFontPatchScriptPath(): string {
   );
 }
 
-export function findSystemFallbackCjkFont(explicitPath?: string): string | null {
+function hasSymlinkSegmentUnder(rootDir: string, targetPath: string): boolean {
+  const base = path.resolve(rootDir);
+  const abs = path.resolve(targetPath);
+  const rel = path.relative(base, abs);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true;
+  if (isSymlinkLocal(base)) return true;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = base;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (isSymlinkLocal(cur)) return true;
+  }
+  return false;
+}
+
+function getAllowlistedSystemFontDirs(): string[] {
+  if (process.platform === 'win32') {
+    const winRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    return [path.resolve(winRoot, 'Fonts')];
+  }
+  if (process.platform === 'darwin') {
+    return ['/System/Library/Fonts', '/Library/Fonts'];
+  }
+  return ['/usr/share/fonts'];
+}
+
+function validateAllowlistedFontFile(rootDir: string, candidatePath: string): string | null {
+  const resolved = path.resolve(candidatePath);
+  const ext = path.extname(resolved).toLowerCase();
+  if (!FONT_EXTS.has(ext)) return null;
+  if (!isInsideRoot(rootDir, resolved)) return null;
+  if (hasSymlinkSegmentUnder(rootDir, resolved)) return null;
+  if (!fs.existsSync(resolved)) return null;
+  try {
+    const realRoot = fs.realpathSync(rootDir);
+    const realCand = fs.realpathSync(resolved);
+    if (!isInsideRoot(realRoot, realCand)) return null;
+    const st = fs.statSync(resolved);
+    if (!st.isFile() || st.size <= 12 || st.size > MAX_FONT_BYTES) return null;
+    return resolved;
+  } catch {
+    return null;
+  }
+}
+
+function readFontDisplayName(fontPath: string): string {
+  const baseName = path.basename(fontPath);
+  try {
+    const buf = fs.readFileSync(fontPath);
+    const info = inspectFontBuffer(buf);
+    return info.familyName || baseName;
+  } catch {
+    return baseName;
+  }
+}
+
+/**
+ * Read-only allowlisted lookup for a system base font in OS system font directories.
+ * Supports `system:auto`, `system:<filename>`, or an absolute path inside an allowlisted
+ * OS system fonts directory. Rejects symlinks, path traversal, non-font extensions, and
+ * oversized files (>128 MiB).
+ */
+export function findSystemBaseFont(spec?: string): { path: string; displayName: string } | null {
+  const raw = (spec ?? 'system:auto').trim();
+  if (!raw || raw.includes('\x00')) return null;
+
+  const allowDirs = getAllowlistedSystemFontDirs().filter(
+    (dir) => !isSymlinkLocal(dir) && fs.existsSync(dir) && fs.statSync(dir).isDirectory()
+  );
+  if (!allowDirs.length) return null;
+
+  if (raw.toLowerCase().startsWith('system:')) {
+    const namePart = raw.slice('system:'.length).trim();
+    if (!namePart) return null;
+
+    if (namePart.toLowerCase() === 'auto') {
+      const autoCandidates =
+        process.platform === 'win32'
+          ? ['msgothic.ttc', 'msmincho.ttc', 'YuGothM.ttc', 'YuGothR.ttc', 'meiryo.ttc', 'simhei.ttf', 'msyh.ttc']
+          : process.platform === 'darwin'
+            ? ['Hiragino Sans GB.ttc', 'PingFang.ttc', 'STHeiti Medium.ttc', 'AppleGothic.ttf']
+            : [
+                'opentype/noto/NotoSansCJK-Regular.ttc',
+                'noto-cjk/NotoSansCJK-Regular.ttc',
+                'truetype/noto/NotoSansCJK-Regular.ttc',
+                'truetype/wqy/wqy-microhei.ttc',
+                'NotoSansCJK-Regular.ttc',
+              ];
+      for (const relCand of autoCandidates) {
+        for (const dir of allowDirs) {
+          const hit = validateAllowlistedFontFile(dir, path.join(dir, relCand));
+          if (hit) {
+            return { path: hit, displayName: readFontDisplayName(hit) };
+          }
+        }
+      }
+      return null;
+    }
+
+    if (
+      namePart.includes('/') ||
+      namePart.includes('\\') ||
+      namePart.includes('..') ||
+      path.isAbsolute(namePart)
+    ) {
+      return null;
+    }
+    if (!FONT_EXTS.has(path.extname(namePart).toLowerCase())) {
+      return null;
+    }
+
+    for (const dir of allowDirs) {
+      const directHit = validateAllowlistedFontFile(dir, path.join(dir, namePart));
+      if (directHit) {
+        return { path: directHit, displayName: readFontDisplayName(directHit) };
+      }
+    }
+
+    const targetLow = namePart.toLowerCase();
+    const walkFind = (rootDir: string, curDir: string, depth: number): string | null => {
+      if (depth > 4) return null;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(curDir, { withFileTypes: true });
+      } catch {
+        return null;
+      }
+      for (const ent of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = path.join(curDir, ent.name);
+        if (isSymlinkLocal(full)) continue;
+        if (ent.isFile()) {
+          const matches =
+            process.platform === 'win32'
+              ? ent.name.toLowerCase() === targetLow
+              : ent.name === namePart;
+          if (matches) {
+            const valid = validateAllowlistedFontFile(rootDir, full);
+            if (valid) return valid;
+          }
+        } else if (ent.isDirectory()) {
+          const nested = walkFind(rootDir, full, depth + 1);
+          if (nested) return nested;
+        }
+      }
+      return null;
+    };
+
+    for (const dir of allowDirs) {
+      const found = walkFind(dir, dir, 0);
+      if (found) {
+        return { path: found, displayName: readFontDisplayName(found) };
+      }
+    }
+    return null;
+  }
+
+  if (!path.isAbsolute(raw)) return null;
+  if (raw.split(/[\\/]/).includes('..')) return null;
+  for (const dir of allowDirs) {
+    const valid = validateAllowlistedFontFile(dir, raw);
+    if (valid) {
+      return { path: valid, displayName: readFontDisplayName(valid) };
+    }
+  }
+  return null;
+}
+
+export function findSystemFallbackCjkFont(explicitPath?: string, workspace?: string): string | null {
   const checkCandidate = (cand: string): string | null => {
     const resolved = path.resolve(cand);
     if (isSymlinkLocal(resolved) || !fs.existsSync(resolved)) return null;
     try {
       const st = fs.statSync(resolved);
-      if (!st.isFile() || st.size <= 12) return null;
+      if (!st.isFile() || st.size <= 12 || st.size > MAX_FONT_BYTES) return null;
       return resolved;
     } catch {
       return null;
@@ -804,7 +1558,25 @@ export function findSystemFallbackCjkFont(explicitPath?: string): string | null 
   };
 
   if (explicitPath !== undefined && explicitPath.trim() !== '') {
-    return checkCandidate(explicitPath.trim());
+    const trimmed = explicitPath.trim();
+    if (!path.isAbsolute(trimmed) && workspace) {
+      const wsRoot = path.resolve(workspace);
+      const wsCand = path.resolve(wsRoot, trimmed);
+      if (!isInsideRoot(wsRoot, wsCand) || hasSymlinkSegmentUnder(wsRoot, wsCand)) {
+        return null;
+      }
+      try {
+        const realRoot = fs.realpathSync(wsRoot);
+        const realCand = fs.realpathSync(wsCand);
+        if (!isInsideRoot(realRoot, realCand)) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+      return checkCandidate(wsCand);
+    }
+    return checkCandidate(trimmed);
   }
 
   const candidates: string[] = [];

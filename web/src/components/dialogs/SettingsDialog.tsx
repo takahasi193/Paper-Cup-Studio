@@ -1,35 +1,52 @@
 import * as React from 'react';
 import {
+  AlertTriangle,
   Check,
   CircleAlert,
   Cpu,
+  Download,
+  FolderCog,
   FolderOpen,
   KeyRound,
+  Package,
   Play,
   RefreshCw,
   RotateCw,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
+  Unlink,
 } from 'lucide-react';
 import { Dialog } from '@/components/ui/Dialog.js';
 import type { ToastItem } from '@/components/ui/ToastRegion.js';
 import { ColorSchemePreference, ResolvedColorScheme } from '@/hooks/useColorScheme.js';
 import {
+  bindWorkbenchLocalTool,
   fetchLocalOllamaStatus,
+  fetchModels,
+  fetchQaEnhanceConfig,
   fetchSmokeConfig,
+  fetchWorkbenchState,
+  installWorkbenchTool,
   LocalEndpointPresetInfo,
   LocalMtPreset,
+  ModelOption,
   OllamaStatusResult,
   pickOllamaBinary,
   pickSmokeToolBinary,
+  pickWorkbenchToolDir,
   probeLocalTranslator,
+  QaEnhanceConfigState,
   SmokeConfigState,
   startLocalOllama,
   TranslatorConfigState,
   TranslatorConfigUpdateResponse,
   TranslatorMode,
+  unbindWorkbenchLocalTool,
+  updateQaEnhanceConfig,
   updateSmokeConfig,
   updateTranslatorConfig,
+  WorkbenchToolProvider,
 } from '@/lib/api.js';
 import { cn } from '@/lib/utils.js';
 
@@ -45,6 +62,7 @@ interface SettingsDialogProps {
   translatorConfig: TranslatorConfigState | null;
   latestSmokeConfig?: SmokeConfigState | null;
   onTranslatorConfigUpdated: (state: TranslatorConfigUpdateResponse) => void;
+  onToolsUpdated?: () => void;
   onOllamaSyncSeq?: (seq: number) => void;
   onShowToast?: (toast: Omit<ToastItem, 'id'>) => void;
   busy?: boolean;
@@ -89,6 +107,8 @@ const FALLBACK_ENDPOINT_PRESETS: LocalEndpointPresetInfo[] = [
   { id: 'vllm', name: 'vLLM', baseUrl: 'http://127.0.0.1:8000/v1' },
 ];
 
+const OSS_TOOL_IDS = ['garbro-cli', 'freemote-psb', 'vntextpatch', 'unrpyc'] as const;
+
 export function SettingsDialog({
   isOpen,
   onClose,
@@ -101,6 +121,7 @@ export function SettingsDialog({
   translatorConfig,
   latestSmokeConfig = null,
   onTranslatorConfigUpdated,
+  onToolsUpdated,
   onOllamaSyncSeq,
   onShowToast,
   busy = false,
@@ -173,9 +194,138 @@ export function SettingsDialog({
   const [smokeMessage, setSmokeMessage] = React.useState('');
   const [smokeError, setSmokeError] = React.useState('');
 
+  // QA Enhance (Story Tree & Persona QA) configuration state
+  const qaEnhanceHeadingId = React.useId();
+  const qaEnhanceModelInputId = React.useId();
+  const qaEnhanceModelsDatalistId = React.useId();
+  const qaEnhanceMaxChunkLinesId = React.useId();
+  const [qaEnhanceState, setQaEnhanceState] = React.useState<QaEnhanceConfigState | null>(null);
+  const [qaEnhanceEnabled, setQaEnhanceEnabled] = React.useState(false);
+  const [qaEnhanceModel, setQaEnhanceModel] = React.useState('');
+  const [qaEnhanceAutoApplyFixes, setQaEnhanceAutoApplyFixes] = React.useState(true);
+  const [qaEnhanceMaxChunkLinesText, setQaEnhanceMaxChunkLinesText] = React.useState('260');
+  const [qaEnhanceAvailableModels, setQaEnhanceAvailableModels] = React.useState<ModelOption[]>([]);
+  const [savingQaEnhance, setSavingQaEnhance] = React.useState(false);
+  const [qaEnhanceMessage, setQaEnhanceMessage] = React.useState('');
+  const [qaEnhanceError, setQaEnhanceError] = React.useState('');
+
+  // OSS Toolbox configuration state
+  const ossHeadingId = React.useId();
+  const [ossProviders, setOssProviders] = React.useState<WorkbenchToolProvider[]>([]);
+  const [ossLoading, setOssLoading] = React.useState(false);
+  const [ossMutatingId, setOssMutatingId] = React.useState<string | null>(null);
+  const [ossMessage, setOssMessage] = React.useState('');
+  const [ossError, setOssError] = React.useState('');
+
+  const loadOssProviders = React.useCallback(async (signal?: AbortSignal) => {
+    setOssLoading(true);
+    try {
+      const wb = await fetchWorkbenchState(false, signal);
+      if (signal?.aborted) return;
+      const filtered = OSS_TOOL_IDS.map((id) =>
+        wb.toolProviders.find((p) => p.id === id)
+      ).filter((p): p is WorkbenchToolProvider => Boolean(p));
+      setOssProviders(filtered);
+      setOssError('');
+    } catch (err: unknown) {
+      if (signal?.aborted) return;
+      setOssError(err instanceof Error ? err.message : '加载开源工具状态失败');
+    } finally {
+      if (!signal?.aborted) {
+        setOssLoading(false);
+      }
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    const controller = new AbortController();
+    setOssMessage('');
+    setOssError('');
+    void loadOssProviders(controller.signal);
+    return () => {
+      controller.abort();
+    };
+  }, [isOpen, loadOssProviders]);
+
+  const handleInstallOssTool = async (provider: WorkbenchToolProvider) => {
+    const curatedId = provider.curatedToolId || provider.id;
+    if (ossMutatingId !== null || busy) return;
+    setOssMutatingId(provider.id);
+    setOssError('');
+    setOssMessage('');
+    try {
+      await installWorkbenchTool(curatedId);
+      await loadOssProviders();
+      onToolsUpdated?.();
+      const msg = `已安装并校验 ${provider.name}`;
+      setOssMessage(msg);
+      onShowToast?.({ tone: 'success', title: '开源工具安装完成', message: msg });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '安装开源工具失败';
+      setOssError(msg);
+      onShowToast?.({ tone: 'error', title: '安装开源工具失败', message: msg });
+    } finally {
+      setOssMutatingId(null);
+    }
+  };
+
+  const handleBindOssTool = async (provider: WorkbenchToolProvider) => {
+    if (ossMutatingId !== null || busy) return;
+    setOssMutatingId(provider.id);
+    setOssError('');
+    setOssMessage('');
+    try {
+      const picked = await pickWorkbenchToolDir(provider.customBoundDir || undefined);
+      if (picked.canceled || !picked.path) return;
+      const res = await bindWorkbenchLocalTool(provider.id, picked.path);
+      await loadOssProviders();
+      onToolsUpdated?.();
+      const msg = `已绑定 ${provider.name} 到 ${res.boundDir}（识别：${res.detectedExecutables.join(', ')}）`;
+      setOssMessage(msg);
+      onShowToast?.({
+        tone: 'success',
+        title: '本机工具目录已绑定',
+        message: `${res.boundDir}（${res.detectedExecutables.join(', ')}）`,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '绑定本机工具目录失败';
+      setOssError(msg);
+      onShowToast?.({ tone: 'error', title: '绑定本机工具目录失败', message: msg });
+    } finally {
+      setOssMutatingId(null);
+    }
+  };
+
+  const handleUnbindOssTool = async (provider: WorkbenchToolProvider) => {
+    if (ossMutatingId !== null || busy) return;
+    setOssMutatingId(provider.id);
+    setOssError('');
+    setOssMessage('');
+    try {
+      const res = await unbindWorkbenchLocalTool(provider.id);
+      await loadOssProviders();
+      onToolsUpdated?.();
+      const msg = `已解除 ${provider.name} 的本机目录绑定（${res.bindingGroup}）`;
+      setOssMessage(msg);
+      onShowToast?.({
+        tone: 'info',
+        title: '已解除本机工具目录绑定',
+        message: res.bindingGroup,
+      });
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : '解绑本机工具目录失败';
+      setOssError(msg);
+      onShowToast?.({ tone: 'error', title: '解绑本机工具目录失败', message: msg });
+    } finally {
+      setOssMutatingId(null);
+    }
+  };
+
   React.useEffect(() => {
     if (!isOpen) return;
     let active = true;
+    const controller = new AbortController();
     fetchSmokeConfig()
       .then((cfg) => {
         if (!active) return;
@@ -192,10 +342,70 @@ export function SettingsDialog({
       .catch(() => {
         // Ignore transient smoke config fetch errors on open
       });
+    fetchQaEnhanceConfig(controller.signal)
+      .then((cfg) => {
+        if (!active) return;
+        setQaEnhanceState(cfg);
+        setQaEnhanceEnabled(cfg.global.enabled);
+        setQaEnhanceModel(cfg.global.model);
+        setQaEnhanceAutoApplyFixes(cfg.global.autoApplyFixes);
+        setQaEnhanceMaxChunkLinesText(String(cfg.global.maxMapChunkLines));
+        setQaEnhanceError('');
+        setQaEnhanceMessage('');
+      })
+      .catch(() => {
+        // Ignore transient QA enhance config fetch errors on open
+      });
+    fetchModels(controller.signal)
+      .then((state) => {
+        if (!active) return;
+        setQaEnhanceAvailableModels(Array.isArray(state.models) ? state.models : []);
+      })
+      .catch(() => {
+        // Ignore transient model list fetch errors on open
+      });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [isOpen]);
+
+  const handleSaveQaEnhance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingQaEnhance || busy) return;
+    const trimmedLines = qaEnhanceMaxChunkLinesText.trim();
+    const parsedLines = trimmedLines === '' ? 260 : Number(trimmedLines);
+    if (!Number.isFinite(parsedLines) || parsedLines < 80 || parsedLines > 500) {
+      setQaEnhanceError('大场景切片行数上限需在 80–500 之间。');
+      return;
+    }
+    const maxMapChunkLines = Math.round(parsedLines);
+    setSavingQaEnhance(true);
+    setQaEnhanceError('');
+    setQaEnhanceMessage('');
+    try {
+      const next = await updateQaEnhanceConfig({
+        enabled: qaEnhanceEnabled,
+        model: qaEnhanceModel.trim(),
+        autoApplyFixes: qaEnhanceAutoApplyFixes,
+        maxMapChunkLines,
+      });
+      setQaEnhanceState(next);
+      setQaEnhanceEnabled(next.global.enabled);
+      setQaEnhanceModel(next.global.model);
+      setQaEnhanceAutoApplyFixes(next.global.autoApplyFixes);
+      setQaEnhanceMaxChunkLinesText(String(next.global.maxMapChunkLines));
+      const msg = next.effective.enabled
+        ? '已保存并启用翻译后剧情树与人物画像 QA 增强（将在批译后、QA 前自动运行）。'
+        : '已保存翻译质量增强配置（当前为关闭状态，不额外消耗摘要与分析 Token）。';
+      setQaEnhanceMessage(msg);
+      onShowToast?.({ tone: 'success', title: '翻译质量增强配置已保存', message: msg, durationMs: 6500 });
+    } catch (err: unknown) {
+      setQaEnhanceError(err instanceof Error ? err.message : '保存翻译质量增强配置失败');
+    } finally {
+      setSavingQaEnhance(false);
+    }
+  };
 
   const handlePickSmokeTool = async (tool: 'textractor' | 'locale_emulator') => {
     if (pickingSmokeTool || savingSmoke || busy) return;
@@ -1410,6 +1620,201 @@ export function SettingsDialog({
         </form>
 
         <form
+          onSubmit={(e) => void handleSaveQaEnhance(e)}
+          noValidate
+          aria-labelledby={qaEnhanceHeadingId}
+          className="space-y-4 border-t border-line pt-5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 id={qaEnhanceHeadingId} className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <Sparkles className="size-4 text-string" aria-hidden="true" />
+                <span>翻译质量增强（剧情树与人物画像 QA）</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-ink-3">
+                在批译完成之后、QA 复核之前，基于纯原文自动构建剧情树与分层角色画像，为角色语态与分支一致性的语义复核提供完整上下文。
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {qaEnhanceState?.workspaceOverride && (
+                <span className="rounded-full border border-string/35 bg-string-soft px-2 py-0.5 text-[11px] font-medium text-string-ink">
+                  工作区覆写
+                </span>
+              )}
+              {qaEnhanceState?.effective && (
+                <span className="rounded-full border border-line bg-well px-2 py-0.5 font-mono text-[11px] text-ink-2">
+                  {qaEnhanceState.effective.enabled ? '已启用' : '默认关闭'}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {qaEnhanceState?.workspaceOverride && (
+            <div className="rounded-xl border border-line-strong bg-well px-3 py-2 text-xs text-ink-2">
+              当前工作区在 <code className="font-mono text-ink">papercup.toml [vn.qa_enhance]</code> 中配置了覆写项，将优先于下方全局设置生效。
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            <div className="space-y-1">
+              <label className="pc-checkbox-label flex w-full">
+                <input
+                  type="checkbox"
+                  name="qaEnhanceEnabled"
+                  checked={qaEnhanceEnabled}
+                  disabled={savingQaEnhance || busy}
+                  onChange={(e) => setQaEnhanceEnabled(e.target.checked)}
+                  className="size-4 shrink-0"
+                />
+                <span className="text-xs font-medium text-ink">启用翻译后剧情树与人物画像 QA 增强</span>
+              </label>
+              <p className="pl-6 text-[11px] leading-4 text-ink-3">
+                默认关闭；开启后将在批译完成后、进入 QA 复核前执行剧情摘要与人物画像构建，会额外消耗云端模型 Token。
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label className="pc-checkbox-label flex w-full">
+                <input
+                  type="checkbox"
+                  name="qaEnhanceAutoApplyFixes"
+                  checked={qaEnhanceAutoApplyFixes}
+                  disabled={savingQaEnhance || busy}
+                  onChange={(e) => setQaEnhanceAutoApplyFixes(e.target.checked)}
+                  className="size-4 shrink-0"
+                />
+                <span className="text-xs font-medium text-ink">高置信度语义修订自动回写</span>
+              </label>
+              <p className="pl-6 text-[11px] leading-4 text-ink-3">
+                仅将 <code className="font-mono">high</code> 级别且 100% 通过确定性 QA（控制符、假名残留与锁定译名校验）的语义修订自动写回批译产出；未通过校验或 <code className="font-mono">medium</code> 建议仅保留在报告中。
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            <div className="space-y-1.5">
+              <label htmlFor={qaEnhanceModelInputId} className="block text-xs font-medium text-ink">
+                摘要与分析模型（可选）
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id={qaEnhanceModelInputId}
+                  name="qaEnhanceModel"
+                  type="text"
+                  list={qaEnhanceModelsDatalistId}
+                  value={qaEnhanceModel}
+                  disabled={savingQaEnhance || busy}
+                  onChange={(e) => setQaEnhanceModel(e.target.value)}
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  placeholder="留空默认复用当前主会话模型"
+                  className="w-full rounded-xl border border-field bg-well px-3 py-1.5 font-mono text-xs text-ink placeholder:text-ink-3 outline-none focus:border-string"
+                />
+                {qaEnhanceModel.trim() && (
+                  <button
+                    type="button"
+                    disabled={savingQaEnhance || busy}
+                    onClick={() => setQaEnhanceModel('')}
+                    className="inline-flex shrink-0 items-center rounded-xl border border-line-strong bg-sheet px-2.5 py-1.5 text-xs text-ink-2 transition-colors hover:border-string hover:text-ink disabled:opacity-45 cursor-pointer"
+                  >
+                    复用主模型
+                  </button>
+                )}
+              </div>
+              <datalist id={qaEnhanceModelsDatalistId}>
+                {qaEnhanceAvailableModels.map((m) => (
+                  <option key={m.key} value={m.key}>
+                    {m.name}
+                  </option>
+                ))}
+              </datalist>
+              {qaEnhanceAvailableModels.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  {qaEnhanceAvailableModels.slice(0, 6).map((m) => (
+                    <button
+                      key={m.key}
+                      type="button"
+                      disabled={savingQaEnhance || busy}
+                      onClick={() => setQaEnhanceModel(m.key)}
+                      title={m.key}
+                      className={cn(
+                        'rounded-lg border px-2 py-0.5 font-mono text-[11px] transition-colors cursor-pointer disabled:opacity-45',
+                        qaEnhanceModel.trim() === m.key
+                          ? 'border-string bg-string-soft text-string-ink'
+                          : 'border-line bg-well text-ink-2 hover:border-line-strong hover:text-ink'
+                      )}
+                    >
+                      {m.name || m.id}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <p className="text-[11px] leading-4 text-ink-3">
+                可从已配置模型中选择或手动输入模型键（如 <code className="font-mono">provider/model</code>）；留空则自动复用当前主会话模型。
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={qaEnhanceMaxChunkLinesId} className="block text-xs font-medium text-ink">
+                大场景切片行数上限（80–500）
+              </label>
+              <input
+                id={qaEnhanceMaxChunkLinesId}
+                name="qaEnhanceMaxMapChunkLines"
+                type="number"
+                min={80}
+                max={500}
+                value={qaEnhanceMaxChunkLinesText}
+                disabled={savingQaEnhance || busy}
+                onChange={(e) => {
+                  setQaEnhanceMaxChunkLinesText(e.target.value);
+                  if (qaEnhanceError) setQaEnhanceError('');
+                }}
+                placeholder="260"
+                className="w-full rounded-xl border border-field bg-well px-3 py-1.5 font-mono text-xs text-ink outline-none focus:border-string sm:max-w-[12rem]"
+              />
+              <p className="text-[11px] leading-4 text-ink-3">
+                默认 260；超过该行数的长场景文件将自动按自然段落切分并附带上下文重叠行用于摘要。
+              </p>
+            </div>
+          </div>
+
+          {qaEnhanceError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{qaEnhanceError}</span>
+            </div>
+          )}
+
+          {qaEnhanceMessage && !qaEnhanceError && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs text-ok"
+            >
+              <Check className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{qaEnhanceMessage}</span>
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingQaEnhance || busy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-string px-4 py-2 text-xs font-medium text-on-string transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              {savingQaEnhance && <progress className="pc-spinner text-on-string" aria-hidden="true" />}
+              <span>{savingQaEnhance ? '保存中…' : '保存增强配置'}</span>
+            </button>
+          </div>
+        </form>
+
+        <form
           onSubmit={handleSaveSmoke}
           noValidate
           aria-labelledby={smokeHeadingId}
@@ -1616,6 +2021,162 @@ export function SettingsDialog({
             </button>
           </div>
         </form>
+
+        <section aria-labelledby={ossHeadingId} className="space-y-4 border-t border-line pt-5">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 id={ossHeadingId} className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <Package className="size-4 text-string" aria-hidden="true" />
+                <span>开源解包与脚本工具（OSS 工具箱）</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-ink-3">
+                管理 Agent 自动调用的静默解包与脚本反编译工具；支持一键下载到全局工具缓存，或绑定本机已安装的目录。
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={ossLoading || ossMutatingId !== null || busy}
+              onClick={() => void loadOssProviders()}
+              aria-label="刷新工具状态"
+              title="刷新工具状态"
+              className="inline-flex shrink-0 items-center gap-1 rounded-xl border border-line-strong bg-sheet px-2.5 py-1.5 text-xs text-ink-2 transition-colors hover:border-string hover:text-ink disabled:opacity-45 cursor-pointer"
+            >
+              <RefreshCw className={cn('size-3.5', ossLoading && 'animate-spin')} aria-hidden="true" />
+              <span>刷新</span>
+            </button>
+          </div>
+
+          {ossError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{ossError}</span>
+            </div>
+          )}
+
+          {ossMessage && !ossError && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs text-ok"
+            >
+              <Check className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{ossMessage}</span>
+            </div>
+          )}
+
+          {ossLoading && ossProviders.length === 0 ? (
+            <div className="rounded-xl border border-line bg-well/40 px-4 py-6 text-center text-xs text-ink-3">
+              正在读取开源工具状态…
+            </div>
+          ) : ossProviders.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-line-strong bg-well/40 px-4 py-6 text-center text-xs text-ink-3">
+              暂无可用的开源工具记录。
+            </div>
+          ) : (
+            <div className="space-y-2.5">
+              {ossProviders.map((provider) => {
+                const isMutatingThis = ossMutatingId === provider.id;
+                const anyOssBusy = ossMutatingId !== null || busy;
+                const statusBadgeLabel = !provider.installed
+                  ? '未安装'
+                  : provider.source === 'custom_dir'
+                    ? '已绑定本机目录'
+                    : '已缓存';
+
+                return (
+                  <div
+                    key={provider.id}
+                    className="space-y-2.5 rounded-2xl border border-line bg-sheet/65 p-3.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[0.8125rem] font-semibold text-ink">
+                            {provider.name}
+                          </span>
+                          <span
+                            className={cn(
+                              'rounded-full border px-2 py-0.5 text-[11px] font-medium',
+                              provider.installed
+                                ? 'border-ok/35 bg-ok-soft text-ok'
+                                : 'border-line bg-well text-ink-3'
+                            )}
+                          >
+                            {statusBadgeLabel}
+                          </span>
+                        </div>
+                        <p className="text-xs leading-relaxed text-ink-2">{provider.description}</p>
+                      </div>
+                    </div>
+
+                    {(provider.customBoundDir || provider.executablePath) && (
+                      <div className="space-y-1 rounded-xl border border-line bg-well/60 px-2.5 py-2 text-[11px] text-ink-2">
+                        {provider.customBoundDir && (
+                          <div className="truncate font-mono" title={provider.customBoundDir}>
+                            本机绑定目录：{provider.customBoundDir}
+                          </div>
+                        )}
+                        {provider.executablePath && (
+                          <div className="truncate font-mono text-ink-3" title={provider.executablePath}>
+                            可执行路径：{provider.executablePath}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {provider.installWarning && (
+                      <div className="flex items-start gap-1.5 rounded-xl border border-warn/40 bg-warn-soft px-2.5 py-2 text-[11px] text-warn">
+                        <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+                        <span className="text-ink">{provider.installWarning}</span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {provider.installable && !provider.installed && (
+                        <button
+                          type="button"
+                          disabled={anyOssBusy}
+                          onClick={() => void handleInstallOssTool(provider)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-surface-raised px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string disabled:opacity-45 cursor-pointer"
+                        >
+                          <Download className="size-3.5 text-string" aria-hidden="true" />
+                          <span>{isMutatingThis ? '处理中…' : '一键安装'}</span>
+                        </button>
+                      )}
+
+                      {provider.bindable !== false && (
+                        <button
+                          type="button"
+                          disabled={anyOssBusy}
+                          onClick={() => void handleBindOssTool(provider)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-surface-raised px-3 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string disabled:opacity-45 cursor-pointer"
+                        >
+                          <FolderCog className="size-3.5" aria-hidden="true" />
+                          <span>{provider.customBoundDir ? '重新绑定' : '绑定本机目录'}</span>
+                        </button>
+                      )}
+
+                      {provider.customBoundDir && (
+                        <button
+                          type="button"
+                          disabled={anyOssBusy}
+                          onClick={() => void handleUnbindOssTool(provider)}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-line bg-surface-raised px-3 py-1.5 text-xs font-medium text-ink-2 transition-colors hover:border-danger/45 hover:text-danger disabled:opacity-45 cursor-pointer"
+                        >
+                          <Unlink className="size-3.5" aria-hidden="true" />
+                          <span>解绑</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
     </Dialog>
   );

@@ -9,6 +9,7 @@ import { AgentService, AgentEvent, AppError } from '../agent/agent-service.js';
 import { parseSlashCompactCommand } from '../agent/compaction.js';
 import { validateAndNormalizeImageAttachments } from '../agent/image-attachments.js';
 import type { QueuedMessageMode } from '../agent/message-queue.js';
+import { registerWorkbenchRoutes } from './workbench-routes.js';
 
 function resolvePackageVersion(): string {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -491,6 +492,30 @@ export function createApiRouter(agentService: AgentService): Hono {
     }
   });
 
+  app.get('/api/qa-enhance/config', (c) => {
+    try {
+      return c.json(agentService.getQaEnhanceConfigState());
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 500);
+    }
+  });
+
+  app.post('/api/qa-enhance/config', async (c) => {
+    if (agentService.isBusy()) {
+      return c.json({ error: 'Cannot update QA enhance configuration while a turn is in progress.' }, 409);
+    }
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid QA enhance configuration payload.' }, 400);
+    }
+    try {
+      const state = agentService.updateQaEnhanceConfig(body);
+      return c.json({ ok: true, ...state });
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
+  });
+
   app.get('/api/turns/status', (c) => {
     return c.json(agentService.getTurnSyncState());
   });
@@ -881,6 +906,8 @@ export function createApiRouter(agentService: AgentService): Hono {
       return c.json({ error: err.message }, 500);
     }
   });
+
+  registerWorkbenchRoutes(app, agentService);
 
   // Serve compiled web frontend if available (CWD-independent for quick launch & monorepo runs)
   const currentDir = path.dirname(fileURLToPath(import.meta.url));

@@ -66,7 +66,7 @@ function realpathOrResolve(p: string): string {
   }
 }
 
-function resolveRealPathWithAncestors(resolved: string): string {
+export function resolveRealPathWithAncestors(resolved: string): string {
   let existing = resolved;
   const tail: string[] = [];
   while (true) {
@@ -155,6 +155,77 @@ function isResolvedRestrictedSecretPath(resolved: string): boolean {
   }
 
   return false;
+}
+
+export function getSystemFontAllowlistDirs(): string[] {
+  if (process.platform === 'win32') {
+    const winRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    return [path.resolve(winRoot, 'Fonts')];
+  }
+  if (process.platform === 'darwin') {
+    return ['/System/Library/Fonts', '/Library/Fonts'];
+  }
+  return ['/usr/share/fonts'];
+}
+
+export function getPapercupToolAllowlistDirs(homeDir?: string | null): string[] {
+  if (typeof homeDir === 'string') {
+    const trimmed = homeDir.trim();
+    if (!trimmed) return [];
+    return [path.join(path.resolve(trimmed), 'tools')];
+  }
+  if (homeDir === null) {
+    return [];
+  }
+  const dirs = new Set<string>();
+  const envHome = (process.env.PAPERCUP_HOME || '').trim();
+  if (envHome) {
+    dirs.add(path.join(path.resolve(envHome), 'tools'));
+  }
+  for (const root of getHomeRoots()) {
+    dirs.add(path.join(root, '.papercup', 'tools'));
+  }
+  return Array.from(dirs);
+}
+
+export function getSystemReadAllowlistDirs(homeDir?: string | null): string[] {
+  const dirs = [...getSystemFontAllowlistDirs()];
+  for (const toolsDir of getPapercupToolAllowlistDirs(homeDir)) {
+    dirs.push(toolsDir, path.join(path.dirname(toolsDir), 'adapters'));
+  }
+  return Array.from(new Set(dirs.map((d) => path.resolve(d))));
+}
+
+function isSymlinkLeaf(p: string): boolean {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function isInsideAllowlistDirs(resolvedAbs: string, allowDirs: readonly string[]): boolean {
+  if (isResolvedRestrictedSecretPath(resolvedAbs)) return false;
+  const realTarget = resolveRealPathWithAncestors(resolvedAbs);
+  if (isResolvedRestrictedSecretPath(realTarget)) return false;
+
+  for (const dir of allowDirs) {
+    if (isSymlinkLeaf(dir)) continue;
+    const absDir = path.resolve(dir);
+    const realDir = resolveRealPathWithAncestors(absDir);
+    if ((isInsideDir(resolvedAbs, absDir) || isInsideDir(resolvedAbs, realDir)) && isInsideDir(realTarget, realDir)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAllowlistedHostReadPath(resolvedAbs: string, homeDir?: string | null): boolean {
+  return isInsideAllowlistDirs(resolvedAbs, getSystemReadAllowlistDirs(homeDir));
+}
+
+function isAllowlistedToolsPath(resolvedAbs: string, homeDir?: string | null): boolean {
+  return isInsideAllowlistDirs(resolvedAbs, getPapercupToolAllowlistDirs(homeDir));
 }
 
 export function isRestrictedSecretPath(rawPath: string, cwd: string): boolean {
@@ -2373,6 +2444,224 @@ export function detectProcessControlInScriptContent(
   return null;
 }
 
+function expandHostEnvVars(rawPath: string): string {
+  let expanded = expandHomeVariables(rawPath);
+  if (process.platform === 'win32') {
+    const winRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    expanded = expanded
+      .replace(/%SystemRoot%/gi, winRoot)
+      .replace(/\$\{?SystemRoot\}?/gi, winRoot)
+      .replace(/\$env:SystemRoot\b/gi, winRoot)
+      .replace(/%WINDIR%/gi, winRoot)
+      .replace(/\$\{?WINDIR\}?/gi, winRoot)
+      .replace(/\$env:WINDIR\b/gi, winRoot);
+  }
+  const pcHome = (process.env.PAPERCUP_HOME || '').trim();
+  if (pcHome) {
+    expanded = expanded
+      .replace(/%PAPERCUP_HOME%/gi, pcHome)
+      .replace(/\$\{?PAPERCUP_HOME\}?/gi, pcHome)
+      .replace(/\$env:PAPERCUP_HOME\b/gi, pcHome);
+  }
+  const home = process.env.USERPROFILE || process.env.HOME || os.homedir();
+  expanded = expanded.replace(/\$env:(?:HOME|USERPROFILE)\b/gi, home);
+  return expanded;
+}
+
+function splitTopLevelSlashParts(expr: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      i = skipQuotedLiteral(expr, i) - 1;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === '/' && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
+function unwrapOuterParens(expr: string): string {
+  let trimmed = expr.trim();
+  while (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    const closeIdx = findMatchingParenEnd(trimmed, 0);
+    if (closeIdx !== trimmed.length - 1) break;
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+function resolveStaticHostExprSegments(
+  expr: string,
+  assignments: Map<string, string[]>,
+  isPowerShell: boolean,
+  depth = 0,
+  seenVars = new Set<string>()
+): string[] | null {
+  if (depth > 8) return null;
+  const trimmed = unwrapOuterParens(expr);
+  if (!trimmed) return null;
+
+  // 1. Plain identifier / PowerShell variable
+  if (/^\$?[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+    const key = trimmed.startsWith('$') ? trimmed.slice(1) : trimmed;
+    if (seenVars.has(key)) return null;
+    const bound = assignments.get(trimmed) ?? assignments.get(key);
+    if (!bound || bound.length === 0) return null;
+    const nextSeen = new Set(seenVars);
+    nextSeen.add(key);
+    const out: string[] = [];
+    for (const rhs of bound) {
+      const sub = resolveStaticHostExprSegments(rhs, assignments, isPowerShell, depth + 1, nextSeen);
+      if (!sub || sub.length === 0) return null;
+      out.push(...sub);
+      if (out.length > 16) return null;
+    }
+    return out;
+  }
+
+  // 2. Quoted string literal (reject f-strings / JS template interpolation)
+  const strLit = /^(?:([rRuU])?)(['"])((?:\\.|[^\\])*)\2$/.exec(trimmed);
+  if (strLit) {
+    const isRaw = Boolean(strLit[1] && /[rR]/.test(strLit[1]));
+    const inner = isRaw ? strLit[3] : strLit[3].replace(/\\\\/g, '\\');
+    const expanded = expandHostEnvVars(inner);
+    if (/\$(?:\{?[A-Za-z_]|env:)/i.test(expanded) || /%[A-Za-z_][A-Za-z0-9_]*%/.test(expanded)) {
+      return null;
+    }
+    return [expanded];
+  }
+
+  // 3. Unquoted (or quote-stripped) PowerShell path token
+  if (
+    isPowerShell &&
+    !/['"`()]/.test(trimmed) &&
+    (trimmed.startsWith('$env:') || trimmed.startsWith('~') || /^[A-Za-z]:[\\/]/.test(trimmed) || trimmed.startsWith('/'))
+  ) {
+    const expanded = expandHostEnvVars(trimmed);
+    if (/\$(?:\{?[A-Za-z_]|env:)/i.test(expanded) || /%[A-Za-z_][A-Za-z0-9_]*%/.test(expanded)) {
+      return null;
+    }
+    return [expanded];
+  }
+
+  // 4. Home dir calls: Path.home() / os.homedir()
+  if (/^(?:(?:pathlib\.)?Path\.home|os\.homedir)\s*\(\s*\)$/.test(trimmed)) {
+    return [process.env.USERPROFILE || process.env.HOME || os.homedir()];
+  }
+
+  // 5. Env expressions for SystemRoot / WINDIR / HOME / USERPROFILE / PAPERCUP_HOME
+  const envGetMatch =
+    /^(?:os\.environ\.get\s*\(\s*(['"])(SystemRoot|WINDIR|HOME|USERPROFILE|PAPERCUP_HOME)\1(?:\s*,\s*([\s\S]+))?\s*\)|os\.environ\s*\[\s*(['"])(SystemRoot|WINDIR|HOME|USERPROFILE|PAPERCUP_HOME)\4\s*\]|process\.env\.(SystemRoot|WINDIR|HOME|USERPROFILE|PAPERCUP_HOME)|\$env:(SystemRoot|WINDIR|HOME|USERPROFILE|PAPERCUP_HOME))$/i.exec(
+      trimmed
+    );
+  if (envGetMatch) {
+    const varName = (envGetMatch[2] || envGetMatch[5] || envGetMatch[6] || envGetMatch[7] || '').toUpperCase();
+    const fallbackExpr = envGetMatch[3];
+    if (varName === 'SYSTEMROOT' || varName === 'WINDIR') {
+      return [process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows'];
+    }
+    if (varName === 'HOME' || varName === 'USERPROFILE') {
+      return [process.env.USERPROFILE || process.env.HOME || os.homedir()];
+    }
+    if (varName === 'PAPERCUP_HOME') {
+      const pcHome = (process.env.PAPERCUP_HOME || '').trim();
+      if (pcHome) return [path.resolve(pcHome)];
+      if (fallbackExpr) {
+        return resolveStaticHostExprSegments(fallbackExpr, assignments, isPowerShell, depth + 1, seenVars);
+      }
+      return null;
+    }
+  }
+
+  // 6. .expanduser() method call
+  const expMethodMatch = /^([\s\S]+)\.expanduser\s*\(\s*\)$/.exec(trimmed);
+  if (expMethodMatch) {
+    const inner = resolveStaticHostExprSegments(expMethodMatch[1], assignments, isPowerShell, depth + 1, seenVars);
+    return inner ? inner.map((s) => expandHomeVariables(s)) : null;
+  }
+
+  // 7. Call expressions: expanduser(...), str(...), os.fspath(...), Path(...), os.path.join(...), path.join(...)
+  const callMatch =
+    /^((?:os\.path\.)?expanduser|str|os\.fspath|os\.path\.join|posixpath\.join|ntpath\.join|path\.join|path\.resolve|(?:pathlib\.)?(?:Path|PurePath|PureWindowsPath|PurePosixPath))\s*\(([\s\S]*)\)$/.exec(
+      trimmed
+    );
+  if (callMatch) {
+    const fnName = callMatch[1];
+    const openIdx = trimmed.indexOf('(');
+    if (findMatchingParenEnd(trimmed, openIdx) === trimmed.length - 1) {
+      const args = splitTopLevelCommaArgs(callMatch[2]).filter(Boolean);
+      if (args.length === 0) return null;
+      if (fnName === 'expanduser' || fnName === 'os.path.expanduser' || fnName === 'str' || fnName === 'os.fspath') {
+        if (args.length !== 1) return null;
+        const inner = resolveStaticHostExprSegments(args[0], assignments, isPowerShell, depth + 1, seenVars);
+        if (!inner) return null;
+        return fnName.endsWith('expanduser') ? inner.map((s) => expandHomeVariables(s)) : inner;
+      }
+      let combos: string[][] = [[]];
+      for (const arg of args) {
+        const segs = resolveStaticHostExprSegments(arg, assignments, isPowerShell, depth + 1, seenVars);
+        if (!segs || segs.length === 0) return null;
+        const nextCombos: string[][] = [];
+        for (const prefix of combos) {
+          for (const seg of segs) {
+            nextCombos.push([...prefix, seg]);
+            if (nextCombos.length > 16) return null;
+          }
+        }
+        combos = nextCombos;
+      }
+      return combos.map((parts) => path.join(...parts));
+    }
+  }
+
+  // 8. Python pathlib `/` join operator
+  const slashParts = splitTopLevelSlashParts(trimmed);
+  if (slashParts.length > 1 && slashParts.every((p) => p.length > 0)) {
+    let combos: string[][] = [[]];
+    for (const part of slashParts) {
+      const segs = resolveStaticHostExprSegments(part, assignments, isPowerShell, depth + 1, seenVars);
+      if (!segs || segs.length === 0) return null;
+      const nextCombos: string[][] = [];
+      for (const prefix of combos) {
+        for (const seg of segs) {
+          nextCombos.push([...prefix, seg]);
+          if (nextCombos.length > 16) return null;
+        }
+      }
+      combos = nextCombos;
+    }
+    return combos.map((parts) => path.join(...parts));
+  }
+
+  return null;
+}
+
+function resolveStaticHostExprPaths(
+  expr: string,
+  assignments: Map<string, string[]>,
+  effectiveCwd: string,
+  isPowerShell: boolean
+): string[] | null {
+  const segs = resolveStaticHostExprSegments(expr, assignments, isPowerShell);
+  if (!segs || segs.length === 0) return null;
+  return segs.map((s) => normalizeShellPath(s, effectiveCwd));
+}
+
 /**
  * Scan script file or inline script content for host process enumeration (Win32_Process / wmic process)
  * or out-of-workspace directory traversal (os.walk / Path.rglob / Get-ChildItem).
@@ -2407,6 +2696,16 @@ export function detectHostSearchInScriptContent(
     if (!expr) return null;
     if (HOST_PACKAGE_DIR_PATTERN.test(expr)) {
       return 'Searching host package directories (site-packages/node_modules) is prohibited. Rely on tool schemas and workspace files instead.';
+    }
+    const staticPaths = resolveStaticHostExprPaths(expr, assignments, effectiveCwd, isPowerShell);
+    if (
+      staticPaths &&
+      staticPaths.length > 0 &&
+      staticPaths.every(
+        (p) => !isRestrictedSecretPath(p, effectiveCwd) && isAllowlistedHostReadPath(p)
+      )
+    ) {
+      return null;
     }
     const extHit = findExternalPathInScriptExpression(expr, assignments, baseCwd, effectiveCwd, exprOpts);
     if (extHit) {
@@ -3455,13 +3754,21 @@ export function detectBlockedExternalWriteCommand(command: string, cwd: string):
   );
 }
 
+function isAllowlistedToolsBinaryToken(rawTok: string, effectiveCwd: string): boolean {
+  const cleaned = rawTok.trim().replace(/^['"]|['"]$/g, '');
+  if (!cleaned || !/\.exe$/i.test(cleaned)) return false;
+  const resolved = normalizeShellPath(cleaned, effectiveCwd);
+  if (isRestrictedSecretPath(resolved, effectiveCwd)) return false;
+  return isAllowlistedToolsPath(resolved);
+}
+
 /**
  * Block launching game executables / batch launchers or killing/spawning host processes
  * via bash CLI, inline code, or invoked local workspace script files.
  */
 export function detectBlockedProcessControlCommand(command: string, cwd?: string): string | null {
   if (!command || typeof command !== 'string') return null;
-  return visitShellCommandSegments(command, cwd, ({ cmdTok, cmdName, args, inlineCode, scriptPath, scriptContent }) => {
+  return visitShellCommandSegments(command, cwd, ({ cmdTok, cmdName, args, effectiveCwd, inlineCode, scriptPath, scriptContent }) => {
     if (inlineCode) {
       const inlineHit = detectProcessControlInScriptContent(inlineCode, cmdName);
       if (inlineHit) return inlineHit;
@@ -3492,14 +3799,21 @@ export function detectBlockedProcessControlCommand(command: string, cwd?: string
       const exeMatches = joined.match(/[^\s"';&|]+\.(?:bat|cmd|exe|msi|vbs)\b/gi) ?? [];
       for (const m of exeMatches) {
         const mBase = cmdBasename(m);
-        if (/\.(?:bat|cmd|msi|vbs)$/i.test(mBase) || !SAFE_CLI_BASENAMES.has(mBase)) {
+        if (
+          /\.(?:bat|cmd|msi|vbs)$/i.test(mBase) ||
+          (!SAFE_CLI_BASENAMES.has(mBase) && !isAllowlistedToolsBinaryToken(m, effectiveCwd))
+        ) {
           return 'Launching executables, batch scripts, or mklink via cmd is prohibited. Use static analysis and deterministic verification instead.';
         }
       }
       return null;
     }
 
-    if (/\.(?:exe|bat|cmd|msi|vbs)$/i.test(base) && !SAFE_CLI_BASENAMES.has(base)) {
+    if (
+      /\.(?:exe|bat|cmd|msi|vbs)$/i.test(base) &&
+      !SAFE_CLI_BASENAMES.has(base) &&
+      !isAllowlistedToolsBinaryToken(cmdTok, effectiveCwd)
+    ) {
       return `Executing "${cmdTok}" via bash is prohibited. Do not launch game executables or batch scripts directly.`;
     }
 

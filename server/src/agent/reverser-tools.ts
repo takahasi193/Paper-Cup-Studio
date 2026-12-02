@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { Type } from '@sinclair/typebox';
@@ -11,7 +10,8 @@ import { isPathInsideWorkspace, isRestrictedSecretPath, redactSecrets } from '..
 import { resolveBuiltinReverserSkillDir } from '../subagents/roles.js';
 import { patchWorkspaceFont } from '../vn/core.js';
 import { isSymlinkPath, realpathSafe } from '../vn/profile.js';
-import { prepareReadOnlyTraceSandbox } from '../vn/smoke.js';
+import { prepareReadOnlyTraceSandbox, recordOverlayTraceUnlock } from '../vn/smoke.js';
+import { validatePublicHttpsUrl } from '../vn/toolbox.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -87,39 +87,11 @@ export interface ReverserToolOptions {
   getKnownSecrets?: () => Iterable<string>;
   fetchImpl?: typeof fetch;
   pythonPath?: string;
+  onKnowledgeLookup?: () => void;
 }
 
 export function validateLookupUrl(rawUrl: string): URL {
-  let parsed: URL;
-  try {
-    parsed = new URL(String(rawUrl ?? '').trim());
-  } catch {
-    throw new Error(`Invalid URL: ${rawUrl}`);
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Only https:// URLs are allowed (got ${parsed.protocol})`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('URLs with embedded credentials are prohibited');
-  }
-  const host = parsed.hostname.toLowerCase();
-  if (!host) {
-    throw new Error('URL hostname is missing');
-  }
-  if (
-    host === 'localhost' ||
-    host.endsWith('.localhost') ||
-    host.endsWith('.local') ||
-    host.endsWith('.internal') ||
-    net.isIP(host) !== 0 ||
-    net.isIP(host.replace(/^\[|\]$/g, '')) !== 0
-  ) {
-    throw new Error(`Private/loopback/IP hostnames are prohibited: ${host}`);
-  }
-  if (!RE_LOOKUP_ALLOWED_HOSTS.has(host)) {
-    throw new Error(`Host "${host}" is not in the vn_re_lookup allowlist`);
-  }
-  return parsed;
+  return validatePublicHttpsUrl(rawUrl);
 }
 
 function resolveWorkspaceTargetFile(workspace: string, rawPath: string): { absPath: string; relPath: string } {
@@ -290,6 +262,21 @@ function formatInspectOutput(rawJson: string): { text: string; isError: boolean 
       `autocorr: ${Object.entries(data.autocorrelation || {}).map(([k, v]) => `lag${k}=${v}`).join(' ')}`,
       `magic_hits(${(data.magic_hits || []).length}): ${(data.magic_hits || []).map((m: any) => `${m.magic}@${m.hex_offset}`).join(', ') || 'none'}`,
     ];
+    const ip = data.inner_profile;
+    if (ip && typeof ip === 'object') {
+      const topExt = (ip.top_extensions || [])
+        .slice(0, 10)
+        .map((e: any) => `${e.ext}(${e.count})`)
+        .join(', ');
+      const innerSigs = (ip.inner_signatures || [])
+        .map((s: any) => `${s.signature}x${s.count}[${(s.samples || []).slice(0, 3).join(', ')}]`)
+        .join('; ');
+      lines.push(
+        `inner_profile: container=${ip.container} entries=${ip.entry_count} skipped_invalid=${ip.skipped_invalid_entries ?? 0}${typeof ip.sampled_entries === 'number' ? ` sampled=${ip.sampled_entries}` : ''}`,
+        `inner_top_ext: ${topExt || 'none'}`,
+        `inner_signatures: ${innerSigs || 'none'}`
+      );
+    }
     return { text: lines.join('\n'), isError: false };
   }
   if (action === 'pe_overview') {
@@ -340,7 +327,21 @@ function formatTraceRegs(regs: any): string {
     .join(' ');
 }
 
-export function formatTraceOutput(rawJson: string): { text: string; isError: boolean } {
+const VA_SPEC_INPUT_RE = /^(?:rva:\s*|\+\s*)?(?:0x)?[0-9a-fA-F]{1,16}$/i;
+const MEM_EXPR_INPUT_RE =
+  /^\s*(?:\[\s*(?:rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|rip|r8|r9|r10|r11|r12|r13|r14|r15|eax|ebx|ecx|edx|esi|edi|ebp|esp|eip)\s*(?:[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?\s*\](?:\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?|(?:rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|rip|r8|r9|r10|r11|r12|r13|r14|r15|eax|ebx|ecx|edx|esi|edi|ebp|esp|eip)\s*(?:[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?)\s*$/i;
+
+export interface TraceOverlayUnlockSummary {
+  attempted: boolean;
+  unlocked: boolean;
+  openedCount: number;
+  totalCount: number;
+}
+
+export function formatTraceOutput(
+  rawJson: string,
+  overlayUnlock?: TraceOverlayUnlockSummary
+): { text: string; isError: boolean } {
   const data = JSON.parse(rawJson);
   if (!data?.ok) {
     return { text: `vn_re_trace failed: ${data?.error || rawJson}`, isError: true };
@@ -352,21 +353,58 @@ export function formatTraceOutput(rawJson: string): { text: string; isError: boo
   const lines = [
     `[vn_re_trace] mode=${data.mode} arch=${data.arch} stop=${data.stop_reason} imageBase=${data.main_image_base} preferredBase=${data.preferred_image_base || '?'}`,
     `hooked_apis: ${(data.hooked_apis || []).join(', ') || 'none'}`,
-    `loose_file_probes(${(data.loose_file_probes || []).length}):`,
-    ...(data.loose_file_probes || []).map((p: any) => {
-      const callers = (p.callers_static_va?.length ? p.callers_static_va : p.callers_va) || [];
-      return `  ${p.api} "${p.path}" callers=[${callers.join(', ')}]`;
-    }),
-    `io_events(${(data.io_events || []).length}):`,
-    ...(data.io_events || []).slice(0, 35).map((e: any) => {
-      const extra =
-        e.api === 'ReadFile'
-          ? ` off=${e.file_offset} read=${e.actual_read}/${e.requested} buf=${e.buf_addr} head=${e.head_hex}`
-          : '';
-      const callers = (e.callers_static_va?.length ? e.callers_static_va : e.callers_va) || [];
-      return `  ${e.api} "${e.path}"${extra} callers=[${callers.join(', ')}]`;
-    }),
   ];
+  const overlayAccess = Array.isArray(data.overlay_access) ? data.overlay_access : [];
+  if (overlayAccess.length > 0) {
+    const openedTotal = overlayAccess.filter(
+      (e: any) => (e?.opened ?? 0) > 0 || (e?.read_bytes ?? 0) > 0 || Boolean(e?.dll_loaded)
+    ).length;
+    lines.push(`overlay_access(opened=${openedTotal}/${overlayAccess.length}):`);
+    for (const e of overlayAccess) {
+      const callers = Array.isArray(e?.callers_static_va) && e.callers_static_va.length
+        ? ` callers=[${e.callers_static_va.join(', ')}]`
+        : '';
+      lines.push(
+        `  "${e.rel || e.path}" probed=${e.probed ?? 0} create=${e.create_attempts ?? 0} opened=${e.opened ?? 0} read_bytes=${e.read_bytes ?? 0} dll_loaded=${Boolean(e.dll_loaded)}${callers}`
+      );
+    }
+    if (overlayUnlock?.unlocked) {
+      lines.push('overlay_fuse_status: unlocked (overlay files were opened/loaded by the target process)');
+    } else if (overlayUnlock?.attempted) {
+      lines.push(
+        `overlay_fuse_status: NOT unlocked (0/${overlayUnlock.totalCount} overlay files opened by process — engine ignored these paths; analyze VFS/signature/startup scripts before calling vn_smoke_test)`
+      );
+    }
+  }
+  if (data.mode !== 'va_snapshot') {
+    const looseProbes = Array.isArray(data.loose_file_probes) ? data.loose_file_probes : [];
+    const totalLoose =
+      typeof data.total_loose_probes === 'number' && data.total_loose_probes > looseProbes.length
+        ? `/${data.total_loose_probes}`
+        : '';
+    const ioEvents = Array.isArray(data.io_events) ? data.io_events.slice(0, 80) : [];
+    const totalIo =
+      typeof data.total_io_events === 'number' && data.total_io_events > ioEvents.length
+        ? `/${data.total_io_events}`
+        : '';
+    lines.push(
+      `loose_file_probes(${looseProbes.length}${totalLoose}):`,
+      ...looseProbes.map((p: any) => {
+        const callers = (p.callers_static_va?.length ? p.callers_static_va : p.callers_va) || [];
+        return `  ${p.api} "${p.path}" callers=[${callers.join(', ')}]`;
+      }),
+      `io_events(${ioEvents.length}${totalIo}):`,
+      ...ioEvents.map((e: any) => {
+        const readExtra =
+          e.api === 'ReadFile'
+            ? ` off=${e.file_offset} read=${e.actual_read}/${e.requested} buf=${e.buf_addr} head=${e.head_hex}`
+            : '';
+        const openExtra = typeof e.opened === 'boolean' ? ` opened=${e.opened}` : '';
+        const callers = (e.callers_static_va?.length ? e.callers_static_va : e.callers_va) || [];
+        return `  ${e.api} "${e.path}"${openExtra}${readExtra} callers=[${callers.join(', ')}]`;
+      })
+    );
+  }
   if (data.mode === 'read_watch') {
     if (rw.prev16_before_hex) {
       lines.push(`prev16_before: ${rw.prev16_before_hex}`);
@@ -384,6 +422,43 @@ export function formatTraceOutput(rawJson: string): { text: string; isError: boo
         return `  staticVA=${h.static_va || '?'} VA=${h.insn_va} mod=${h.module || '?'} rva=${h.rva || '?'} main=${h.in_main_exe} changed=${h.changed_from_read}${regsPart} callers=[${callers.join(', ')}]${prevPart} after=${h.after_hex}`;
       })
     );
+  } else if (data.mode === 'va_snapshot') {
+    const vs = data.va_snapshot || {};
+    const armed = Array.isArray(vs.armed_vas) ? vs.armed_vas : [];
+    const unresolved = Array.isArray(vs.unresolved_vas) ? vs.unresolved_vas : [];
+    const hits = Array.isArray(vs.hits) ? vs.hits : [];
+    lines.push(`va_snapshot: armed=${armed.length} unresolved=${unresolved.length} hits=${hits.length}`);
+    if (armed.length > 0) {
+      lines.push(
+        `  armed_vas: ${armed.map((a: any) => `${a.input}->${a.static_va || a.va}`).join(', ')}`
+      );
+    }
+    if (unresolved.length > 0) {
+      lines.push(
+        `  unresolved_vas: ${unresolved.map((u: any) => `${u.input}(${u.reason || 'invalid'})`).join(', ')}`
+      );
+    }
+    for (const h of hits) {
+      const callers = (h.callers_static_va?.length ? h.callers_static_va : h.callers_va) || [];
+      const regsStr = formatTraceRegs(h.regs);
+      const stackParts = Array.isArray(h.stack_top)
+        ? h.stack_top.map((s: any) => `${s.offset}:${s.value}${s.static_va ? `(${s.static_va})` : ''}`)
+        : [];
+      lines.push(
+        `  hit #${h.hit_index ?? '?'} staticVA=${h.static_va || '?'} VA=${h.va} tid=${h.tid ?? '?'} callers=[${callers.join(', ')}]`
+      );
+      if (regsStr) lines.push(`    regs: ${regsStr}`);
+      if (stackParts.length > 0) lines.push(`    stack_top: ${stackParts.join(' ')}`);
+      const dumps = Array.isArray(h.mem_dumps) ? h.mem_dumps : [];
+      for (const d of dumps) {
+        const previews: string[] = [];
+        if (d.utf8) previews.push(`utf8=${JSON.stringify(d.utf8)}`);
+        if (d.cp932) previews.push(`cp932=${JSON.stringify(d.cp932)}`);
+        if (d.utf16le) previews.push(`utf16le=${JSON.stringify(d.utf16le)}`);
+        if (previews.length === 0 && d.ascii) previews.push(`ascii=${JSON.stringify(d.ascii)}`);
+        lines.push(`    mem[${d.expr} @ ${d.addr}]: hex=${d.hex} ${previews.join(' ')}`.trimEnd());
+      }
+    }
   }
   return { text: lines.join('\n'), isError: false };
 }
@@ -567,14 +642,14 @@ export function createReverserTools(
     name: 'vn_re_lookup',
     label: 'VN Public RE Spec Lookup',
     description:
-      'Read-only lookup of public open-source VN unpackers (GitHub API + raw + allowlisted RE sites). Use search for repo discovery (or pass repo="owner/name" to search its file tree), tree to list/filter files inside a repo, and fetch to read raw files or allowlisted RE articles.',
+      'Read-only lookup of public open-source VN unpackers and technical articles (GitHub API + raw + any SSRF-safe public https:// technical/blog/wiki/forum URL). Use search for repo discovery (or pass repo="owner/name" to search its file tree), tree to list/filter files inside a repo, and fetch to read raw files or public https:// RE articles.',
     parameters: Type.Object({
       action: Type.Union([Type.Literal('search'), Type.Literal('tree'), Type.Literal('fetch')]),
       query: Type.Optional(Type.String({ description: 'Search keyword(s) or space-separated path filter tokens (search/tree)' })),
       repo: Type.Optional(Type.String({ description: 'GitHub owner/repo, e.g. morkt/GARbro (tree/fetch, or search within that repo)' })),
       path: Type.Optional(Type.String({ description: 'File path inside repo (fetch)' })),
       branch: Type.Optional(Type.String({ description: 'GitHub branch (default auto-detected or master->main fallback)' })),
-      url: Type.Optional(Type.String({ description: 'Allowlisted https URL (fetch)' })),
+      url: Type.Optional(Type.String({ description: 'Public https:// URL (fetch)' })),
       startLine: Type.Optional(Type.Number({ description: '1-based start line for fetch pagination (default 1)' })),
       maxLines: Type.Optional(Type.Number({ description: 'Max lines per fetch slice (10..250, default 140)' })),
     }),
@@ -593,6 +668,7 @@ export function createReverserTools(
             details: { exitCode: 0, disabled: true } as { exitCode: number; disabled?: boolean },
           };
         }
+        options.onKnowledgeLookup?.();
 
         if (params.action === 'search') {
           const q = (params.query || '').trim();
@@ -751,7 +827,7 @@ export function createReverserTools(
               content: [
                 {
                   type: 'text' as const,
-                  text: 'vn_re_lookup(fetch) requires either an allowlisted https url or repo + path.',
+                  text: 'vn_re_lookup(fetch) requires either a public https:// url or repo + path.',
                 },
               ],
               details: { exitCode: 1 },
@@ -806,21 +882,103 @@ export function createReverserTools(
 
   const vnReTrace = defineTool({
     name: 'vn_re_trace',
-    label: 'VN Controlled Win32 I/O & DR0 Tracer',
+    label: 'VN Controlled Win32 I/O, DR0 & VA Snapshot Tracer',
     description:
-      'Runs the target game executable inside an isolated hardlink sandbox under a Win32 Job Object and Debug API (<=45s) to trace loose-file override checks (CreateFile/GetFileAttributes) and ReadFile buffer DR0 hardware watchpoints pointing straight to the decryption/decompression instruction VA.',
+      'Runs the target game executable inside an isolated hardlink sandbox under a Win32 Job Object and Debug API (<=45s) to trace loose-file override checks (io_trace), ReadFile buffer DR0 watchpoints (read_watch), or x64dbg-style synchronized multi-perspective snapshots (full registers + stack + dereferenced memory hex/UTF-8/CP932/UTF-16LE dumps) at arbitrary static VAs/RVAs (va_snapshot).',
     parameters: Type.Object({
       exe: Type.String({ description: 'Workspace-relative path to target .exe' }),
-      mode: Type.Union([Type.Literal('io_trace'), Type.Literal('read_watch')]),
+      mode: Type.Union([Type.Literal('io_trace'), Type.Literal('read_watch'), Type.Literal('va_snapshot')]),
       targetFilter: Type.Optional(Type.String({ description: 'Substring filter for target archive/file path, e.g. Scene.pck' })),
+      overlayPath: Type.Optional(
+        Type.String({
+          description:
+            'Optional workspace-relative overlay directory or single file staged into the isolated trace sandbox to verify whether the game process actually probes/opens/reads/loads the override file (also unlocks overlay smoke fuse when opened > 0)',
+        })
+      ),
+      overlayTarget: Type.Optional(
+        Type.String({
+          description:
+            'Optional relative target path inside the game directory when overlayPath is a single file or subdirectory prefix',
+        })
+      ),
       minOffset: Type.Optional(Type.Number({ description: 'Minimum file offset for ReadFile capture (default 0)' })),
       maxOffset: Type.Optional(Type.Number({ description: 'Maximum file offset for ReadFile capture (-1 = unlimited)' })),
       minSize: Type.Optional(Type.Number({ description: 'Minimum ReadFile byte count to capture (default 1)' })),
       watchOffset: Type.Optional(Type.Number({ description: 'Byte offset inside ReadFile buffer to arm DR0 watchpoint (default 0)' })),
-      maxHits: Type.Optional(Type.Number({ description: 'Max distinct DR0 instruction VAs to capture (default 12)' })),
+      vas: Type.Optional(
+        Type.Array(Type.String(), {
+          description: 'Target static VAs or RVAs for va_snapshot mode (1..16), e.g. ["0x140012340", "rva:0x12340"]',
+        })
+      ),
+      memExprs: Type.Optional(
+        Type.Array(Type.String(), {
+          description: 'Optional pointer expressions to dump on each va_snapshot hit (max 8), e.g. ["rcx", "[esp+4]", "rdx+0x10"]; defaults to key argument/pointer registers',
+        })
+      ),
+      dumpBytes: Type.Optional(
+        Type.Number({ description: 'Bytes to dump per memory pointer in va_snapshot mode (16..512, default 64)' })
+      ),
+      maxHits: Type.Optional(Type.Number({ description: 'Max distinct hits/snapshots to capture (default 12)' })),
       timeoutSec: Type.Optional(Type.Number({ description: 'Wall-clock limit in seconds (5..45, default 20)' })),
     }),
     async execute(_toolCallId, params, signal) {
+      if (params.mode === 'va_snapshot') {
+        const rawVas = (params.vas ?? []).map((v) => String(v ?? '').trim()).filter(Boolean);
+        if (rawVas.length === 0) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'vn_re_trace(mode="va_snapshot") requires 1..16 `vas` entries (e.g. ["0x140012340"] or ["rva:0x12340"]).',
+              },
+            ],
+            details: { exitCode: 1 },
+            isError: true,
+          };
+        }
+        if (rawVas.length > 16) {
+          return {
+            content: [{ type: 'text' as const, text: 'vn_re_trace(mode="va_snapshot") supports at most 16 `vas` entries.' }],
+            details: { exitCode: 1 },
+            isError: true,
+          };
+        }
+        const invalidVa = rawVas.find((v) => !VA_SPEC_INPUT_RE.test(v));
+        if (invalidVa) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `vn_re_trace(mode="va_snapshot") invalid VA/RVA syntax: ${invalidVa}`,
+              },
+            ],
+            details: { exitCode: 1 },
+            isError: true,
+          };
+        }
+        const rawExprs = (params.memExprs ?? []).map((e) => String(e ?? '').trim()).filter(Boolean);
+        if (rawExprs.length > 8) {
+          return {
+            content: [{ type: 'text' as const, text: 'vn_re_trace(mode="va_snapshot") supports at most 8 `memExprs`.' }],
+            details: { exitCode: 1 },
+            isError: true,
+          };
+        }
+        const invalidExpr = rawExprs.find((e) => !MEM_EXPR_INPUT_RE.test(e));
+        if (invalidExpr) {
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `vn_re_trace(mode="va_snapshot") invalid memExpr syntax: ${invalidExpr}`,
+              },
+            ],
+            details: { exitCode: 1 },
+            isError: true,
+          };
+        }
+      }
+
       if (process.platform !== 'win32') {
         return {
           content: [
@@ -836,7 +994,10 @@ export function createReverserTools(
       let sandbox: ReturnType<typeof prepareReadOnlyTraceSandbox> | null = null;
       try {
         const ws = getWorkspace();
-        sandbox = prepareReadOnlyTraceSandbox(ws, params.exe);
+        sandbox = prepareReadOnlyTraceSandbox(ws, params.exe, {
+          overlayPath: params.overlayPath?.trim() || undefined,
+          overlayTarget: params.overlayTarget?.trim() || null,
+        });
         const scriptPath = resolveReScriptPath('re_trace.py');
         const timeoutSec = Math.max(
           MIN_TRACE_TIMEOUT_SEC,
@@ -854,10 +1015,27 @@ export function createReverserTools(
           String(timeoutSec),
         ];
         if (params.targetFilter?.trim()) args.push('--target-filter', params.targetFilter.trim());
+        if (sandbox.overlayAbsFiles?.length) {
+          args.push('--overlay-root', sandbox.sandboxDir);
+          for (const item of sandbox.overlayAbsFiles) {
+            args.push('--watch-overlay-file', item.absPath);
+          }
+        }
         if (typeof params.minOffset === 'number') args.push('--min-offset', String(Math.max(0, Math.floor(params.minOffset))));
         if (typeof params.maxOffset === 'number') args.push('--max-offset', String(Math.floor(params.maxOffset)));
         if (typeof params.minSize === 'number') args.push('--min-size', String(Math.max(1, Math.floor(params.minSize))));
         if (typeof params.watchOffset === 'number') args.push('--watch-offset', String(Math.max(0, Math.floor(params.watchOffset))));
+        if (params.mode === 'va_snapshot') {
+          for (const va of (params.vas ?? []).map((v) => String(v ?? '').trim()).filter(Boolean)) {
+            args.push('--va', va);
+          }
+          for (const expr of (params.memExprs ?? []).map((e) => String(e ?? '').trim()).filter(Boolean)) {
+            args.push('--mem-expr', expr);
+          }
+          if (typeof params.dumpBytes === 'number') {
+            args.push('--dump-bytes', String(Math.max(16, Math.min(512, Math.floor(params.dumpBytes)))));
+          }
+        }
         if (typeof params.maxHits === 'number') args.push('--max-hits', String(Math.max(1, Math.min(30, Math.floor(params.maxHits)))));
 
         const { stdout } = await execFileAsync(pythonExec, args, {
@@ -866,7 +1044,40 @@ export function createReverserTools(
           maxBuffer: 2 * 1024 * 1024,
           signal,
         });
-        const formatted = formatTraceOutput(stdout.trim());
+        const rawOut = stdout.trim();
+        let unlockMeta: TraceOverlayUnlockSummary | undefined;
+        try {
+          const parsed = JSON.parse(rawOut);
+          const ovAccess = Array.isArray(parsed?.overlay_access) ? parsed.overlay_access : [];
+          if (sandbox.overlayDigest && ovAccess.length > 0) {
+            const openedFiles = ovAccess
+              .filter((e: any) => (e?.opened ?? 0) > 0 || (e?.read_bytes ?? 0) > 0 || Boolean(e?.dll_loaded))
+              .map((e: any) => String(e?.rel || e?.path || '').trim())
+              .filter(Boolean);
+            if (openedFiles.length > 0) {
+              recordOverlayTraceUnlock(ws, {
+                overlayDigest: sandbox.overlayDigest,
+                openedFiles,
+              });
+              unlockMeta = {
+                attempted: true,
+                unlocked: true,
+                openedCount: openedFiles.length,
+                totalCount: ovAccess.length,
+              };
+            } else {
+              unlockMeta = {
+                attempted: true,
+                unlocked: false,
+                openedCount: 0,
+                totalCount: ovAccess.length,
+              };
+            }
+          }
+        } catch {
+          // formatTraceOutput will surface invalid JSON if needed
+        }
+        const formatted = formatTraceOutput(rawOut, unlockMeta);
         return {
           content: [{ type: 'text' as const, text: sanitize(formatted.text) }],
           details: { exitCode: formatted.isError ? 1 : 0 },
@@ -886,32 +1097,38 @@ export function createReverserTools(
 
   const vnPatchFont = defineTool({
     name: 'vn_patch_font',
-    label: 'VN Patch Bundled Font',
+    label: 'VN Patch Bundled or System Font',
     description:
-      'Patch a bundled game font (.ttf/.otf/.ttc) in-place with missing target-language (e.g. GB2312/Chinese) glyphs copied from a system CJK fallback font while preserving base font family name, unitsPerEm, vertical metrics, Shift-JIS codepage bit, and CJK advance width. Supports optional remapMode="sjis_fullwidth_slots" for zero-DLL CP932 fullwidth slot remapping (.papercup/data/vn/fonts/char_remap.json). Outputs to .papercup/data/vn/fonts/files/<install_rel> and updates .papercup/data/vn/fonts/manifest.json (automatically included in smoke test overlays and vn_writeback patch bundles).',
+      'Patch a bundled game font (.ttf/.otf/.ttc), an unpacked archive font inside `.papercup/tmp/` (with explicit `installRel`), or a read-only OS system font (`baseFont="system:auto"` / `"system:msgothic.ttc"` / `"system:msmincho.ttc"`, auto-selected when no bundled font exists and `remapMode="sjis_fullwidth_slots"`) with missing target-language glyphs copied from a CJK fallback font. Bundled/unpacked fonts preserve original family name; system fonts are privatized as standalone `papercup_font.ttf` (`PCupFont`, `requires_proxy_load=true`) so Win32 Proxy DLL loads them via `AddFontResourceExW(FR_PRIVATE)` while preserving `OS/2` Shift-JIS bit, `isFixedPitch`, and CJK advance grid. With `remapMode="sjis_fullwidth_slots"`, `includeGb2312` defaults to `false` (target workspace chars + probe chars only) and `.papercup/data/vn/fonts/char_remap.json` writes `{ schema: 1, char_map: { ... } }` (`apply.py` MUST read `data["char_map"]`, not top-level keys). Outputs to `.papercup/data/vn/fonts/files/<install_rel>` and updates `.papercup/data/vn/fonts/manifest.json` (auto-bundled in smoke test and `vn_writeback`).',
     parameters: Type.Object({
       baseFont: Type.Optional(
         Type.String({
           description:
-            'Optional workspace-relative path to the bundled game font (auto-selected when exactly one bundled font needs patching)',
+            'Optional workspace-relative path to a bundled game font or an unpacked font inside `.papercup/tmp/` (requires explicit `installRel`), OR `system:auto` / `system:msgothic.ttc` / `system:msmincho.ttc` / `system:<filename>` / allowlisted OS system font path (auto-selects bundled font when unique, or `system:auto` when none exist and `remapMode="sjis_fullwidth_slots"`)',
+        })
+      ),
+      installRel: Type.Optional(
+        Type.String({
+          description:
+            'Optional relative POSIX target path inside the game directory (e.g. "font/NotoSansJP-Medium.ttf"). Required when `baseFont` points to an unpacked font inside `.papercup/tmp/`; optional override for bundled or `system:` base fonts.',
         })
       ),
       fallbackFont: Type.Optional(
         Type.String({
           description:
-            'Optional path to a fallback CJK font file (.ttf/.otf/.ttc); defaults to system CJK fonts such as simhei.ttf / msyh.ttc',
+            'Optional workspace-relative path (resolved inside workspace first, rejecting symlinks/traversal) or absolute path to a fallback CJK font (.ttf/.otf/.ttc); defaults to OS CJK fonts such as simhei.ttf / msyh.ttc',
         })
       ),
       includeGb2312: Type.Optional(
         Type.Boolean({
           description:
-            'Include full GB2312 Level-1/2 Hanzi (~6,763 chars) and standard full-width Chinese punctuation in addition to translated workspace chars (default true)',
+            'Include full GB2312 Level-1/2 Hanzi (~6,763 chars) and standard full-width Chinese punctuation in addition to target workspace chars (default `true` for standard mode, `false` when `remapMode="sjis_fullwidth_slots"` to prevent slot-pool overflow)',
         })
       ),
       remapMode: Type.Optional(
         Type.Union([Type.Literal('none'), Type.Literal('sjis_fullwidth_slots')], {
           description:
-            'Optional CP932 slot remapping mode: "none" (default, standard Unicode cmap patching) or "sjis_fullwidth_slots" (zero-DLL mode: remaps non-CP932 chars onto rare JIS X 0208 Level-2 fullwidth Kanji slots and writes char_remap.json)',
+            'Optional CP932 slot remapping mode: "none" (default, standard Unicode cmap patching) or "sjis_fullwidth_slots" (remaps non-CP932 chars onto 2-tier JIS X 0208 Level-2 + unused Level-1 fullwidth Kanji slots and writes char_remap.json where mappings live in `data["char_map"]`)',
         })
       ),
     }),
@@ -920,6 +1137,7 @@ export function createReverserTools(
         const ws = getWorkspace();
         const text = await patchWorkspaceFont(ws, {
           baseFont: params.baseFont?.trim() || undefined,
+          installRel: params.installRel?.trim() || undefined,
           fallbackFont: params.fallbackFont?.trim() || undefined,
           includeGb2312: params.includeGb2312,
           remapMode: params.remapMode,

@@ -68,6 +68,7 @@ import {
   type ProjectMemory,
 } from './profile.js';
 import { qaReport } from './qa.js';
+import type { SmokeReport, SmokeStageSummary } from './smoke.js';
 import { getSmokeConfigState, readSmokeReport } from './smoke-config.js';
 import {
   WORKSPACE_ACCEPTANCE_REL,
@@ -407,12 +408,13 @@ export async function runSkillExtractRows(
   baseDir: string,
   extractPyPath: string,
   existingIds: Set<string>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  extraEnv?: Record<string, string>
 ): Promise<TextLine[]> {
   const tmpOutDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-extract-'));
   const outJsonl = path.join(tmpOutDir, 'extract_ui.jsonl');
   try {
-    await runPythonScript(extractPyPath, [baseDir, outJsonl], baseDir, undefined, signal);
+    await runPythonScript(extractPyPath, [baseDir, outJsonl], baseDir, undefined, signal, extraEnv);
     return parseExtractOutputJsonl(outJsonl, baseDir, existingIds);
   } finally {
     fs.rmSync(tmpOutDir, { recursive: true, force: true });
@@ -661,6 +663,15 @@ async function verifyWritebackRoundtrip(params: {
   if (extractText) fs.writeFileSync(extractPy, extractText, 'utf8');
   if (applyText) fs.writeFileSync(applyPy, applyText, 'utf8');
 
+  const sourceExtractEnv: Record<string, string> = {
+    ...(extraEnv ?? {}),
+    PAPERCUP_EXTRACT_MODE: 'source',
+  };
+  const readbackExtractEnv: Record<string, string> = {
+    ...(extraEnv ?? {}),
+    PAPERCUP_EXTRACT_MODE: 'verify_readback',
+  };
+
   const permissiveProfile: LocalizationProfile = {
     narrativePov: 'third',
     playerAddress: '',
@@ -696,7 +707,7 @@ async function verifyWritebackRoundtrip(params: {
     }
     const existingIds = new Set(baseRows.map((r) => String(r.id || '')));
     const extraRows = extractText
-      ? (await runSkillExtractRows(unpackedDir, extractPy, existingIds, signal)).map((row) => ({
+      ? (await runSkillExtractRows(unpackedDir, extractPy, existingIds, signal, sourceExtractEnv)).map((row) => ({
           ...row,
           track: row.kind === 'say' ? 'scenario' : 'ui',
           target: row.source,
@@ -801,7 +812,7 @@ async function verifyWritebackRoundtrip(params: {
   // Re-run extract.py on the mutated output to prove apply.py truly persisted variable-length `target`
   // across every sampled file format and preserved row structure and untouched neighbor rows.
   if (extractText && mutFromExtra) {
-    const reExtracted = await runSkillExtractRows(verifyReadbackDir, extractPy, new Set(), signal);
+    const reExtracted = await runSkillExtractRows(verifyReadbackDir, extractPy, new Set(), signal, readbackExtractEnv);
     if (reExtracted.length !== idExtraRows.length) {
       throw new LearnError(
         `微改写回后重跑 extract.py 行数发生异常变化（原 ${idExtraRows.length} 行 -> 现 ${reExtracted.length} 行），可能破坏了文本表或边界结构`
@@ -1100,7 +1111,25 @@ export async function learnUnpackSkill(
   const archiveAbs = hasArchivePackers ? path.join(root, chosenHit.path) : '';
   const archiveStat = hasArchivePackers ? fs.statSync(archiveAbs) : null;
   let verifyArchiveAbs = archiveAbs;
+  let usedBackupVerifyRel = '';
   const sampleArchiveArg = (options.sampleArchive || '').trim();
+  if (hasArchivePackers && !sampleArchiveArg) {
+    const backupRelPosix = `.papercup_backup/${chosenHit.path.replace(/\\/g, '/').replace(/^\/+/, '')}`;
+    const backupAbs = insideWorkspace(root, backupRelPosix);
+    if (backupAbs && !isSymlinkPath(backupAbs) && fs.existsSync(backupAbs) && fs.statSync(backupAbs).isFile()) {
+      const backupStat = fs.statSync(backupAbs);
+      if (backupStat.size > 0 && backupStat.size <= MAX_ARCHIVE_LEARN_BYTES) {
+        const canReadLive =
+          archiveStat && archiveStat.isFile() && archiveStat.size > 0 && archiveStat.size <= MAX_ARCHIVE_LEARN_BYTES;
+        const liveBuf = canReadLive ? fs.readFileSync(archiveAbs) : null;
+        const backupBuf = fs.readFileSync(backupAbs);
+        if (!liveBuf || sha256Hex(backupBuf) !== sha256Hex(liveBuf)) {
+          verifyArchiveAbs = backupAbs;
+          usedBackupVerifyRel = backupRelPosix;
+        }
+      }
+    }
+  }
   if (hasArchivePackers && sampleArchiveArg) {
     if (!archiveStat || archiveStat.size <= MAX_ARCHIVE_LEARN_BYTES) {
       return {
@@ -1184,7 +1213,8 @@ export async function learnUnpackSkill(
         return { status: 'diagnosed', engine: chosenHit.engine, summary: 'magic-hex 格式不合法。未写入技能。' };
       }
       magicBuf = Buffer.from(hex, 'hex');
-      const fd = fs.openSync(archiveAbs, 'r');
+      const magicTargetAbs = usedBackupVerifyRel ? verifyArchiveAbs : archiveAbs;
+      const fd = fs.openSync(magicTargetAbs, 'r');
       const actual = Buffer.alloc(magicBuf.length);
       try {
         fs.readSync(fd, actual, 0, magicBuf.length, magicOff);
@@ -1528,7 +1558,7 @@ export async function learnUnpackSkill(
 
     const pipelineMode = hasArchivePackers ? 'skill' : directMode ? 'direct' : 'builtin';
     const sampleSha =
-      hasArchivePackers && archiveStat && archiveStat.size <= MAX_ARCHIVE_LEARN_BYTES ? sha256Hex(verifyArchiveBuf) : '';
+      hasArchivePackers && verifyArchiveBuf.length > 0 ? sha256Hex(verifyArchiveBuf) : '';
     const wbMode = applyText ? 'skill_apply' : classifySpec ? 'builtin_apply' : 'unspecified';
     const declaredCustomEncodings: string[] = [];
     for (const rawEnc of options.customEncodings ?? []) {
@@ -1652,13 +1682,16 @@ export async function learnUnpackSkill(
     if (systemTextSpec) enginePayload.system_text = systemTextSpec;
     const engineJsonText = JSON.stringify(enginePayload, null, 2) + '\n';
 
+    const backupVerifyNote = usedBackupVerifyRel
+      ? `（检测到当前封包已被补丁修改，已自动使用备份原包 ${usedBackupVerifyRel} 完成往返校验）`
+      : '';
     if (options.dryRun) {
       return {
         status: 'dry-run',
         engine: chosenHit.engine,
         skill: skillName,
         digest: skillDigest,
-        summary: `验证通过（${extracted.size} 个文件）。dry-run，未写入技能。`,
+        summary: `验证通过（${extracted.size} 个文件）。dry-run，未写入技能。${backupVerifyNote}`,
       };
     }
 
@@ -1692,7 +1725,7 @@ export async function learnUnpackSkill(
       skill: skillName,
       digest: skillDigest,
       summary: hasArchivePackers
-        ? `已把 ${chosenHit.engine} 的解包与规则写成技能 ${skillName}（${extracted.size} 个文件，回包一致${trackSummary}）。pipeline 为 skill，vn_unpack 会执行技能目录里的脚本。SHA-256 ${skillDigest.slice(0, 12)}。（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`
+        ? `已把 ${chosenHit.engine} 的解包与规则写成技能 ${skillName}（${extracted.size} 个文件，回包一致${trackSummary}）。pipeline 为 skill，vn_unpack 会执行技能目录里的脚本。SHA-256 ${skillDigest.slice(0, 12)}。${backupVerifyNote}（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`
         : directMode
           ? `已把 ${chosenHit.engine} 的直抽/直写脚本写成技能 ${skillName}（pipeline 为 direct，${extracted.size} 个样本文件，双写回校验通过${trackSummary}）。跳过 vn_unpack，直接走 vn_classify -> vn_writeback。SHA-256 ${skillDigest.slice(0, 12)}。（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`
           : `已把 ${chosenHit.engine} 的系统文本分析与写回写成技能 ${skillName}（${extracted.size} 个文件，双写回校验通过${trackSummary}）。SHA-256 ${skillDigest.slice(0, 12)}。（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`,
@@ -2403,7 +2436,7 @@ export function validateAcceptance(
 
   // Optional hard gate: runtime smoke test verification when enabled in global smoke.json or [vn.smoke]
   const smokeCfg = getSmokeConfigState(ws, homeDir).effective;
-  const smokeReport = readSmokeReport(ws);
+  const smokeReport = readSmokeReport(ws) as SmokeReport | null;
   let smokeRecord: Record<string, unknown> | null = null;
 
   const isOverlayReport = smokeReport?.mode === 'overlay';
@@ -2447,6 +2480,9 @@ export function validateAcceptance(
     ok: true,
     mode: isOverlayReport ? 'overlay' : 'manifest',
     ...(isOverlayReport && smokeReport?.overlayPath ? { overlayPath: smokeReport.overlayPath } : {}),
+    ...(smokeReport?.smokeMode ? { smokeMode: smokeReport.smokeMode } : {}),
+    ...(smokeReport?.sceneJumpOverlay ? { sceneJumpOverlay: smokeReport.sceneJumpOverlay } : {}),
+    ...(smokeReport?.stages && Object.keys(smokeReport.stages).length > 0 ? { stages: smokeReport.stages } : {}),
     ...(overlayMatchesArchive || manifestArtifactMatchesArchive ? { matchedSha256: archiveDigest } : {}),
     warningCount: smokeReport!.warningCount,
     stepsAdvanced: smokeReport!.stepsAdvanced,
@@ -2743,8 +2779,20 @@ export function buildReleaseNote(
       const warnCount = Number(smokeInfo.warningCount || 0);
       const steps = Number(smokeInfo.stepsAdvanced || 0);
       const modeLabel = smokeInfo.mode === 'overlay' ? '覆盖直测，' : '';
+      const stages =
+        smokeInfo.stages && typeof smokeInfo.stages === 'object'
+          ? (smokeInfo.stages as Partial<Record<'boot' | 'direct_scene', SmokeStageSummary>>)
+          : null;
+      const stageParts: string[] = [];
+      if (stages?.boot) {
+        stageParts.push(`启动与主界面(boot): ${stages.boot.ok ? '通过' : '未通过'}`);
+      }
+      if (stages?.direct_scene) {
+        stageParts.push(`场景直达渲染(direct_scene): ${stages.direct_scene.ok ? '通过' : '未通过'}`);
+      }
+      const stageSuffix = stageParts.length > 0 ? `；${stageParts.join('，')}` : '';
       lines.push(
-        `- 运行时冒烟测试：通过（${modeLabel}推进 ${steps} 步，${warnCount} warning${smokeInfo.usedTextractor ? '，已启用 Textractor' : ''}${smokeInfo.visionStatus === 'checked' ? '，已启用视觉检查' : ''}）`
+        `- 运行时冒烟测试：通过（${modeLabel}推进 ${steps} 步，${warnCount} warning${smokeInfo.usedTextractor ? '，已启用 Textractor' : ''}${smokeInfo.visionStatus === 'checked' ? '，已启用视觉检查' : ''}${stageSuffix}）`
       );
     }
   }

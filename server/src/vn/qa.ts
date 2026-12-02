@@ -27,6 +27,7 @@ export const CONTROL_PATTERN = DEFAULT_CONTROL_PATTERN;
 const PLACEHOLDER_PATTERN = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧/g;
 const PLACEHOLDER_TEST_RE = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧/;
 const KANA_PATTERN = /[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F]/;
+const PURE_FONT_TAG_RE = /^<(?:face|faceruby|f\d+)[^>]*>[^<>]*<\/(?:face|faceruby|f\d+)>$/i;
 
 export function buildControlPattern(customPattern?: string | null): RegExp {
   const custom = typeof customPattern === 'string' ? customPattern.trim() : '';
@@ -144,7 +145,11 @@ export function qaReport(
     );
   }
 
+  const preservedFontDecl =
+    source.trim() === target.trim() && PURE_FONT_TAG_RE.test(source.trim());
+
   if (
+    !preservedFontDecl &&
     profile.residueCheck &&
     profile.targetLang.toLowerCase().startsWith('zh') &&
     target.trim() &&

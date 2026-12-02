@@ -60,7 +60,7 @@ export function ThinkingBlock({ thinking, isStreaming = false }: ThinkingBlockPr
       <div
         ref={bodyRef}
         className={cn(
-          'pc-scroller mt-1.5 mb-2 ml-2 max-h-80 overflow-y-auto rounded-r-xl border-l-2 bg-well/40 py-2 pr-3 pl-4 text-[0.8125rem] leading-6 text-ink-2 whitespace-pre-wrap break-words',
+          'pc-scroller relative mt-1.5 mb-2 ml-2 max-h-80 overflow-y-auto rounded-r-xl border-l-2 bg-well/40 py-2 pr-3 pl-4 text-[0.8125rem] leading-6 text-ink-2 whitespace-pre-wrap break-words',
           isStreaming ? 'border-string/65' : 'border-line-strong'
         )}
       >

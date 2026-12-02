@@ -13,6 +13,10 @@
 #define LF_FACESIZE 32
 #endif
 
+#ifndef FR_PRIVATE
+#define FR_PRIVATE 0x10
+#endif
+
 #ifndef WC_NO_BEST_FIT_CHARS
 #define WC_NO_BEST_FIT_CHARS 0x00000400
 #endif
@@ -227,8 +231,10 @@ typedef struct ProxyConfig {
     UINT codepage;
     UINT charset;
     WCHAR fontName[LF_FACESIZE];
+    WCHAR fontFile[520];
     BOOL forceFontName;
     BOOL enableWidthCompat;
+    BOOL fontLoaded;
 } ProxyConfig;
 
 typedef struct ProxyInitScratch {
@@ -237,6 +243,7 @@ typedef struct ProxyInitScratch {
     WCHAR parentDir[520];
     WCHAR iniPath[520];
     WCHAR logPath[520];
+    WCHAR fontPath[520];
     WCHAR mainExePath[520];
     WCHAR mainExeDir[520];
     WCHAR winDir[360];
@@ -268,6 +275,7 @@ typedef int   (WINAPI *PFN_EnumFontFamiliesExA)(HDC, LPLOGFONTA, FONTENUMPROCA, 
 typedef int   (WINAPI *PFN_EnumFontFamiliesExW)(HDC, LPLOGFONTW, FONTENUMPROCW, LPARAM, DWORD);
 typedef int   (WINAPI *PFN_EnumFontFamiliesA)(HDC, LPCSTR, FONTENUMPROCA, LPARAM);
 typedef int   (WINAPI *PFN_EnumFontFamiliesW)(HDC, LPCWSTR, FONTENUMPROCW, LPARAM);
+typedef int   (WINAPI *PFN_AddFontResourceExW)(LPCWSTR, DWORD, PVOID);
 
 /* USER32 originals */
 typedef LPSTR (WINAPI *PFN_CharNextExA)(WORD, LPCSTR, DWORD);
@@ -459,10 +467,19 @@ static int WINAPI Hook_EnumFontFamiliesExA(
     HDC hdc, LPLOGFONTA lpLogfont, FONTENUMPROCA lpProc, LPARAM lParam, DWORD dwFlags)
 {
     LOGFONTA lf;
-    if (lpLogfont && (BYTE)lpLogfont->lfCharSet == SHIFTJIS_CHARSET && g_cfg.charset > 0) {
-        pc_memcpy(&lf, lpLogfont, sizeof(LOGFONTA));
-        lf.lfCharSet = (BYTE)g_cfg.charset;
-        lpLogfont = &lf;
+    if (lpLogfont) {
+        BOOL rewriteCharset = ((BYTE)lpLogfont->lfCharSet == SHIFTJIS_CHARSET && g_cfg.charset > 0);
+        BOOL rewriteFace = (g_cfg.forceFontName && g_cfg.fontName[0] != L'\0' && lpLogfont->lfFaceName[0] != '\0');
+        if (rewriteCharset || rewriteFace) {
+            pc_memcpy(&lf, lpLogfont, sizeof(LOGFONTA));
+            if (rewriteCharset) {
+                lf.lfCharSet = (BYTE)g_cfg.charset;
+            }
+            if (rewriteFace) {
+                RewriteFaceNameA(lf.lfFaceName, LF_FACESIZE);
+            }
+            lpLogfont = &lf;
+        }
     }
     return orig_EnumFontFamiliesExA(hdc, lpLogfont, lpProc, lParam, dwFlags);
 }
@@ -471,10 +488,19 @@ static int WINAPI Hook_EnumFontFamiliesExW(
     HDC hdc, LPLOGFONTW lpLogfont, FONTENUMPROCW lpProc, LPARAM lParam, DWORD dwFlags)
 {
     LOGFONTW lf;
-    if (lpLogfont && (BYTE)lpLogfont->lfCharSet == SHIFTJIS_CHARSET && g_cfg.charset > 0) {
-        pc_memcpy(&lf, lpLogfont, sizeof(LOGFONTW));
-        lf.lfCharSet = (BYTE)g_cfg.charset;
-        lpLogfont = &lf;
+    if (lpLogfont) {
+        BOOL rewriteCharset = ((BYTE)lpLogfont->lfCharSet == SHIFTJIS_CHARSET && g_cfg.charset > 0);
+        BOOL rewriteFace = (g_cfg.forceFontName && g_cfg.fontName[0] != L'\0' && lpLogfont->lfFaceName[0] != L'\0');
+        if (rewriteCharset || rewriteFace) {
+            pc_memcpy(&lf, lpLogfont, sizeof(LOGFONTW));
+            if (rewriteCharset) {
+                lf.lfCharSet = (BYTE)g_cfg.charset;
+            }
+            if (rewriteFace) {
+                pc_wcscpy_cap(lf.lfFaceName, LF_FACESIZE, g_cfg.fontName);
+            }
+            lpLogfont = &lf;
+        }
     }
     return orig_EnumFontFamiliesExW(hdc, lpLogfont, lpProc, lParam, dwFlags);
 }
@@ -659,6 +685,8 @@ static void WriteProxyLog(const WCHAR* dllDir, const WCHAR* rawLogPath, const ch
     pos = pc_append_u32(line, sizeof(line), pos, g_cfg.charset);
     pos = pc_append_str(line, sizeof(line), pos, " hooks=");
     pos = pc_append_u32(line, sizeof(line), pos, hookCount);
+    pos = pc_append_str(line, sizeof(line), pos, " font_loaded=");
+    pos = pc_append_u32(line, sizeof(line), pos, g_cfg.fontLoaded ? 1u : 0u);
     pos = pc_append_str(line, sizeof(line), pos, "\r\n");
 
     WriteFile(hFile, line, (DWORD)pos, &written, NULL);
@@ -705,19 +733,17 @@ void ProxyCoreInit(HMODULE selfModule, const char* proxyName) {
         return;
     }
     pc_extract_dir(g_scratch.dllPath, g_scratch.dllDir, PC_ARRAY_LEN(g_scratch.dllDir));
+    pc_extract_dir(g_scratch.dllDir, g_scratch.parentDir, PC_ARRAY_LEN(g_scratch.parentDir));
 
     if (pc_join_path(g_scratch.iniPath, PC_ARRAY_LEN(g_scratch.iniPath), g_scratch.dllDir, L"papercup_patch.ini") &&
         pc_is_regular_file(g_scratch.iniPath))
     {
         hasIni = TRUE;
-    } else {
-        pc_extract_dir(g_scratch.dllDir, g_scratch.parentDir, PC_ARRAY_LEN(g_scratch.parentDir));
-        if (g_scratch.parentDir[0] != L'\0' &&
-            pc_join_path(g_scratch.iniPath, PC_ARRAY_LEN(g_scratch.iniPath), g_scratch.parentDir, L"papercup_patch.ini") &&
-            pc_is_regular_file(g_scratch.iniPath))
-        {
-            hasIni = TRUE;
-        }
+    } else if (g_scratch.parentDir[0] != L'\0' &&
+               pc_join_path(g_scratch.iniPath, PC_ARRAY_LEN(g_scratch.iniPath), g_scratch.parentDir, L"papercup_patch.ini") &&
+               pc_is_regular_file(g_scratch.iniPath))
+    {
+        hasIni = TRUE;
     }
 
     if (!hasIni) {
@@ -728,6 +754,7 @@ void ProxyCoreInit(HMODULE selfModule, const char* proxyName) {
     g_cfg.codepage = GetPrivateProfileIntW(L"patch", L"codepage", 936, g_scratch.iniPath);
     g_cfg.charset = GetPrivateProfileIntW(L"patch", L"charset", GB2312_CHARSET, g_scratch.iniPath);
     GetPrivateProfileStringW(L"patch", L"font_name", L"", g_cfg.fontName, LF_FACESIZE, g_scratch.iniPath);
+    GetPrivateProfileStringW(L"patch", L"font_file", L"", g_cfg.fontFile, (DWORD)PC_ARRAY_LEN(g_cfg.fontFile), g_scratch.iniPath);
     g_cfg.forceFontName = GetPrivateProfileIntW(L"patch", L"force_font_name", 0, g_scratch.iniPath) != 0;
     g_cfg.enableWidthCompat = GetPrivateProfileIntW(L"patch", L"enable_width_compat", 1, g_scratch.iniPath) != 0;
     GetPrivateProfileStringW(L"patch", L"log_file", L"", g_scratch.logPath, (DWORD)PC_ARRAY_LEN(g_scratch.logPath), g_scratch.iniPath);
@@ -736,16 +763,50 @@ void ProxyCoreInit(HMODULE selfModule, const char* proxyName) {
     hookWidth = (g_cfg.codepage > 0 && g_cfg.enableWidthCompat);
     hookGdi = (g_cfg.charset > 0 || (g_cfg.forceFontName && g_cfg.fontName[0] != L'\0'));
 
-    if (!hookCp && !hookGdi) {
+    if (!hookCp && !hookGdi && g_cfg.fontFile[0] == L'\0') {
         WriteProxyLog(g_scratch.dllDir, g_scratch.logPath, proxyName, 0);
         InterlockedExchange(&g_initState, 2);
         return;
     }
 
     /* Resolve all original Win32 API pointers BEFORE installing any IAT hooks. */
-    hKernel32 = GetModuleHandleW(L"kernel32.dll");
-    hGdi32 = hookGdi ? ResolveSystemModule(L"gdi32.dll") : NULL;
+    hKernel32 = (hookCp || hookGdi || hookWidth) ? GetModuleHandleW(L"kernel32.dll") : NULL;
+    hGdi32 = (hookGdi || g_cfg.fontFile[0] != L'\0') ? ResolveSystemModule(L"gdi32.dll") : NULL;
     hUser32 = hookWidth ? ResolveSystemModule(L"user32.dll") : NULL;
+
+    if (g_cfg.fontFile[0] != L'\0' && hGdi32) {
+        BOOL hasFontPath = FALSE;
+        if (pc_is_abs_path(g_cfg.fontFile)) {
+            if (pc_is_regular_file(g_cfg.fontFile)) {
+                pc_wcscpy_cap(g_scratch.fontPath, PC_ARRAY_LEN(g_scratch.fontPath), g_cfg.fontFile);
+                hasFontPath = TRUE;
+            }
+        } else {
+            if (pc_join_path(g_scratch.fontPath, PC_ARRAY_LEN(g_scratch.fontPath), g_scratch.dllDir, g_cfg.fontFile) &&
+                pc_is_regular_file(g_scratch.fontPath))
+            {
+                hasFontPath = TRUE;
+            } else if (g_scratch.parentDir[0] != L'\0' &&
+                       pc_join_path(g_scratch.fontPath, PC_ARRAY_LEN(g_scratch.fontPath), g_scratch.parentDir, g_cfg.fontFile) &&
+                       pc_is_regular_file(g_scratch.fontPath))
+            {
+                hasFontPath = TRUE;
+            }
+        }
+        if (hasFontPath) {
+            PFN_AddFontResourceExW pAddFontResourceExW =
+                (PFN_AddFontResourceExW)(ULONG_PTR)GetProcAddress(hGdi32, "AddFontResourceExW");
+            if (pAddFontResourceExW && pAddFontResourceExW(g_scratch.fontPath, FR_PRIVATE, NULL) > 0) {
+                g_cfg.fontLoaded = TRUE;
+            }
+        }
+    }
+
+    if (!hookCp && !hookGdi) {
+        WriteProxyLog(g_scratch.dllDir, g_scratch.logPath, proxyName, 0);
+        InterlockedExchange(&g_initState, 2);
+        return;
+    }
 
     if (hKernel32) {
         orig_GetACP              = (PFN_GetACP)(ULONG_PTR)GetProcAddress(hKernel32, "GetACP");
@@ -754,7 +815,9 @@ void ProxyCoreInit(HMODULE selfModule, const char* proxyName) {
         orig_GetCPInfoExA        = (PFN_GetCPInfoExA)(ULONG_PTR)GetProcAddress(hKernel32, "GetCPInfoExA");
         orig_GetCPInfoExW        = (PFN_GetCPInfoExW)(ULONG_PTR)GetProcAddress(hKernel32, "GetCPInfoExW");
         orig_MultiByteToWideChar = (PFN_MultiByteToWideChar)(ULONG_PTR)GetProcAddress(hKernel32, "MultiByteToWideChar");
-        orig_WideCharToMultiByte = (PFN_WideCharToMultiByte)(ULONG_PTR)GetProcAddress(hKernel32, "WideCharToMultiByte");
+        if (hookGdi || hookWidth) {
+            orig_WideCharToMultiByte = (PFN_WideCharToMultiByte)(ULONG_PTR)GetProcAddress(hKernel32, "WideCharToMultiByte");
+        }
         orig_IsDBCSLeadByte      = (PFN_IsDBCSLeadByte)(ULONG_PTR)GetProcAddress(hKernel32, "IsDBCSLeadByte");
         orig_IsDBCSLeadByteEx    = (PFN_IsDBCSLeadByteEx)(ULONG_PTR)GetProcAddress(hKernel32, "IsDBCSLeadByteEx");
     }

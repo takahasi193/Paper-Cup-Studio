@@ -67,13 +67,14 @@ import {
 } from './profile.js';
 import { SKILL_RUNTIME_SCRIPTS, hashSkillTextContent } from './skill-registry.js';
 import {
+  DEFAULT_SMOKE_CONFIG,
   SMOKE_PRE_TRANSLATE_REL,
   SMOKE_REPORT_REL,
   findLocaleEmulatorProfileGuid,
   getSmokeConfigState,
   listLocaleEmulatorProfiles,
   readPreTranslateSmokeRecord,
-  readSmokeReport,
+  readSmokeReport as readBaseSmokeReport,
   selectTextractorCliForArch,
   type PreTranslateSmokeProbeInfo,
   type PreTranslateSmokeRecord,
@@ -81,8 +82,8 @@ import {
   type SmokeCrashInfo,
   type SmokeFinding,
   type SmokeOverlayFileEntry,
-  type SmokeReport,
-  type SmokeRuleId,
+  type SmokeReport as BaseSmokeReport,
+  type SmokeRuleId as BaseSmokeRuleId,
   type SmokeRuleSeverity,
   type SmokeTestConfig,
   type SmokeVisionDefect,
@@ -96,21 +97,54 @@ import {
   resolveWorkspacePaths,
 } from './workspace-paths.js';
 
+export type SmokeMode = 'boot' | 'direct_scene' | 'auto';
+
+export interface SmokeStageSummary {
+  ok: boolean;
+  errorCount: number;
+  warningCount: number;
+  stepsAdvanced: number;
+  durationMs: number;
+  visionStatus: string;
+  createdAt: string;
+  patchManifestSha256?: string;
+  sceneJumpOverlay?: string;
+}
+
+export interface SmokeReport extends BaseSmokeReport {
+  smokeMode?: SmokeMode;
+  adapterVerifyDigest?: string;
+  sceneJumpOverlay?: string;
+  sceneJumpFiles?: SmokeOverlayFileEntry[];
+  dialogueTransitions?: number;
+  stages?: Partial<Record<'boot' | 'direct_scene', SmokeStageSummary>>;
+}
+
+export function readSmokeReport(workspace: string): SmokeReport | null {
+  return readBaseSmokeReport(workspace) as SmokeReport | null;
+}
+
+export type SmokeRuleId =
+  | BaseSmokeRuleId
+  | 'probe.unverified_render'
+  | 'probe.not_reached_dialogue'
+  | 'dialogue.not_advanced'
+  | 'runtime.locale_emulator_fallback'
+  | 'runtime.unexpected_exit'
+  | 'capture.env_black_screen';
+
 export {
   LAST_PATCH_META_REL,
   SMOKE_PRE_TRANSLATE_REL,
   SMOKE_REPORT_REL,
   readLastPatchMeta,
   readPreTranslateSmokeRecord,
-  readSmokeReport,
   type PreTranslateSmokeProbeInfo,
   type PreTranslateSmokeRecord,
   type SmokeCapturedFrame,
   type SmokeCrashInfo,
   type SmokeFinding,
   type SmokeOverlayFileEntry,
-  type SmokeReport,
-  type SmokeRuleId,
   type SmokeRuleSeverity,
   type SmokeVisionDefect,
 };
@@ -118,7 +152,10 @@ export const SMOKE_FRAMES_REL = WORKSPACE_SMOKE_FRAMES_REL;
 export const SMOKE_REPAIR_REL = WORKSPACE_SMOKE_REPAIR_REL;
 export const SMOKE_FAILURES_REL = WORKSPACE_SMOKE_FAILURES_REL;
 export const MAX_RETAINED_SMOKE_FAILURES = 3;
-export const SMOKE_HARNESS_ERROR_RULES = new Set(['harness.driver_failed']);
+export const SMOKE_HARNESS_ERROR_RULES = new Set([
+  'harness.driver_failed',
+  'capture.env_black_screen',
+]);
 
 let smokeRunSeq = 0;
 
@@ -128,23 +165,27 @@ export function isHarnessOnlyErrors(errorRules: readonly string[]): boolean {
 
 export class SmokeError extends Error {}
 
+export interface SmokeStartButtonLocation {
+  found: boolean;
+  screenType?: 'splash' | 'title' | 'dialogue';
+  xNorm?: number;
+  yNorm?: number;
+  label?: string;
+  skippedReason?: string;
+}
+
 export interface SmokeVisionBridge {
   locateStartButton?: (
     framePath: string,
     signal?: AbortSignal
-  ) => Promise<{
-    found: boolean;
-    xNorm?: number;
-    yNorm?: number;
-    label?: string;
-    skippedReason?: string;
-  }>;
+  ) => Promise<SmokeStartButtonLocation>;
   inspectFrames?: (
     frames: Array<{ label: string; path: string }>,
     context: {
       targetLang: string;
       sampleTranslations: string[];
       probeMode?: 'post_translate' | 'pre_translate';
+      smokeMode?: SmokeMode;
     },
     signal?: AbortSignal
   ) => Promise<{
@@ -160,6 +201,7 @@ export interface SmokeDriverInput {
   exeArch: 'x86' | 'x64' | 'unknown';
   framesDir: string;
   config: SmokeTestConfig;
+  smokeMode?: SmokeMode;
   useLocaleEmulator: boolean;
   leProcPath: string | null;
   leProfileGuid?: string | null;
@@ -193,6 +235,12 @@ export interface SmokeDriverRunResult {
   exitCode?: number | null;
   hungDetected: boolean;
   frozenScreen: boolean;
+  captureMethod?: 'wgc' | 'printwindow' | 'copyfromscreen' | 'black_fallback';
+  desktopLocked?: boolean;
+  inactiveDesktop?: boolean;
+  threadDesktop?: string;
+  inputDesktop?: string;
+  wgcDiag?: string;
   errorDialog?: { title: string; text: string } | null;
   crashEvent?: SmokeCrashInfo | null;
   frames: Array<{
@@ -202,10 +250,15 @@ export interface SmokeDriverRunResult {
     hash: string;
     width: number;
     height: number;
+    dialogueRegionHash?: string;
   }>;
+  dialogueTransitions?: number;
   textractorLines: string[];
   visionClickAttempted?: boolean;
   visionClickSkippedReason?: string;
+  startButtonClicked?: boolean;
+  observedDialogueScreen?: boolean;
+  titleProbeAttempts?: number;
 }
 
 export interface SmokeExecutionDriver {
@@ -225,6 +278,21 @@ export interface SmokeRepairState {
     at: string;
     rules: string[];
   };
+  probeKey?: string;
+  probeFailedRounds?: number;
+  probeLastRunAt?: string;
+  probeLastOk?: boolean;
+  probeLastFailureKind?: 'patch' | 'harness';
+  probeLastErrorRules?: string[];
+  overlayFailedRounds?: number;
+  overlayLastRunAt?: string;
+  overlayLastOk?: boolean;
+  overlayLastFailureKind?: 'patch' | 'harness';
+  overlayLastErrorRules?: string[];
+  overlayLastDigest?: string;
+  overlayUnlockedAt?: string;
+  overlayUnlockedDigest?: string;
+  overlayUnlockedFiles?: string[];
 }
 
 // VCS & Paper Cup internal metadata directories skipped at any depth.
@@ -407,12 +475,192 @@ export function readSmokeRepairState(workspace: string): SmokeRepairState | null
   }
 }
 
+export function isPreTranslateProbeManifestPath(workspace: string, manifestPath: string): boolean {
+  if (!manifestPath) return false;
+  const ws = realpathSafe(workspace);
+  const abs = path.isAbsolute(manifestPath) ? path.resolve(manifestPath) : path.resolve(ws, manifestPath);
+  const rel = toPosix(path.relative(ws, abs)).toLowerCase();
+  return rel === '.papercup/tmp' || rel.startsWith('.papercup/tmp/');
+}
+
+export function computeProbeFuseKey(
+  patchManifestSha256: string,
+  sceneJumpFiles?: readonly Pick<SmokeOverlayFileEntry, 'rel' | 'sha256'>[]
+): string {
+  const jumpDigest =
+    sceneJumpFiles && sceneJumpFiles.length > 0
+      ? sha256Hex(
+          Buffer.from(
+            [...sceneJumpFiles]
+              .sort((a, b) => a.rel.localeCompare(b.rel))
+              .map((f) => `${f.rel}:${f.sha256}`)
+              .join('\n'),
+            'utf8'
+          )
+        )
+      : 'none';
+  return sha256Hex(Buffer.from(`${patchManifestSha256}|${jumpDigest}`, 'utf8'));
+}
+
+function readAdapterVerifyDigest(workspace: string): string | undefined {
+  const p = resolveWorkspacePaths(workspace).adapterVerifyFile;
+  if (isSymlinkPath(p) || !fs.existsSync(p)) return undefined;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) as { digest?: unknown };
+    const d = typeof parsed?.digest === 'string' ? parsed.digest.trim() : '';
+    return d || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function mergeSmokeStages(params: {
+  workspace: string;
+  prevReport: SmokeReport | null;
+  currentManifestSha256: string;
+  currentIsProbeManifest: boolean;
+  currentAdapterVerifyDigest?: string;
+  smokeMode: SmokeMode;
+  stageEntry: SmokeStageSummary;
+}): SmokeReport['stages'] | undefined {
+  const {
+    workspace,
+    prevReport,
+    currentManifestSha256,
+    currentIsProbeManifest,
+    currentAdapterVerifyDigest,
+    smokeMode,
+    stageEntry,
+  } = params;
+  if (!currentManifestSha256 || (smokeMode !== 'boot' && smokeMode !== 'direct_scene')) {
+    return undefined;
+  }
+  const sameManifestSha = Boolean(
+    prevReport?.patchManifestSha256 &&
+      prevReport.patchManifestSha256.toLowerCase() === currentManifestSha256.toLowerCase()
+  );
+  const prevIsProbeManifest = Boolean(
+    prevReport?.patchManifestPath && isPreTranslateProbeManifestPath(workspace, prevReport.patchManifestPath)
+  );
+  const sameAdapterVerifyDigest = Boolean(
+    currentAdapterVerifyDigest &&
+      prevReport?.adapterVerifyDigest &&
+      currentAdapterVerifyDigest.toLowerCase() === prevReport.adapterVerifyDigest.toLowerCase()
+  );
+  const crossProbeCompatible = Boolean(currentIsProbeManifest && prevIsProbeManifest && sameAdapterVerifyDigest);
+
+  const nextStages: Partial<Record<'boot' | 'direct_scene', SmokeStageSummary>> = {};
+  if (sameManifestSha && prevReport?.stages) {
+    for (const k of ['boot', 'direct_scene'] as const) {
+      const prevStage = prevReport.stages[k];
+      if (prevStage) {
+        nextStages[k] = {
+          ...prevStage,
+          ...(prevStage.patchManifestSha256 ? {} : { patchManifestSha256: prevReport.patchManifestSha256 }),
+        };
+      }
+    }
+  } else if (crossProbeCompatible && prevReport?.stages) {
+    for (const k of ['boot', 'direct_scene'] as const) {
+      const prevStage = prevReport.stages[k];
+      if (prevStage && prevStage.ok) {
+        nextStages[k] = {
+          ...prevStage,
+          ...(prevStage.patchManifestSha256
+            ? {}
+            : prevReport.patchManifestSha256
+              ? { patchManifestSha256: prevReport.patchManifestSha256 }
+              : {}),
+        };
+      }
+    }
+  }
+
+  nextStages[smokeMode] = {
+    ...stageEntry,
+    patchManifestSha256: currentManifestSha256,
+  };
+  return nextStages;
+}
+
+export function countDialogueRegionTransitions(
+  frames: ReadonlyArray<{ dialogueRegionHash?: string }>
+): number {
+  let transitions = 0;
+  let prevHash = '';
+  for (const frame of frames) {
+    const h = typeof frame?.dialogueRegionHash === 'string' ? frame.dialogueRegionHash.trim() : '';
+    if (!h) continue;
+    if (prevHash && prevHash !== h) {
+      transitions++;
+    }
+    prevHash = h;
+  }
+  return transitions;
+}
+
+function preserveProbeStateFields(prev: SmokeRepairState | null): Partial<SmokeRepairState> {
+  if (!prev) return {};
+  return {
+    ...(prev.probeKey !== undefined ? { probeKey: prev.probeKey } : {}),
+    ...(prev.probeFailedRounds !== undefined ? { probeFailedRounds: prev.probeFailedRounds } : {}),
+    ...(prev.probeLastRunAt !== undefined ? { probeLastRunAt: prev.probeLastRunAt } : {}),
+    ...(prev.probeLastOk !== undefined ? { probeLastOk: prev.probeLastOk } : {}),
+    ...(prev.probeLastFailureKind !== undefined ? { probeLastFailureKind: prev.probeLastFailureKind } : {}),
+    ...(prev.probeLastErrorRules !== undefined ? { probeLastErrorRules: prev.probeLastErrorRules } : {}),
+  };
+}
+
+function preserveOverlayStateFields(prev: SmokeRepairState | null): Partial<SmokeRepairState> {
+  if (!prev) return {};
+  return {
+    ...(prev.overlayFailedRounds !== undefined ? { overlayFailedRounds: prev.overlayFailedRounds } : {}),
+    ...(prev.overlayLastRunAt !== undefined ? { overlayLastRunAt: prev.overlayLastRunAt } : {}),
+    ...(prev.overlayLastOk !== undefined ? { overlayLastOk: prev.overlayLastOk } : {}),
+    ...(prev.overlayLastFailureKind !== undefined ? { overlayLastFailureKind: prev.overlayLastFailureKind } : {}),
+    ...(prev.overlayLastErrorRules !== undefined ? { overlayLastErrorRules: prev.overlayLastErrorRules } : {}),
+    ...(prev.overlayLastDigest !== undefined ? { overlayLastDigest: prev.overlayLastDigest } : {}),
+    ...(prev.overlayUnlockedAt !== undefined ? { overlayUnlockedAt: prev.overlayUnlockedAt } : {}),
+    ...(prev.overlayUnlockedDigest !== undefined ? { overlayUnlockedDigest: prev.overlayUnlockedDigest } : {}),
+    ...(prev.overlayUnlockedFiles !== undefined ? { overlayUnlockedFiles: prev.overlayUnlockedFiles } : {}),
+  };
+}
+
+function clearedOverlayStateFields(prev: SmokeRepairState | null, nowIso: string): Partial<SmokeRepairState> {
+  if (!prev) return {};
+  const hasOverlayHistory =
+    prev.overlayFailedRounds !== undefined ||
+    prev.overlayLastRunAt !== undefined ||
+    prev.overlayLastDigest !== undefined ||
+    prev.overlayUnlockedAt !== undefined;
+  if (!hasOverlayHistory) return {};
+  return {
+    ...preserveOverlayStateFields(prev),
+    overlayFailedRounds: 0,
+    overlayLastRunAt: nowIso,
+    overlayLastOk: true,
+    overlayLastFailureKind: undefined,
+    overlayLastErrorRules: [],
+  };
+}
+
+function writeSmokeRepairStateFile(ws: string, state: SmokeRepairState): void {
+  const cleanState: SmokeRepairState = { ...state };
+  if (cleanState.probeLastFailureKind === undefined) delete cleanState.probeLastFailureKind;
+  if (cleanState.overlayLastFailureKind === undefined) delete cleanState.overlayLastFailureKind;
+  const p = path.join(ws, SMOKE_REPAIR_REL);
+  if (!isSymlinkPath(p)) {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify(cleanState, null, 2) + '\n', 'utf8');
+  }
+}
+
 function updateSmokeRepairState(
   workspace: string,
   ok: boolean,
   errorRules: string[],
   maxRepairRounds: number,
-  options: { isInfraFailure?: boolean; mode?: 'manifest' | 'overlay' } = {}
+  options: { isInfraFailure?: boolean } = {}
 ): SmokeRepairState {
   const ws = realpathSafe(workspace);
   const resultsDigest = computeResultsDigest(ws);
@@ -421,32 +669,22 @@ function updateSmokeRepairState(
   const prevFailed = sameRunSeries ? prev!.failedRounds : 0;
   const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
   const isInfra = Boolean(!ok && options.isInfraFailure);
+  const preservedProbe = preserveProbeStateFields(prev);
+  const overlayFields = ok ? clearedOverlayStateFields(prev, nowIso) : preserveOverlayStateFields(prev);
 
   let next: SmokeRepairState;
   if (ok) {
-    if (options.mode === 'overlay' && sameRunSeries && prevFailed > 0) {
-      // Diagnostic overlay runs must NOT wipe prior manifest auto-repair failure rounds.
-      next = {
-        schema: 1,
-        resultsDigest,
-        failedRounds: prevFailed,
-        maxRepairRounds,
-        lastRunAt: nowIso,
-        lastOk: Boolean(prev?.lastOk),
-        ...(prev?.lastFailureKind ? { lastFailureKind: prev.lastFailureKind } : {}),
-        lastErrorRules: prev?.lastErrorRules ?? [],
-      };
-    } else {
-      next = {
-        schema: 1,
-        resultsDigest,
-        failedRounds: 0,
-        maxRepairRounds,
-        lastRunAt: nowIso,
-        lastOk: true,
-        lastErrorRules: [],
-      };
-    }
+    next = {
+      schema: 1,
+      resultsDigest,
+      failedRounds: 0,
+      maxRepairRounds,
+      lastRunAt: nowIso,
+      lastOk: true,
+      lastErrorRules: [],
+      ...preservedProbe,
+      ...overlayFields,
+    };
   } else if (isInfra) {
     // Harness/tooling failures must NOT consume patch auto-repair rounds or wipe prior patch error rules.
     next = {
@@ -462,6 +700,8 @@ function updateSmokeRepairState(
         at: nowIso,
         rules: errorRules,
       },
+      ...preservedProbe,
+      ...overlayFields,
     };
   } else {
     next = {
@@ -473,15 +713,198 @@ function updateSmokeRepairState(
       lastOk: false,
       lastFailureKind: 'patch',
       lastErrorRules: errorRules,
+      ...preservedProbe,
+      ...overlayFields,
     };
   }
 
-  const p = path.join(ws, SMOKE_REPAIR_REL);
-  if (!isSymlinkPath(p)) {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(next, null, 2) + '\n', 'utf8');
+  writeSmokeRepairStateFile(ws, next);
+  return next;
+}
+
+function updateProbeSmokeRepairState(
+  workspace: string,
+  probeKey: string,
+  ok: boolean,
+  errorRules: string[],
+  maxRepairRounds: number,
+  options: { isInfraFailure?: boolean } = {}
+): SmokeRepairState {
+  const ws = realpathSafe(workspace);
+  const prev = readSmokeRepairState(ws);
+  const sameProbeSeries = Boolean(prev && prev.probeKey === probeKey);
+  const prevFailed = sameProbeSeries ? (prev!.probeFailedRounds ?? 0) : 0;
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const isInfra = Boolean(!ok && options.isInfraFailure);
+
+  let probeFailedRounds = prevFailed;
+  let probeLastOk = true;
+  let probeLastFailureKind: 'patch' | 'harness' | undefined;
+  let probeLastErrorRules: string[] = [];
+
+  if (ok) {
+    probeFailedRounds = 0;
+    probeLastOk = true;
+    probeLastErrorRules = [];
+  } else if (isInfra) {
+    probeFailedRounds = prevFailed;
+    probeLastOk = prevFailed === 0 ? false : Boolean(prev?.probeLastOk);
+    probeLastFailureKind = prevFailed > 0 ? (prev?.probeLastFailureKind ?? 'patch') : 'harness';
+    probeLastErrorRules =
+      prevFailed > 0 && prev?.probeLastErrorRules?.length ? prev.probeLastErrorRules : errorRules;
+  } else {
+    probeFailedRounds = prevFailed + 1;
+    probeLastOk = false;
+    probeLastFailureKind = 'patch';
+    probeLastErrorRules = errorRules;
+  }
+
+  const overlayFields = ok ? clearedOverlayStateFields(prev, nowIso) : preserveOverlayStateFields(prev);
+  const next: SmokeRepairState = prev
+    ? {
+        ...prev,
+        ...overlayFields,
+        probeKey,
+        probeFailedRounds,
+        probeLastRunAt: nowIso,
+        probeLastOk,
+        probeLastFailureKind,
+        probeLastErrorRules,
+      }
+    : {
+        schema: 1,
+        resultsDigest: computeResultsDigest(ws),
+        failedRounds: 0,
+        maxRepairRounds,
+        lastRunAt: nowIso,
+        lastOk: true,
+        lastErrorRules: [],
+        probeKey,
+        probeFailedRounds,
+        probeLastRunAt: nowIso,
+        probeLastOk,
+        ...(probeLastFailureKind ? { probeLastFailureKind } : {}),
+        probeLastErrorRules,
+      };
+  if (ok && next.probeLastFailureKind === undefined) {
+    delete next.probeLastFailureKind;
+  }
+
+  // Only persist when a probe failure occurred or repair-state.json already exists on disk,
+  // so passing pre-translate probes do not create repair-state.json on a clean workspace.
+  const shouldPersist = Boolean((!ok && !isInfra) || prev !== null);
+  if (shouldPersist) {
+    writeSmokeRepairStateFile(ws, next);
   }
   return next;
+}
+
+function updateOverlaySmokeRepairState(
+  workspace: string,
+  overlayDigest: string,
+  ok: boolean,
+  errorRules: string[],
+  maxRepairRounds: number,
+  options: { isInfraFailure?: boolean } = {}
+): SmokeRepairState {
+  const ws = realpathSafe(workspace);
+  const prev = readSmokeRepairState(ws);
+  // Workspace-scoped consecutive failure counter: changing overlayPath/overlayDigest does NOT reset it.
+  const prevFailed = prev?.overlayFailedRounds ?? 0;
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const isInfra = Boolean(!ok && options.isInfraFailure);
+
+  let overlayFailedRounds = prevFailed;
+  let overlayLastOk = true;
+  let overlayLastFailureKind: 'patch' | 'harness' | undefined;
+  let overlayLastErrorRules: string[] = [];
+
+  if (ok) {
+    overlayFailedRounds = 0;
+    overlayLastOk = true;
+    overlayLastErrorRules = [];
+  } else if (isInfra) {
+    overlayFailedRounds = prevFailed;
+    overlayLastOk = prevFailed === 0 ? false : Boolean(prev?.overlayLastOk);
+    overlayLastFailureKind = prevFailed > 0 ? (prev?.overlayLastFailureKind ?? 'patch') : 'harness';
+    overlayLastErrorRules =
+      prevFailed > 0 && prev?.overlayLastErrorRules?.length ? prev.overlayLastErrorRules : errorRules;
+  } else {
+    overlayFailedRounds = prevFailed + 1;
+    overlayLastOk = false;
+    overlayLastFailureKind = 'patch';
+    overlayLastErrorRules = errorRules;
+  }
+
+  const next: SmokeRepairState = prev
+    ? {
+        ...prev,
+        overlayFailedRounds,
+        overlayLastRunAt: nowIso,
+        overlayLastOk,
+        overlayLastFailureKind,
+        overlayLastErrorRules,
+        overlayLastDigest: overlayDigest,
+      }
+    : {
+        schema: 1,
+        resultsDigest: computeResultsDigest(ws),
+        failedRounds: 0,
+        maxRepairRounds,
+        lastRunAt: nowIso,
+        lastOk: true,
+        lastErrorRules: [],
+        overlayFailedRounds,
+        overlayLastRunAt: nowIso,
+        overlayLastOk,
+        ...(overlayLastFailureKind ? { overlayLastFailureKind } : {}),
+        overlayLastErrorRules,
+        overlayLastDigest: overlayDigest,
+      };
+
+  const shouldPersist = Boolean((!ok && !isInfra) || prev !== null);
+  if (shouldPersist) {
+    writeSmokeRepairStateFile(ws, next);
+  }
+  return next;
+}
+
+/**
+ * Unlocks the workspace overlay smoke fuse ONLY when `vn_re_trace(mode="io_trace", overlayPath=...)`
+ * confirms at least one staged overlay file was actually opened/read/loaded by the target process.
+ */
+export function recordOverlayTraceUnlock(
+  workspace: string,
+  evidence: { overlayDigest: string; openedFiles: string[] }
+): { unlocked: boolean; state: SmokeRepairState | null } {
+  const ws = realpathSafe(workspace);
+  const openedFiles = (evidence.openedFiles ?? []).map((f) => String(f ?? '').trim()).filter(Boolean);
+  const prev = readSmokeRepairState(ws);
+  if (openedFiles.length === 0) {
+    return { unlocked: false, state: prev };
+  }
+
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const base: SmokeRepairState = prev ?? {
+    schema: 1,
+    resultsDigest: computeResultsDigest(ws),
+    failedRounds: 0,
+    maxRepairRounds: DEFAULT_SMOKE_CONFIG.maxRepairRounds,
+    lastRunAt: nowIso,
+    lastOk: true,
+    lastErrorRules: [],
+  };
+  const next: SmokeRepairState = {
+    ...base,
+    overlayFailedRounds: 0,
+    overlayLastFailureKind: undefined,
+    overlayLastErrorRules: [],
+    overlayUnlockedAt: nowIso,
+    overlayUnlockedDigest: evidence.overlayDigest,
+    overlayUnlockedFiles: openedFiles.slice(0, 20),
+  };
+  writeSmokeRepairStateFile(ws, next);
+  return { unlocked: true, state: readSmokeRepairState(ws) ?? next };
 }
 
 function pruneSmokeFailureDirs(workspace: string, maxRetained = MAX_RETAINED_SMOKE_FAILURES): void {
@@ -728,7 +1151,12 @@ function overlaySingleFileIntoSandbox(
 export function prepareSmokeSandbox(
   workspace: string,
   patchManifestPath: string,
-  options: { exeOverride?: string; proxyBinDir?: string | null } = {}
+  options: {
+    exeOverride?: string;
+    proxyBinDir?: string | null;
+    homeDir?: string | null;
+    sceneJumpOverlay?: string | null;
+  } = {}
 ): {
   mode: 'manifest';
   runId: string;
@@ -739,6 +1167,8 @@ export function prepareSmokeSandbox(
   exePath: string;
   exeArch: 'x86' | 'x64' | 'unknown';
   usedProxyDll?: string;
+  sceneJumpOverlay?: string;
+  sceneJumpFiles?: SmokeOverlayFileEntry[];
   cleanup: () => void;
 } {
   const ws = realpathSafe(workspace);
@@ -755,12 +1185,60 @@ export function prepareSmokeSandbox(
   } catch {
     throw new SmokeError(`补丁清单不是合法 JSON：${patchManifestPath}`);
   }
-  if (manifest.schema !== 1 || manifest.format !== 'papercup-delta-patch' || !Array.isArray(manifest.artifacts)) {
+  if (
+    manifest.schema !== 1 ||
+    (manifest.format && manifest.format !== 'papercup-delta-patch') ||
+    !Array.isArray(manifest.artifacts)
+  ) {
     throw new SmokeError(`补丁清单格式无效（期望 papercup-delta-patch schema=1）：${patchManifestPath}`);
+  }
+  if (!manifest.format) {
+    manifest.format = 'papercup-delta-patch';
   }
 
   const patchDir = path.dirname(absManifest);
-  const exeInfo = inspectPrimaryGameExe(ws);
+  const rawSceneJump = options.sceneJumpOverlay?.trim() || '';
+  let validatedSceneJumpDir: string | null = null;
+  let validatedSceneJumpRel: string | undefined;
+  const sceneJumpSourceFiles: Array<{ srcFull: string; relInside: string }> = [];
+  if (rawSceneJump) {
+    const absJump = path.isAbsolute(rawSceneJump) ? path.resolve(rawSceneJump) : path.resolve(ws, rawSceneJump);
+    const jumpRelCheck = path.relative(ws, absJump);
+    if (!jumpRelCheck || jumpRelCheck.startsWith('..') || path.isAbsolute(jumpRelCheck)) {
+      throw new SmokeError(`sceneJumpOverlay 必须位于当前工作区子目录内：${rawSceneJump}`);
+    }
+    if (isSymlinkPath(absJump) || !fs.existsSync(absJump) || !fs.statSync(absJump).isDirectory()) {
+      throw new SmokeError(`sceneJumpOverlay 目录不存在或不是常规目录（或为符号链接）：${rawSceneJump}`);
+    }
+    const realJump = realpathSafe(absJump);
+    const realJumpCheck = path.relative(ws, realJump);
+    if (!realJumpCheck || realJumpCheck.startsWith('..') || path.isAbsolute(realJumpCheck)) {
+      throw new SmokeError(`sceneJumpOverlay 真实路径越界：${rawSceneJump}`);
+    }
+    const walkJump = (curDir: string) => {
+      for (const ent of fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = path.join(curDir, ent.name);
+        if (isSymlinkPath(full)) continue;
+        const low = ent.name.toLowerCase();
+        if (ent.isDirectory()) {
+          if (ent.name.startsWith('.')) continue;
+          walkJump(full);
+        } else if (ent.isFile()) {
+          if (ent.name.startsWith('.') || low.endsWith('.bak')) continue;
+          const relInside = toPosix(path.relative(absJump, full));
+          if (relInside) sceneJumpSourceFiles.push({ srcFull: full, relInside });
+        }
+      }
+    };
+    walkJump(absJump);
+    if (!sceneJumpSourceFiles.length) {
+      throw new SmokeError(`sceneJumpOverlay 目录内没有可用于叠加的场景直达触发文件：${rawSceneJump}`);
+    }
+    sceneJumpSourceFiles.sort((a, b) => a.relInside.localeCompare(b.relInside));
+    validatedSceneJumpDir = absJump;
+    validatedSceneJumpRel = displayRel(absJump, ws);
+  }
+  const exeInfo = inspectPrimaryGameExe(ws, { homeDir: options.homeDir ?? null });
   const chosenExeRel = toPosix(
     options.exeOverride?.trim() || manifest.hook?.target_exe || exeInfo.exeRel || ''
   );
@@ -877,6 +1355,16 @@ export function prepareSmokeSandbox(
       }
     }
 
+    let sceneJumpFiles: SmokeOverlayFileEntry[] | undefined;
+    if (validatedSceneJumpDir && sceneJumpSourceFiles.length > 0) {
+      sceneJumpFiles = [];
+      for (const jf of sceneJumpSourceFiles) {
+        const overlaid = overlaySingleFileIntoSandbox(sandboxDir, jf.srcFull, jf.relInside);
+        const { originalBytes: _orig, ...entry } = overlaid;
+        sceneJumpFiles.push(entry);
+      }
+    }
+
     return {
       mode: 'manifest',
       runId,
@@ -887,12 +1375,182 @@ export function prepareSmokeSandbox(
       exePath,
       exeArch,
       ...(usedProxyDll ? { usedProxyDll } : {}),
+      ...(validatedSceneJumpRel ? { sceneJumpOverlay: validatedSceneJumpRel } : {}),
+      ...(sceneJumpFiles ? { sceneJumpFiles } : {}),
       cleanup,
     };
   } catch (err) {
     cleanup();
     throw err;
   }
+}
+
+interface OverlaySourceSpec {
+  absOverlay: string;
+  isFile: boolean;
+  resolvedTarget: string;
+}
+
+function resolveOverlaySourceSpec(
+  ws: string,
+  overlayPath: string,
+  overlayTarget?: string | null,
+  homeDir?: string | null
+): OverlaySourceSpec {
+  const absOverlay = path.isAbsolute(overlayPath) ? path.resolve(overlayPath) : path.resolve(ws, overlayPath);
+  if (isSymlinkPath(absOverlay) || !fs.existsSync(absOverlay)) {
+    throw new SmokeError(`覆盖文件或目录不存在（或为符号链接）：${overlayPath}`);
+  }
+  const st = fs.statSync(absOverlay);
+  if (!st.isFile() && !st.isDirectory()) {
+    throw new SmokeError(`overlayPath 必须是常规文件或目录：${overlayPath}`);
+  }
+
+  let resolvedTarget = overlayTarget?.trim() ? toPosix(overlayTarget.trim()).replace(/\/+$/, '') : '';
+  if (st.isFile() && !resolvedTarget) {
+    const baseLow = path.basename(absOverlay).toLowerCase();
+    const detected = scanWorkspace(ws, homeDir ?? null).hits.filter(
+      (h) => !isBackupOrNonOriginalArchiveRel(h.path) && path.basename(h.path).toLowerCase() === baseLow
+    );
+    if (detected.length === 1) {
+      resolvedTarget = toPosix(detected[0].path);
+    } else if (detected.length > 1) {
+      throw new SmokeError(
+        `overlayPath 是单文件「${path.basename(absOverlay)}」，工作区存在多个同名封包（${detected.map((d) => d.path).join('、')}），请通过 overlayTarget 显式指定目标相对路径。`
+      );
+    } else {
+      throw new SmokeError(
+        `overlayPath 是单文件「${path.basename(absOverlay)}」，请通过 overlayTarget 指定其在游戏目录中的相对路径（例如 gyakumajyo_try/data.pac）。`
+      );
+    }
+  }
+
+  return {
+    absOverlay,
+    isFile: st.isFile(),
+    resolvedTarget,
+  };
+}
+
+function stageOverlayFilesIntoSandbox(params: {
+  sandboxDir: string;
+  chosenExeRel: string;
+  overlayPathInput: string;
+  spec: OverlaySourceSpec;
+  contextLabel: string;
+  enforceShrinkGuard: boolean;
+}): {
+  overlayPath: string;
+  overlayTarget?: string;
+  overlayDigest: string;
+  overlayFiles: SmokeOverlayFileEntry[];
+  overlayAbsFiles: Array<{ rel: string; absPath: string }>;
+} {
+  const { sandboxDir, chosenExeRel, overlayPathInput, spec, contextLabel, enforceShrinkGuard } = params;
+  const sandboxBasenames = collectSandboxBasenameMap(sandboxDir);
+  const overlayFiles: SmokeOverlayFileEntry[] = [];
+  let resolvedTarget = spec.resolvedTarget;
+
+  const stageCheckedOverlayFile = (srcFile: string, targetRel: string) => {
+    const overlaid = overlaySingleFileIntoSandbox(sandboxDir, srcFile, targetRel);
+    const ext = path.posix.extname(overlaid.rel).toLowerCase();
+    if (enforceShrinkGuard && overlaid.existedBefore && !NON_ARCHIVE_OVERLAY_EXTS.has(ext)) {
+      assertNoDestructiveShrinkReplace(
+        {
+          action: 'replace',
+          targetRel: overlaid.rel,
+          originalBytes: overlaid.originalBytes,
+          replacementBytes: overlaid.bytes,
+          contextLabel,
+        },
+        (msg) => new SmokeError(msg)
+      );
+    }
+    const { originalBytes: _orig, ...entry } = overlaid;
+    overlayFiles.push(entry);
+  };
+
+  if (spec.isFile) {
+    stageCheckedOverlayFile(spec.absOverlay, resolvedTarget);
+  } else {
+    const collectedEntries: Array<{ full: string; relInside: string }> = [];
+    const walkOverlay = (curDir: string) => {
+      for (const ent of fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = path.join(curDir, ent.name);
+        if (isSymlinkPath(full)) continue;
+        const low = ent.name.toLowerCase();
+        if (ent.isDirectory()) {
+          if (ent.name.startsWith('.')) continue;
+          walkOverlay(full);
+        } else if (ent.isFile()) {
+          if (ent.name.startsWith('.') || low.endsWith('.bak')) continue;
+          const relInside = toPosix(path.relative(spec.absOverlay, full));
+          if (resolvedTarget && pathStartsWithPrefix(relInside, resolvedTarget)) {
+            throw new SmokeError(
+              `overlayPath 目录内已包含「${resolvedTarget}/」子目录（命中 ${relInside}），再传 overlayTarget="${resolvedTarget}" 会导致双层嵌套路径且无法覆盖原文件；请省略 overlayTarget 后重试。`
+            );
+          }
+          collectedEntries.push({ full, relInside });
+        }
+      }
+    };
+    walkOverlay(spec.absOverlay);
+    if (!collectedEntries.length) {
+      throw new SmokeError(`overlayPath 目录内没有可用于覆盖沙箱的文件：${overlayPathInput}`);
+    }
+
+    const rawExeSubdir = toPosix(path.posix.dirname(chosenExeRel)).replace(/\/+$/, '');
+    const exeSubdir = rawExeSubdir && rawExeSubdir !== '.' ? rawExeSubdir : '';
+    if (
+      !resolvedTarget &&
+      exeSubdir &&
+      collectedEntries.every((e) => !pathStartsWithPrefix(e.relInside, exeSubdir)) &&
+      collectedEntries.every((e) => !fs.existsSync(path.join(sandboxDir, ...e.relInside.split('/')))) &&
+      collectedEntries.every((e) => !sandboxBasenames.has(path.posix.basename(e.relInside).toLowerCase()))
+    ) {
+      resolvedTarget = exeSubdir;
+    }
+
+    const prefix = resolvedTarget ? `${resolvedTarget.replace(/\/+$/, '')}/` : '';
+    for (const entry of collectedEntries) {
+      stageCheckedOverlayFile(entry.full, `${prefix}${entry.relInside}`);
+    }
+    overlayFiles.sort((a, b) => a.rel.localeCompare(b.rel));
+  }
+
+  // General invariant: prevent silent no-op ("ghost") overlays that miss existing game files.
+  const replacedAny = overlayFiles.some((f) => f.existedBefore);
+  if (!replacedAny) {
+    const misplacedHints: string[] = [];
+    for (const f of overlayFiles) {
+      const baseKey = path.posix.basename(f.rel).toLowerCase();
+      const existingMatches = sandboxBasenames.get(baseKey);
+      if (existingMatches && existingMatches.length > 0) {
+        misplacedHints.push(`「${f.rel}」未命中原文件（沙箱中同名文件位于 ${existingMatches.slice(0, 2).join('、')}）`);
+      }
+    }
+    if (misplacedHints.length > 0) {
+      throw new SmokeError(
+        `覆盖直测未替换任何已有游戏文件，疑似路径错位：${misplacedHints.slice(0, 3).join('；')}。请修正 overlayPath 目录结构或 overlayTarget。`
+      );
+    }
+  }
+
+  const overlayDigest = sha256Hex(
+    Buffer.from(overlayFiles.map((f) => `${f.rel}:${f.sha256}`).join('\n'), 'utf8')
+  );
+  const overlayAbsFiles = overlayFiles.map((f) => ({
+    rel: f.rel,
+    absPath: path.join(sandboxDir, ...f.rel.split('/')),
+  }));
+
+  return {
+    overlayPath: spec.absOverlay.replace(/\\/g, '/'),
+    ...(resolvedTarget ? { overlayTarget: resolvedTarget } : {}),
+    overlayDigest,
+    overlayFiles,
+    overlayAbsFiles,
+  };
 }
 
 /**
@@ -923,39 +1581,12 @@ export function prepareSmokeSandboxFromOverlay(
 } {
   const ws = realpathSafe(workspace);
   const wsPaths = resolveWorkspacePaths(ws);
-  const absOverlay = path.isAbsolute(overlayPath) ? path.resolve(overlayPath) : path.resolve(ws, overlayPath);
-  if (isSymlinkPath(absOverlay) || !fs.existsSync(absOverlay)) {
-    throw new SmokeError(`覆盖文件或目录不存在（或为符号链接）：${overlayPath}`);
-  }
-  const st = fs.statSync(absOverlay);
-  if (!st.isFile() && !st.isDirectory()) {
-    throw new SmokeError(`overlayPath 必须是常规文件或目录：${overlayPath}`);
-  }
-
-  const exeInfo = inspectPrimaryGameExe(ws);
+  const exeInfo = inspectPrimaryGameExe(ws, { homeDir: options.homeDir ?? null });
   const chosenExeRel = toPosix(options.exeOverride?.trim() || exeInfo.exeRel || '');
   if (!chosenExeRel) {
     throw new SmokeError('工作区中未找到游戏主程序 (.exe)，无法执行运行时冒烟测试；可通过 exe 参数显式指定。');
   }
-
-  let resolvedTarget = options.overlayTarget?.trim() ? toPosix(options.overlayTarget.trim()).replace(/\/+$/, '') : '';
-  if (st.isFile() && !resolvedTarget) {
-    const baseLow = path.basename(absOverlay).toLowerCase();
-    const detected = scanWorkspace(ws, options.homeDir ?? null).hits.filter(
-      (h) => !isBackupOrNonOriginalArchiveRel(h.path) && path.basename(h.path).toLowerCase() === baseLow
-    );
-    if (detected.length === 1) {
-      resolvedTarget = toPosix(detected[0].path);
-    } else if (detected.length > 1) {
-      throw new SmokeError(
-        `overlayPath 是单文件「${path.basename(absOverlay)}」，工作区存在多个同名封包（${detected.map((d) => d.path).join('、')}），请通过 overlayTarget 显式指定目标相对路径。`
-      );
-    } else {
-      throw new SmokeError(
-        `overlayPath 是单文件「${path.basename(absOverlay)}」，请通过 overlayTarget 指定其在游戏目录中的相对路径（例如 gyakumajyo_try/data.pac）。`
-      );
-    }
-  }
+  const spec = resolveOverlaySourceSpec(ws, overlayPath, options.overlayTarget, options.homeDir);
 
   const runId = `run-${Date.now()}-${String(++smokeRunSeq).padStart(3, '0')}-${process.pid}`;
   const sandboxDir = wsPaths.smokeSandboxDir(runId);
@@ -971,81 +1602,14 @@ export function prepareSmokeSandboxFromOverlay(
 
   try {
     hardlinkWorkspaceToSandbox(ws, sandboxDir, chosenExeRel);
-    const sandboxBasenames = collectSandboxBasenameMap(sandboxDir);
-    const overlayFiles: SmokeOverlayFileEntry[] = [];
-
-    const stageCheckedOverlayFile = (srcFile: string, targetRel: string) => {
-      const overlaid = overlaySingleFileIntoSandbox(sandboxDir, srcFile, targetRel);
-      const ext = path.posix.extname(overlaid.rel).toLowerCase();
-      if (overlaid.existedBefore && !NON_ARCHIVE_OVERLAY_EXTS.has(ext)) {
-        assertNoDestructiveShrinkReplace(
-          {
-            action: 'replace',
-            targetRel: overlaid.rel,
-            originalBytes: overlaid.originalBytes,
-            replacementBytes: overlaid.bytes,
-            contextLabel: 'vn_smoke_test(overlay)',
-          },
-          (msg) => new SmokeError(msg)
-        );
-      }
-      const { originalBytes: _orig, ...entry } = overlaid;
-      overlayFiles.push(entry);
-    };
-
-    if (st.isFile()) {
-      stageCheckedOverlayFile(absOverlay, resolvedTarget);
-    } else {
-      const prefix = resolvedTarget ? `${resolvedTarget.replace(/\/+$/, '')}/` : '';
-      const walkOverlay = (curDir: string) => {
-        for (const ent of fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-          const full = path.join(curDir, ent.name);
-          if (isSymlinkPath(full)) continue;
-          const low = ent.name.toLowerCase();
-          if (ent.isDirectory()) {
-            if (ent.name.startsWith('.')) continue;
-            walkOverlay(full);
-          } else if (ent.isFile()) {
-            if (ent.name.startsWith('.') || low.endsWith('.bak')) continue;
-            const relInside = toPosix(path.relative(absOverlay, full));
-            if (resolvedTarget && pathStartsWithPrefix(relInside, resolvedTarget)) {
-              throw new SmokeError(
-                `overlayPath 目录内已包含「${resolvedTarget}/」子目录（命中 ${relInside}），再传 overlayTarget="${resolvedTarget}" 会导致双层嵌套路径且无法覆盖原文件；请省略 overlayTarget 后重试。`
-              );
-            }
-            const targetRel = `${prefix}${relInside}`;
-            stageCheckedOverlayFile(full, targetRel);
-          }
-        }
-      };
-      walkOverlay(absOverlay);
-      if (!overlayFiles.length) {
-        throw new SmokeError(`overlayPath 目录内没有可用于覆盖沙箱的文件：${overlayPath}`);
-      }
-      overlayFiles.sort((a, b) => a.rel.localeCompare(b.rel));
-    }
-
-    // General invariant: prevent silent no-op ("ghost") overlays that miss existing game files.
-    const replacedAny = overlayFiles.some((f) => f.existedBefore);
-    if (!replacedAny) {
-      const misplacedHints: string[] = [];
-      for (const f of overlayFiles) {
-        const baseKey = path.posix.basename(f.rel).toLowerCase();
-        const existingMatches = sandboxBasenames.get(baseKey);
-        if (existingMatches && existingMatches.length > 0) {
-          misplacedHints.push(`「${f.rel}」未命中原文件（沙箱中同名文件位于 ${existingMatches.slice(0, 2).join('、')}）`);
-        }
-      }
-      if (misplacedHints.length > 0) {
-        throw new SmokeError(
-          `覆盖直测未替换任何已有游戏文件，疑似路径错位：${misplacedHints.slice(0, 3).join('；')}。请修正 overlayPath 目录结构或 overlayTarget。`
-        );
-      }
-    }
-
-    const overlayDigest = sha256Hex(
-      Buffer.from(overlayFiles.map((f) => `${f.rel}:${f.sha256}`).join('\n'), 'utf8')
-    );
+    const staged = stageOverlayFilesIntoSandbox({
+      sandboxDir,
+      chosenExeRel,
+      overlayPathInput: overlayPath,
+      spec,
+      contextLabel: 'vn_smoke_test(overlay)',
+      enforceShrinkGuard: true,
+    });
     const exePath = resolveSandboxExeAndSave(sandboxDir, chosenExeRel);
     const detectedArch = readPeArchitecture(exePath);
     const exeArch = detectedArch !== 'unknown' ? detectedArch : exeInfo.arch;
@@ -1054,10 +1618,10 @@ export function prepareSmokeSandboxFromOverlay(
       mode: 'overlay',
       runId,
       sandboxDir,
-      overlayPath: absOverlay.replace(/\\/g, '/'),
-      ...(resolvedTarget ? { overlayTarget: resolvedTarget } : {}),
-      overlayDigest,
-      overlayFiles,
+      overlayPath: staged.overlayPath,
+      ...(staged.overlayTarget ? { overlayTarget: staged.overlayTarget } : {}),
+      overlayDigest: staged.overlayDigest,
+      overlayFiles: staged.overlayFiles,
       exeRel: chosenExeRel,
       exePath,
       exeArch,
@@ -1072,16 +1636,23 @@ export function prepareSmokeSandboxFromOverlay(
 /**
  * Create an isolated hardlink sandbox under `.papercup/tmp/re-trace/<runId>/`
  * for read-only Win32 API / hardware-breakpoint tracing without touching original files.
+ * Optionally stages an external overlay directory or single file for low-cost I/O override verification.
  */
 export function prepareReadOnlyTraceSandbox(
   workspace: string,
-  exeRel: string
+  exeRel: string,
+  options: { homeDir?: string | null; overlayPath?: string; overlayTarget?: string | null } = {}
 ): {
   runId: string;
   sandboxDir: string;
   exeRel: string;
   exePath: string;
   exeArch: 'x86' | 'x64' | 'unknown';
+  overlayPath?: string;
+  overlayTarget?: string;
+  overlayDigest?: string;
+  overlayFiles?: SmokeOverlayFileEntry[];
+  overlayAbsFiles?: Array<{ rel: string; absPath: string }>;
   cleanup: () => void;
 } {
   const ws = realpathSafe(workspace);
@@ -1105,6 +1676,11 @@ export function prepareReadOnlyTraceSandbox(
   }
 
   const normalizedExeRel = toPosix(relCheck);
+  const overlayInput = options.overlayPath?.trim();
+  const overlaySpec = overlayInput
+    ? resolveOverlaySourceSpec(ws, overlayInput, options.overlayTarget, options.homeDir)
+    : null;
+
   const runId = `trace-${Date.now()}-${String(++smokeRunSeq).padStart(3, '0')}-${process.pid}`;
   const sandboxDir = wsPaths.reTraceSandboxDir(runId);
   fs.mkdirSync(sandboxDir, { recursive: true });
@@ -1119,9 +1695,20 @@ export function prepareReadOnlyTraceSandbox(
 
   try {
     hardlinkWorkspaceToSandbox(ws, sandboxDir, normalizedExeRel);
+    const staged =
+      overlaySpec && overlayInput
+        ? stageOverlayFilesIntoSandbox({
+            sandboxDir,
+            chosenExeRel: normalizedExeRel,
+            overlayPathInput: overlayInput,
+            spec: overlaySpec,
+            contextLabel: 'vn_re_trace(overlay)',
+            enforceShrinkGuard: false,
+          })
+        : null;
     const exePath = resolveSandboxExeAndSave(sandboxDir, normalizedExeRel);
     const detectedArch = readPeArchitecture(exePath);
-    const exeInfo = inspectPrimaryGameExe(ws);
+    const exeInfo = inspectPrimaryGameExe(ws, { homeDir: options.homeDir ?? null });
     const exeArch = detectedArch !== 'unknown' ? detectedArch : exeInfo.arch;
     return {
       runId,
@@ -1129,6 +1716,15 @@ export function prepareReadOnlyTraceSandbox(
       exeRel: normalizedExeRel,
       exePath,
       exeArch,
+      ...(staged
+        ? {
+            overlayPath: staged.overlayPath,
+            ...(staged.overlayTarget ? { overlayTarget: staged.overlayTarget } : {}),
+            overlayDigest: staged.overlayDigest,
+            overlayFiles: staged.overlayFiles,
+            overlayAbsFiles: staged.overlayAbsFiles,
+          }
+        : {}),
       cleanup,
     };
   } catch (err) {
@@ -1472,6 +2068,8 @@ export function isUniformColorPng(filePath: string): { uniform: boolean; r?: num
     let g0 = -1;
     let b0 = -1;
     const tolerance = 4;
+    let totalPixels = 0;
+    let diffPixels = 0;
 
     for (let y = 0; y < height; y++) {
       const rowOff = y * (stride + 1);
@@ -1494,6 +2092,7 @@ export function isUniformColorPng(filePath: string): { uniform: boolean; r?: num
         const r = curRow[idx];
         const g = curRow[idx + 1];
         const bl = curRow[idx + 2];
+        totalPixels++;
         if (r0 < 0) {
           r0 = r;
           g0 = g;
@@ -1503,17 +2102,78 @@ export function isUniformColorPng(filePath: string): { uniform: boolean; r?: num
           Math.abs(g - g0) > tolerance ||
           Math.abs(bl - b0) > tolerance
         ) {
-          return { uniform: false };
+          diffPixels++;
         }
       }
       const swap = prevRow;
       prevRow = curRow;
       curRow = swap;
     }
-    return { uniform: true, r: r0, g: g0, b: b0 };
+    if (totalPixels === 0 || diffPixels * 200 < totalPixels) {
+      return { uniform: true, r: r0, g: g0, b: b0 };
+    }
+    return { uniform: false };
   } catch {
     return { uniform: false };
   }
+}
+
+function isUniformBlackCheck(u: { uniform: boolean; r?: number; g?: number; b?: number }): boolean {
+  return Boolean(
+    u.uniform &&
+      typeof u.r === 'number' &&
+      typeof u.g === 'number' &&
+      typeof u.b === 'number' &&
+      u.r <= 8 &&
+      u.g <= 8 &&
+      u.b <= 8
+  );
+}
+
+function buildDirectEnvBlackAttribution(
+  driverResult: SmokeDriverRunResult,
+  framesChecked: number
+): {
+  isEnvBlack: boolean;
+  reason: string;
+  evidence: Record<string, unknown>;
+} | undefined {
+  if (driverResult.inactiveDesktop === true) {
+    const threadDesk = driverResult.threadDesktop || 'unknown';
+    const inputDesk = driverResult.inputDesktop || 'unknown';
+    return {
+      isEnvBlack: true,
+      reason: `当前服务端进程运行在非活动桌面（threadDesktop=${threadDesk}, inputDesktop=${inputDesk}），Windows DWM 不会合成非活动桌面的 D3D11/OpenGL 窗口画面，因此 WGC/PrintWindow 均无法抓取真实像素（不计入补丁自修次数）；请在正常用户桌面终端启动 Paper Cup 服务端后重试冒烟。`,
+      evidence: {
+        captureMethod: driverResult.captureMethod ?? 'unknown',
+        desktopLocked: Boolean(driverResult.desktopLocked),
+        inactiveDesktop: true,
+        threadDesktop: threadDesk,
+        inputDesktop: inputDesk,
+        ...(driverResult.wgcDiag ? { wgcDiag: driverResult.wgcDiag } : {}),
+        framesChecked,
+      },
+    };
+  }
+  if (driverResult.desktopLocked === true || driverResult.captureMethod === 'black_fallback') {
+    return {
+      isEnvBlack: true,
+      reason:
+        driverResult.desktopLocked === true
+          ? '当前 Windows 桌面处于锁屏或无交互会话状态（desktopLocked=true），无法截取真实游戏画面（所有截图均为环境黑屏，非补丁问题）。'
+          : '截图管线（WGC / PrintWindow / CopyFromScreen）均未能捕获有效画面并回退为空白黑帧（captureMethod=black_fallback，环境/渲染采集受限，非补丁问题）。',
+      evidence: {
+        captureMethod: driverResult.captureMethod ?? 'unknown',
+        desktopLocked: Boolean(driverResult.desktopLocked),
+        inactiveDesktop: Boolean(driverResult.inactiveDesktop),
+        ...(driverResult.threadDesktop ? { threadDesktop: driverResult.threadDesktop } : {}),
+        ...(driverResult.inputDesktop ? { inputDesktop: driverResult.inputDesktop } : {}),
+        ...(driverResult.wgcDiag ? { wgcDiag: driverResult.wgcDiag } : {}),
+        framesChecked,
+      },
+    };
+  }
+  return undefined;
 }
 
 export function evaluateSmokeRules(params: {
@@ -1523,10 +2183,17 @@ export function evaluateSmokeRules(params: {
   textractorConfigured: boolean;
   textractorArchMismatch?: { exeArch: 'x86' | 'x64' };
   leProfileWarning?: string;
+  leFallbackWarning?: string;
   visionEnabled: boolean;
   visionSkippedByParam?: boolean;
   probeMode?: 'post_translate' | 'pre_translate';
+  smokeMode?: SmokeMode;
   extraSampleTargets?: readonly string[];
+  envBlackScreen?: {
+    isEnvBlack: boolean;
+    reason?: string;
+    evidence?: Record<string, unknown>;
+  };
   visionInspection?: {
     status: 'checked' | 'skipped';
     reason?: string;
@@ -1536,6 +2203,8 @@ export function evaluateSmokeRules(params: {
   findings: SmokeFinding[];
   textractorSummary: NonNullable<SmokeReport['textractor']>;
   crash?: SmokeCrashInfo;
+  unverifiedRender: boolean;
+  notReachedDialogue: boolean;
 } {
   const {
     driverResult,
@@ -1544,10 +2213,13 @@ export function evaluateSmokeRules(params: {
     textractorConfigured,
     textractorArchMismatch,
     leProfileWarning,
+    leFallbackWarning,
     visionEnabled,
     visionSkippedByParam = false,
     probeMode = 'post_translate',
+    smokeMode = 'auto',
     extraSampleTargets = [],
+    envBlackScreen,
     visionInspection,
   } = params;
   const isPreTranslateProbe = probeMode === 'pre_translate';
@@ -1555,10 +2227,29 @@ export function evaluateSmokeRules(params: {
   const add = (ruleId: SmokeRuleId, severity: SmokeRuleSeverity, message: string, evidence?: Record<string, unknown>) => {
     findings.push(evidence ? { ruleId, severity, message, evidence } : { ruleId, severity, message });
   };
+  const trStats = analyzeTextractorSamples(
+    driverResult.textractorLines,
+    workspace,
+    targetLang,
+    extraSampleTargets
+  );
 
   if (leProfileWarning) {
     add('runtime.locale_emulator_profile_missing', 'warning', leProfileWarning);
   }
+  if (leFallbackWarning) {
+    add('runtime.locale_emulator_fallback', 'warning', leFallbackWarning);
+  }
+
+  const existingLiveFrames = driverResult.frames.filter((f) => Boolean(f.path && fs.existsSync(f.path)));
+  const liveUniformChecks = existingLiveFrames.map((f) => isUniformColorPng(f.path));
+  const nonUniformFramesCaptured = liveUniformChecks.filter((u) => !u.uniform).length;
+  const isNullExit = driverResult.exitCode === null || driverResult.exitCode === undefined;
+  const stageAtExit: 'boot_or_splash' | 'post_title_or_advance' =
+    driverResult.stepsAdvanced <= 0 ||
+    (smokeMode === 'boot' && !driverResult.startButtonClicked && !driverResult.observedDialogueScreen)
+      ? 'boot_or_splash'
+      : 'post_title_or_advance';
 
   if (driverResult.harnessFailed) {
     add(
@@ -1573,9 +2264,18 @@ export function evaluateSmokeRules(params: {
     );
   } else if (!driverResult.launched || !driverResult.windowFound) {
     const isWaitTimeout = Boolean(driverResult.windowWaitTimeout && !driverResult.processExitedEarly);
+    const isUnconfirmedLaunchExit = Boolean(
+      driverResult.launched &&
+        driverResult.processExitedEarly &&
+        isNullExit &&
+        !driverResult.crashEvent &&
+        !driverResult.errorDialog
+    );
     const defaultLaunchMsg = isWaitTimeout
       ? '游戏进程已启动且仍在运行，但在等待超时内未出现可见主窗口（可能卡在图形/资源初始化、后台启动器或未识别模态窗口）。'
-      : '游戏进程无法正常启动或未出现可见窗口即退出。';
+      : isUnconfirmedLaunchExit
+        ? '游戏进程启动后尚未出现可捕获主窗口即退出，且未观测到崩溃异常码（Event ID 1000 / NTSTATUS）、非零退出码或错误弹窗（exitCode=null，unconfirmedCrash=true）；尚不能确认为补丁崩溃，请核实启动器切换或外部关闭。'
+        : '游戏进程无法正常启动或未出现可见窗口即退出。';
     add(
       'runtime.launch_failed',
       'error',
@@ -1585,50 +2285,47 @@ export function evaluateSmokeRules(params: {
         crashEvent: driverResult.crashEvent ?? null,
         processExitedEarly: driverResult.processExitedEarly,
         windowWaitTimeout: isWaitTimeout,
+        ...(isUnconfirmedLaunchExit
+          ? { unconfirmedCrash: true, stageAtExit: 'boot_or_splash' as const, nonUniformFramesCaptured }
+          : {}),
         ...(driverResult.observedWindows?.length ? { observedWindows: driverResult.observedWindows } : {}),
       }
     );
   }
 
+  const rawExitCodeUint =
+    typeof driverResult.exitCode === 'number' && Number.isFinite(driverResult.exitCode)
+      ? driverResult.exitCode >>> 0
+      : null;
+  const isNtStatusCrashExitCode =
+    rawExitCodeUint !== null && rawExitCodeUint >= 0x80000000 && rawExitCodeUint !== 0x40010004;
+  const hasConfirmedCrash = Boolean(
+    driverResult.crashEvent || (driverResult.processExitedEarly && isNtStatusCrashExitCode)
+  );
+
   const canBeBenignEarlyExit = Boolean(
-    driverResult.processExitedEarly &&
+    !hasConfirmedCrash &&
+      driverResult.processExitedEarly &&
       driverResult.launched &&
       driverResult.windowFound &&
       !driverResult.crashEvent &&
       !driverResult.errorDialog &&
       driverResult.exitCode === 0
   );
-  const existingExitFrames = canBeBenignEarlyExit
-    ? driverResult.frames.filter((f) => Boolean(f.path && fs.existsSync(f.path)))
-    : [];
-  const hasNonUniformExitFrame = existingExitFrames.some((f) => !isUniformColorPng(f.path).uniform);
+  const hasNonUniformExitFrame = canBeBenignEarlyExit && nonUniformFramesCaptured > 0;
   const isBenignEarlyExit =
     canBeBenignEarlyExit && hasNonUniformExitFrame && driverResult.stepsAdvanced >= 3;
 
   const crashInfo: SmokeCrashInfo | undefined =
     driverResult.crashEvent ||
-    (driverResult.processExitedEarly && driverResult.exitCode !== 0)
+    (driverResult.processExitedEarly && typeof driverResult.exitCode === 'number' && driverResult.exitCode !== 0)
       ? {
           exitCode: driverResult.exitCode ?? null,
           ...(driverResult.crashEvent || {}),
         }
       : undefined;
 
-  if (isBenignEarlyExit) {
-    add(
-      'runtime.early_exit',
-      'warning',
-      `游戏在推进 ${driverResult.stepsAdvanced} 步后以退出码 0 提前结束（已捕获有效画面且无崩溃事件/错误弹窗，可能点中了退出选项或返回了启动器）。`,
-      {
-        step: driverResult.stepsAdvanced,
-        exitCode: 0,
-        ...(driverResult.mainProcessName ? { mainProcessName: driverResult.mainProcessName } : {}),
-      }
-    );
-  } else if (
-    driverResult.crashEvent ||
-    (driverResult.processExitedEarly && driverResult.launched && driverResult.windowFound)
-  ) {
+  if (hasConfirmedCrash) {
     const parts: string[] = ['游戏在运行时发生崩溃或异常退出'];
     if (crashInfo?.exceptionCode) parts.push(`异常码 ${crashInfo.exceptionCode}`);
     if (crashInfo?.faultingModule && crashInfo?.faultOffset) {
@@ -1643,6 +2340,48 @@ export function evaluateSmokeRules(params: {
       step: driverResult.stepsAdvanced,
       ...crashInfo,
     });
+  } else if (isBenignEarlyExit) {
+    add(
+      'runtime.early_exit',
+      'warning',
+      `游戏在推进 ${driverResult.stepsAdvanced} 步后以退出码 0 提前结束（已捕获有效画面且无崩溃事件/错误弹窗，可能点中了退出选项或返回了启动器）。`,
+      {
+        step: driverResult.stepsAdvanced,
+        exitCode: 0,
+        ...(driverResult.mainProcessName ? { mainProcessName: driverResult.mainProcessName } : {}),
+      }
+    );
+  } else if (
+    driverResult.processExitedEarly &&
+    driverResult.launched &&
+    driverResult.windowFound &&
+    !driverResult.errorDialog
+  ) {
+    const exitCodeDesc =
+      typeof driverResult.exitCode === 'number' && Number.isFinite(driverResult.exitCode)
+        ? driverResult.exitCode === 0
+          ? '0'
+          : `${driverResult.exitCode} (0x${(driverResult.exitCode >>> 0).toString(16)})`
+        : 'null';
+    const unexpectedMsg = isNullExit
+      ? stageAtExit === 'boot_or_splash'
+        ? `游戏在启动/开屏阶段（尚未离开初始画面，stepsAdvanced=${driverResult.stepsAdvanced}，非纯色有效帧=${nonUniformFramesCaptured}）提前失去主窗口或退出，未观测到崩溃异常码（Event ID 1000 / NTSTATUS）、非零退出码或错误弹窗（exitCode=null，unconfirmedCrash=true）。尚不能确认为补丁崩溃，请先核实窗口是否被外部关闭/终止、开屏切换重建窗口或启动器进程切换。`
+        : `游戏在出现主窗口并推进 ${driverResult.stepsAdvanced} 步后提前退出，但未观测到崩溃异常码（Event ID 1000 / NTSTATUS）、非零退出码或错误弹窗（exitCode=null，unconfirmedCrash=true，非纯色有效帧=${nonUniformFramesCaptured}）。尚不能确认为补丁崩溃，请先核实窗口是否被外部关闭/终止或存在启动器进程切换。`
+      : `游戏在出现主窗口并推进 ${driverResult.stepsAdvanced} 步后提前退出，但未观测到崩溃异常码（Event ID 1000 / NTSTATUS）或错误弹窗（exitCode=${exitCodeDesc}）。在排查补丁崩溃前，请先核实窗口是否被外部关闭/终止或存在启动器进程切换。`;
+    add(
+      'runtime.unexpected_exit',
+      'error',
+      unexpectedMsg,
+      {
+        step: driverResult.stepsAdvanced,
+        exitCode: driverResult.exitCode ?? null,
+        hasCrashEvent: false,
+        hasErrorDialog: false,
+        nonUniformFramesCaptured,
+        ...(isNullExit ? { unconfirmedCrash: true, stageAtExit } : {}),
+        ...(driverResult.mainProcessName ? { mainProcessName: driverResult.mainProcessName } : {}),
+      }
+    );
   }
 
   if (driverResult.errorDialog) {
@@ -1654,13 +2393,45 @@ export function evaluateSmokeRules(params: {
     );
   }
 
+  const allLiveUniformBlack =
+    !driverResult.harnessFailed &&
+    driverResult.launched &&
+    driverResult.windowFound &&
+    !driverResult.processExitedEarly &&
+    !driverResult.errorDialog &&
+    !driverResult.hungDetected &&
+    (driverResult.stepsAdvanced > 0 || existingLiveFrames.length > 0) &&
+    existingLiveFrames.length > 0 &&
+    liveUniformChecks.every((u) => isUniformBlackCheck(u));
+
+  const resolvedEnvBlack =
+    envBlackScreen ??
+    (allLiveUniformBlack
+      ? buildDirectEnvBlackAttribution(driverResult, existingLiveFrames.length)
+      : undefined);
+
+  if (resolvedEnvBlack?.isEnvBlack) {
+    add(
+      'capture.env_black_screen',
+      'error',
+      resolvedEnvBlack.reason ||
+        '冒烟截图全部为纯黑画面且经环境/原版基线核验属于采集环境受限（非补丁问题，不计入自动修复轮数）。',
+      resolvedEnvBlack.evidence
+    );
+  }
+
   if (driverResult.hungDetected) {
     add('runtime.hang', 'error', '检测到游戏主窗口无响应（IsHungAppWindow = true）。', {
       stepsAdvanced: driverResult.stepsAdvanced,
     });
-  } else if (driverResult.frozenScreen && driverResult.windowFound && !driverResult.processExitedEarly) {
-    const existingFrames = driverResult.frames.filter((f) => Boolean(f.path && fs.existsSync(f.path)));
-    const uniformChecks = existingFrames.map((f) => isUniformColorPng(f.path));
+  } else if (
+    !resolvedEnvBlack?.isEnvBlack &&
+    (driverResult.frozenScreen || (allLiveUniformBlack && resolvedEnvBlack?.isEnvBlack === false)) &&
+    driverResult.windowFound &&
+    !driverResult.processExitedEarly
+  ) {
+    const existingFrames = existingLiveFrames;
+    const uniformChecks = liveUniformChecks;
     const allUniformBlank = existingFrames.length > 0 && uniformChecks.every((u) => u.uniform);
     if (allUniformBlank) {
       const sample = uniformChecks[0];
@@ -1673,24 +2444,28 @@ export function evaluateSmokeRules(params: {
           stepsAdvanced: driverResult.stepsAdvanced,
           uniformColorFrames: true,
           rgb: [sample.r, sample.g, sample.b],
+          ...(resolvedEnvBlack?.evidence ? resolvedEnvBlack.evidence : {}),
         }
       );
-    } else {
+    } else if (smokeMode !== 'boot' && smokeMode !== 'direct_scene') {
+      const blindVisionSkipped = Boolean(
+        visionEnabled && visionInspection?.status === 'skipped' && trStats.linesCaptured === 0
+      );
       add(
         'runtime.hang',
         'warning',
-        `推进 ${driverResult.stepsAdvanced} 步期间画面未检测到变化（可能卡在标题按钮、需要鼠标交互或输入未生效）。`,
-        { inputMode: driverResult.inputMode, stepsAdvanced: driverResult.stepsAdvanced }
+        blindVisionSkipped
+          ? `推进 ${driverResult.stepsAdvanced} 步期间画面未检测到有效变化，且 Textractor 未抓到文本并跳过了视觉检查（无法点击标题按钮或确认是否卡死；建议配置支持图像的 visionModel 或 Textractor）。`
+          : `推进 ${driverResult.stepsAdvanced} 步期间画面未检测到变化（可能卡在标题按钮、需要鼠标交互或输入未生效）。`,
+        {
+          inputMode: driverResult.inputMode,
+          stepsAdvanced: driverResult.stepsAdvanced,
+          ...(blindVisionSkipped ? { blindFrozen: true } : {}),
+        }
       );
     }
   }
 
-  const trStats = analyzeTextractorSamples(
-    driverResult.textractorLines,
-    workspace,
-    targetLang,
-    extraSampleTargets
-  );
   if (textractorArchMismatch) {
     add(
       'hook.unavailable',
@@ -1739,9 +2514,22 @@ export function evaluateSmokeRules(params: {
   } else if (visionInspection) {
     if (visionInspection.status === 'skipped') {
       add('vision.skipped', 'warning', visionInspection.reason || '视觉检查已降级跳过。');
-    } else {
+    } else if (!resolvedEnvBlack?.isEnvBlack) {
+      const titleFrameIdx = existingLiveFrames.findIndex((f) => f.label === 'title');
+      const hasSubsequentNonUniformNonTitleFrame = existingLiveFrames.some(
+        (f, idx) =>
+          f.label !== 'title' && (titleFrameIdx < 0 || idx > titleFrameIdx) && !liveUniformChecks[idx]?.uniform
+      );
       for (const defect of visionInspection.defects) {
         if (isPreTranslateProbe && defect.kind === 'untranslated_dialogue') {
+          continue;
+        }
+        const normDefectFrame = (defect.frame || '').trim().toLowerCase().replace(/\.png$/, '');
+        if (
+          defect.kind === 'blank_or_black_screen' &&
+          (normDefectFrame === 'title' || normDefectFrame === '01_title') &&
+          hasSubsequentNonUniformNonTitleFrame
+        ) {
           continue;
         }
         add(
@@ -1754,6 +2542,93 @@ export function evaluateSmokeRules(params: {
     }
   }
 
+  const hasMeaningfulTextractorHit = trStats.matchedTranslated > 0 || trStats.matchedSource > 0;
+  const unverifiedRender = Boolean(
+    driverResult.windowFound &&
+      !driverResult.harnessFailed &&
+      !hasMeaningfulTextractorHit &&
+      (!visionEnabled || !visionInspection || visionInspection.status === 'skipped')
+  );
+  if (unverifiedRender) {
+    const textractorMissNote =
+      trStats.linesCaptured === 0
+        ? 'Textractor 未抓取到文本'
+        : `Textractor 虽捕获 ${trStats.linesCaptured} 条输出但未命中任何原文/译文样本（疑似仅为引擎杂音）`;
+    add(
+      'probe.unverified_render',
+      'warning',
+      isPreTranslateProbe
+        ? `前置单条微改冒烟探针未能验证中文对话实际渲染效果：${textractorMissNote}且视觉检查未启用或已跳过（本次仅验证了启动不崩溃/未卡死，未证实画面已正确显示中文或无缺字重叠）。`
+        : `本次运行时冒烟测试未能验证文字实际渲染效果：${textractorMissNote}且视觉检查未启用或已跳过（本次仅验证了启动不崩溃/未卡死，未证实画面已正确显示中文或无乱码/缺字/重叠）。`,
+      {
+        probeMode,
+        linesCaptured: trStats.linesCaptured,
+        matchedTranslated: trStats.matchedTranslated,
+        matchedSource: trStats.matchedSource,
+        visionEnabled,
+        visionStatus: visionInspection?.status ?? (visionEnabled ? 'missing' : 'disabled'),
+      }
+    );
+  }
+
+  const notReachedDialogue = Boolean(
+    smokeMode === 'auto' &&
+      driverResult.windowFound &&
+      !driverResult.harnessFailed &&
+      !driverResult.processExitedEarly &&
+      !resolvedEnvBlack?.isEnvBlack &&
+      visionEnabled &&
+      !visionSkippedByParam &&
+      visionInspection?.status === 'checked' &&
+      driverResult.visionClickAttempted &&
+      !driverResult.visionClickSkippedReason &&
+      !driverResult.startButtonClicked &&
+      !driverResult.observedDialogueScreen
+  );
+  if (notReachedDialogue) {
+    add(
+      'probe.not_reached_dialogue',
+      'warning',
+      '冒烟期间视觉标题探测未识别到可点击的「开始游戏」按钮，也未确认已进入正文对话界面（可能仍停留在片头 Logo、提示页或需要特定鼠标/按键操作）。',
+      {
+        visionClickAttempted: Boolean(driverResult.visionClickAttempted),
+        startButtonClicked: Boolean(driverResult.startButtonClicked),
+        observedDialogueScreen: Boolean(driverResult.observedDialogueScreen),
+        ...(typeof driverResult.titleProbeAttempts === 'number'
+          ? { titleProbeAttempts: driverResult.titleProbeAttempts }
+          : {}),
+      }
+    );
+  }
+
+  const dlgFrames = driverResult.frames.filter(
+    (f) => typeof f.dialogueRegionHash === 'string' && f.dialogueRegionHash.trim().length > 0
+  );
+  const effectiveDialogueTransitions =
+    typeof driverResult.dialogueTransitions === 'number'
+      ? driverResult.dialogueTransitions
+      : countDialogueRegionTransitions(dlgFrames);
+  if (
+    smokeMode === 'direct_scene' &&
+    dlgFrames.length >= 2 &&
+    effectiveDialogueTransitions === 0 &&
+    driverResult.windowFound &&
+    !driverResult.harnessFailed &&
+    !driverResult.processExitedEarly &&
+    !resolvedEnvBlack?.isEnvBlack
+  ) {
+    add(
+      'dialogue.not_advanced',
+      'warning',
+      `direct_scene 模式下推进 ${driverResult.stepsAdvanced} 步前后，底部 35% 对话框区域画面哈希未发生任何变化（dialogueTransitions=0），可能仍停留在同一句台词或推进按键未生效。`,
+      {
+        framesChecked: dlgFrames.length,
+        dialogueTransitions: effectiveDialogueTransitions,
+        stepsAdvanced: driverResult.stepsAdvanced,
+      }
+    );
+  }
+
   return {
     findings,
     textractorSummary: {
@@ -1764,8 +2639,12 @@ export function evaluateSmokeRules(params: {
       sampleLines: trStats.sampleLines,
     },
     crash: crashInfo,
+    unverifiedRender,
+    notReachedDialogue,
   };
 }
+
+export const evaluateSmokeFindings = evaluateSmokeRules;
 
 /* ========================= Windows Win32 Native Driver ========================= */
 
@@ -1778,9 +2657,12 @@ param(
   [int]$AdvanceSteps = 25,
   [int]$MaxScreenshots = 4,
   [string]$LeProcPath = '',
-  [string]$LeProfileGuid = ''
+  [string]$LeProfileGuid = '',
+  [string]$SmokeMode = 'auto',
+  [int]$SkipVision = 0
 )
 $ErrorActionPreference = 'Stop'
+if ($SmokeMode -ne 'boot' -and $SmokeMode -ne 'direct_scene') { $SmokeMode = 'auto' }
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -1813,13 +2695,22 @@ namespace PaperCupSmoke {
     public const int JobObjectExtendedLimitInformation = 9;
     public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public const uint STILL_ACTIVE = 259;
+    public const uint WM_ACTIVATE = 0x0006;
+    public const uint WM_SETFOCUS = 0x0007;
+    public const int WA_ACTIVE = 1;
     public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_KEYUP = 0x0101;
+    public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_MOUSEWHEEL = 0x020A;
     public const uint MK_LBUTTON = 0x0001;
     public const uint PW_CLIENTONLY = 0x00000001;
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
+    public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+    public const uint SWP_NOSIZE = 0x0001;
+    public const uint SWP_NOMOVE = 0x0002;
+    public const uint SWP_NOACTIVATE = 0x0010;
     public const uint INPUT_MOUSE = 0;
     public const uint INPUT_KEYBOARD = 1;
     public const uint KEYEVENTF_KEYUP = 0x0002;
@@ -1833,12 +2724,56 @@ namespace PaperCupSmoke {
     public const int BS_DEFSPLITBUTTON = 0x0D;
     public const int BS_COMMANDLINK = 0x0E;
     public const int BS_DEFCOMMANDLINK = 0x0F;
+    public const uint DESKTOP_SWITCHDESKTOP = 0x0100;
+    public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
+    public const uint D3D11_CREATE_DEVICE_BGRA_SUPPORT = 0x20;
+    public const uint D3D11_SDK_VERSION = 7;
+    public const int D3D_DRIVER_TYPE_HARDWARE = 1;
+    public const int D3D_DRIVER_TYPE_WARP = 5;
+    public const int D3D11_USAGE_STAGING = 3;
+    public const uint D3D11_CPU_ACCESS_READ = 0x20000;
+    public const int D3D11_MAP_READ = 1;
+    public const int DXGI_FORMAT_B8G8R8A8_UNORM = 87;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SizeInt32 { public int Width; public int Height; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct OSVERSIONINFOEXW {
+      public int dwOSVersionInfoSize;
+      public int dwMajorVersion;
+      public int dwMinorVersion;
+      public int dwBuildNumber;
+      public int dwPlatformId;
+      [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)]
+      public string szCSDVersion;
+      public ushort wServicePackMajor;
+      public ushort wServicePackMinor;
+      public ushort wSuiteMask;
+      public byte wProductType;
+      public byte wReserved;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_TEXTURE2D_DESC {
+      public uint Width, Height, MipLevels, ArraySize;
+      public int Format;
+      public uint SampleCount, SampleQuality;
+      public int Usage;
+      public uint BindFlags, CPUAccessFlags, MiscFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct D3D11_MAPPED_SUBRESOURCE {
+      public IntPtr pData;
+      public uint RowPitch, DepthPitch;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
@@ -1932,13 +2867,425 @@ namespace PaperCupSmoke {
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr hWnd, StringBuilder sb, int maxCount);
     [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
     [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT pt);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr GetThreadDesktop(uint dwThreadId);
+    [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool GetUserObjectInformationW(IntPtr hObj, int nIndex, byte[] pvInfo, int nLength, out int lpnLengthNeeded);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+    [DllImport("user32.dll")] public static extern uint MapVirtualKeyW(uint uCode, uint uMapType);
     [DllImport("user32.dll")] public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+    [DllImport("ntdll.dll")] private static extern int RtlGetVersion(ref OSVERSIONINFOEXW versionInfo);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+    [DllImport("combase.dll", PreserveSig = true)] private static extern int RoInitialize(int initType);
+    [DllImport("combase.dll", PreserveSig = true)] private static extern void RoUninitialize();
+    [DllImport("combase.dll", PreserveSig = true)] private static extern int WindowsCreateString([MarshalAs(UnmanagedType.LPWStr)] string sourceString, uint length, out IntPtr hstring);
+    [DllImport("combase.dll", PreserveSig = true)] private static extern int WindowsDeleteString(IntPtr hstring);
+    [DllImport("combase.dll", PreserveSig = true)] private static extern int RoGetActivationFactory(IntPtr activatableClassId, ref Guid iid, out IntPtr factory);
+    [DllImport("d3d11.dll", CallingConvention = CallingConvention.StdCall, PreserveSig = true)] private static extern int D3D11CreateDevice(IntPtr pAdapter, int driverType, IntPtr software, uint flags, int[] pFeatureLevels, uint featureLevels, uint sdkVersion, out IntPtr ppDevice, out int pFeatureLevel, out IntPtr ppImmediateContext);
+    [DllImport("d3d11.dll", CallingConvention = CallingConvention.StdCall, PreserveSig = true)] private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcIsSupportedDel(IntPtr self, [MarshalAs(UnmanagedType.I1)] out bool supported);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcCreateForWindowDel(IntPtr self, IntPtr hwnd, ref Guid iid, out IntPtr item);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcGetSizeDel(IntPtr self, out SizeInt32 size);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcCreateFreeThreadedDel(IntPtr self, IntPtr device, int pixelFormat, int numBuffers, SizeInt32 size, out IntPtr pool);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcCreateCaptureSessionDel(IntPtr self, IntPtr item, out IntPtr session);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcTryGetNextFrameDel(IntPtr self, out IntPtr frame);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcStartCaptureDel(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcPutIsBorderRequiredDel(IntPtr self, [MarshalAs(UnmanagedType.I1)] bool value);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcCloseDel(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcGetSurfaceDel(IntPtr self, out IntPtr surface);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcGetContentSizeDel(IntPtr self, out SizeInt32 size);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int WgcGetInterfaceDel(IntPtr self, ref Guid iid, out IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void D3DGetDescDel(IntPtr self, out D3D11_TEXTURE2D_DESC desc);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D3DCreateTexture2DDel(IntPtr self, ref D3D11_TEXTURE2D_DESC desc, IntPtr initData, out IntPtr tex);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void D3DCopyResourceDel(IntPtr self, IntPtr dst, IntPtr src);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate int D3DMapDel(IntPtr self, IntPtr res, uint subres, int mapType, uint mapFlags, out D3D11_MAPPED_SUBRESOURCE mapped);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] private delegate void D3DUnmapDel(IntPtr self, IntPtr res, uint subres);
+
+    private static T GetVtblMethod<T>(IntPtr obj, int slot) where T : class {
+      IntPtr vtbl = Marshal.ReadIntPtr(obj);
+      IntPtr fn = Marshal.ReadIntPtr(vtbl, slot * IntPtr.Size);
+      return Marshal.GetDelegateForFunctionPointer(fn, typeof(T)) as T;
+    }
+
+    private static string GetDesktopName(IntPtr hDesk) {
+      if (hDesk == IntPtr.Zero) return "";
+      try {
+        byte[] buf = new byte[512];
+        int needed = 0;
+        if (GetUserObjectInformationW(hDesk, 2, buf, buf.Length, out needed) && needed >= 2) {
+          return Encoding.Unicode.GetString(buf, 0, needed - 2).TrimEnd('\0');
+        }
+      } catch {}
+      return "";
+    }
+
+    public static void GetDesktopDiagnostics(out bool desktopLocked, out bool inactiveDesktop, out string threadDesktop, out string inputDesktop) {
+      desktopLocked = false;
+      inactiveDesktop = false;
+      threadDesktop = "";
+      inputDesktop = "";
+      try {
+        threadDesktop = GetDesktopName(GetThreadDesktop(GetCurrentThreadId()));
+      } catch {}
+      IntPtr hDesk = IntPtr.Zero;
+      try {
+        hDesk = OpenInputDesktop(0, false, DESKTOP_SWITCHDESKTOP);
+        if (hDesk == IntPtr.Zero) {
+          desktopLocked = true;
+          return;
+        }
+        inputDesktop = GetDesktopName(hDesk);
+        if (!string.IsNullOrEmpty(threadDesktop) && !string.IsNullOrEmpty(inputDesktop) &&
+            !string.Equals(threadDesktop, inputDesktop, StringComparison.OrdinalIgnoreCase)) {
+          inactiveDesktop = true;
+        }
+      } catch {
+        desktopLocked = true;
+      } finally {
+        if (hDesk != IntPtr.Zero) {
+          try { CloseDesktop(hDesk); } catch {}
+        }
+      }
+    }
+
+    public static bool IsDesktopLocked() {
+      bool locked, inactive;
+      string tDesk, iDesk;
+      GetDesktopDiagnostics(out locked, out inactive, out tDesk, out iDesk);
+      return locked;
+    }
+
+    private static bool IsWin10_1903OrLater() {
+      try {
+        var os = new OSVERSIONINFOEXW();
+        os.dwOSVersionInfoSize = Marshal.SizeOf(typeof(OSVERSIONINFOEXW));
+        if (RtlGetVersion(ref os) != 0) return false;
+        return os.dwMajorVersion > 10 || (os.dwMajorVersion == 10 && os.dwBuildNumber >= 18362);
+      } catch {
+        return false;
+      }
+    }
+
+    private static Bitmap CaptureWindowWgcMta(IntPtr hwnd, int clientWidth, int clientHeight, out string wgcDiag) {
+      wgcDiag = "init";
+      int hrRo = -1;
+      IntPtr hStrSession = IntPtr.Zero, hStrItem = IntPtr.Zero, hStrPool = IntPtr.Zero;
+      IntPtr fSession = IntPtr.Zero, fItem = IntPtr.Zero, fPool = IntPtr.Zero;
+      IntPtr d3dDev = IntPtr.Zero, d3dCtx = IntPtr.Zero, dxgiDev = IntPtr.Zero, rtDev = IntPtr.Zero, d3dRtDev = IntPtr.Zero;
+      IntPtr item = IntPtr.Zero, pool = IntPtr.Zero, session = IntPtr.Zero, session3 = IntPtr.Zero, frame = IntPtr.Zero;
+      IntPtr surface = IntPtr.Zero, dxgiAccess = IntPtr.Zero, srcTex = IntPtr.Zero, stagingTex = IntPtr.Zero;
+      var iidClosable = new Guid("30d5a829-7fa4-4026-83bb-d75bae4ea99e");
+      try {
+        hrRo = RoInitialize(1);
+        if (hrRo != 0 && hrRo != 1 && hrRo != unchecked((int)0x80010106)) {
+          wgcDiag = "fail_ro:0x" + hrRo.ToString("X8");
+          return null;
+        }
+
+        var iidSessionStatics = new Guid("2224a540-5974-49aa-b232-0882536f4cb5");
+        var iidItemInterop = new Guid("3628e81b-3cac-4c60-b7f4-23ce0e0c3356");
+        var iidItem = new Guid("79c3f95b-31f7-4ec2-a464-632ef5d30760");
+        var iidPoolStatics2 = new Guid("589b103f-6bbc-5df5-a991-02e28b3b66d5");
+        var iidDxgiDev = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
+        var iidDirect3DDev = new Guid("a37624ab-8d5f-4650-9d3e-9eae3d9bc670");
+        var iidSession3 = new Guid("f2cdd966-22ae-5ea1-9596-3a289344c3be");
+        var iidDxgiAccess = new Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1");
+        var iidTex2D = new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
+
+        int hr;
+        string sSession = "Windows.Graphics.Capture.GraphicsCaptureSession";
+        if ((hr = WindowsCreateString(sSession, (uint)sSession.Length, out hStrSession)) != 0) {
+          wgcDiag = "fail_str_ss:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = RoGetActivationFactory(hStrSession, ref iidSessionStatics, out fSession)) != 0 || fSession == IntPtr.Zero) {
+          wgcDiag = "fail_ss_factory:0x" + hr.ToString("X8");
+          return null;
+        }
+        bool supported = false;
+        if ((hr = GetVtblMethod<WgcIsSupportedDel>(fSession, 6)(fSession, out supported)) != 0 || !supported) {
+          wgcDiag = !supported ? "wgc_unsupported" : "fail_issupported:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        int featLevel;
+        hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, null, 0, D3D11_SDK_VERSION, out d3dDev, out featLevel, out d3dCtx);
+        if (hr != 0 || d3dDev == IntPtr.Zero) {
+          hr = D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, null, 0, D3D11_SDK_VERSION, out d3dDev, out featLevel, out d3dCtx);
+        }
+        if (hr != 0 || d3dDev == IntPtr.Zero || d3dCtx == IntPtr.Zero) {
+          wgcDiag = "fail_d3d:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        if ((hr = Marshal.QueryInterface(d3dDev, ref iidDxgiDev, out dxgiDev)) != 0 || dxgiDev == IntPtr.Zero) {
+          wgcDiag = "fail_dxgi:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = CreateDirect3D11DeviceFromDXGIDevice(dxgiDev, out rtDev)) != 0 || rtDev == IntPtr.Zero) {
+          wgcDiag = "fail_rt:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = Marshal.QueryInterface(rtDev, ref iidDirect3DDev, out d3dRtDev)) != 0 || d3dRtDev == IntPtr.Zero) {
+          wgcDiag = "fail_d3drt:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        string sItem = "Windows.Graphics.Capture.GraphicsCaptureItem";
+        if ((hr = WindowsCreateString(sItem, (uint)sItem.Length, out hStrItem)) != 0) {
+          wgcDiag = "fail_str_item:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = RoGetActivationFactory(hStrItem, ref iidItemInterop, out fItem)) != 0 || fItem == IntPtr.Zero) {
+          wgcDiag = "fail_item_factory:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = GetVtblMethod<WgcCreateForWindowDel>(fItem, 3)(fItem, hwnd, ref iidItem, out item)) != 0 || item == IntPtr.Zero) {
+          wgcDiag = "fail_cfw:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        SizeInt32 itemSize;
+        if ((hr = GetVtblMethod<WgcGetSizeDel>(item, 7)(item, out itemSize)) != 0) {
+          wgcDiag = "fail_getsize:0x" + hr.ToString("X8");
+          return null;
+        }
+        if (itemSize.Width <= 0 || itemSize.Height <= 0) {
+          wgcDiag = "item_size_zero";
+          return null;
+        }
+
+        string sPool = "Windows.Graphics.Capture.Direct3D11CaptureFramePool";
+        if ((hr = WindowsCreateString(sPool, (uint)sPool.Length, out hStrPool)) != 0) {
+          wgcDiag = "fail_str_pool:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = RoGetActivationFactory(hStrPool, ref iidPoolStatics2, out fPool)) != 0 || fPool == IntPtr.Zero) {
+          wgcDiag = "fail_pool_factory:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = GetVtblMethod<WgcCreateFreeThreadedDel>(fPool, 6)(fPool, d3dRtDev, DXGI_FORMAT_B8G8R8A8_UNORM, 2, itemSize, out pool)) != 0 || pool == IntPtr.Zero) {
+          wgcDiag = "fail_cft:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        if ((hr = GetVtblMethod<WgcCreateCaptureSessionDel>(pool, 10)(pool, item, out session)) != 0 || session == IntPtr.Zero) {
+          wgcDiag = "fail_ccs:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        if (Marshal.QueryInterface(session, ref iidSession3, out session3) == 0 && session3 != IntPtr.Zero) {
+          try { GetVtblMethod<WgcPutIsBorderRequiredDel>(session3, 7)(session3, false); } catch {}
+          Marshal.Release(session3);
+          session3 = IntPtr.Zero;
+        }
+
+        if ((hr = GetVtblMethod<WgcStartCaptureDel>(session, 6)(session)) != 0) {
+          wgcDiag = "fail_start:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        for (int i = 0; i < 60; i++) {
+          if (GetVtblMethod<WgcTryGetNextFrameDel>(pool, 7)(pool, out frame) == 0 && frame != IntPtr.Zero) break;
+          System.Threading.Thread.Sleep(20);
+        }
+        if (frame == IntPtr.Zero) {
+          wgcDiag = "timeout_no_frame";
+          return null;
+        }
+
+        if ((hr = GetVtblMethod<WgcGetSurfaceDel>(frame, 6)(frame, out surface)) != 0 || surface == IntPtr.Zero) {
+          wgcDiag = "fail_surface:0x" + hr.ToString("X8");
+          return null;
+        }
+        SizeInt32 contentSize;
+        if (GetVtblMethod<WgcGetContentSizeDel>(frame, 8)(frame, out contentSize) != 0) {
+          contentSize = itemSize;
+        }
+
+        if ((hr = Marshal.QueryInterface(surface, ref iidDxgiAccess, out dxgiAccess)) != 0 || dxgiAccess == IntPtr.Zero) {
+          wgcDiag = "fail_dxgi_access:0x" + hr.ToString("X8");
+          return null;
+        }
+        if ((hr = GetVtblMethod<WgcGetInterfaceDel>(dxgiAccess, 3)(dxgiAccess, ref iidTex2D, out srcTex)) != 0 || srcTex == IntPtr.Zero) {
+          wgcDiag = "fail_tex:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        D3D11_TEXTURE2D_DESC desc;
+        GetVtblMethod<D3DGetDescDel>(srcTex, 10)(srcTex, out desc);
+        if (desc.Width == 0 || desc.Height == 0) {
+          wgcDiag = "tex_size_zero";
+          return null;
+        }
+
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        desc.MiscFlags = 0;
+        if ((hr = GetVtblMethod<D3DCreateTexture2DDel>(d3dDev, 5)(d3dDev, ref desc, IntPtr.Zero, out stagingTex)) != 0 || stagingTex == IntPtr.Zero) {
+          wgcDiag = "fail_staging:0x" + hr.ToString("X8");
+          return null;
+        }
+
+        GetVtblMethod<D3DCopyResourceDel>(d3dCtx, 47)(d3dCtx, stagingTex, srcTex);
+        D3D11_MAPPED_SUBRESOURCE mapped;
+        if ((hr = GetVtblMethod<D3DMapDel>(d3dCtx, 14)(d3dCtx, stagingTex, 0, D3D11_MAP_READ, 0, out mapped)) != 0 || mapped.pData == IntPtr.Zero) {
+          wgcDiag = "fail_map:0x" + hr.ToString("X8");
+          return null;
+        }
+        try {
+          RECT extRect = new RECT();
+          int dwmHr = -1;
+          try {
+            dwmHr = DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, out extRect, Marshal.SizeOf(typeof(RECT)));
+          } catch {
+            dwmHr = -1;
+          }
+          if (dwmHr != 0) {
+            if (!GetWindowRect(hwnd, out extRect)) {
+              extRect.Left = 0; extRect.Top = 0; extRect.Right = (int)desc.Width; extRect.Bottom = (int)desc.Height;
+            }
+          }
+          POINT cliOrigin = new POINT { X = 0, Y = 0 };
+          int offX = 0;
+          int offY = 0;
+          if (ClientToScreen(hwnd, ref cliOrigin)) {
+            offX = Math.Max(0, cliOrigin.X - extRect.Left);
+            offY = Math.Max(0, cliOrigin.Y - extRect.Top);
+          }
+          int maxW = contentSize.Width > 0 ? Math.Min((int)desc.Width, contentSize.Width) : (int)desc.Width;
+          int maxH = contentSize.Height > 0 ? Math.Min((int)desc.Height, contentSize.Height) : (int)desc.Height;
+          if (offX >= maxW || offY >= maxH) {
+            offX = 0;
+            offY = 0;
+          }
+          int targetW = Math.Max(1, Math.Min(clientWidth, maxW - offX));
+          int targetH = Math.Max(1, Math.Min(clientHeight, maxH - offY));
+          if (mapped.RowPitch < (uint)((offX + targetW) * 4)) {
+            wgcDiag = "pitch_too_small";
+            return null;
+          }
+
+          var bmp = new Bitmap(targetW, targetH, PixelFormat.Format32bppArgb);
+          BitmapData bmpData = bmp.LockBits(new Rectangle(0, 0, targetW, targetH), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+          try {
+            int rowBytes = targetW * 4;
+            byte[] rowBuf = new byte[rowBytes];
+            int srcPitch = (int)mapped.RowPitch;
+            for (int y = 0; y < targetH; y++) {
+              IntPtr srcRow = IntPtr.Add(mapped.pData, (offY + y) * srcPitch + offX * 4);
+              Marshal.Copy(srcRow, rowBuf, 0, rowBytes);
+              for (int x = 3; x < rowBytes; x += 4) {
+                rowBuf[x] = 255;
+              }
+              IntPtr dstRow = IntPtr.Add(bmpData.Scan0, y * bmpData.Stride);
+              Marshal.Copy(rowBuf, 0, dstRow, rowBytes);
+            }
+          } finally {
+            bmp.UnlockBits(bmpData);
+          }
+          wgcDiag = "ok";
+          return bmp;
+        } finally {
+          GetVtblMethod<D3DUnmapDel>(d3dCtx, 15)(d3dCtx, stagingTex, 0);
+        }
+      } catch (Exception ex) {
+        wgcDiag = "ex:" + ex.GetType().Name;
+        return null;
+      } finally {
+        IntPtr closablePtr;
+        if (frame != IntPtr.Zero) {
+          if (Marshal.QueryInterface(frame, ref iidClosable, out closablePtr) == 0 && closablePtr != IntPtr.Zero) {
+            try { GetVtblMethod<WgcCloseDel>(closablePtr, 6)(closablePtr); } catch {}
+            Marshal.Release(closablePtr);
+          }
+          Marshal.Release(frame);
+        }
+        if (session != IntPtr.Zero) {
+          if (Marshal.QueryInterface(session, ref iidClosable, out closablePtr) == 0 && closablePtr != IntPtr.Zero) {
+            try { GetVtblMethod<WgcCloseDel>(closablePtr, 6)(closablePtr); } catch {}
+            Marshal.Release(closablePtr);
+          }
+          Marshal.Release(session);
+        }
+        if (pool != IntPtr.Zero) {
+          if (Marshal.QueryInterface(pool, ref iidClosable, out closablePtr) == 0 && closablePtr != IntPtr.Zero) {
+            try { GetVtblMethod<WgcCloseDel>(closablePtr, 6)(closablePtr); } catch {}
+            Marshal.Release(closablePtr);
+          }
+          Marshal.Release(pool);
+        }
+        if (stagingTex != IntPtr.Zero) Marshal.Release(stagingTex);
+        if (srcTex != IntPtr.Zero) Marshal.Release(srcTex);
+        if (dxgiAccess != IntPtr.Zero) Marshal.Release(dxgiAccess);
+        if (surface != IntPtr.Zero) Marshal.Release(surface);
+        if (session3 != IntPtr.Zero) Marshal.Release(session3);
+        if (item != IntPtr.Zero) Marshal.Release(item);
+        if (fPool != IntPtr.Zero) Marshal.Release(fPool);
+        if (fItem != IntPtr.Zero) Marshal.Release(fItem);
+        if (fSession != IntPtr.Zero) Marshal.Release(fSession);
+        if (d3dRtDev != IntPtr.Zero) Marshal.Release(d3dRtDev);
+        if (rtDev != IntPtr.Zero) Marshal.Release(rtDev);
+        if (dxgiDev != IntPtr.Zero) Marshal.Release(dxgiDev);
+        if (d3dCtx != IntPtr.Zero) Marshal.Release(d3dCtx);
+        if (d3dDev != IntPtr.Zero) Marshal.Release(d3dDev);
+        if (hStrPool != IntPtr.Zero) WindowsDeleteString(hStrPool);
+        if (hStrItem != IntPtr.Zero) WindowsDeleteString(hStrItem);
+        if (hStrSession != IntPtr.Zero) WindowsDeleteString(hStrSession);
+        if (hrRo == 0 || hrRo == 1) {
+          try { RoUninitialize(); } catch {}
+        }
+      }
+    }
+
+    public static bool TryCaptureWindowWgc(IntPtr hwnd, int clientWidth, int clientHeight, out Bitmap bmp, out string wgcDiag) {
+      bmp = null;
+      wgcDiag = "not_run";
+      if (hwnd == IntPtr.Zero) { wgcDiag = "null_hwnd"; return false; }
+      if (IsIconic(hwnd)) { wgcDiag = "iconic"; return false; }
+      if (!IsWin10_1903OrLater()) { wgcDiag = "unsupported_os"; return false; }
+      Bitmap captured = null;
+      string threadDiag = "timeout_thread";
+      try {
+        var t = new System.Threading.Thread(() => {
+          captured = CaptureWindowWgcMta(hwnd, clientWidth, clientHeight, out threadDiag);
+        });
+        t.SetApartmentState(System.Threading.ApartmentState.MTA);
+        t.IsBackground = true;
+        t.Start();
+        if (!t.Join(2500)) {
+          wgcDiag = "timeout_thread";
+          return false;
+        }
+        wgcDiag = threadDiag;
+        if (captured != null) {
+          bmp = captured;
+          return true;
+        }
+      } catch (Exception ex) {
+        wgcDiag = "ex:" + ex.GetType().Name;
+        if (captured != null) captured.Dispose();
+      }
+      return false;
+    }
+
+    public static bool TryCaptureWindowWgc(IntPtr hwnd, int clientWidth, int clientHeight, out Bitmap bmp) {
+      string ignoredDiag;
+      return TryCaptureWindowWgc(hwnd, clientWidth, clientHeight, out bmp, out ignoredDiag);
+    }
 
     public static void EnableDpiAwareness() {
       try {
@@ -1992,6 +3339,17 @@ namespace PaperCupSmoke {
       return pids;
     }
 
+    private static bool IsOsHelperWindowClass(string cls) {
+      if (string.IsNullOrEmpty(cls)) return false;
+      return string.Equals(cls, "UAC_InputIndicatorOverlayWnd", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(cls, "UAC Input Indicator", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(cls, "CiceroUIWndFrame", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(cls, "CicLoaderWndClass", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(cls, "MSCTFIME UI", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(cls, "IME", StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(cls, "Touch Tooltip Window", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static List<WinInfo> FindJobWindows(HashSet<uint> pids) {
       var list = new List<WinInfo>();
       EnumWindows((hwnd, l) => {
@@ -2004,13 +3362,15 @@ namespace PaperCupSmoke {
         int w = rc.Right - rc.Left;
         int h = rc.Bottom - rc.Top;
         if (w < 60 || h < 40) return true;
-        var sbTitle = new StringBuilder(512);
-        GetWindowTextW(hwnd, sbTitle, sbTitle.Capacity);
         var sbCls = new StringBuilder(256);
         GetClassNameW(hwnd, sbCls, sbCls.Capacity);
+        string cls = sbCls.ToString();
+        if (IsOsHelperWindowClass(cls)) return true;
+        var sbTitle = new StringBuilder(512);
+        GetWindowTextW(hwnd, sbTitle, sbTitle.Capacity);
         list.Add(new WinInfo {
           Hwnd = hwnd, Pid = pid, Title = sbTitle.ToString(),
-          ClassName = sbCls.ToString(), Width = w, Height = h
+          ClassName = cls, Width = w, Height = h
         });
         return true;
       }, IntPtr.Zero);
@@ -2099,56 +3459,205 @@ namespace PaperCupSmoke {
         byte b0 = buf[0], g0 = buf[1], r0 = buf[2];
         int stepY = Math.Max(1, bmp.Height / 64);
         int stepX = Math.Max(1, bmp.Width / 64);
+        int totalSamples = 0;
+        int diffSamples = 0;
         for (int y = 0; y < bmp.Height; y += stepY) {
           int rowOff = y * stride;
           for (int x = 0; x < bmp.Width; x += stepX) {
             int p = rowOff + x * 4;
+            totalSamples++;
             if (Math.Abs(buf[p] - b0) > 2 || Math.Abs(buf[p + 1] - g0) > 2 || Math.Abs(buf[p + 2] - r0) > 2) {
-              return false;
+              diffSamples++;
             }
           }
         }
-        return true;
+        return totalSamples == 0 || (diffSamples * 200) < totalSamples;
       } finally {
         bmp.UnlockBits(data);
       }
     }
 
-    public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform) {
+    private static double CompareBitmapRegionDiffRatio(string pathA, string pathB, double yStartRatio, double yEndRatio, int maxGridX, int maxGridY) {
+      if (string.IsNullOrEmpty(pathA) || string.IsNullOrEmpty(pathB)) return 0.0;
+      if (!File.Exists(pathA) || !File.Exists(pathB)) return 0.0;
+      try {
+        using (var bmpA = new Bitmap(pathA))
+        using (var bmpB = new Bitmap(pathB)) {
+          if (bmpA.Width <= 0 || bmpA.Height <= 0 || bmpB.Width <= 0 || bmpB.Height <= 0) return 0.0;
+          if (bmpA.Width != bmpB.Width || bmpA.Height != bmpB.Height) return 1.0;
+          int yStart = Math.Max(0, Math.Min(bmpA.Height - 1, (int)Math.Floor(bmpA.Height * yStartRatio)));
+          int yEnd = Math.Max(yStart + 1, Math.Min(bmpA.Height, (int)Math.Floor(bmpA.Height * yEndRatio)));
+          int regionH = yEnd - yStart;
+          if (regionH <= 0) return 0.0;
+          var rect = new Rectangle(0, 0, bmpA.Width, bmpA.Height);
+          BitmapData dataA = bmpA.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+          BitmapData dataB = bmpB.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+          try {
+            int strideA = Math.Abs(dataA.Stride);
+            int strideB = Math.Abs(dataB.Stride);
+            int totalA = strideA * bmpA.Height;
+            int totalB = strideB * bmpB.Height;
+            if (totalA < 4 || totalB < 4) return 0.0;
+            byte[] bufA = new byte[totalA];
+            byte[] bufB = new byte[totalB];
+            Marshal.Copy(dataA.Scan0, bufA, 0, totalA);
+            Marshal.Copy(dataB.Scan0, bufB, 0, totalB);
+            int gridX = Math.Min(maxGridX, bmpA.Width);
+            int gridY = Math.Min(maxGridY, regionH);
+            int changed = 0;
+            int total = 0;
+            for (int gy = 0; gy < gridY; gy++) {
+              int y = yStart + (int)((long)gy * regionH / gridY);
+              int rowOffA = y * strideA;
+              int rowOffB = y * strideB;
+              for (int gx = 0; gx < gridX; gx++) {
+                int x = (int)((long)gx * bmpA.Width / gridX);
+                int pA = rowOffA + x * 4;
+                int pB = rowOffB + x * 4;
+                if (Math.Abs(bufA[pA] - bufB[pB]) > 12 ||
+                    Math.Abs(bufA[pA + 1] - bufB[pB + 1]) > 12 ||
+                    Math.Abs(bufA[pA + 2] - bufB[pB + 2]) > 12) {
+                  changed++;
+                }
+                total++;
+              }
+            }
+            return total > 0 ? (double)changed / total : 0.0;
+          } finally {
+            bmpA.UnlockBits(dataA);
+            bmpB.UnlockBits(dataB);
+          }
+        }
+      } catch {
+        return 0.0;
+      }
+    }
+
+    public static double CompareBitmapDiffRatio(string pathA, string pathB) {
+      return CompareBitmapRegionDiffRatio(pathA, pathB, 0.0, 1.0, 64, 64);
+    }
+
+    public static double CompareBottomRegionDiffRatio(string pathA, string pathB) {
+      return CompareBitmapRegionDiffRatio(pathA, pathB, 0.65, 0.95, 64, 32);
+    }
+
+    public static string ComputeBottomRegionHash(string pngPath) {
+      if (string.IsNullOrEmpty(pngPath) || !File.Exists(pngPath)) return "";
+      try {
+        using (var bmp = new Bitmap(pngPath)) {
+          if (bmp.Width <= 0 || bmp.Height <= 0) return "";
+          int startY = (int)Math.Floor(bmp.Height * 0.65);
+          if (startY >= bmp.Height) startY = Math.Max(0, bmp.Height - 1);
+          int regionH = bmp.Height - startY;
+          if (regionH <= 0) return "";
+          var rect = new Rectangle(0, startY, bmp.Width, regionH);
+          BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+          try {
+            int rowBytes = bmp.Width * 4;
+            byte[] row = new byte[rowBytes];
+            using (var sha = SHA256.Create()) {
+              for (int y = 0; y < regionH; y++) {
+                IntPtr rowPtr = IntPtr.Add(data.Scan0, y * data.Stride);
+                Marshal.Copy(rowPtr, row, 0, rowBytes);
+                if (y + 1 < regionH) {
+                  sha.TransformBlock(row, 0, rowBytes, null, 0);
+                } else {
+                  sha.TransformFinalBlock(row, 0, rowBytes);
+                }
+              }
+              return BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+            }
+          } finally {
+            bmp.UnlockBits(data);
+          }
+        }
+      } catch {
+        return "";
+      }
+    }
+
+    public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform, out string captureMethod, out string wgcDiag) {
+      captureMethod = "black_fallback";
+      wgcDiag = "not_run";
       RECT rc;
       GetClientRect(hwnd, out rc);
       width = Math.Max(1, rc.Right - rc.Left);
       height = Math.Max(1, rc.Bottom - rc.Top);
       Bitmap activeBmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+      Bitmap wgcFallbackBmp = null;
       try {
         bool ok = false;
-        using (var g = Graphics.FromImage(activeBmp)) {
-          IntPtr hdc = g.GetHdc();
-          try {
-            ok = PrintWindow(hwnd, hdc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
-          } finally {
-            g.ReleaseHdc(hdc);
+        Bitmap wgcBmp;
+        if (TryCaptureWindowWgc(hwnd, width, height, out wgcBmp, out wgcDiag) && wgcBmp != null) {
+          if (!IsBitmapUniformColor(wgcBmp)) {
+            activeBmp.Dispose();
+            activeBmp = wgcBmp;
+            width = activeBmp.Width;
+            height = activeBmp.Height;
+            ok = true;
+            captureMethod = "wgc";
+          } else {
+            wgcDiag = "uniform_black";
+            wgcFallbackBmp = wgcBmp;
           }
         }
-        if (!ok || IsBitmapUniformColor(activeBmp)) {
-          POINT pt = new POINT { X = 0, Y = 0 };
-          if (ClientToScreen(hwnd, ref pt) && pt.X > -32000 && pt.Y > -32000) {
-            BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd);
-            System.Threading.Thread.Sleep(120);
-            var screenBmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        if (!ok) {
+          using (var g = Graphics.FromImage(activeBmp)) {
+            IntPtr hdc = g.GetHdc();
             try {
-              using (var sg = Graphics.FromImage(screenBmp)) {
-                sg.CopyFromScreen(pt.X, pt.Y, 0, 0, new Size(width, height));
-              }
-              if (!ok || !IsBitmapUniformColor(screenBmp)) {
-                activeBmp.Dispose();
-                activeBmp = screenBmp;
-                screenBmp = null;
-              }
+              ok = PrintWindow(hwnd, hdc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
             } finally {
-              if (screenBmp != null) screenBmp.Dispose();
+              g.ReleaseHdc(hdc);
             }
+          }
+          if (ok && !IsBitmapUniformColor(activeBmp)) {
+            captureMethod = "printwindow";
+          }
+        }
+        if (wgcFallbackBmp == null) {
+          if (!ok || IsBitmapUniformColor(activeBmp)) {
+            POINT pt = new POINT { X = 0, Y = 0 };
+            if (ClientToScreen(hwnd, ref pt) && pt.X > -32000 && pt.Y > -32000) {
+              IntPtr prevFg = GetForegroundWindow();
+              BringWindowToTop(hwnd);
+              SetForegroundWindow(hwnd);
+              System.Threading.Thread.Sleep(120);
+              var screenBmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+              try {
+                bool copyOk = false;
+                using (var sg = Graphics.FromImage(screenBmp)) {
+                  try {
+                    sg.CopyFromScreen(pt.X, pt.Y, 0, 0, new Size(width, height));
+                    copyOk = true;
+                  } catch {
+                    // Ignore GDI+ CopyFromScreen failure on locked/headless desktop sessions
+                  }
+                }
+                if (copyOk && (!ok || !IsBitmapUniformColor(screenBmp))) {
+                  activeBmp.Dispose();
+                  activeBmp = screenBmp;
+                  screenBmp = null;
+                  captureMethod = "copyfromscreen";
+                }
+              } finally {
+                if (prevFg != IntPtr.Zero && prevFg != hwnd) {
+                  SetForegroundWindow(prevFg);
+                }
+                if (screenBmp != null) screenBmp.Dispose();
+              }
+            }
+          }
+        }
+        if (captureMethod == "black_fallback") {
+          if (wgcFallbackBmp != null) {
+            activeBmp.Dispose();
+            activeBmp = wgcFallbackBmp;
+            wgcFallbackBmp = null;
+            width = activeBmp.Width;
+            height = activeBmp.Height;
+            captureMethod = "wgc";
+          } else if (ok) {
+            captureMethod = "printwindow";
           }
         }
         isUniform = IsBitmapUniformColor(activeBmp);
@@ -2160,55 +3669,130 @@ namespace PaperCupSmoke {
           return BitConverter.ToString(sha.ComputeHash(ms.ToArray())).Replace("-", "").ToLowerInvariant();
         }
       } finally {
+        if (wgcFallbackBmp != null) wgcFallbackBmp.Dispose();
         if (activeBmp != null) activeBmp.Dispose();
       }
     }
 
+    public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform, out string captureMethod) {
+      string ignoredWgcDiag;
+      return CaptureClientPng(hwnd, outPath, out width, out height, out isUniform, out captureMethod, out ignoredWgcDiag);
+    }
+
+    public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform) {
+      string ignoredMethod;
+      string ignoredWgcDiag;
+      return CaptureClientPng(hwnd, outPath, out width, out height, out isUniform, out ignoredMethod, out ignoredWgcDiag);
+    }
+
     public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height) {
       bool ignoredUniform;
-      return CaptureClientPng(hwnd, outPath, out width, out height, out ignoredUniform);
+      string ignoredMethod;
+      string ignoredWgcDiag;
+      return CaptureClientPng(hwnd, outPath, out width, out height, out ignoredUniform, out ignoredMethod, out ignoredWgcDiag);
     }
 
     public static void PostKey(IntPtr hwnd, int vk) {
-      PostMessageW(hwnd, WM_KEYDOWN, (IntPtr)vk, IntPtr.Zero);
+      uint scan = MapVirtualKeyW((uint)vk, 0);
+      IntPtr lParamDown = (IntPtr)((int)(1u | (scan << 16)));
+      IntPtr lParamUp = (IntPtr)(unchecked((int)(0xC0000001u | (scan << 16))));
+      PostMessageW(hwnd, WM_KEYDOWN, (IntPtr)vk, lParamDown);
       System.Threading.Thread.Sleep(40);
-      PostMessageW(hwnd, WM_KEYUP, (IntPtr)vk, IntPtr.Zero);
+      PostMessageW(hwnd, WM_KEYUP, (IntPtr)vk, lParamUp);
     }
 
     public static void PostClick(IntPtr hwnd, int x, int y) {
       IntPtr lp = (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+      PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
+      System.Threading.Thread.Sleep(10);
       PostMessageW(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
       System.Threading.Thread.Sleep(50);
       PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lp);
     }
 
+    public static void PostClickWithCursorPos(IntPtr hwnd, int x, int y) {
+      POINT prevPt;
+      bool hadPrev = GetCursorPos(out prevPt);
+      try {
+        POINT screenPt = new POINT { X = x, Y = y };
+        if (ClientToScreen(hwnd, ref screenPt)) {
+          SetCursorPos(screenPt.X, screenPt.Y);
+          System.Threading.Thread.Sleep(15);
+        }
+        IntPtr lp = (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+        PostMessageW(hwnd, WM_ACTIVATE, (IntPtr)WA_ACTIVE, IntPtr.Zero);
+        PostMessageW(hwnd, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
+        PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
+        System.Threading.Thread.Sleep(15);
+        PostMessageW(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
+        System.Threading.Thread.Sleep(40);
+        PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lp);
+      } finally {
+        if (hadPrev) {
+          SetCursorPos(prevPt.X, prevPt.Y);
+        }
+      }
+    }
+
+    public static void SendWindowToBackground(IntPtr hwnd, IntPtr restoreFgHwnd) {
+      if (hwnd == IntPtr.Zero) return;
+      try {
+        SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);
+        if (restoreFgHwnd != IntPtr.Zero && restoreFgHwnd != hwnd && GetForegroundWindow() == hwnd) {
+          SetForegroundWindow(restoreFgHwnd);
+        }
+      } catch {}
+    }
+
     public static void SendForegroundKey(IntPtr hwnd, ushort vk) {
-      BringWindowToTop(hwnd);
-      SetForegroundWindow(hwnd);
-      System.Threading.Thread.Sleep(80);
-      var inputs = new INPUT[2];
-      inputs[0].type = INPUT_KEYBOARD;
-      inputs[0].U.ki.wVk = vk;
-      inputs[1].type = INPUT_KEYBOARD;
-      inputs[1].U.ki.wVk = vk;
-      inputs[1].U.ki.dwFlags = KEYEVENTF_KEYUP;
-      SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+      IntPtr prevFg = GetForegroundWindow();
+      try {
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        System.Threading.Thread.Sleep(80);
+        var inputs = new INPUT[2];
+        inputs[0].type = INPUT_KEYBOARD;
+        inputs[0].U.ki.wVk = vk;
+        inputs[1].type = INPUT_KEYBOARD;
+        inputs[1].U.ki.wVk = vk;
+        inputs[1].U.ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep(50);
+      } finally {
+        if (prevFg != IntPtr.Zero && prevFg != hwnd) {
+          SetForegroundWindow(prevFg);
+        }
+      }
     }
 
     public static void SendForegroundClick(IntPtr hwnd, int clientX, int clientY) {
-      BringWindowToTop(hwnd);
-      SetForegroundWindow(hwnd);
-      System.Threading.Thread.Sleep(80);
-      POINT pt = new POINT { X = clientX, Y = clientY };
-      if (!ClientToScreen(hwnd, ref pt)) return;
-      SetCursorPos(pt.X, pt.Y);
-      System.Threading.Thread.Sleep(40);
-      var inputs = new INPUT[2];
-      inputs[0].type = INPUT_MOUSE;
-      inputs[0].U.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-      inputs[1].type = INPUT_MOUSE;
-      inputs[1].U.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-      SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+      IntPtr prevFg = GetForegroundWindow();
+      POINT prevPt;
+      bool hadPrevPt = GetCursorPos(out prevPt);
+      try {
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        System.Threading.Thread.Sleep(80);
+        POINT pt = new POINT { X = clientX, Y = clientY };
+        if (!ClientToScreen(hwnd, ref pt)) return;
+        SetCursorPos(pt.X, pt.Y);
+        System.Threading.Thread.Sleep(40);
+        var inputs = new INPUT[2];
+        inputs[0].type = INPUT_MOUSE;
+        inputs[0].U.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        inputs[1].type = INPUT_MOUSE;
+        inputs[1].U.mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep(50);
+      } finally {
+        if (hadPrevPt) {
+          SetCursorPos(prevPt.X, prevPt.Y);
+        }
+        if (prevFg != IntPtr.Zero && prevFg != hwnd) {
+          SetForegroundWindow(prevFg);
+        }
+        SendWindowToBackground(hwnd, prevFg);
+      }
     }
   }
 }
@@ -2240,6 +3824,39 @@ $hungDetected = $false
 $errorDialog = $null
 $distinctHashes = New-Object System.Collections.Generic.HashSet[string]
 $observedProcessNamesSet = New-Object System.Collections.Generic.HashSet[string] ([System.StringComparer]::OrdinalIgnoreCase)
+$lastCaptureMethod = 'black_fallback'
+$nonUniformCaptureMethod = ''
+$lastWgcDiag = ''
+$successWgcDiag = ''
+
+function Record-CaptureMethod([string]$cm, [bool]$isUni, [string]$wDiag = '') {
+  if (-not [string]::IsNullOrEmpty($cm)) {
+    $script:lastCaptureMethod = $cm
+    if (-not $isUni -and $cm -ne 'black_fallback') {
+      $script:nonUniformCaptureMethod = $cm
+    }
+  }
+  if (-not [string]::IsNullOrEmpty($wDiag)) {
+    $script:lastWgcDiag = $wDiag
+    if ($wDiag -eq 'ok') { $script:successWgcDiag = 'ok' }
+  }
+}
+
+function Get-EffectiveCaptureMethod() {
+  if (-not [string]::IsNullOrEmpty($script:nonUniformCaptureMethod)) { return $script:nonUniformCaptureMethod }
+  return $script:lastCaptureMethod
+}
+
+function Get-EffectiveWgcDiag() {
+  if (-not [string]::IsNullOrEmpty($script:successWgcDiag)) { return $script:successWgcDiag }
+  return $script:lastWgcDiag
+}
+
+function Get-DesktopDiagState() {
+  $dl = $false; $inact = $false; $td = ''; $id = ''
+  [PaperCupSmoke.Native]::GetDesktopDiagnostics([ref]$dl, [ref]$inact, [ref]$td, [ref]$id)
+  return @{ desktopLocked = $dl; inactiveDesktop = $inact; threadDesktop = $td; inputDesktop = $id }
+}
 $exeBaseName = [System.IO.Path]::GetFileName($ExePath)
 if (-not [string]::IsNullOrWhiteSpace($exeBaseName)) { $observedProcessNamesSet.Add($exeBaseName) | Out-Null }
 $mainProcessName = ''
@@ -2285,6 +3902,64 @@ function Track-MainProcess($win) {
   } catch {}
 }
 
+function Test-JobProcessAlive {
+  if ($null -ne $script:proc -and -not $script:proc.HasExited) { return $true }
+  if ($script:mainProcHandle -ne [IntPtr]::Zero) {
+    [uint32]$ec = 0
+    if ([PaperCupSmoke.Native]::GetExitCodeProcess($script:mainProcHandle, [ref]$ec) -and $ec -eq [PaperCupSmoke.Native]::STILL_ACTIVE) {
+      return $true
+    }
+  }
+  if ($null -ne $script:proc) {
+    $curPids = [PaperCupSmoke.Native]::GetJobPids($script:job, [uint32]$script:proc.Id)
+    if ($null -ne $curPids -and $curPids.Count -gt 1) { return $true }
+  }
+  return $false
+}
+
+function Resolve-AliveMainWindow($wins) {
+  $alive = $wins | Where-Object { $_.Hwnd -eq $script:mainWin.Hwnd } | Select-Object -First 1
+  if ($null -eq $alive -and $wins.Count -gt 0) {
+    $alive = $wins | Where-Object { $_.ClassName -ne '#32770' } | Sort-Object { $_.Width * $_.Height } -Descending | Select-Object -First 1
+    if ($null -ne $alive) {
+      $script:mainWin = $alive
+      $script:windowTitle = $alive.Title
+      Track-MainProcess $alive
+      [PaperCupSmoke.Native]::SendWindowToBackground($alive.Hwnd, $script:initialForegroundHwnd)
+    }
+  }
+  if ($null -ne $alive) { return $alive }
+  # Brief grace poll when window is recreated during splash/fullscreen transitions while process stays alive
+  for ($gi = 0; $gi -lt 6; $gi++) {
+    if (-not (Test-JobProcessAlive)) { break }
+    Start-Sleep -Milliseconds 250
+    $gPids = [PaperCupSmoke.Native]::GetJobPids($script:job, [uint32]$script:proc.Id)
+    Record-JobProcesses $gPids
+    $gWins = [PaperCupSmoke.Native]::FindJobWindows($gPids)
+    foreach ($gw in ($gWins | Where-Object { $_.ClassName -eq '#32770' })) {
+      $gDlgText = [PaperCupSmoke.Native]::ReadDialogText($gw.Hwnd)
+      if ([PaperCupSmoke.Native]::IsErrorDialog($gw.Hwnd, $gw.Title, $gDlgText)) {
+        $script:errorDialog = @{ title = $gw.Title; text = $gDlgText }
+        return $null
+      } else {
+        $gKey = $gw.Hwnd.ToInt64()
+        if ($script:dismissedSetupHwnds.Add($gKey)) {
+          [PaperCupSmoke.Native]::PostKey($gw.Hwnd, 0x0D)
+        }
+      }
+    }
+    $alive = $gWins | Where-Object { $_.ClassName -ne '#32770' } | Sort-Object { $_.Width * $_.Height } -Descending | Select-Object -First 1
+    if ($null -ne $alive) {
+      $script:mainWin = $alive
+      $script:windowTitle = $alive.Title
+      Track-MainProcess $alive
+      [PaperCupSmoke.Native]::SendWindowToBackground($alive.Hwnd, $script:initialForegroundHwnd)
+      return $alive
+    }
+  }
+  return $null
+}
+
 Emit-Json @{ event = 'driver_ready' }
 
 try {
@@ -2299,6 +3974,7 @@ try {
   } else {
     $psi.FileName = $ExePath
   }
+  $initialForegroundHwnd = [PaperCupSmoke.Native]::GetForegroundWindow()
   $psi.WorkingDirectory = $WorkDir
   $psi.UseShellExecute = $false
   $proc = [System.Diagnostics.Process]::Start($psi)
@@ -2344,9 +4020,11 @@ try {
     $windowFound = $true
     $windowTitle = $mainWin.Title
     Track-MainProcess $mainWin
+    [PaperCupSmoke.Native]::SendWindowToBackground($mainWin.Hwnd, $initialForegroundHwnd)
 
-    # High-frequency title stabilization: poll every ~600ms up to 8s, skipping uniform/black frames
-    # and keeping the latest non-uniform frame as 01_title.png.
+    # High-frequency title stabilization: poll every ~600ms, skipping uniform/black frames
+    # and keeping the latest non-uniform frame as 01_title.png. In auto mode (especially when
+    # SkipVision=1), advance non-destructively across multi-splash sequences before entering dialogue.
     $titlePath = Join-Path $FramesDir '01_title.png'
     $stabTmpPath = Join-Path $FramesDir '_stab.png'
     $w0 = $mainWin.Width; $h0 = $mainWin.Height
@@ -2354,7 +4032,15 @@ try {
     $hasNonUniformTitle = $false
     $prevNonUniformHash = ''
     $uniformStreak = 0
-    $stabDeadline = [DateTime]::UtcNow.AddSeconds(8)
+    $stabSteadyStreak = 0
+    $stabWaitSec = if ($SmokeMode -eq 'auto' -and $SkipVision -ne 0) {
+      [Math]::Min(18, [Math]::Max(12, [int][Math]::Floor($TimeoutSec / 4)))
+    } elseif ($SmokeMode -eq 'auto') {
+      14
+    } else {
+      12
+    }
+    $stabDeadline = [DateTime]::UtcNow.AddSeconds($stabWaitSec)
     while ([DateTime]::UtcNow -lt $stabDeadline) {
       $pids = [PaperCupSmoke.Native]::GetJobPids($job, [uint32]$proc.Id)
       Record-JobProcesses $pids
@@ -2372,35 +4058,57 @@ try {
         }
       }
       if ($null -ne $errorDialog) { break }
-      $aliveWin = $wins | Where-Object { $_.Hwnd -eq $mainWin.Hwnd } | Select-Object -First 1
-      if ($null -eq $aliveWin -and $wins.Count -gt 0) {
-        $aliveWin = $wins | Where-Object { $_.ClassName -ne '#32770' } | Sort-Object { $_.Width * $_.Height } -Descending | Select-Object -First 1
-        if ($null -ne $aliveWin) {
-          $mainWin = $aliveWin
-          $windowTitle = $mainWin.Title
-          Track-MainProcess $mainWin
-        }
-      }
+      $aliveWin = Resolve-AliveMainWindow $wins
+      if ($null -ne $errorDialog) { break }
       if ($null -eq $aliveWin) {
         $processExitedEarly = $true
         break
       }
 
-      $cw = 0; $ch = 0; $cUniform = $false
-      $candHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $stabTmpPath, [ref]$cw, [ref]$ch, [ref]$cUniform)
+      $cw = 0; $ch = 0; $cUniform = $false; $cCapMethod = 'black_fallback'; $cWgcDiag = ''
+      $candHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $stabTmpPath, [ref]$cw, [ref]$ch, [ref]$cUniform, [ref]$cCapMethod, [ref]$cWgcDiag)
+      Record-CaptureMethod $cCapMethod $cUniform $cWgcDiag
       if (-not $cUniform) {
+        $isSteadyFrame = $false
+        if ($candHash -eq $prevNonUniformHash) {
+          $isSteadyFrame = $true
+        } elseif ($hasNonUniformTitle -and (Test-Path -LiteralPath $titlePath)) {
+          $stabDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($titlePath, $stabTmpPath)
+          if ($stabDiff -lt 0.02) { $isSteadyFrame = $true }
+        }
         Copy-Item -LiteralPath $stabTmpPath -Destination $titlePath -Force
         $titleHash = $candHash
         $w0 = $cw; $h0 = $ch
         $hasNonUniformTitle = $true
         $distinctHashes.Add($candHash) | Out-Null
         $uniformStreak = 0
-        if ($candHash -eq $prevNonUniformHash) {
-          break
+        if ($isSteadyFrame) {
+          $stabSteadyStreak++
+          if ($SmokeMode -eq 'direct_scene' -or $SmokeMode -eq 'boot') {
+            break
+          }
+          $stabSafeX = [Math]::Max(8, [int][Math]::Round(([Math]::Max(1, $cw)) * 0.08))
+          $stabSafeY = [Math]::Max(8, [int][Math]::Round(([Math]::Max(1, $ch)) * 0.08))
+          if ($SkipVision -ne 0) {
+            if ($stabSteadyStreak -eq 1) {
+              [PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $stabSafeX, $stabSafeY)
+            } elseif ($stabSteadyStreak -eq 2) {
+              [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
+            }
+            if ($stabSteadyStreak -ge 4) { break }
+          } else {
+            if ($stabSteadyStreak -eq 1) {
+              [PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $stabSafeX, $stabSafeY)
+            }
+            if ($stabSteadyStreak -ge 3) { break }
+          }
+        } else {
+          $stabSteadyStreak = 0
         }
         $prevNonUniformHash = $candHash
       } else {
         $prevNonUniformHash = ''
+        $stabSteadyStreak = 0
         $uniformStreak++
         if (-not $hasNonUniformTitle -and -not (Test-Path -LiteralPath $titlePath)) {
           Copy-Item -LiteralPath $stabTmpPath -Destination $titlePath -Force
@@ -2409,6 +4117,11 @@ try {
         }
         if ($uniformStreak -ge 2) {
           [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
+          if ($uniformStreak -ge 3 -and $SmokeMode -ne 'direct_scene') {
+            $uSafeX = [Math]::Max(8, [int][Math]::Round(([Math]::Max(1, $w0)) * 0.08))
+            $uSafeY = [Math]::Max(8, [int][Math]::Round(([Math]::Max(1, $h0)) * 0.08))
+            [PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $uSafeX, $uSafeY)
+          }
         }
       }
       Start-Sleep -Milliseconds 600
@@ -2416,8 +4129,9 @@ try {
     if (Test-Path -LiteralPath $stabTmpPath) { Remove-Item -LiteralPath $stabTmpPath -Force -ErrorAction SilentlyContinue }
 
     if (-not (Test-Path -LiteralPath $titlePath) -and -not $processExitedEarly) {
-      $cUniformFallback = $false
-      $titleHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $titlePath, [ref]$w0, [ref]$h0, [ref]$cUniformFallback)
+      $cUniformFallback = $false; $cCapMethodFb = 'black_fallback'; $cWgcDiagFb = ''
+      $titleHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $titlePath, [ref]$w0, [ref]$h0, [ref]$cUniformFallback, [ref]$cCapMethodFb, [ref]$cWgcDiagFb)
+      Record-CaptureMethod $cCapMethodFb $cUniformFallback $cWgcDiagFb
     }
     if (-not [string]::IsNullOrEmpty($titleHash)) {
       $distinctHashes.Add($titleHash) | Out-Null
@@ -2427,15 +4141,16 @@ try {
     $probePath = Join-Path $FramesDir '_probe.png'
     $pw = $w0; $ph = $h0; $pUniform = $true; $probeHash = ''
     $stillOnTitle = $true
-    if (-not $processExitedEarly -and $null -eq $errorDialog) {
+    if ($SmokeMode -eq 'auto' -and -not $processExitedEarly -and $null -eq $errorDialog) {
       # Try generic Enter/Space in background first
       [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x0D)
       Start-Sleep -Milliseconds 500
       [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
       Start-Sleep -Milliseconds 900
 
-      $pw = 0; $ph = 0; $pUniform = $false
-      $probeHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $probePath, [ref]$pw, [ref]$ph, [ref]$pUniform)
+      $pw = 0; $ph = 0; $pUniform = $false; $pCapMethod = 'black_fallback'; $pWgcDiag = ''
+      $probeHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $probePath, [ref]$pw, [ref]$ph, [ref]$pUniform, [ref]$pCapMethod, [ref]$pWgcDiag)
+      Record-CaptureMethod $pCapMethod $pUniform $pWgcDiag
       $stillOnTitle = ($probeHash -eq $titleHash)
       if (-not $pUniform) {
         $distinctHashes.Add($probeHash) | Out-Null
@@ -2445,6 +4160,7 @@ try {
     $latestWidth = if (-not $pUniform -and $pw -gt 0) { $pw } else { $w0 }
     $latestHeight = if (-not $pUniform -and $ph -gt 0) { $ph } else { $h0 }
 
+    $readyDesk = Get-DesktopDiagState
     # Emit ready event so Node can attach Textractor CLI & optionally locate start button via vision
     Emit-Json @{
       event = 'ready'
@@ -2455,35 +4171,95 @@ try {
       stillOnTitle = $stillOnTitle
       width = $latestWidth
       height = $latestHeight
+      captureMethod = (Get-EffectiveCaptureMethod)
+      wgcDiag = (Get-EffectiveWgcDiag)
+      desktopLocked = $readyDesk.desktopLocked
+      inactiveDesktop = $readyDesk.inactiveDesktop
+      threadDesktop = $readyDesk.threadDesktop
+      inputDesktop = $readyDesk.inputDesktop
     }
 
+    function Invoke-BackgroundFirstClick($hwnd, [double]$xNorm, [double]$yNorm, [int]$refWidth, [int]$refHeight, [string]$preHash, [string]$outProbePath) {
+      $cx = [int][Math]::Round($xNorm * [Math]::Max(1, $refWidth))
+      $cy = [int][Math]::Round($yNorm * [Math]::Max(1, $refHeight))
+      [PaperCupSmoke.Native]::PostClick($hwnd, $cx, $cy)
+      Start-Sleep -Milliseconds 900
+      $acw = 0; $ach = 0; $acUniform = $false; $acCapMethod = 'black_fallback'; $acWgcDiag = ''
+      $afterClickHash = [PaperCupSmoke.Native]::CaptureClientPng($hwnd, $outProbePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$acCapMethod, [ref]$acWgcDiag)
+      Record-CaptureMethod $acCapMethod $acUniform $acWgcDiag
+      if ($afterClickHash -eq $preHash) {
+        $script:inputMode = 'foreground_fallback'
+        [PaperCupSmoke.Native]::SendForegroundClick($hwnd, $cx, $cy)
+        Start-Sleep -Milliseconds 900
+        $afgCapMethod = 'black_fallback'; $afgWgcDiag = ''
+        $afterFgHash = [PaperCupSmoke.Native]::CaptureClientPng($hwnd, $outProbePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$afgCapMethod, [ref]$afgWgcDiag)
+        Record-CaptureMethod $afgCapMethod $acUniform $afgWgcDiag
+        if (-not $acUniform) { $script:distinctHashes.Add($afterFgHash) | Out-Null }
+      } elseif (-not $acUniform) {
+        $script:distinctHashes.Add($afterClickHash) | Out-Null
+      }
+      return [bool]$acUniform
+    }
+
+    function Invoke-SettleBottomRegion($hwnd, [string]$targetPath, [string]$settleTmpPath, [string]$initialHash, [int]$initialW, [int]$initialH, [string]$initialDlgHash, [datetime]$deadline) {
+      $settledHash = $initialHash
+      $settledW = $initialW
+      $settledH = $initialH
+      $settledDlgHash = $initialDlgHash
+      for ($sp = 0; $sp -lt 3; $sp++) {
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Start-Sleep -Milliseconds 350
+        $sw = 0; $sh = 0; $sUniform = $false; $sCapMethod = 'black_fallback'; $sWgcDiag = ''
+        $sHash = [PaperCupSmoke.Native]::CaptureClientPng($hwnd, $settleTmpPath, [ref]$sw, [ref]$sh, [ref]$sUniform, [ref]$sCapMethod, [ref]$sWgcDiag)
+        Record-CaptureMethod $sCapMethod $sUniform $sWgcDiag
+        if ($sUniform) { break }
+        $nextDlgHash = [PaperCupSmoke.Native]::ComputeBottomRegionHash($settleTmpPath)
+        if ($nextDlgHash -eq $settledDlgHash -and -not [string]::IsNullOrEmpty($nextDlgHash)) {
+          Copy-Item -LiteralPath $settleTmpPath -Destination $targetPath -Force
+          $settledHash = $sHash
+          $settledW = $sw
+          $settledH = $sh
+          $settledDlgHash = $nextDlgHash
+          break
+        }
+        Copy-Item -LiteralPath $settleTmpPath -Destination $targetPath -Force
+        $settledHash = $sHash
+        $settledW = $sw
+        $settledH = $sh
+        $settledDlgHash = $nextDlgHash
+      }
+      return @{ hash = $settledHash; width = $settledW; height = $settledH; dlgHash = $settledDlgHash }
+    }
+
+    $postStartUniform = [bool]$pUniform
+    $probeTitleEnabled = $false
+    $titleProbeCount = 0
+    $maxTitleProbes = 3
+    $lastProbeFramePath = Join-Path $FramesDir '_last_title_probe.png'
+    if (-not [string]::IsNullOrEmpty($latestFrame) -and (Test-Path -LiteralPath $latestFrame)) {
+      Copy-Item -LiteralPath $latestFrame -Destination $lastProbeFramePath -Force
+    }
     # Wait for Node instruction (click start button or continue)
     $cmdLine = [Console]::In.ReadLine()
-    if (-not $processExitedEarly -and $null -eq $errorDialog -and -not [string]::IsNullOrWhiteSpace($cmdLine)) {
+    if ($SmokeMode -eq 'auto' -and -not $processExitedEarly -and $null -eq $errorDialog -and -not [string]::IsNullOrWhiteSpace($cmdLine)) {
       $cmd = $cmdLine | ConvertFrom-Json
       if ($cmd.action -eq 'click' -and $null -ne $cmd.xNorm -and $null -ne $cmd.yNorm) {
         $clickW = if ($latestWidth -gt 0) { $latestWidth } else { $mainWin.Width }
         $clickH = if ($latestHeight -gt 0) { $latestHeight } else { $mainWin.Height }
-        $cx = [int][Math]::Round([double]$cmd.xNorm * [Math]::Max(1, $clickW))
-        $cy = [int][Math]::Round([double]$cmd.yNorm * [Math]::Max(1, $clickH))
         $preClickHash = if (-not $pUniform -and -not [string]::IsNullOrEmpty($probeHash)) { $probeHash } else { $titleHash }
-        [PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $cx, $cy)
-        Start-Sleep -Milliseconds 900
-        $acw = 0; $ach = 0; $acUniform = $false
-        $afterClickHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $probePath, [ref]$acw, [ref]$ach, [ref]$acUniform)
-        if ($afterClickHash -eq $preClickHash) {
+        $postStartUniform = Invoke-BackgroundFirstClick $mainWin.Hwnd ([double]$cmd.xNorm) ([double]$cmd.yNorm) $clickW $clickH $preClickHash $probePath
+      } else {
+        $probeTitleEnabled = [bool]($cmd.probeTitle)
+        if ($stillOnTitle) {
           $inputMode = 'foreground_fallback'
-          [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $cx, $cy)
-          Start-Sleep -Milliseconds 900
-          $afterFgHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $probePath, [ref]$acw, [ref]$ach, [ref]$acUniform)
-          if (-not $acUniform) { $distinctHashes.Add($afterFgHash) | Out-Null }
-        } elseif (-not $acUniform) {
-          $distinctHashes.Add($afterClickHash) | Out-Null
+          [PaperCupSmoke.Native]::SendForegroundKey($mainWin.Hwnd, 0x0D)
+          Start-Sleep -Milliseconds 800
+          $acw = 0; $ach = 0; $acUniform = $false; $acCapMethod = 'black_fallback'; $acWgcDiag = ''
+          $afterEnterHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $probePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$acCapMethod, [ref]$acWgcDiag)
+          Record-CaptureMethod $acCapMethod $acUniform $acWgcDiag
+          if (-not $acUniform) { $distinctHashes.Add($afterEnterHash) | Out-Null }
+          $postStartUniform = [bool]$acUniform
         }
-      } elseif ($stillOnTitle) {
-        $inputMode = 'foreground_fallback'
-        [PaperCupSmoke.Native]::SendForegroundKey($mainWin.Hwnd, 0x0D)
-        Start-Sleep -Milliseconds 800
       }
     }
 
@@ -2491,13 +4267,346 @@ try {
     $hardDeadline = [DateTime]::UtcNow.AddSeconds([Math]::Max(15, $TimeoutSec - 15))
     $useForeground = ($inputMode -eq 'foreground_fallback')
     $sampleTmpPath = Join-Path $FramesDir '_sample.png'
+    $settleTmpPath = Join-Path $FramesDir '_settle_tmp.png'
+    $prevNonUniformFramePath = Join-Path $FramesDir '_prev_nonuniform.png'
+    $hasPrevNonUniformFrame = $false
+    $nonUniformLoopFrames = 0
+    $meaningfulTransitions = 0
     $slotStartIdx = -1
     $slotMidIdx = -1
     $slotEndIdx = -1
     $fallbackSampleSaved = $false
 
-    for ($step = 1; $step -le $AdvanceSteps; $step++) {
-      if ($processExitedEarly -or $null -ne $errorDialog) { break }
+    if ($SmokeMode -eq 'boot') {
+      $bootMaxSteps = [Math]::Min(16, [Math]::Max(10, $AdvanceSteps))
+      $bootMaxKept = [Math]::Max(1, [Math]::Min(3, $MaxScreenshots))
+      $bootKept = New-Object System.Collections.Generic.List[object]
+      $bootSeq = 0
+      $prevBootFramePath = Join-Path $FramesDir '_boot_prev.png'
+      $steadyStreak = 0
+      $uniformBootStreak = 0
+      if ($hasNonUniformTitle -and (Test-Path -LiteralPath $titlePath)) {
+        $bootSeq++
+        $seedPath = Join-Path $FramesDir ('_boot_ring_' + $bootSeq + '.png')
+        Copy-Item -LiteralPath $titlePath -Destination $seedPath -Force
+        Copy-Item -LiteralPath $titlePath -Destination $prevBootFramePath -Force
+        $bootKept.Add(@{ tmpPath = $seedPath; step = 0; hash = $titleHash; width = $w0; height = $h0 }) | Out-Null
+        $nonUniformLoopFrames++
+      }
+      for ($step = 1; $step -le $bootMaxSteps; $step++) {
+        if ($processExitedEarly -or $null -ne $errorDialog -or $hungDetected) { break }
+        if ([DateTime]::UtcNow -ge $hardDeadline) { break }
+        $pids = [PaperCupSmoke.Native]::GetJobPids($job, [uint32]$proc.Id)
+        Record-JobProcesses $pids
+        $wins = [PaperCupSmoke.Native]::FindJobWindows($pids)
+        foreach ($w in ($wins | Where-Object { $_.ClassName -eq '#32770' })) {
+          $dlgText = [PaperCupSmoke.Native]::ReadDialogText($w.Hwnd)
+          if ([PaperCupSmoke.Native]::IsErrorDialog($w.Hwnd, $w.Title, $dlgText)) {
+            $errorDialog = @{ title = $w.Title; text = $dlgText }
+            break
+          }
+        }
+        if ($null -ne $errorDialog) { break }
+        $aliveWin = Resolve-AliveMainWindow $wins
+        if ($null -ne $errorDialog) { break }
+        if ($null -eq $aliveWin) {
+          $processExitedEarly = $true
+          break
+        }
+        if ([PaperCupSmoke.Native]::IsHungAppWindow($mainWin.Hwnd)) {
+          $hungDetected = $true
+          break
+        }
+
+        $clickW = if ($mainWin.Width -gt 0) { $mainWin.Width } elseif ($w0 -gt 0) { $w0 } else { 800 }
+        $clickH = if ($mainWin.Height -gt 0) { $mainWin.Height } elseif ($h0 -gt 0) { $h0 } else { 600 }
+        $safeX = [Math]::Max(8, [int][Math]::Round($clickW * 0.08))
+        $safeY = [Math]::Max(8, [int][Math]::Round($clickH * 0.08))
+        [PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $safeX, $safeY)
+        if ($steadyStreak -eq 1) {
+          [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
+        } elseif ($steadyStreak -ge 2) {
+          [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
+        }
+        if ($steadyStreak -ge 1) {
+          Start-Sleep -Milliseconds 1050
+        } else {
+          Start-Sleep -Milliseconds 750
+        }
+        $stepsAdvanced = $step
+
+        $fw = 0; $fh = 0; $fUniform = $false; $fCapMethod = 'black_fallback'; $fWgcDiag = ''
+        $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+        Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+        if (-not $fUniform) {
+          $uniformBootStreak = 0
+          $distinctHashes.Add($fHash) | Out-Null
+          $nonUniformLoopFrames++
+          if (Test-Path -LiteralPath $prevBootFramePath) {
+            $diffVsPrev = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevBootFramePath, $sampleTmpPath)
+            if ($diffVsPrev -lt 0.02) {
+              $steadyStreak++
+            } else {
+              $steadyStreak = 0
+              if ($diffVsPrev -ge 0.03) {
+                $meaningfulTransitions++
+              }
+            }
+          }
+          Copy-Item -LiteralPath $sampleTmpPath -Destination $prevBootFramePath -Force
+          $diffVsLastKept = if ($bootKept.Count -gt 0) { [PaperCupSmoke.Native]::CompareBitmapDiffRatio($bootKept[$bootKept.Count - 1].tmpPath, $sampleTmpPath) } else { 1.0 }
+          if ($bootKept.Count -eq 0 -or $diffVsLastKept -ge 0.03) {
+            $bootSeq++
+            $ringPath = Join-Path $FramesDir ('_boot_ring_' + $bootSeq + '.png')
+            Copy-Item -LiteralPath $sampleTmpPath -Destination $ringPath -Force
+            $bootKept.Add(@{ tmpPath = $ringPath; step = $step; hash = $fHash; width = $fw; height = $fh }) | Out-Null
+            while ($bootKept.Count -gt $bootMaxKept) {
+              $evicted = $bootKept[0]
+              $bootKept.RemoveAt(0)
+              if (Test-Path -LiteralPath $evicted.tmpPath) { Remove-Item -LiteralPath $evicted.tmpPath -Force -ErrorAction SilentlyContinue }
+            }
+          } else {
+            $lastIdx = $bootKept.Count - 1
+            Copy-Item -LiteralPath $sampleTmpPath -Destination $bootKept[$lastIdx].tmpPath -Force
+            $bootKept[$lastIdx] = @{ tmpPath = $bootKept[$lastIdx].tmpPath; step = $step; hash = $fHash; width = $fw; height = $fh }
+          }
+          if ($steadyStreak -ge 3) { break }
+        } else {
+          $steadyStreak = 0
+          $uniformBootStreak++
+          if ($uniformBootStreak -ge 2) {
+            [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
+          }
+        }
+      }
+      if ($bootKept.Count -gt 0) {
+        $framesList.Clear()
+        if ($bootKept.Count -eq 1) {
+          $item = $bootKept[0]
+          Copy-Item -LiteralPath $item.tmpPath -Destination $titlePath -Force
+          $framesList.Add(@{ label = 'title'; step = $item.step; path = $titlePath; hash = $item.hash; width = $item.width; height = $item.height }) | Out-Null
+        } else {
+          if (Test-Path -LiteralPath $titlePath) { Remove-Item -LiteralPath $titlePath -Force -ErrorAction SilentlyContinue }
+          for ($bi = 0; $bi -lt $bootKept.Count; $bi++) {
+            $item = $bootKept[$bi]
+            $isLast = ($bi -eq ($bootKept.Count - 1))
+            $outName = if ($isLast) { '03_title.png' } else { ('0' + ($bi + 1) + '_boot_' + ($bi + 1) + '.png') }
+            $outLabel = if ($isLast) { 'title' } elseif ($bi -eq 0) { 'dialogue_start' } else { 'dialogue_mid' }
+            $dstPath = Join-Path $FramesDir $outName
+            Copy-Item -LiteralPath $item.tmpPath -Destination $dstPath -Force
+            $framesList.Add(@{ label = $outLabel; step = $item.step; path = $dstPath; hash = $item.hash; width = $item.width; height = $item.height }) | Out-Null
+          }
+        }
+        foreach ($bk in $bootKept) {
+          if (Test-Path -LiteralPath $bk.tmpPath) { Remove-Item -LiteralPath $bk.tmpPath -Force -ErrorAction SilentlyContinue }
+        }
+      }
+      if (Test-Path -LiteralPath $prevBootFramePath) { Remove-Item -LiteralPath $prevBootFramePath -Force -ErrorAction SilentlyContinue }
+    } elseif ($SmokeMode -eq 'direct_scene') {
+      $dsStartPath = Join-Path $FramesDir '01_dialogue_start.png'
+      $dsStartLocked = $false
+      $dsLastHash = $titleHash
+      $dsLastSavedPath = ''
+      $dsInputTier = 1
+      if ($hasNonUniformTitle -and (Test-Path -LiteralPath $titlePath)) {
+        Copy-Item -LiteralPath $titlePath -Destination $dsStartPath -Force
+        Remove-Item -LiteralPath $titlePath -Force -ErrorAction SilentlyContinue
+        $dsStartDlgHash = [PaperCupSmoke.Native]::ComputeBottomRegionHash($dsStartPath)
+        $settledStart = Invoke-SettleBottomRegion $mainWin.Hwnd $dsStartPath $settleTmpPath $titleHash $w0 $h0 $dsStartDlgHash $hardDeadline
+        $titleHash = $settledStart.hash
+        $w0 = $settledStart.width
+        $h0 = $settledStart.height
+        $dsStartDlgHash = $settledStart.dlgHash
+        Copy-Item -LiteralPath $dsStartPath -Destination $prevNonUniformFramePath -Force
+        $hasPrevNonUniformFrame = $true
+        $framesList[0] = @{ label = 'dialogue_start'; step = 0; path = $dsStartPath; hash = $titleHash; width = $w0; height = $h0; dialogueRegionHash = $dsStartDlgHash }
+        $dsStartLocked = $true
+        $dsLastHash = $titleHash
+        $dsLastSavedPath = $dsStartPath
+        $nonUniformLoopFrames++
+      }
+      $dsSteps = [Math]::Min($AdvanceSteps, 12)
+      for ($step = 1; $step -le $dsSteps; $step++) {
+        if ($processExitedEarly -or $null -ne $errorDialog -or $hungDetected) { break }
+        if ([DateTime]::UtcNow -ge $hardDeadline) { break }
+        $pids = [PaperCupSmoke.Native]::GetJobPids($job, [uint32]$proc.Id)
+        Record-JobProcesses $pids
+        $wins = [PaperCupSmoke.Native]::FindJobWindows($pids)
+        foreach ($w in ($wins | Where-Object { $_.ClassName -eq '#32770' })) {
+          $dlgText = [PaperCupSmoke.Native]::ReadDialogText($w.Hwnd)
+          if ([PaperCupSmoke.Native]::IsErrorDialog($w.Hwnd, $w.Title, $dlgText)) {
+            $errorDialog = @{ title = $w.Title; text = $dlgText }
+            break
+          }
+        }
+        if ($null -ne $errorDialog) { break }
+        $aliveWin = Resolve-AliveMainWindow $wins
+        if ($null -ne $errorDialog) { break }
+        if ($null -eq $aliveWin) {
+          $processExitedEarly = $true
+          break
+        }
+        if ([PaperCupSmoke.Native]::IsHungAppWindow($mainWin.Hwnd)) {
+          $hungDetected = $true
+          break
+        }
+
+        $clickW = if ($mainWin.Width -gt 0) { $mainWin.Width } elseif ($w0 -gt 0) { $w0 } else { 800 }
+        $clickH = if ($mainWin.Height -gt 0) { $mainWin.Height } elseif ($h0 -gt 0) { $h0 } else { 600 }
+        $safeX = [Math]::Max(8, [int][Math]::Round($clickW * 0.50))
+        $safeY = [Math]::Max(8, [int][Math]::Round($clickH * 0.45))
+
+        if ($dsInputTier -ge 3) {
+          [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
+        } elseif ($dsInputTier -eq 2) {
+          [PaperCupSmoke.Native]::PostClickWithCursorPos($mainWin.Hwnd, $safeX, $safeY)
+        } else {
+          [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x0D)
+        }
+        Start-Sleep -Milliseconds 650
+        $stepsAdvanced = $step
+
+        $fw = 0; $fh = 0; $fUniform = $false; $fCapMethod = 'black_fallback'; $fWgcDiag = ''
+        $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+        Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+        if (-not $fUniform -and $hasPrevNonUniformFrame) {
+          $dlgDiff = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+          $fullDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+          $stepNotAdvanced = ($dlgDiff -lt 0.005 -and $fullDiff -lt 0.015)
+          if ($stepNotAdvanced -and $dsInputTier -lt 2) {
+            if ($fw -gt 0 -and $fh -gt 0) {
+              $safeX = [Math]::Max(8, [int][Math]::Round($fw * 0.50))
+              $safeY = [Math]::Max(8, [int][Math]::Round($fh * 0.45))
+            }
+            [PaperCupSmoke.Native]::PostClickWithCursorPos($mainWin.Hwnd, $safeX, $safeY)
+            Start-Sleep -Milliseconds 450
+            $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+            Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+            if (-not $fUniform) {
+              $dlgDiff = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+              $fullDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+              $stepNotAdvanced = ($dlgDiff -lt 0.005 -and $fullDiff -lt 0.015)
+              if (-not $stepNotAdvanced) { $dsInputTier = 2 }
+            }
+          }
+          if ($stepNotAdvanced -and $dsInputTier -lt 3 -and -not $fUniform) {
+            $inputMode = 'foreground_fallback'
+            if ($fw -gt 0 -and $fh -gt 0) {
+              $safeX = [Math]::Max(8, [int][Math]::Round($fw * 0.50))
+              $safeY = [Math]::Max(8, [int][Math]::Round($fh * 0.45))
+            }
+            [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
+            Start-Sleep -Milliseconds 450
+            $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+            Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+            if (-not $fUniform) {
+              $dlgDiff = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+              $fullDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+              if ($dlgDiff -ge 0.005 -or $fullDiff -ge 0.015) { $dsInputTier = 3 }
+            }
+          }
+        }
+        if (-not $fUniform) {
+          $curDlgHash = [PaperCupSmoke.Native]::ComputeBottomRegionHash($sampleTmpPath)
+          $settledStep = Invoke-SettleBottomRegion $mainWin.Hwnd $sampleTmpPath $settleTmpPath $fHash $fw $fh $curDlgHash $hardDeadline
+          $fHash = $settledStep.hash
+          $fw = $settledStep.width
+          $fh = $settledStep.height
+          $curDlgHash = $settledStep.dlgHash
+
+          $distinctHashes.Add($fHash) | Out-Null
+          $nonUniformLoopFrames++
+          $dsLastHash = $fHash
+          if ($hasPrevNonUniformFrame) {
+            $diffRatio = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+            if ($diffRatio -ge 0.02) {
+              $meaningfulTransitions++
+            }
+          }
+          Copy-Item -LiteralPath $sampleTmpPath -Destination $prevNonUniformFramePath -Force
+          $hasPrevNonUniformFrame = $true
+          if (-not $dsStartLocked) {
+            Copy-Item -LiteralPath $sampleTmpPath -Destination $dsStartPath -Force
+            if (Test-Path -LiteralPath $titlePath) { Remove-Item -LiteralPath $titlePath -Force -ErrorAction SilentlyContinue }
+            $framesList[0] = @{ label = 'dialogue_start'; step = $step; path = $dsStartPath; hash = $fHash; width = $fw; height = $fh; dialogueRegionHash = $curDlgHash }
+            $dsStartLocked = $true
+            $dsLastSavedPath = $dsStartPath
+          } elseif ($MaxScreenshots -ge 2) {
+            $dlgChanged = $true
+            if (-not [string]::IsNullOrEmpty($dsLastSavedPath) -and (Test-Path -LiteralPath $dsLastSavedPath)) {
+              $savedDlgDiff = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($dsLastSavedPath, $sampleTmpPath)
+              $savedFullDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($dsLastSavedPath, $sampleTmpPath)
+              $dlgChanged = ($savedDlgDiff -ge 0.005 -or $savedFullDiff -ge 0.015)
+            }
+            if ($dlgChanged -or $framesList.Count -eq 1) {
+              if ($framesList.Count -lt ($MaxScreenshots - 1)) {
+                $slotNum = $framesList.Count + 1
+                $dstPath = Join-Path $FramesDir ("{0:D2}_dialogue_step_{1:D2}.png" -f $slotNum, $step)
+                Copy-Item -LiteralPath $sampleTmpPath -Destination $dstPath -Force
+                $framesList.Add(@{ label = 'dialogue_mid'; step = $step; path = $dstPath; hash = $fHash; width = $fw; height = $fh; dialogueRegionHash = $curDlgHash }) | Out-Null
+                $dsLastSavedPath = $dstPath
+              } else {
+                $dstPath = Join-Path $FramesDir ("{0:D2}_dialogue_end.png" -f $MaxScreenshots)
+                Copy-Item -LiteralPath $sampleTmpPath -Destination $dstPath -Force
+                $entry = @{ label = 'dialogue_end'; step = $step; path = $dstPath; hash = $fHash; width = $fw; height = $fh; dialogueRegionHash = $curDlgHash }
+                if ($framesList.Count -lt $MaxScreenshots) {
+                  $framesList.Add($entry) | Out-Null
+                } else {
+                  $framesList[$MaxScreenshots - 1] = $entry
+                }
+                $dsLastSavedPath = $dstPath
+              }
+            }
+          }
+        }
+      }
+      if ($framesList.Count -ge 2) {
+        $framesList[$framesList.Count - 1].label = 'dialogue_end'
+      }
+    } else {
+    # If the frame immediately after clicking Start / pressing Enter is a near-uniform fade-out,
+    # wait briefly (within time budget) for the transition to settle before advancing dialogue.
+    if ($postStartUniform -and -not $processExitedEarly -and $null -eq $errorDialog) {
+      for ($fi = 0; $fi -lt 4; $fi++) {
+        if ([DateTime]::UtcNow -ge $hardDeadline) { break }
+        $pids = [PaperCupSmoke.Native]::GetJobPids($job, [uint32]$proc.Id)
+        Record-JobProcesses $pids
+        $wins = [PaperCupSmoke.Native]::FindJobWindows($pids)
+        foreach ($w in ($wins | Where-Object { $_.ClassName -eq '#32770' })) {
+          $dlgText = [PaperCupSmoke.Native]::ReadDialogText($w.Hwnd)
+          if ([PaperCupSmoke.Native]::IsErrorDialog($w.Hwnd, $w.Title, $dlgText)) {
+            $errorDialog = @{ title = $w.Title; text = $dlgText }
+            break
+          }
+        }
+        if ($null -ne $errorDialog) { break }
+        $aliveWin = Resolve-AliveMainWindow $wins
+        if ($null -ne $errorDialog) { break }
+        if ($null -eq $aliveWin) {
+          $processExitedEarly = $true
+          break
+        }
+        if ([PaperCupSmoke.Native]::IsHungAppWindow($mainWin.Hwnd)) {
+          $hungDetected = $true
+          break
+        }
+        Start-Sleep -Milliseconds 500
+        $fw = 0; $fh = 0; $fUniform = $false; $fCapMethod = 'black_fallback'; $fWgcDiag = ''
+        $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+        Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+        if (-not $fUniform) {
+          $distinctHashes.Add($fHash) | Out-Null
+          $postStartUniform = $false
+          break
+        }
+      }
+    }
+
+    $lastSampleUniform = $postStartUniform
+    $targetSteps = $AdvanceSteps
+    $maxTransitionSteps = $targetSteps + [Math]::Min(8, [Math]::Max(3, [int][Math]::Ceiling($AdvanceSteps / 3)))
+    for ($step = 1; $step -le $maxTransitionSteps; $step++) {
+      if ($processExitedEarly -or $null -ne $errorDialog -or $hungDetected) { break }
       if ([DateTime]::UtcNow -ge $hardDeadline) { break }
       $pids = [PaperCupSmoke.Native]::GetJobPids($job, [uint32]$proc.Id)
       Record-JobProcesses $pids
@@ -2510,14 +4619,8 @@ try {
         }
       }
       if ($null -ne $errorDialog) { break }
-      $aliveWin = $wins | Where-Object { $_.Hwnd -eq $mainWin.Hwnd } | Select-Object -First 1
-      if ($null -eq $aliveWin -and $wins.Count -gt 0) {
-        $aliveWin = $wins | Where-Object { $_.ClassName -ne '#32770' } | Sort-Object { $_.Width * $_.Height } -Descending | Select-Object -First 1
-        if ($null -ne $aliveWin) {
-          $mainWin = $aliveWin
-          Track-MainProcess $mainWin
-        }
-      }
+      $aliveWin = Resolve-AliveMainWindow $wins
+      if ($null -ne $errorDialog) { break }
       if ($null -eq $aliveWin) {
         $processExitedEarly = $true
         break
@@ -2529,17 +4632,34 @@ try {
 
       if ($useForeground) {
         [PaperCupSmoke.Native]::SendForegroundKey($mainWin.Hwnd, 0x0D)
+        if ($SkipVision -ne 0 -and $meaningfulTransitions -eq 0 -and $step -ge 3 -and ($step % 2 -eq 1)) {
+          [PaperCupSmoke.Native]::SendForegroundKey($mainWin.Hwnd, 0x20)
+        }
       } else {
         [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x0D)
+        if ($SkipVision -ne 0 -and $meaningfulTransitions -eq 0 -and $step -ge 3 -and ($step % 2 -eq 1)) {
+          [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
+        }
       }
       Start-Sleep -Milliseconds 550
       $stepsAdvanced = $step
 
-      if (($step % 2 -eq 0) -or ($step -eq $AdvanceSteps)) {
-        $fw = 0; $fh = 0; $fUniform = $false
-        $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform)
+      if (($step % 2 -eq 0) -or ($step -ge $targetSteps)) {
+        $fw = 0; $fh = 0; $fUniform = $false; $fCapMethod = 'black_fallback'; $fWgcDiag = ''
+        $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+        Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+        $lastSampleUniform = [bool]$fUniform
         if (-not $fUniform) {
           $distinctHashes.Add($fHash) | Out-Null
+          $nonUniformLoopFrames++
+          if ($hasPrevNonUniformFrame) {
+            $diffRatio = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+            if ($diffRatio -ge 0.02) {
+              $meaningfulTransitions++
+            }
+          }
+          Copy-Item -LiteralPath $sampleTmpPath -Destination $prevNonUniformFramePath -Force
+          $hasPrevNonUniformFrame = $true
           if ($MaxScreenshots -ge 2) {
             if ($slotStartIdx -lt 0) {
               $dstPath = Join-Path $FramesDir '02_dialogue_start.png'
@@ -2552,7 +4672,15 @@ try {
                 $framesList.Add($entry) | Out-Null
                 $slotStartIdx = $framesList.Count - 1
               }
-            } elseif ($MaxScreenshots -ge 4 -and ($step -le $midStep -or $slotMidIdx -lt 0)) {
+            } elseif ($MaxScreenshots -gt 4 -and $framesList.Count -lt ($MaxScreenshots - 1) -and ($slotMidIdx -lt 0 -or $fHash -ne $framesList[$framesList.Count - 1].hash)) {
+              $dstPath = Join-Path $FramesDir ("{0:D2}_dialogue_mid.png" -f ($framesList.Count + 1))
+              Copy-Item -LiteralPath $sampleTmpPath -Destination $dstPath -Force
+              $entry = @{ label = 'dialogue_mid'; step = $step; path = $dstPath; hash = $fHash; width = $fw; height = $fh }
+              $framesList.Add($entry) | Out-Null
+              if ($slotMidIdx -lt 0) {
+                $slotMidIdx = $framesList.Count - 1
+              }
+            } elseif ($MaxScreenshots -eq 4 -and ($step -le $midStep -or $slotMidIdx -lt 0)) {
               $dstPath = Join-Path $FramesDir '03_dialogue_mid.png'
               Copy-Item -LiteralPath $sampleTmpPath -Destination $dstPath -Force
               $entry = @{ label = 'dialogue_mid'; step = $step; path = $dstPath; hash = $fHash; width = $fw; height = $fh }
@@ -2573,7 +4701,7 @@ try {
                 $slotEndIdx = $framesList.Count - 1
               }
             } else {
-              $dstPath = Join-Path $FramesDir '04_dialogue_end.png'
+              $dstPath = Join-Path $FramesDir ("{0:D2}_dialogue_end.png" -f $MaxScreenshots)
               Copy-Item -LiteralPath $sampleTmpPath -Destination $dstPath -Force
               $entry = @{ label = 'dialogue_end'; step = $step; path = $dstPath; hash = $fHash; width = $fw; height = $fh }
               if ($slotEndIdx -ge 0) {
@@ -2584,21 +4712,76 @@ try {
               }
             }
           }
+
+          if ($probeTitleEnabled -and $titleProbeCount -lt $maxTitleProbes -and $step -ge 2) {
+            $probeDiff = if (Test-Path -LiteralPath $lastProbeFramePath) { [PaperCupSmoke.Native]::CompareBitmapDiffRatio($lastProbeFramePath, $sampleTmpPath) } else { 1.0 }
+            if ($probeDiff -ge 0.15) {
+              Copy-Item -LiteralPath $sampleTmpPath -Destination $probePath -Force
+              Copy-Item -LiteralPath $sampleTmpPath -Destination $lastProbeFramePath -Force
+              $titleProbeCount++
+              Emit-Json @{
+                event = 'title_probe'
+                frame = $probePath
+                step = $step
+                width = $fw
+                height = $fh
+              }
+              $probeReplyLine = [Console]::In.ReadLine()
+              if (-not [string]::IsNullOrWhiteSpace($probeReplyLine)) {
+                $probeReply = $probeReplyLine | ConvertFrom-Json
+                if ($probeReply.action -eq 'click' -and $null -ne $probeReply.xNorm -and $null -ne $probeReply.yNorm) {
+                  Copy-Item -LiteralPath $sampleTmpPath -Destination $titlePath -Force
+                  $framesList[0] = @{ label = 'title'; step = $step; path = $titlePath; hash = $fHash; width = $fw; height = $fh }
+                  $lastSampleUniform = Invoke-BackgroundFirstClick $mainWin.Hwnd ([double]$probeReply.xNorm) ([double]$probeReply.yNorm) $fw $fh $fHash $probePath
+                  $useForeground = ($inputMode -eq 'foreground_fallback')
+                  if ($framesList.Count -gt 1) {
+                    $framesList.RemoveRange(1, $framesList.Count - 1)
+                  }
+                  $slotStartIdx = -1
+                  $slotMidIdx = -1
+                  $slotEndIdx = -1
+                  $fallbackSampleSaved = $false
+                  $nonUniformLoopFrames = 0
+                  $meaningfulTransitions = 0
+                  $hasPrevNonUniformFrame = $false
+                  $targetSteps = [Math]::Max($targetSteps, $step + [Math]::Max(8, [Math]::Min($AdvanceSteps, 16)))
+                  $midStep = $step + [Math]::Max(2, [int][Math]::Floor(($targetSteps - $step) / 2))
+                  $maxTransitionSteps = $targetSteps + [Math]::Min(8, [Math]::Max(3, [int][Math]::Ceiling($AdvanceSteps / 3)))
+                  $probeTitleEnabled = $false
+                } elseif ($probeReply.action -eq 'stop_probing') {
+                  $probeTitleEnabled = $false
+                } else {
+                  [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
+                  Start-Sleep -Milliseconds 300
+                }
+              } else {
+                $probeTitleEnabled = $false
+              }
+            }
+          }
         } elseif ($MaxScreenshots -ge 2 -and $slotStartIdx -lt 0 -and -not $fallbackSampleSaved) {
           $dstPath = Join-Path $FramesDir '02_dialogue_start.png'
           Copy-Item -LiteralPath $sampleTmpPath -Destination $dstPath -Force
           $framesList.Add(@{ label = 'dialogue_start'; step = $step; path = $dstPath; hash = $fHash; width = $fw; height = $fh }) | Out-Null
           $fallbackSampleSaved = $true
         }
-        if ($step -ge 2 -and $step -le 4 -and $distinctHashes.Count -le 1 -and -not $useForeground) {
+        if ($step -ge 2 -and $step -le 4 -and ($distinctHashes.Count -le 1 -or ($nonUniformLoopFrames -ge 2 -and $meaningfulTransitions -eq 0)) -and -not $useForeground) {
           $useForeground = $true
           $inputMode = 'foreground_fallback'
         }
+        if ($step -ge $targetSteps) {
+          $needsTransitionTail = ($lastSampleUniform -or ($MaxScreenshots -ge 3 -and $slotEndIdx -lt 0))
+          if (-not $needsTransitionTail) { break }
+        }
       }
+    }
     }
 
     if (Test-Path -LiteralPath $sampleTmpPath) { Remove-Item -LiteralPath $sampleTmpPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $settleTmpPath) { Remove-Item -LiteralPath $settleTmpPath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $prevNonUniformFramePath) { Remove-Item -LiteralPath $prevNonUniformFramePath -Force -ErrorAction SilentlyContinue }
     if (Test-Path -LiteralPath $probePath) { Remove-Item -LiteralPath $probePath -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $lastProbeFramePath) { Remove-Item -LiteralPath $lastProbeFramePath -Force -ErrorAction SilentlyContinue }
   } else {
     $processExitedEarly = [bool]$proc.HasExited
     $windowWaitTimeout = (-not $processExitedEarly)
@@ -2610,7 +4793,23 @@ try {
         $observedWindows += ($swin.ClassName + ':' + $swin.Title + ' (' + $swin.Width + 'x' + $swin.Height + ')')
       }
     } catch {}
-    Emit-Json @{ event = 'ready'; pid = [int]$proc.Id; windowTitle = ''; titleFrame = ''; latestFrame = ''; stillOnTitle = $false; width = 0; height = 0 }
+    $timeoutDesk = Get-DesktopDiagState
+    Emit-Json @{
+      event = 'ready'
+      pid = [int]$proc.Id
+      windowTitle = ''
+      titleFrame = ''
+      latestFrame = ''
+      stillOnTitle = $false
+      width = 0
+      height = 0
+      captureMethod = (Get-EffectiveCaptureMethod)
+      wgcDiag = (Get-EffectiveWgcDiag)
+      desktopLocked = $timeoutDesk.desktopLocked
+      inactiveDesktop = $timeoutDesk.inactiveDesktop
+      threadDesktop = $timeoutDesk.threadDesktop
+      inputDesktop = $timeoutDesk.inputDesktop
+    }
     $null = [Console]::In.ReadLine()
   }
 
@@ -2619,7 +4818,7 @@ try {
     [uint32]$childExit = 0
     $gotExit = [PaperCupSmoke.Native]::GetExitCodeProcess($mainProcHandle, [ref]$childExit)
     if ($processExitedEarly -and $gotExit -and $childExit -eq [PaperCupSmoke.Native]::STILL_ACTIVE) {
-      for ($wi = 0; $wi -lt 10; $wi++) {
+      for ($wi = 0; $wi -lt 50; $wi++) {
         Start-Sleep -Milliseconds 50
         $gotExit = [PaperCupSmoke.Native]::GetExitCodeProcess($mainProcHandle, [ref]$childExit)
         if (-not $gotExit -or $childExit -ne [PaperCupSmoke.Native]::STILL_ACTIVE) { break }
@@ -2629,8 +4828,13 @@ try {
       $exitCode = [BitConverter]::ToInt32([BitConverter]::GetBytes($childExit), 0)
     }
   }
-  if ($null -eq $exitCode -and $proc.HasExited) {
-    $exitCode = $proc.ExitCode
+  if ($null -eq $exitCode -and $null -ne $proc) {
+    if ($processExitedEarly -and -not $proc.HasExited) {
+      try { $proc.WaitForExit(500) | Out-Null } catch {}
+    }
+    if ($proc.HasExited) {
+      $exitCode = $proc.ExitCode
+    }
   }
 } catch {
   $launchErr = $_.Exception.Message
@@ -2703,6 +4907,19 @@ try {
   }
 } catch {}
 
+$dialogueTransitionsCount = 0
+$prevDlgHash = ''
+foreach ($fr in $framesList) {
+  $dh = if ($fr.ContainsKey('dialogueRegionHash')) { [string]$fr.dialogueRegionHash } else { '' }
+  if (-not [string]::IsNullOrEmpty($dh)) {
+    if (-not [string]::IsNullOrEmpty($prevDlgHash) -and $prevDlgHash -ne $dh) {
+      $dialogueTransitionsCount++
+    }
+    $prevDlgHash = $dh
+  }
+}
+
+$doneDesk = Get-DesktopDiagState
 $sw.Stop()
 Emit-Json @{
   event = 'done'
@@ -2721,9 +4938,16 @@ Emit-Json @{
   observedWindows = $observedWindows
   exitCode = $exitCode
   hungDetected = $hungDetected
-  frozenScreen = ($distinctHashes.Count -le 1)
+  frozenScreen = (($distinctHashes.Count -le 1) -or ($meaningfulTransitions -eq 0 -and $nonUniformLoopFrames -gt 0))
+  captureMethod = (Get-EffectiveCaptureMethod)
+  wgcDiag = (Get-EffectiveWgcDiag)
+  desktopLocked = $doneDesk.desktopLocked
+  inactiveDesktop = $doneDesk.inactiveDesktop
+  threadDesktop = $doneDesk.threadDesktop
+  inputDesktop = $doneDesk.inputDesktop
   errorDialog = $errorDialog
   crashEvent = $crashEvent
+  dialogueTransitions = $dialogueTransitionsCount
   frames = @($framesList.ToArray())
 }
 `;
@@ -2912,6 +5136,12 @@ function appendBoundedLog(buf: string, chunk: string): string {
   return buf + chunk.slice(0, MAX_DRIVER_LOG_CHARS - buf.length);
 }
 
+function normalizeCaptureMethod(raw: unknown): SmokeDriverRunResult['captureMethod'] | undefined {
+  return raw === 'wgc' || raw === 'printwindow' || raw === 'copyfromscreen' || raw === 'black_fallback'
+    ? raw
+    : undefined;
+}
+
 export const windowsSmokeDriver: SmokeExecutionDriver = {
   async run(input: SmokeDriverInput): Promise<SmokeDriverRunResult> {
     if (process.platform !== 'win32') {
@@ -2954,6 +5184,10 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
       String(input.config.advanceSteps),
       '-MaxScreenshots',
       String(input.config.maxScreenshots),
+      '-SmokeMode',
+      input.smokeMode ?? 'auto',
+      '-SkipVision',
+      input.config.visionEnabled ? '0' : '1',
     ];
     if (input.useLocaleEmulator && input.leProcPath) {
       args.push('-LeProcPath', input.leProcPath);
@@ -2971,9 +5205,19 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
 
       let trSession: { lines: string[]; stop: () => void } | null = null;
       let donePayload: Record<string, unknown> | null = null;
+      let readyCaptureMethod: SmokeDriverRunResult['captureMethod'];
+      let readyDesktopLocked: boolean | undefined;
+      let readyInactiveDesktop: boolean | undefined;
+      let readyThreadDesktop: string | undefined;
+      let readyInputDesktop: string | undefined;
+      let readyWgcDiag: string | undefined;
       let driverReadyReceived = false;
       let visionClickAttempted = false;
       let visionClickSkippedReason: string | undefined;
+      let startButtonClicked = false;
+      let observedDialogueScreen = false;
+      let titleProbeAttempts = 0;
+      const smokeMode: SmokeMode = input.smokeMode ?? 'auto';
       let stdoutBuf = '';
       let stderrBuf = '';
       let settled = false;
@@ -3103,6 +5347,13 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
           driverReadyReceived = true;
         } else if (msg.event === 'ready') {
           driverReadyReceived = true;
+          const readyCm = normalizeCaptureMethod(msg.captureMethod);
+          if (readyCm) readyCaptureMethod = readyCm;
+          if (typeof msg.desktopLocked === 'boolean') readyDesktopLocked = msg.desktopLocked;
+          if (typeof msg.inactiveDesktop === 'boolean') readyInactiveDesktop = msg.inactiveDesktop;
+          if (typeof msg.threadDesktop === 'string' && msg.threadDesktop) readyThreadDesktop = msg.threadDesktop;
+          if (typeof msg.inputDesktop === 'string' && msg.inputDesktop) readyInputDesktop = msg.inputDesktop;
+          if (typeof msg.wgcDiag === 'string' && msg.wgcDiag) readyWgcDiag = msg.wgcDiag;
           const pid = Number(msg.pid || 0);
           if (pid > 0 && input.textractorCliPath && !settled && !childClosed) {
             trSession = spawnTextractorSession(input.textractorCliPath, pid);
@@ -3111,8 +5362,9 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
             (typeof msg.latestFrame === 'string' && msg.latestFrame) ||
             (typeof msg.titleFrame === 'string' && msg.titleFrame) ||
             '';
-          let reply: Record<string, unknown> = { action: 'continue' };
+          let reply: Record<string, unknown> = { action: 'continue', probeTitle: false };
           if (
+            smokeMode === 'auto' &&
             !settled &&
             !childClosed &&
             frameForVision &&
@@ -3124,12 +5376,65 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
             try {
               const loc = await input.vision.locateStartButton(frameForVision, visionAbort.signal);
               if (loc.found && typeof loc.xNorm === 'number' && typeof loc.yNorm === 'number') {
+                startButtonClicked = true;
                 reply = { action: 'click', xNorm: loc.xNorm, yNorm: loc.yNorm };
+              } else if (loc.screenType === 'dialogue') {
+                observedDialogueScreen = true;
+                reply = { action: 'continue', probeTitle: false };
               } else if (loc.skippedReason) {
                 visionClickSkippedReason = loc.skippedReason;
+                reply = { action: 'continue', probeTitle: false };
+              } else {
+                reply = { action: 'continue', probeTitle: !visionClickSkippedReason };
               }
             } catch (err) {
               visionClickSkippedReason = `标题按钮识别异常：${(err as Error).message}`;
+              reply = { action: 'continue', probeTitle: false };
+            } finally {
+              visionInFlight = false;
+            }
+          }
+          if (!settled && !childClosed) {
+            try {
+              child.stdin?.write(JSON.stringify(reply) + '\n');
+            } catch {
+              // ignore closed stdin
+            }
+          }
+        } else if (msg.event === 'title_probe') {
+          const framePath = typeof msg.frame === 'string' ? msg.frame : '';
+          let reply: Record<string, unknown> = { action: 'stop_probing' };
+          if (
+            !settled &&
+            !childClosed &&
+            framePath &&
+            !startButtonClicked &&
+            !observedDialogueScreen &&
+            titleProbeAttempts < 3 &&
+            input.config.visionEnabled &&
+            input.vision?.locateStartButton &&
+            !visionClickSkippedReason
+          ) {
+            titleProbeAttempts++;
+            visionClickAttempted = true;
+            visionInFlight = true;
+            try {
+              const loc = await input.vision.locateStartButton(framePath, visionAbort.signal);
+              if (loc.found && typeof loc.xNorm === 'number' && typeof loc.yNorm === 'number') {
+                startButtonClicked = true;
+                reply = { action: 'click', xNorm: loc.xNorm, yNorm: loc.yNorm };
+              } else if (loc.screenType === 'dialogue') {
+                observedDialogueScreen = true;
+                reply = { action: 'stop_probing' };
+              } else if (loc.skippedReason) {
+                visionClickSkippedReason = loc.skippedReason;
+                reply = { action: 'stop_probing' };
+              } else {
+                reply = { action: 'continue' };
+              }
+            } catch (err) {
+              visionClickSkippedReason = `标题按钮识别异常：${(err as Error).message}`;
+              reply = { action: 'stop_probing' };
             } finally {
               visionInFlight = false;
             }
@@ -3199,6 +5504,34 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
               exitCode: typeof donePayload.exitCode === 'number' ? donePayload.exitCode : null,
               hungDetected: Boolean(donePayload.hungDetected),
               frozenScreen: Boolean(donePayload.frozenScreen),
+              ...(normalizeCaptureMethod(donePayload.captureMethod) || readyCaptureMethod
+                ? { captureMethod: normalizeCaptureMethod(donePayload.captureMethod) ?? readyCaptureMethod }
+                : {}),
+              ...(typeof donePayload.desktopLocked === 'boolean'
+                ? { desktopLocked: donePayload.desktopLocked }
+                : typeof readyDesktopLocked === 'boolean'
+                  ? { desktopLocked: readyDesktopLocked }
+                  : {}),
+              ...(typeof donePayload.inactiveDesktop === 'boolean'
+                ? { inactiveDesktop: donePayload.inactiveDesktop }
+                : typeof readyInactiveDesktop === 'boolean'
+                  ? { inactiveDesktop: readyInactiveDesktop }
+                  : {}),
+              ...(typeof donePayload.threadDesktop === 'string' && donePayload.threadDesktop
+                ? { threadDesktop: donePayload.threadDesktop }
+                : readyThreadDesktop
+                  ? { threadDesktop: readyThreadDesktop }
+                  : {}),
+              ...(typeof donePayload.inputDesktop === 'string' && donePayload.inputDesktop
+                ? { inputDesktop: donePayload.inputDesktop }
+                : readyInputDesktop
+                  ? { inputDesktop: readyInputDesktop }
+                  : {}),
+              ...(typeof donePayload.wgcDiag === 'string' && donePayload.wgcDiag
+                ? { wgcDiag: donePayload.wgcDiag }
+                : readyWgcDiag
+                  ? { wgcDiag: readyWgcDiag }
+                  : {}),
               errorDialog:
                 donePayload.errorDialog && typeof donePayload.errorDialog === 'object'
                   ? (donePayload.errorDialog as { title: string; text: string })
@@ -3214,10 +5547,19 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
                 hash: String(f.hash || ''),
                 width: Number(f.width || 0),
                 height: Number(f.height || 0),
+                ...(typeof f.dialogueRegionHash === 'string' && f.dialogueRegionHash
+                  ? { dialogueRegionHash: f.dialogueRegionHash }
+                  : {}),
               })),
+              ...(typeof donePayload.dialogueTransitions === 'number'
+                ? { dialogueTransitions: donePayload.dialogueTransitions }
+                : {}),
               textractorLines: trSession?.lines ?? [],
               visionClickAttempted,
               visionClickSkippedReason,
+              startButtonClicked,
+              observedDialogueScreen,
+              titleProbeAttempts,
             });
           } else {
             const errSnippet = stderrBuf.trim().slice(0, 2000) || '冒烟驱动进程异常退出且未返回结果。';
@@ -3490,6 +5832,18 @@ export function isTestOrTemplateScriptPath(fileRel: string): boolean {
   return tokens.some((tok) => TEST_TEMPLATE_SCRIPT_WORDS.has(tok));
 }
 
+const NON_DIALOGUE_CONFIG_EXTS = new Set(['.csv', '.xml', '.ini', '.cfg', '.json', '.toml', '.tsv']);
+
+export function isNonDialogueConfigPath(fileRel: string): boolean {
+  const norm = fileRel.replace(/\\/g, '/').trim().toLowerCase();
+  if (!norm) return false;
+  const ext = path.posix.extname(norm);
+  if (NON_DIALOGUE_CONFIG_EXTS.has(ext)) return true;
+  if (/(?:^|\/)config\//.test(norm)) return true;
+  if (norm.includes('nametable')) return true;
+  return false;
+}
+
 export function pickPreTranslateProbeRows(
   workspace: string,
   maxRows = 3
@@ -3502,13 +5856,18 @@ export function pickPreTranslateProbeRows(
 
   const pickFromRows = (
     rows: Array<Record<string, unknown>>,
-    skipTestTemplate: boolean
+    skipTestTemplate: boolean,
+    skipConfig: boolean
   ): Array<Record<string, unknown>> => {
     const rawValid = rows.filter((r) => typeof r.source === 'string' && r.source.trim().length > 0);
     if (!rawValid.length) return [];
-    const valid = skipTestTemplate
+    const afterTest = skipTestTemplate
       ? rawValid.filter((r) => !isTestOrTemplateScriptPath(String(r.file || '')))
       : rawValid;
+    if (!afterTest.length) return [];
+    const valid = skipConfig
+      ? afterTest.filter((r) => !isNonDialogueConfigPath(String(r.file || '')))
+      : afterTest;
     if (!valid.length) return [];
 
     const nonName = valid.filter((r) => String(r.kind || '').toLowerCase() !== 'name');
@@ -3518,7 +5877,10 @@ export function pickPreTranslateProbeRows(
     const nonSpeaker = valid.filter(
       (r, idx) => String(r.kind || '').toLowerCase() !== 'name' && !isStandaloneSpeakerProbeRow(r, valid[idx + 1])
     );
-    const pool = nonSpeaker.length > 0 ? nonSpeaker : nonNameBase;
+    const candPool = nonSpeaker.length > 0 ? nonSpeaker : nonNameBase;
+
+    const sayRows = candPool.filter((r) => String(r.kind || '').toLowerCase() === 'say');
+    const pool = sayRows.length > 0 ? sayRows : candPool;
 
     const isQuotedOrDialogue = (s: string) => /^[「『]/.test(s) || s.length >= 8;
     const isClean = (s: string) => !/[\r\n]/.test(s) && !/[\[\]<>⟦⟧]/.test(s);
@@ -3554,14 +5916,16 @@ export function pickPreTranslateProbeRows(
   const scenarioRows = readBuildJsonlRowsSafe(wsPaths.buildTrackFile('scenario'));
   const uiRows = readBuildJsonlRowsSafe(wsPaths.buildTrackFile('ui'));
 
-  for (const skipTestTemplate of [true, false]) {
-    const scenarioPick = pickFromRows(scenarioRows, skipTestTemplate);
-    if (scenarioPick.length > 0) {
-      return { track: 'scenario', rows: scenarioPick };
-    }
-    const uiPick = pickFromRows(uiRows, skipTestTemplate);
-    if (uiPick.length > 0) {
-      return { track: 'ui', rows: uiPick };
+  for (const skipConfig of [true, false]) {
+    for (const skipTestTemplate of [true, false]) {
+      const scenarioPick = pickFromRows(scenarioRows, skipTestTemplate, skipConfig);
+      if (scenarioPick.length > 0) {
+        return { track: 'scenario', rows: scenarioPick };
+      }
+      const uiPick = pickFromRows(uiRows, skipTestTemplate, skipConfig);
+      if (uiPick.length > 0) {
+        return { track: 'ui', rows: uiPick };
+      }
     }
   }
 
@@ -3664,6 +6028,57 @@ export function buildPreTranslateProbeTarget(
   return result;
 }
 
+function applyProxyFontManifestToHook(
+  ws: string,
+  hook: PatchHookMeta,
+  targetEncoding: string,
+  exeInfo: { exeRel: string | null; arch: 'x86' | 'x64' | 'unknown' }
+): PatchHookMeta {
+  const manifest = loadPatchedFontManifest(ws);
+  const proxyEntry = manifest?.entries?.find((e) => {
+    if (e.requires_proxy_load !== true) return false;
+    const installRel = toPosix(String(e.install_rel || ''));
+    if (!installRel) return false;
+    try {
+      staysInside('.', installRel);
+    } catch {
+      return false;
+    }
+    return Boolean(resolvePatchedFontFile(ws, e));
+  });
+  if (!proxyEntry) return hook;
+
+  const installRel = toPosix(String(proxyEntry.install_rel || ''));
+  const targetExe = hook.target_exe || exeInfo.exeRel || null;
+  const targetArch =
+    hook.target_arch && hook.target_arch !== 'unknown' ? hook.target_arch : exeInfo.arch;
+  const rawExePosix = targetExe ? toPosix(targetExe) : '';
+  const rawExeDir = rawExePosix ? toPosix(path.posix.dirname(rawExePosix)) : '';
+  const exeDirPosix = rawExeDir && rawExeDir !== '.' ? rawExeDir : '';
+  const fontFileRel = exeDirPosix ? path.posix.relative(exeDirPosix, installRel) : installRel;
+  const isCp932 = targetEncoding.trim().toLowerCase() === 'cp932';
+
+  return {
+    ...hook,
+    needed: true,
+    mode: 'win32_proxy',
+    phase: hook.phase || 'phase1_config_ready',
+    config_file: hook.config_file || 'papercup_patch.ini',
+    target_exe: targetExe,
+    target_arch: targetArch,
+    font_file: fontFileRel,
+    font_name: proxyEntry.private_family || 'PCupFont',
+    force_font_name: true,
+    ...(isCp932
+      ? {
+          codepage: 0,
+          charset: 0,
+          enable_width_compat: false,
+        }
+      : {}),
+  };
+}
+
 function overlayPatchedFontsIntoDir(workspace: string, overlayDir: string): number {
   const manifest = loadPatchedFontManifest(workspace);
   if (!manifest?.entries?.length) return 0;
@@ -3764,7 +6179,7 @@ async function preparePreTranslateProbeOverlay(
 
   try {
     const patchConfig = loadWorkspacePatchConfig(ws);
-    const exeInfo = inspectPrimaryGameExe(ws);
+    const exeInfo = inspectPrimaryGameExe(ws, { homeDir: options.homeDir ?? null });
     const controlPattern =
       resolveWorkspaceControlPattern(ws, options.homeDir ?? null, activeSkill.engine) ?? undefined;
     const allowedCustomEncodings = collectSkillCustomEncodings(activeSkill.engineJson);
@@ -3925,7 +6340,8 @@ async function preparePreTranslateProbeOverlay(
       }
 
       overlayPatchedFontsIntoDir(ws, overlayDir);
-      const usedProxyDll = stageHookIntoOverlay(resolved.hook, resolved.targetEncoding, 'direct_file_replace');
+      const effectiveHook = applyProxyFontManifestToHook(ws, resolved.hook, resolved.targetEncoding, exeInfo);
+      const usedProxyDll = stageHookIntoOverlay(effectiveHook, resolved.targetEncoding, 'direct_file_replace');
       const probeInfo = buildProbeInfo(mutRows, resolved.targetEncoding);
       const savedProbeDir = mirrorLastProbeArtifacts({
         workspace: ws,
@@ -3940,7 +6356,7 @@ async function preparePreTranslateProbeOverlay(
       return {
         overlayDir,
         probeInfo,
-        hook: resolved.hook,
+        hook: effectiveHook,
         ...(usedProxyDll ? { usedProxyDll } : {}),
         cleanup,
       };
@@ -4052,7 +6468,8 @@ async function preparePreTranslateProbeOverlay(
     }
 
     overlayPatchedFontsIntoDir(ws, overlayDir);
-    const usedProxyDll = stageHookIntoOverlay(resolved.hook, resolved.targetEncoding, 'archive_replace');
+    const effectiveHook = applyProxyFontManifestToHook(ws, resolved.hook, resolved.targetEncoding, exeInfo);
+    const usedProxyDll = stageHookIntoOverlay(effectiveHook, resolved.targetEncoding, 'archive_replace');
     const probeInfo = buildProbeInfo(mutRows, resolved.targetEncoding);
     const savedProbeDir = mirrorLastProbeArtifacts({
       workspace: ws,
@@ -4067,7 +6484,7 @@ async function preparePreTranslateProbeOverlay(
     return {
       overlayDir,
       probeInfo,
-      hook: resolved.hook,
+      hook: effectiveHook,
       ...(usedProxyDll ? { usedProxyDll } : {}),
       cleanup,
     };
@@ -4141,6 +6558,150 @@ export function checkPreTranslateSmokeGate(
 
 /* ========================= Top-level Smoke Test Runner ========================= */
 
+async function runVanillaBaselineCheck(params: {
+  workspace: string;
+  exeRel: string;
+  exeArch: 'x86' | 'x64' | 'unknown';
+  framesDir: string;
+  effectiveCfg: SmokeTestConfig;
+  useLocaleEmulator: boolean;
+  leProcPath: string | null;
+  leProfileGuid: string | null;
+  driver: SmokeExecutionDriver;
+  signal?: AbortSignal;
+}): Promise<{
+  isEnvBlack: boolean;
+  reason?: string;
+  evidence?: Record<string, unknown>;
+}> {
+  const { workspace, exeRel, exeArch, framesDir, effectiveCfg, useLocaleEmulator, leProcPath, leProfileGuid, driver, signal } =
+    params;
+  const wsPaths = resolveWorkspacePaths(workspace);
+  const runId = `vanilla-${Date.now()}-${String(++smokeRunSeq).padStart(3, '0')}-${process.pid}`;
+  const sandboxDir = wsPaths.smokeSandboxDir(runId);
+  const vanillaFramesDir = path.join(framesDir, '_vanilla_baseline');
+  try {
+    fs.mkdirSync(sandboxDir, { recursive: true });
+    fs.mkdirSync(vanillaFramesDir, { recursive: true });
+    hardlinkWorkspaceToSandbox(workspace, sandboxDir, exeRel);
+    const exePath = resolveSandboxExeAndSave(sandboxDir, exeRel);
+    const baselineRes = await driver.run({
+      sandboxDir,
+      exePath,
+      exeArch,
+      framesDir: vanillaFramesDir,
+      config: {
+        ...effectiveCfg,
+        visionEnabled: false,
+        timeoutSec: Math.min(effectiveCfg.timeoutSec, 8),
+        advanceSteps: 1,
+        maxScreenshots: 1,
+      },
+      useLocaleEmulator,
+      leProcPath,
+      leProfileGuid,
+      textractorCliPath: null,
+      vision: undefined,
+      signal,
+    });
+    const vFrames = baselineRes.frames.filter((f) => Boolean(f.path && fs.existsSync(f.path)));
+    const vUniformChecks = vFrames.map((f) => isUniformColorPng(f.path));
+    const vAllUniformBlack = vFrames.length > 0 && vUniformChecks.every((u) => isUniformBlackCheck(u));
+    const vHasNonUniform = vFrames.length > 0 && vUniformChecks.some((u) => !u.uniform);
+    if (baselineRes.inactiveDesktop === true || baselineRes.desktopLocked === true || baselineRes.captureMethod === 'black_fallback') {
+      return {
+        isEnvBlack: true,
+        reason:
+          baselineRes.inactiveDesktop === true
+            ? `补丁与原版基线检测期间运行进程所在 Win32 桌面非交互输入桌面（inactiveDesktop=true${
+                baselineRes.threadDesktop ? `, thread=${baselineRes.threadDesktop}` : ''
+              }${baselineRes.inputDesktop ? `, input=${baselineRes.inputDesktop}` : ''}），DWM 无法在隐藏桌面合成窗口导致 WGC 无法捕获真实画面（非补丁问题）。`
+            : baselineRes.desktopLocked === true
+              ? '补丁与原版基线检测期间 Windows 桌面处于锁屏/无交互状态（desktopLocked=true），无法截取有效游戏画面（非补丁问题）。'
+              : '原版基线截图同样回退为空白黑帧（captureMethod=black_fallback），当前运行环境无法采集游戏画面（非补丁问题）。',
+        evidence: {
+          vanillaBaselineChecked: true,
+          vanillaCaptureMethod: baselineRes.captureMethod ?? 'unknown',
+          desktopLocked: Boolean(baselineRes.desktopLocked),
+          inactiveDesktop: Boolean(baselineRes.inactiveDesktop),
+          ...(baselineRes.threadDesktop ? { threadDesktop: baselineRes.threadDesktop } : {}),
+          ...(baselineRes.inputDesktop ? { inputDesktop: baselineRes.inputDesktop } : {}),
+          ...(baselineRes.wgcDiag ? { vanillaWgcDiag: baselineRes.wgcDiag } : {}),
+        },
+      };
+    }
+    if (
+      !baselineRes.harnessFailed &&
+      baselineRes.launched &&
+      baselineRes.windowFound &&
+      !baselineRes.processExitedEarly &&
+      !baselineRes.errorDialog &&
+      vAllUniformBlack
+    ) {
+      return {
+        isEnvBlack: true,
+        reason: `补丁版与无补丁原版基线（vanilla baseline）在当前环境均只采集到纯黑画面（captureMethod=${
+          baselineRes.captureMethod ?? 'unknown'
+        }），属于图形采集/运行环境受限而非补丁损坏（不计入自动修复轮数）。`,
+        evidence: {
+          vanillaBaselineChecked: true,
+          vanillaBaselineUniformBlack: true,
+          vanillaCaptureMethod: baselineRes.captureMethod ?? 'unknown',
+          vanillaFramesChecked: vFrames.length,
+          ...(baselineRes.wgcDiag ? { vanillaWgcDiag: baselineRes.wgcDiag } : {}),
+        },
+      };
+    }
+    if (
+      !baselineRes.harnessFailed &&
+      baselineRes.launched &&
+      baselineRes.windowFound &&
+      vHasNonUniform
+    ) {
+      return {
+        isEnvBlack: false,
+        evidence: {
+          vanillaBaselineChecked: true,
+          vanillaBaselineNonUniform: true,
+          vanillaCaptureMethod: baselineRes.captureMethod ?? 'unknown',
+        },
+      };
+    }
+    return {
+      isEnvBlack: false,
+      evidence: {
+        vanillaBaselineChecked: true,
+        vanillaBaselineInconclusive: true,
+        vanillaWindowFound: baselineRes.windowFound,
+        vanillaProcessExitedEarly: baselineRes.processExitedEarly,
+      },
+    };
+  } catch (err) {
+    return {
+      isEnvBlack: false,
+      evidence: {
+        vanillaBaselineChecked: true,
+        vanillaBaselineError: (err as Error)?.message || String(err),
+      },
+    };
+  } finally {
+    try {
+      if (!isSymlinkPath(sandboxDir) && fs.existsSync(sandboxDir)) {
+        fs.rmSync(sandboxDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      if (!isSymlinkPath(vanillaFramesDir) && fs.existsSync(vanillaFramesDir)) {
+        fs.rmSync(vanillaFramesDir, { recursive: true, force: true });
+      }
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 export async function runSmokeTest(
   workspace: string,
   profile: LocalizationProfile,
@@ -4149,10 +6710,14 @@ export async function runSmokeTest(
     patchManifestPath?: string | null;
     overlayPath?: string | null;
     overlayTarget?: string | null;
+    sceneJumpOverlay?: string | null;
+    smokeMode?: SmokeMode;
     preTranslateProbe?: boolean;
+    probeModeOverride?: 'pre_translate';
     exeOverride?: string;
     advanceSteps?: number;
     timeoutSec?: number;
+    maxScreenshots?: number;
     useLocaleEmulator?: boolean;
     skipVision?: boolean;
     proxyBinDir?: string | null;
@@ -4172,14 +6737,25 @@ export async function runSmokeTest(
     ...(typeof options.timeoutSec === 'number'
       ? { timeoutSec: Math.max(15, Math.min(300, Math.round(options.timeoutSec))) }
       : {}),
+    ...(typeof options.maxScreenshots === 'number'
+      ? { maxScreenshots: Math.max(1, Math.min(12, Math.round(options.maxScreenshots))) }
+      : {}),
     ...(options.skipVision ? { visionEnabled: false } : {}),
   };
 
   const explicitManifest = options.patchManifestPath?.trim() || '';
   const explicitOverlay = options.overlayPath?.trim() || '';
-  const isPreTranslateProbe = Boolean(options.preTranslateProbe);
-  if (isPreTranslateProbe && (explicitManifest || explicitOverlay)) {
-    throw new SmokeError('preTranslateProbe 不能与 patchManifest 或 overlayPath 同时指定。');
+  const explicitSceneJump = options.sceneJumpOverlay?.trim() || '';
+  if (explicitOverlay && explicitSceneJump) {
+    throw new SmokeError('sceneJumpOverlay 不能与 overlayPath 同时指定，请配合 patchManifest 使用。');
+  }
+  const effectiveSmokeMode: SmokeMode = options.smokeMode ?? (explicitSceneJump ? 'direct_scene' : 'auto');
+  const isLegacySkillProbe = Boolean(options.preTranslateProbe && !explicitOverlay && !explicitSceneJump);
+  const isPreTranslateProbe = Boolean(
+    options.preTranslateProbe || options.probeModeOverride === 'pre_translate'
+  );
+  if (isLegacySkillProbe && explicitManifest) {
+    throw new SmokeError('preTranslateProbe 不能与 patchManifest 同时指定。');
   }
   if (explicitManifest && explicitOverlay) {
     throw new SmokeError('patchManifest 与 overlayPath 不能同时指定，请二选一。');
@@ -4187,7 +6763,7 @@ export async function runSmokeTest(
 
   let activeSkill: ActiveCustomSkillInfo | null = null;
   let probePrep: Awaited<ReturnType<typeof preparePreTranslateProbeOverlay>> | null = null;
-  if (isPreTranslateProbe) {
+  if (isLegacySkillProbe) {
     activeSkill = resolveActiveCustomSkillForPreTranslateSmoke(ws, options.homeDir ?? null);
     if (!activeSkill) {
       throw new SmokeError(
@@ -4231,6 +6807,10 @@ export async function runSmokeTest(
       );
     }
 
+    const isManifestUnderTmp = Boolean(manifestPath && isPreTranslateProbeManifestPath(ws, manifestPath));
+    const isFormalManifestAttempt = !overlayPath && !isPreTranslateProbe && !isManifestUnderTmp;
+    const adapterVerifyDigest = readAdapterVerifyDigest(ws);
+
     let sandbox:
       | ReturnType<typeof prepareSmokeSandbox>
       | ReturnType<typeof prepareSmokeSandboxFromOverlay>;
@@ -4244,6 +6824,8 @@ export async function runSmokeTest(
         : prepareSmokeSandbox(ws, manifestPath, {
             exeOverride: options.exeOverride,
             proxyBinDir: options.proxyBinDir,
+            homeDir: options.homeDir,
+            sceneJumpOverlay: explicitSceneJump || undefined,
           });
     } catch (err) {
       if (err instanceof SmokeError) {
@@ -4259,15 +6841,14 @@ export async function runSmokeTest(
           message: `冒烟测试沙箱准备失败（工具故障，非补丁问题）：${errMsg}`,
         },
       ];
-      const existingRepair = isPreTranslateProbe ? readSmokeRepairState(ws) : null;
-      const repairState = isPreTranslateProbe
-        ? {
-            failedRounds: existingRepair?.failedRounds ?? 0,
-            maxRepairRounds: effectiveCfg.maxRepairRounds,
-          }
-        : updateSmokeRepairState(ws, false, ['harness.driver_failed'], effectiveCfg.maxRepairRounds, {
+      const repairState = isFormalManifestAttempt
+        ? updateSmokeRepairState(ws, false, ['harness.driver_failed'], effectiveCfg.maxRepairRounds, {
             isInfraFailure: true,
-          });
+          })
+        : {
+            failedRounds: 0,
+            maxRepairRounds: effectiveCfg.maxRepairRounds,
+          };
       const diag = preserveSmokeFailureDiagnostics({
         workspace: ws,
         runId: fallbackRunId,
@@ -4340,6 +6921,204 @@ export async function runSmokeTest(
       return { report, reportPath };
     }
 
+    const isFormalManifestRun = sandbox.mode === 'manifest' && !isPreTranslateProbe && !isManifestUnderTmp;
+    const isProbeManifestRun = sandbox.mode === 'manifest' && (isPreTranslateProbe || isManifestUnderTmp);
+    const isExternalOverlayRun = sandbox.mode === 'overlay' && !probePrep;
+    const probeFuseKey =
+      isProbeManifestRun && sandbox.mode === 'manifest'
+        ? computeProbeFuseKey(sandbox.manifestSha256, sandbox.sceneJumpFiles)
+        : undefined;
+
+    // Hard-block formal manifest runs (keyed by resultsDigest), pre-translate probe manifests (keyed by patchManifest + sceneJumpOverlay),
+    // OR external overlay runs (workspace-scoped consecutive failure fuse) BEFORE launching the game driver when repair rounds are exhausted.
+    if (sandbox.mode === 'manifest' && effectiveCfg.maxRepairRounds > 0) {
+      const prevRepair = readSmokeRepairState(ws);
+      if (isFormalManifestRun) {
+        const currentResultsDigest = computeResultsDigest(ws);
+        if (
+          prevRepair &&
+          prevRepair.resultsDigest === currentResultsDigest &&
+          prevRepair.failedRounds >= effectiveCfg.maxRepairRounds
+        ) {
+          sandbox.cleanup();
+          const blockedRules = prevRepair.lastErrorRules.length ? prevRepair.lastErrorRules : ['runtime.launch_failed'];
+          const blockedFindings: SmokeFinding[] = blockedRules.map((ruleId) => ({
+            ruleId,
+            severity: 'error',
+            message: `已达正式补丁自动修复轮数上限（${prevRepair.failedRounds}/${effectiveCfg.maxRepairRounds} 轮），本次冒烟测试已被硬性阻断（未启动游戏；上次失败规则：${ruleId}）。请立即停止自动修复并向用户呈报完整诊断报告。`,
+            evidence: {
+              repairLimitReached: true,
+              failedRounds: prevRepair.failedRounds,
+              maxRepairRounds: effectiveCfg.maxRepairRounds,
+              resultsDigest: currentResultsDigest,
+            },
+          }));
+          const blockedReport: SmokeReport = {
+            schema: 1,
+            createdAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+            mode: 'manifest',
+            smokeMode: effectiveSmokeMode,
+            ...(adapterVerifyDigest ? { adapterVerifyDigest } : {}),
+            patchManifestPath: absManifestForReport.replace(/\\/g, '/'),
+            patchManifestSha256: sandbox.manifestSha256,
+            ...(sandbox.sceneJumpOverlay
+              ? {
+                  sceneJumpOverlay: sandbox.sceneJumpOverlay,
+                  ...(sandbox.sceneJumpFiles ? { sceneJumpFiles: sandbox.sceneJumpFiles } : {}),
+                }
+              : {}),
+            targetExe: sandbox.exeRel,
+            targetArch: sandbox.exeArch,
+            usedLocaleEmulator: false,
+            usedTextractor: false,
+            ...(sandbox.usedProxyDll ? { usedProxyDll: sandbox.usedProxyDll } : {}),
+            inputMode: 'none',
+            durationMs: 0,
+            stepsAdvanced: 0,
+            repairRound: prevRepair.failedRounds,
+            maxRepairRounds: effectiveCfg.maxRepairRounds,
+            repairLimitReached: true,
+            ok: false,
+            failureKind: 'patch',
+            errorCount: blockedFindings.length,
+            warningCount: 0,
+            findings: blockedFindings,
+            screenshots: [],
+            vision: {
+              status: 'skipped',
+              reason: '已达正式补丁自动修复轮数上限，硬性阻断执行并跳过视觉检查',
+              defects: [],
+            },
+            summary: `冒烟测试已被硬性阻断（第 ${prevRepair.failedRounds}/${effectiveCfg.maxRepairRounds} 轮）：已达自动修复轮数上限，未再次启动游戏（上次失败规则：${blockedRules.join(', ')}）。请立即停止自动修复并向用户呈报完整诊断报告与截图。`,
+          };
+          const reportPath = writeSmokeReport(ws, blockedReport);
+          return { report: blockedReport, reportPath };
+        }
+      } else if (
+        isProbeManifestRun &&
+        probeFuseKey &&
+        prevRepair &&
+        prevRepair.probeKey === probeFuseKey &&
+        (prevRepair.probeFailedRounds ?? 0) >= effectiveCfg.maxRepairRounds
+      ) {
+        sandbox.cleanup();
+        const probeRounds = prevRepair.probeFailedRounds ?? 0;
+        const blockedRules = prevRepair.probeLastErrorRules?.length
+          ? prevRepair.probeLastErrorRules
+          : ['runtime.launch_failed'];
+        const blockedFindings: SmokeFinding[] = blockedRules.map((ruleId) => ({
+          ruleId,
+          severity: 'error',
+          message: `已达前置探针自动修复轮数上限（${probeRounds}/${effectiveCfg.maxRepairRounds} 轮），未修改补丁或场景跳转叠加前已被硬性阻断（未启动游戏；上次失败规则：${ruleId}）。请修改探针补丁或 sceneJumpOverlay 后再试，或停止自修并呈报诊断。`,
+          evidence: {
+            repairLimitReached: true,
+            probeFailedRounds: probeRounds,
+            maxRepairRounds: effectiveCfg.maxRepairRounds,
+            probeKey: probeFuseKey,
+          },
+        }));
+        const blockedReport: SmokeReport = {
+          schema: 1,
+          createdAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+          ...(isPreTranslateProbe ? { phase: 'pre_translate' as const } : {}),
+          mode: 'manifest',
+          smokeMode: effectiveSmokeMode,
+          ...(adapterVerifyDigest ? { adapterVerifyDigest } : {}),
+          patchManifestPath: absManifestForReport.replace(/\\/g, '/'),
+          patchManifestSha256: sandbox.manifestSha256,
+          ...(sandbox.sceneJumpOverlay
+            ? {
+                sceneJumpOverlay: sandbox.sceneJumpOverlay,
+                ...(sandbox.sceneJumpFiles ? { sceneJumpFiles: sandbox.sceneJumpFiles } : {}),
+              }
+            : {}),
+          targetExe: sandbox.exeRel,
+          targetArch: sandbox.exeArch,
+          usedLocaleEmulator: false,
+          usedTextractor: false,
+          ...(sandbox.usedProxyDll ? { usedProxyDll: sandbox.usedProxyDll } : {}),
+          inputMode: 'none',
+          durationMs: 0,
+          stepsAdvanced: 0,
+          repairRound: probeRounds,
+          maxRepairRounds: effectiveCfg.maxRepairRounds,
+          repairLimitReached: true,
+          ok: false,
+          failureKind: 'patch',
+          errorCount: blockedFindings.length,
+          warningCount: 0,
+          findings: blockedFindings,
+          screenshots: [],
+          vision: {
+            status: 'skipped',
+            reason: '已达前置探针自动修复轮数上限，硬性阻断执行并跳过视觉检查',
+            defects: [],
+          },
+          summary: `前置探针冒烟测试已被硬性阻断（第 ${probeRounds}/${effectiveCfg.maxRepairRounds} 轮）：相同补丁与场景叠加已达修复轮数上限，未再次启动游戏（上次失败规则：${blockedRules.join(', ')}）。请调整适配器/场景跳转后重试，或向用户呈报诊断。`,
+        };
+        const reportPath = writeSmokeReport(ws, blockedReport);
+        return { report: blockedReport, reportPath };
+      }
+    } else if (isExternalOverlayRun && sandbox.mode === 'overlay' && effectiveCfg.maxRepairRounds > 0) {
+      const prevRepair = readSmokeRepairState(ws);
+      const overlayRounds = prevRepair?.overlayFailedRounds ?? 0;
+      if (overlayRounds >= effectiveCfg.maxRepairRounds) {
+        sandbox.cleanup();
+        const blockedRules = prevRepair?.overlayLastErrorRules?.length
+          ? prevRepair.overlayLastErrorRules
+          : ['runtime.launch_failed'];
+        const blockedFindings: SmokeFinding[] = blockedRules.map((ruleId) => ({
+          ruleId,
+          severity: 'error',
+          message: `已达临时 overlayPath 冒烟连续失败上限（${overlayRounds}/${effectiveCfg.maxRepairRounds} 轮），本次冒烟已被硬性阻断（未启动游戏；上次失败规则：${ruleId}）。严禁继续换目录/文件名盲猜覆盖；请先调用 vn_re_trace(mode="io_trace", overlayPath=...) 证实目标进程确实打开/加载了覆盖文件（opened > 0 将自动解锁），或改写 schema: 2 适配器走 vn_adapter_verify / patchManifest。`,
+          evidence: {
+            repairLimitReached: true,
+            overlayFailedRounds: overlayRounds,
+            maxRepairRounds: effectiveCfg.maxRepairRounds,
+            overlayDigest: sandbox.overlayDigest,
+          },
+        }));
+        const blockedReport: SmokeReport = {
+          schema: 1,
+          createdAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+          ...(isPreTranslateProbe ? { phase: 'pre_translate' as const } : {}),
+          mode: 'overlay',
+          smokeMode: effectiveSmokeMode,
+          ...(adapterVerifyDigest ? { adapterVerifyDigest } : {}),
+          patchManifestPath: '',
+          patchManifestSha256: '',
+          overlayPath: sandbox.overlayPath,
+          ...(sandbox.overlayTarget ? { overlayTarget: sandbox.overlayTarget } : {}),
+          overlayDigest: sandbox.overlayDigest,
+          overlayFiles: sandbox.overlayFiles,
+          targetExe: sandbox.exeRel,
+          targetArch: sandbox.exeArch,
+          usedLocaleEmulator: false,
+          usedTextractor: false,
+          inputMode: 'none',
+          durationMs: 0,
+          stepsAdvanced: 0,
+          repairRound: overlayRounds,
+          maxRepairRounds: effectiveCfg.maxRepairRounds,
+          repairLimitReached: true,
+          ok: false,
+          failureKind: 'patch',
+          errorCount: blockedFindings.length,
+          warningCount: 0,
+          findings: blockedFindings,
+          screenshots: [],
+          vision: {
+            status: 'skipped',
+            reason: '已达临时 overlay 冒烟连续失败上限，硬性阻断执行并跳过视觉检查',
+            defects: [],
+          },
+          summary: `临时 overlay 冒烟测试已被硬性阻断（第 ${overlayRounds}/${effectiveCfg.maxRepairRounds} 轮）：连续多次失败且未证明覆盖文件被进程加载，未再次启动游戏（上次失败规则：${blockedRules.join(', ')}）。请先调用 vn_re_trace(mode="io_trace", overlayPath=...) 验证进程打开/加载（opened > 0 自动解锁），或改走正式适配器/patchManifest。`,
+        };
+        const reportPath = writeSmokeReport(ws, blockedReport);
+        return { report: blockedReport, reportPath };
+      }
+    }
+
     const framesDir = path.join(ws, SMOKE_FRAMES_REL);
     // Clean previous frames directory so only current run's screenshots remain
     if (!isSymlinkPath(framesDir) && fs.existsSync(framesDir)) {
@@ -4352,10 +7131,12 @@ export async function runSmokeTest(
       !trCliPath && cfgState.tools.textractor.available && (sandbox.exeArch === 'x86' || sandbox.exeArch === 'x64')
         ? { exeArch: sandbox.exeArch }
         : undefined;
+    const usedProxyDll = sandbox.mode === 'manifest' ? sandbox.usedProxyDll : probePrep?.usedProxyDll;
     const leProcPath = cfgState.tools.localeEmulator.leProcPath;
     const manifestHook = sandbox.mode === 'manifest' ? sandbox.manifest.hook : probePrep?.hook;
+    const defaultUseLe = usedProxyDll ? false : Boolean(manifestHook?.needed);
     const leRequested = Boolean(
-      leProcPath && (options.useLocaleEmulator ?? Boolean(manifestHook?.needed))
+      leProcPath && (options.useLocaleEmulator ?? defaultUseLe)
     );
     const leTargetCodepage = manifestHook?.codepage ?? null;
     const leProfileGuid =
@@ -4377,26 +7158,29 @@ export async function runSmokeTest(
 
     const driver = options.driver ?? windowsSmokeDriver;
     let driverResult: SmokeDriverRunResult;
+    let effectiveUseLe = shouldUseLe;
+    let leFallbackWarning: string | undefined;
     let driverScriptBytes: Buffer | null = null;
     const driverScriptPath = path.join(sandbox.sandboxDir, '_papercup_smoke_driver.ps1');
-    try {
+    const executeDriver = async (useLeFlag: boolean, profileGuid: string | null): Promise<SmokeDriverRunResult> => {
       try {
-        driverResult = await driver.run({
+        return await driver.run({
           sandboxDir: sandbox.sandboxDir,
           exePath: sandbox.exePath,
           exeArch: sandbox.exeArch,
           framesDir,
           config: effectiveCfg,
-          useLocaleEmulator: shouldUseLe,
+          smokeMode: effectiveSmokeMode,
+          useLocaleEmulator: useLeFlag,
           leProcPath,
-          leProfileGuid,
+          leProfileGuid: profileGuid,
           textractorCliPath: trCliPath,
           vision: effectiveCfg.visionEnabled ? options.vision : undefined,
           signal: options.signal,
         });
       } catch (err) {
         const msg = (err as Error)?.message || String(err);
-        driverResult = {
+        return {
           launched: false,
           harnessFailed: true,
           harnessError: msg,
@@ -4412,6 +7196,29 @@ export async function runSmokeTest(
           frames: [],
           textractorLines: [],
         };
+      }
+    };
+    try {
+      driverResult = await executeDriver(effectiveUseLe, leProfileGuid);
+      if (
+        effectiveUseLe &&
+        !driverResult.harnessFailed &&
+        driverResult.crashEvent?.exceptionCode?.toLowerCase() === '0xc0000005' &&
+        !driverResult.windowFound &&
+        driverResult.stepsAdvanced === 0
+      ) {
+        effectiveUseLe = false;
+        leFallbackWarning =
+          '使用 Locale Emulator (LEProc) 启动游戏时在出现窗口前即触发 0xc0000005 访问冲突崩溃，已自动回退为直连启动（useLocaleEmulator=false）重试。';
+        try {
+          if (!isSymlinkPath(framesDir) && fs.existsSync(framesDir)) {
+            fs.rmSync(framesDir, { recursive: true, force: true });
+          }
+          fs.mkdirSync(framesDir, { recursive: true });
+        } catch {
+          // ignore frame dir reset error
+        }
+        driverResult = await executeDriver(false, null);
       }
       try {
         if (!isSymlinkPath(driverScriptPath) && fs.existsSync(driverScriptPath) && fs.statSync(driverScriptPath).isFile()) {
@@ -4454,9 +7261,68 @@ export async function runSmokeTest(
         relPath: displayRel(f.path, ws),
       }));
 
+    const existingPatchedFrames = driverResult.frames.filter((f) => Boolean(f.path && fs.existsSync(f.path)));
+    const patchedUniformChecks = existingPatchedFrames.map((f) => isUniformColorPng(f.path));
+    const allPatchedUniformBlack =
+      !driverResult.harnessFailed &&
+      driverResult.launched &&
+      driverResult.windowFound &&
+      !driverResult.processExitedEarly &&
+      !driverResult.errorDialog &&
+      !driverResult.hungDetected &&
+      (driverResult.stepsAdvanced > 0 || existingPatchedFrames.length > 0) &&
+      existingPatchedFrames.length > 0 &&
+      patchedUniformChecks.every((u) => isUniformBlackCheck(u));
+
+    let envBlackAttribution:
+      | {
+          isEnvBlack: boolean;
+          reason?: string;
+          evidence?: Record<string, unknown>;
+        }
+      | undefined;
+
+    if (allPatchedUniformBlack) {
+      const directEnvBlack = buildDirectEnvBlackAttribution(driverResult, existingPatchedFrames.length);
+      if (directEnvBlack) {
+        envBlackAttribution = directEnvBlack;
+      } else {
+        const baseline = await runVanillaBaselineCheck({
+          workspace: ws,
+          exeRel: sandbox.exeRel,
+          exeArch: sandbox.exeArch,
+          framesDir,
+          effectiveCfg,
+          useLocaleEmulator: effectiveUseLe,
+          leProcPath,
+          leProfileGuid,
+          driver,
+          signal: options.signal,
+        });
+        envBlackAttribution = {
+          ...baseline,
+          evidence: {
+            patchedCaptureMethod: driverResult.captureMethod ?? 'unknown',
+            desktopLocked: Boolean(driverResult.desktopLocked),
+            inactiveDesktop: Boolean(driverResult.inactiveDesktop),
+            ...(driverResult.threadDesktop ? { threadDesktop: driverResult.threadDesktop } : {}),
+            ...(driverResult.inputDesktop ? { inputDesktop: driverResult.inputDesktop } : {}),
+            ...(driverResult.wgcDiag ? { patchedWgcDiag: driverResult.wgcDiag } : {}),
+            ...(baseline.evidence || {}),
+          },
+        };
+      }
+    }
+
     let visionInspection: { status: 'checked' | 'skipped'; reason?: string; defects: SmokeVisionDefect[] } | undefined;
     if (effectiveCfg.visionEnabled) {
-      if (!options.vision?.inspectFrames) {
+      if (envBlackAttribution?.isEnvBlack) {
+        visionInspection = {
+          status: 'skipped',
+          reason: '已判定为环境/采集黑屏（capture.env_black_screen），跳过视觉缺陷审查。',
+          defects: [],
+        };
+      } else if (!options.vision?.inspectFrames) {
         visionInspection = { status: 'skipped', reason: '未挂载多模态视觉适配器，已降级跳过。', defects: [] };
       } else if (!validFrames.length) {
         visionInspection = { status: 'skipped', reason: '本次运行未采集到有效游戏截图，跳过视觉审查。', defects: [] };
@@ -4467,6 +7333,7 @@ export async function runSmokeTest(
             {
               targetLang: profile.targetLang,
               sampleTranslations,
+              smokeMode: effectiveSmokeMode,
               ...(isPreTranslateProbe ? { probeMode: 'pre_translate' as const } : {}),
             },
             options.signal
@@ -4488,8 +7355,11 @@ export async function runSmokeTest(
       textractorConfigured: Boolean(trCliPath),
       textractorArchMismatch,
       leProfileWarning,
+      leFallbackWarning,
       visionEnabled: effectiveCfg.visionEnabled,
       visionSkippedByParam,
+      smokeMode: effectiveSmokeMode,
+      ...(envBlackAttribution ? { envBlackScreen: envBlackAttribution } : {}),
       ...(isPreTranslateProbe
         ? {
             probeMode: 'pre_translate' as const,
@@ -4539,25 +7409,49 @@ export async function runSmokeTest(
     const errorRules = errorFindings.map((f) => f.ruleId);
     const ok = errorFindings.length === 0;
     const isInfraFailure = !ok && isHarnessOnlyErrors(errorRules);
-    const existingRepair = isPreTranslateProbe ? readSmokeRepairState(ws) : null;
-    const repairState = isPreTranslateProbe
-      ? {
-          failedRounds: existingRepair?.failedRounds ?? 0,
-          maxRepairRounds: effectiveCfg.maxRepairRounds,
-        }
-      : updateSmokeRepairState(
-          ws,
-          ok,
-          errorRules,
-          effectiveCfg.maxRepairRounds,
-          { isInfraFailure, mode: sandbox.mode }
-        );
-    const repairLimitReached =
-      !isPreTranslateProbe &&
-      !ok &&
-      !isInfraFailure &&
-      effectiveCfg.maxRepairRounds > 0 &&
-      repairState.failedRounds >= effectiveCfg.maxRepairRounds;
+    let currentRepairRound = 0;
+    let repairLimitReached = false;
+    if (isFormalManifestRun) {
+      const repairState = updateSmokeRepairState(ws, ok, errorRules, effectiveCfg.maxRepairRounds, {
+        isInfraFailure,
+      });
+      currentRepairRound = repairState.failedRounds;
+      repairLimitReached =
+        !ok &&
+        !isInfraFailure &&
+        effectiveCfg.maxRepairRounds > 0 &&
+        repairState.failedRounds >= effectiveCfg.maxRepairRounds;
+    } else if (isProbeManifestRun && probeFuseKey) {
+      const probeState = updateProbeSmokeRepairState(
+        ws,
+        probeFuseKey,
+        ok,
+        errorRules,
+        effectiveCfg.maxRepairRounds,
+        { isInfraFailure }
+      );
+      currentRepairRound = probeState.probeFailedRounds ?? 0;
+      repairLimitReached =
+        !ok &&
+        !isInfraFailure &&
+        effectiveCfg.maxRepairRounds > 0 &&
+        currentRepairRound >= effectiveCfg.maxRepairRounds;
+    } else if (isExternalOverlayRun && sandbox.mode === 'overlay') {
+      const overlayState = updateOverlaySmokeRepairState(
+        ws,
+        sandbox.overlayDigest,
+        ok,
+        errorRules,
+        effectiveCfg.maxRepairRounds,
+        { isInfraFailure }
+      );
+      currentRepairRound = overlayState.overlayFailedRounds ?? 0;
+      repairLimitReached =
+        !ok &&
+        !isInfraFailure &&
+        effectiveCfg.maxRepairRounds > 0 &&
+        currentRepairRound >= effectiveCfg.maxRepairRounds;
+    }
 
     let diagnosticsDir: string | undefined;
     let diagnosticsFiles: string[] | undefined;
@@ -4584,28 +7478,86 @@ export async function runSmokeTest(
       pruneSmokeFailureDirs(ws, MAX_RETAINED_SMOKE_FAILURES);
     }
 
+    const leFallbackSummaryNote = leFallbackWarning ? '（LEProc 0xc0000005 已自动回退直连重试）' : '';
+    const unverifiedSummaryNote = evaluated.unverifiedRender
+      ? '（渲染未验证：Textractor 未命中有效文本且视觉检查未启用或已跳过）'
+      : '';
+    const notReachedSummaryNote = evaluated.notReachedDialogue
+      ? '（未确认进入正文对话：未点击开始按钮且未观测到对话画面）'
+      : '';
+    const dialogueNotAdvancedNote = evaluated.findings.some((f) => f.ruleId === 'dialogue.not_advanced')
+      ? '（底部对话区域未检测到推进变化）'
+      : '';
     const diagNote = diagnosticsDir ? `；诊断现场已保留于 ${diagnosticsDir}` : '';
+    const probeEngineLabel =
+      activeSkill?.engine ?? (sandbox.mode === 'manifest' ? sandbox.manifest.engine || 'v2' : 'custom');
     const summary = ok
-      ? isPreTranslateProbe
-        ? `批译前单条微改冒烟探针通过（引擎 ${activeSkill?.engine ?? 'custom'}）：0 error，${warningFindings.length} warning，推进 ${driverResult.stepsAdvanced} 步（耗时 ${(driverResult.durationMs / 1000).toFixed(1)}s），可开始全量批译。`
-        : `冒烟测试通过：0 error，${warningFindings.length} warning，推进 ${driverResult.stepsAdvanced} 步（耗时 ${(driverResult.durationMs / 1000).toFixed(1)}s）。`
+      ? isPreTranslateProbe || isProbeManifestRun
+        ? `批译前单条微改冒烟探针通过（引擎 ${probeEngineLabel}）：0 error，${warningFindings.length} warning，推进 ${driverResult.stepsAdvanced} 步（耗时 ${(driverResult.durationMs / 1000).toFixed(1)}s）${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}，可开始全量批译。`
+        : `冒烟测试通过：0 error，${warningFindings.length} warning，推进 ${driverResult.stepsAdvanced} 步（耗时 ${(driverResult.durationMs / 1000).toFixed(1)}s）${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}。`
       : isInfraFailure
-        ? `冒烟测试因工具故障未能完成（${errorRules.join(', ')}，非补丁问题，不计入自动修复轮数；当前已用 ${repairState.failedRounds}/${effectiveCfg.maxRepairRounds} 轮${diagNote}）。请排查冒烟驱动或运行环境后重试。`
-        : isPreTranslateProbe
-          ? `批译前单条微改冒烟探针失败（引擎 ${activeSkill?.engine ?? 'custom'}）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${diagNote}；请先修复自定义技能写回/重封包或编码配置后再投入全量批译。`
-          : `冒烟测试失败（第 ${repairState.failedRounds}/${effectiveCfg.maxRepairRounds} 轮）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${diagNote}${repairLimitReached ? '；已达自动修复轮数上限，请立即停止自修并向用户呈报完整诊断报告' : ''}。`;
+        ? isFormalManifestRun || isProbeManifestRun || isExternalOverlayRun
+          ? `冒烟测试因工具故障未能完成（${errorRules.join(', ')}，非补丁问题，不计入自动修复轮数；当前已用 ${currentRepairRound}/${effectiveCfg.maxRepairRounds} 轮${diagNote}）。请排查冒烟驱动或运行环境后重试。`
+          : `冒烟测试因工具故障未能完成（${errorRules.join(', ')}，非补丁问题，不计入正式补丁自动修复轮数${diagNote}）。请排查冒烟驱动或运行环境后重试。`
+        : isProbeManifestRun
+          ? `前置探针冒烟测试失败（第 ${currentRepairRound}/${effectiveCfg.maxRepairRounds} 轮，引擎 ${probeEngineLabel}）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}${diagNote}${repairLimitReached ? '；已达前置探针自动修复轮数上限，请修改补丁/场景叠加或向用户呈报诊断' : ''}。`
+          : isExternalOverlayRun
+            ? `覆盖直测冒烟失败（第 ${currentRepairRound}/${effectiveCfg.maxRepairRounds} 轮，不计入正式补丁自动修复轮数）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}${diagNote}${repairLimitReached ? '；已达临时 overlay 连续失败上限，后续将硬性阻断，请先调用 vn_re_trace(mode="io_trace", overlayPath=...) 验证进程打开/加载（opened > 0 自动解锁）或改走正式适配器/patchManifest' : ''}。`
+            : isPreTranslateProbe
+              ? `批译前单条微改冒烟探针失败（引擎 ${probeEngineLabel}）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}${diagNote}；请先修复自定义技能写回/重封包或编码配置后再投入全量批译。`
+              : !isFormalManifestRun
+                ? `覆盖直测冒烟失败（不计入正式补丁自动修复轮数）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}${diagNote}。`
+                : `冒烟测试失败（第 ${currentRepairRound}/${effectiveCfg.maxRepairRounds} 轮）：${errorFindings.length} error（${errorRules.join(', ')}），${warningFindings.length} warning${leFallbackSummaryNote}${unverifiedSummaryNote}${notReachedSummaryNote}${dialogueNotAdvancedNote}${diagNote}${repairLimitReached ? '；已达自动修复轮数上限，请立即停止自修并向用户呈报完整诊断报告' : ''}。`;
 
-    const usedProxyDll = sandbox.mode === 'manifest' ? sandbox.usedProxyDll : probePrep?.usedProxyDll;
+    const createdAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+    const resolvedVisionStatus = effectiveCfg.visionEnabled ? (visionInspection?.status ?? 'skipped') : 'skipped';
+    const stages =
+      sandbox.mode === 'manifest'
+        ? mergeSmokeStages({
+            workspace: ws,
+            prevReport: readSmokeReport(ws),
+            currentManifestSha256: sandbox.manifestSha256,
+            currentIsProbeManifest: isProbeManifestRun,
+            currentAdapterVerifyDigest: adapterVerifyDigest,
+            smokeMode: effectiveSmokeMode,
+            stageEntry: {
+              ok,
+              errorCount: errorFindings.length,
+              warningCount: warningFindings.length,
+              stepsAdvanced: driverResult.stepsAdvanced,
+              durationMs: driverResult.durationMs,
+              visionStatus: resolvedVisionStatus,
+              createdAt,
+              ...(sandbox.sceneJumpOverlay ? { sceneJumpOverlay: sandbox.sceneJumpOverlay } : {}),
+            },
+          })
+        : undefined;
+    const reportDialogueTransitions =
+      typeof driverResult.dialogueTransitions === 'number'
+        ? driverResult.dialogueTransitions
+        : driverResult.frames.some((f) => Boolean(f.dialogueRegionHash))
+          ? countDialogueRegionTransitions(driverResult.frames)
+          : undefined;
 
     const report: SmokeReport = {
       schema: 1,
-      createdAt: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      createdAt,
       ...(isPreTranslateProbe ? { phase: 'pre_translate' as const } : {}),
       mode: sandbox.mode,
+      smokeMode: effectiveSmokeMode,
+      ...(adapterVerifyDigest ? { adapterVerifyDigest } : {}),
       ...(activeSkill ? { skillEngine: activeSkill.engine, skillDigest: activeSkill.skillDigest } : {}),
       ...(probePrep ? { preTranslateProbe: probePrep.probeInfo } : {}),
       patchManifestPath: sandbox.mode === 'manifest' ? absManifestForReport.replace(/\\/g, '/') : '',
       patchManifestSha256: sandbox.mode === 'manifest' ? sandbox.manifestSha256 : '',
+      ...(sandbox.mode === 'manifest' && sandbox.sceneJumpOverlay
+        ? {
+            sceneJumpOverlay: sandbox.sceneJumpOverlay,
+            ...(sandbox.sceneJumpFiles ? { sceneJumpFiles: sandbox.sceneJumpFiles } : {}),
+          }
+        : {}),
+      ...(typeof reportDialogueTransitions === 'number' ? { dialogueTransitions: reportDialogueTransitions } : {}),
+      ...(stages ? { stages } : {}),
       ...(sandbox.mode === 'overlay'
         ? {
             ...(!isPreTranslateProbe ? { overlayPath: sandbox.overlayPath } : {}),
@@ -4616,13 +7568,13 @@ export async function runSmokeTest(
         : {}),
       targetExe: sandbox.exeRel,
       targetArch: sandbox.exeArch,
-      usedLocaleEmulator: shouldUseLe,
+      usedLocaleEmulator: effectiveUseLe,
       usedTextractor: evaluated.textractorSummary.available,
       ...(usedProxyDll ? { usedProxyDll } : {}),
       inputMode: driverResult.inputMode,
       durationMs: driverResult.durationMs,
       stepsAdvanced: driverResult.stepsAdvanced,
-      repairRound: repairState.failedRounds,
+      repairRound: currentRepairRound,
       maxRepairRounds: effectiveCfg.maxRepairRounds,
       repairLimitReached,
       ok,
@@ -4634,6 +7586,7 @@ export async function runSmokeTest(
       textractor: evaluated.textractorSummary,
       screenshots: validFrames,
       ...(diagnosticsDir ? { diagnosticsDir, diagnosticsFiles } : {}),
+      ...(evaluated.unverifiedRender ? { unverifiedRender: true } : {}),
       vision: effectiveCfg.visionEnabled
         ? {
             status: visionInspection?.status ?? 'skipped',

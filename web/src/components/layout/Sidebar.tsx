@@ -429,7 +429,7 @@ export function Sidebar({
             )}
           >
             <PanelRight className="size-4 shrink-0" aria-hidden="true" />
-            <span className="flex-1 text-left">工程画像</span>
+            <span className="flex-1 text-left">工程状态</span>
           </button>
         </section>
 

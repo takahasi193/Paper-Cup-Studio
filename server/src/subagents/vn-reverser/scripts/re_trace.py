@@ -8,13 +8,123 @@ Supports both 32-bit WOW64 targets (from 64-bit Python) and native 64-bit target
 import argparse
 import ctypes
 import json
+import ntpath
 import os
+import re
 import struct
 import sys
 import time
 
-OS_NOISE_EXTS = (".dll", ".mui", ".nls", ".ttf", ".ttc", ".otf", ".fon", ".cat", ".manifest")
-OS_NOISE_DIR_MARKERS = ("\\windows\\", "/windows/", "\\programdata\\", "/programdata/")
+OS_NOISE_EXTS = (
+    ".dll",
+    ".mui",
+    ".nls",
+    ".ttf",
+    ".ttc",
+    ".otf",
+    ".fon",
+    ".cat",
+    ".manifest",
+    ".inf",
+    ".sys",
+    ".drv",
+    ".msc",
+    ".cpl",
+    ".lnk",
+    ".pf",
+)
+OS_NOISE_DIR_MARKERS = (
+    "\\windows\\",
+    "/windows/",
+    "\\programdata\\",
+    "/programdata/",
+    "\\system32\\",
+    "/system32/",
+    "\\syswow64\\",
+    "/syswow64/",
+    "\\winsxs\\",
+    "/winsxs/",
+    "\\appdata\\local\\microsoft\\",
+    "/appdata/local/microsoft/",
+    "\\appdata\\locallow\\",
+    "/appdata/locallow/",
+    "\\program files\\",
+    "/program files/",
+    "\\program files (x86)\\",
+    "/program files (x86)/",
+)
+
+
+def _strip_win_device_prefix(path_str: str) -> str:
+    p = (path_str or "").strip()
+    low_p = p.lower()
+    if low_p.startswith("\\\\?\\unc\\") or low_p.startswith("//?/unc/"):
+        return "\\\\" + p[8:]
+    if low_p.startswith(("\\\\?\\", "//?/", "\\??\\", "//??/")):
+        return p[4:]
+    return p
+
+
+def normalize_win_path(path_str: str) -> str:
+    """Normalize a Windows path (strip \\\\?\\ / \\??\\ prefixes, normalize slashes & case)."""
+    p = _strip_win_device_prefix(path_str).replace("/", "\\")
+    if not p:
+        return ""
+    return ntpath.normcase(ntpath.normpath(p))
+
+
+_normalize_win_path = normalize_win_path
+
+
+def resolve_against_cwd(path_str: str, cwd: str) -> str:
+    """Resolve relative paths against cwd before normalizing for Win32 path matching."""
+    stripped = _strip_win_device_prefix(path_str)
+    if not stripped:
+        return ""
+    slashed = stripped.replace("/", "\\")
+    is_rooted = slashed.startswith("\\") or (len(slashed) >= 2 and slashed[0].isalpha() and slashed[1] == ":")
+    if not is_rooted and cwd:
+        return normalize_win_path(ntpath.join(_strip_win_device_prefix(cwd), slashed))
+    return normalize_win_path(slashed)
+
+
+def build_overlay_watch_map(watch_files, overlay_root: str = "") -> dict:
+    """Build normalized-path lookup map for staged overlay files."""
+    watch_map = {}
+    root_norm = normalize_win_path(overlay_root) if overlay_root else ""
+    for raw_path in watch_files or []:
+        abs_p = str(raw_path or "").strip()
+        if not abs_p:
+            continue
+        key = normalize_win_path(abs_p)
+        if not key:
+            continue
+        rel = os.path.basename(abs_p)
+        if root_norm:
+            try:
+                rel_candidate = ntpath.relpath(key, root_norm)
+                if rel_candidate and not rel_candidate.startswith("..") and not ntpath.isabs(rel_candidate):
+                    # Preserve original case from abs_p tail when lengths match, else use rel_candidate
+                    norm_abs = _strip_win_device_prefix(abs_p).replace("/", "\\")
+                    norm_root = _strip_win_device_prefix(overlay_root).replace("/", "\\").rstrip("\\")
+                    if norm_abs.lower().startswith(norm_root.lower() + "\\"):
+                        rel = norm_abs[len(norm_root) + 1 :].replace("\\", "/")
+                    else:
+                        rel = rel_candidate.replace("\\", "/")
+            except ValueError:
+                pass
+        watch_map[key] = {
+            "rel": rel,
+            "path": abs_p,
+            "probed": 0,
+            "create_attempts": 0,
+            "opened": 0,
+            "read_calls": 0,
+            "read_bytes": 0,
+            "dll_loaded": False,
+            "callers_static_va": [],
+        }
+    return watch_map
 
 
 def is_os_noise_path(path_str: str) -> bool:
@@ -24,7 +134,45 @@ def is_os_noise_path(path_str: str) -> bool:
         return True
     if low.endswith(OS_NOISE_EXTS):
         return True
+    low_slash = low.replace("/", "\\")
+    if (
+        low_slash.startswith(("appdata\\locallow\\", "appdata\\local\\microsoft\\"))
+        or low_slash in ("appdata\\locallow", "appdata\\local\\microsoft")
+        or low_slash.endswith(("\\appdata\\locallow", "\\appdata\\local\\microsoft"))
+    ):
+        return True
     return any(marker in low for marker in OS_NOISE_DIR_MARKERS)
+
+
+def is_relative_or_sandbox_probe_path(path_str: str, cwd: str) -> bool:
+    """Return True only for non-noise relative paths or paths resolving inside cwd."""
+    stripped = _strip_win_device_prefix(path_str)
+    if not stripped:
+        return False
+    if is_os_noise_path(path_str) or is_os_noise_path(stripped):
+        return False
+
+    slashed = stripped.replace("/", "\\")
+    is_drive_or_rooted = (
+        slashed.startswith("\\")
+        or (len(slashed) >= 2 and slashed[0].isalpha() and slashed[1] == ":")
+    )
+    norm_path = _normalize_win_path(stripped)
+    if not norm_path:
+        return False
+
+    if not is_drive_or_rooted:
+        if norm_path == ".." or norm_path.startswith("..\\"):
+            return False
+        return True
+
+    norm_cwd = _normalize_win_path(cwd)
+    if not norm_cwd:
+        return False
+    if norm_path == norm_cwd:
+        return True
+    prefix = norm_cwd if norm_cwd.endswith("\\") else norm_cwd + "\\"
+    return norm_path.startswith(prefix)
 
 
 def read_pe_preferred_image_base(exe_path: str):
@@ -104,6 +252,165 @@ def is_call_preceding_bytes(tail7: bytes, is_64: bool = False) -> bool:
     if tail7[0] == 0xFF and (tail7[1] == 0x94 or (tail7[1] == 0x14 and (tail7[2] & 7) == 5)):
         return True
     return False
+
+
+_VA_HEX_RE = re.compile(r"^(?:0x)?([0-9a-fA-F]{1,16})$")
+_MEM_EXPR_RE = re.compile(
+    r"^\s*(?:"
+    r"\[\s*([a-zA-Z][a-zA-Z0-9]{1,3})\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?\s*\]"
+    r"(?:\s*([+-])\s*(0x[0-9a-fA-F]+|\d+))?"
+    r"|"
+    r"([a-zA-Z][a-zA-Z0-9]{1,3})\s*(?:([+-])\s*(0x[0-9a-fA-F]+|\d+))?"
+    r")\s*$"
+)
+_VALID_REGS = frozenset({
+    "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp", "rip",
+    "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+    "eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "eip",
+})
+
+
+def parse_va_spec(raw: str):
+    """Parse a static VA or RVA spec ('0x140012340', 'rva:0x1234', '+0x1234')."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Empty VA spec")
+    low = text.lower()
+    if low.startswith("rva:"):
+        kind = "rva"
+        num_part = text[4:].strip()
+    elif text.startswith("+"):
+        kind = "rva"
+        num_part = text[1:].strip()
+    else:
+        kind = "va"
+        num_part = text
+    m = _VA_HEX_RE.fullmatch(num_part)
+    if not m:
+        raise ValueError(f"Invalid VA/RVA spec: {raw!r}")
+    val = int(m.group(1), 16)
+    if val < 0:
+        raise ValueError(f"Negative VA/RVA spec: {raw!r}")
+    return (kind, val)
+
+
+def resolve_va_spec(spec, main_base: int, main_end: int, preferred_base=None):
+    """Resolve a parsed (kind, val) spec against the runtime module bounds (handling ASLR)."""
+    kind, val = spec
+    span = max(0, int(main_end) - int(main_base))
+    if span <= 0:
+        return None
+    if kind == "rva":
+        return (main_base + val) if (0 <= val < span) else None
+    if preferred_base is not None and preferred_base <= val < preferred_base + span:
+        return main_base + (val - preferred_base)
+    if main_base <= val < main_end:
+        return val
+    if 0 < val < span:
+        return main_base + val
+    return None
+
+
+def _parse_expr_imm(token: str) -> int:
+    val = int(token, 16) if token.lower().startswith("0x") else int(token, 10)
+    if val > 0x10000000:
+        raise ValueError("Offset exceeds 256 MiB bound")
+    return val
+
+
+def eval_mem_expr(expr: str, regs: dict, read_ptr_fn=None):
+    """Safely evaluate a bounded register/pointer expression without eval()."""
+    m = _MEM_EXPR_RE.fullmatch(expr or "")
+    if not m:
+        return None
+    regs_low = {str(k).lower(): int(v) for k, v in (regs or {}).items()}
+    b_reg, b_op, b_imm, out_op, out_imm, d_reg, d_op, d_imm = m.groups()
+    try:
+        if b_reg is not None:
+            rname = b_reg.lower()
+            if rname not in _VALID_REGS or rname not in regs_low:
+                return None
+            ptr_addr = regs_low[rname]
+            if b_imm is not None:
+                delta = _parse_expr_imm(b_imm)
+                ptr_addr = ptr_addr + delta if b_op == "+" else ptr_addr - delta
+            if ptr_addr < 0x10000 or read_ptr_fn is None:
+                return None
+            deref = int(read_ptr_fn(ptr_addr) or 0)
+            if deref < 0x10000:
+                return None
+            if out_imm is not None:
+                odelta = _parse_expr_imm(out_imm)
+                deref = deref + odelta if out_op == "+" else deref - odelta
+            return deref if deref >= 0x10000 else None
+
+        rname = d_reg.lower()
+        if rname not in _VALID_REGS or rname not in regs_low:
+            return None
+        addr = regs_low[rname]
+        if d_imm is not None:
+            delta = _parse_expr_imm(d_imm)
+            addr = addr + delta if d_op == "+" else addr - delta
+        return addr if addr >= 0x10000 else None
+    except Exception:
+        return None
+
+
+def _clean_decoded_preview(raw_bytes: bytes, encoding: str, nul_width: int = 1):
+    if not raw_bytes:
+        return None
+    chunk = raw_bytes
+    if nul_width == 2:
+        even_len = len(chunk) - (len(chunk) % 2)
+        chunk = chunk[:even_len]
+        for i in range(0, len(chunk) - 1, 2):
+            if chunk[i] == 0 and chunk[i + 1] == 0:
+                chunk = chunk[:i]
+                break
+        if len(chunk) < 4:
+            return None
+    else:
+        nul = chunk.find(b"\x00")
+        if nul >= 0:
+            chunk = chunk[:nul]
+        if len(chunk) < 2:
+            return None
+    decoded = chunk.decode(encoding, "replace")
+    repl = decoded.count("\ufffd")
+    if repl > 0 and (len(decoded) <= 8 or (repl / len(decoded)) >= 0.2):
+        return None
+    normalized = decoded.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    printable = sum(1 for ch in normalized if ord(ch) >= 0x20 and ch != "\ufffd")
+    if printable < 2:
+        return None
+    # Reject utf16le noise when high bytes look like plain dense ASCII unless non-ASCII CJK/kana appears
+    if encoding == "utf-16le":
+        has_cjk_or_kana = any(
+            (0x3040 <= ord(ch) <= 0x30FF) or (0x4E00 <= ord(ch) <= 0x9FFF) or (0xFF00 <= ord(ch) <= 0xFFEF)
+            for ch in normalized
+        )
+        has_even_nul = any(raw_bytes[i + 1] == 0 and 0x20 <= raw_bytes[i] < 0x7F for i in range(0, min(len(raw_bytes) - 1, 16), 2))
+        if not has_cjk_or_kana and not has_even_nul:
+            return None
+    return normalized[:120]
+
+
+def decode_mem_preview(raw: bytes) -> dict:
+    """Produce bounded multi-encoding previews (hex, ascii, utf8, cp932, utf16le) for a memory dump."""
+    if not raw:
+        return {"hex": "", "ascii": ""}
+    ascii_str = "".join(chr(b) if 0x20 <= b < 0x7F else "." for b in raw)[:120]
+    out = {"hex": raw.hex(), "ascii": ascii_str}
+    utf8_s = _clean_decoded_preview(raw, "utf-8", 1)
+    if utf8_s:
+        out["utf8"] = utf8_s
+    cp932_s = _clean_decoded_preview(raw, "cp932", 1)
+    if cp932_s and cp932_s != utf8_s:
+        out["cp932"] = cp932_s
+    utf16_s = _clean_decoded_preview(raw, "utf-16le", 2)
+    if utf16_s:
+        out["utf16le"] = utf16_s
+    return out
 
 
 if os.name != "nt":
@@ -622,8 +929,14 @@ class Win32Tracer:
         "CloseHandle",
     }
 
+    LOOSE_PROBES_CAP = 80
+    LOOSE_PROBES_UNMATCHED_CAP = 20
+    UNMATCHED_EVENTS_CAP = 30
+    IO_EVENTS_RETURN_CAP = 80
+
     def __init__(self, args):
         self.args = args
+        self.cwd = (getattr(args, "cwd", None) or "").strip()
         self.h_proc = None
         self.h_job = None
         self.is_wow64 = False
@@ -639,6 +952,8 @@ class Win32Tracer:
         self.events = []
         self.matched_events_count = 0
         self.unmatched_events_count = 0
+        self.total_io_events = 0
+        self.os_noise_skipped = 0
         self.watch_armed = False
         self.watch_buf_base = 0
         self.watch_addr = 0
@@ -650,8 +965,25 @@ class Win32Tracer:
         self.watch_hit_count_by_va = {}
         self.watch_last_state_by_va = {}
         self.loose_probes = []
+        self.loose_probes_matched = []
+        self.loose_probes_unmatched = []
+        self.total_loose_probes = 0
         self.seen_loose = set()
+        self.overlay_watch_map = build_overlay_watch_map(
+            getattr(args, "watch_overlay_file", None),
+            getattr(args, "overlay_root", ""),
+        )
         self.api_hooked = set()
+        self.va_snapshots = []
+        self.va_armed = []
+        self.va_unresolved = []
+        self.va_hit_count_by_addr = {}
+        self.va_bps_armed = False
+        req_vas = getattr(args, "va", None) or []
+        max_hits = max(1, int(getattr(args, "max_hits", 12) or 12))
+        self.va_per_addr_cap = (
+            max_hits if len(req_vas) <= 1 else max(2, max_hits // len(req_vas) + 1)
+        )
 
     def ptr_read(self, addr: int) -> int:
         raw = read_mem(self.h_proc, addr, self.ptr_size)
@@ -736,60 +1068,132 @@ class Win32Tracer:
                 args.append(self.ptr_read(ctx.Rsp + 8 * (i + 1)))
         return ret_addr, args
 
+    def _is_inside_cwd(self, path_str: str) -> bool:
+        cwd = getattr(self, "cwd", "") or (getattr(self.args, "cwd", None) or "").strip()
+        if not cwd or not path_str:
+            return False
+
+        norm_cwd = _normalize_win_path(cwd)
+        norm_path = _normalize_win_path(path_str)
+        if not norm_cwd or not norm_path:
+            return False
+        if norm_path == norm_cwd:
+            return True
+        prefix = norm_cwd if norm_cwd.endswith("\\") else norm_cwd + "\\"
+        return norm_path.startswith(prefix)
+
     def match_target(self, path_str: str) -> bool:
         flt = (self.args.target_filter or "").strip().lower()
         if not flt:
             return True
         return flt in path_str.lower()
 
+    def match_overlay_path(self, path_str: str):
+        if not self.overlay_watch_map or not path_str:
+            return None
+        key = resolve_against_cwd(path_str, self.cwd)
+        if key in self.overlay_watch_map:
+            return key
+        return None
+
+    def _record_overlay_callers(self, ov_key: str, callers_static: list):
+        entry = self.overlay_watch_map.get(ov_key)
+        if entry and not entry["callers_static_va"] and callers_static:
+            entry["callers_static_va"] = list(callers_static[:4])
+
+    def record_loose_probe_bucket(
+        self, kind: str, path_str: str, matched: bool, has_filter: bool, is_overlay: bool, callers_va: list, callers_static: list
+    ):
+        low = path_str.lower()
+        if low in self.seen_loose:
+            return
+        self.seen_loose.add(low)
+        self.total_loose_probes += 1
+        item = {
+            "api": kind,
+            "path": path_str,
+            "callers_va": callers_va,
+            "callers_static_va": callers_static,
+        }
+        if has_filter:
+            if matched or is_overlay:
+                if len(self.loose_probes_matched) < self.LOOSE_PROBES_CAP:
+                    self.loose_probes_matched.append(item)
+            elif len(self.loose_probes_unmatched) < self.LOOSE_PROBES_UNMATCHED_CAP:
+                self.loose_probes_unmatched.append(item)
+        else:
+            if len(self.loose_probes_matched) < self.LOOSE_PROBES_CAP:
+                self.loose_probes_matched.append(item)
+        self.loose_probes = (self.loose_probes_matched + self.loose_probes_unmatched)[: self.LOOSE_PROBES_CAP]
+
     def record_io_event(self, kind: str, path_str: str, ctx, extra=None):
         matched = self.match_target(path_str)
+        ov_key = self.match_overlay_path(path_str)
+        is_overlay = ov_key is not None
         has_filter = bool((self.args.target_filter or "").strip())
+        inside_cwd = self._is_inside_cwd(path_str)
+        noise_skip = False if is_overlay else (is_os_noise_path(path_str) and not inside_cwd)
+        counted_noise = False
+        cached_callers = None
 
-        if kind in ("GetFileAttributesW", "GetFileAttributesA", "FindFirstFileW") and len(self.loose_probes) < 25:
+        def get_callers():
+            nonlocal cached_callers
+            if cached_callers is None:
+                cached_callers = self.capture_main_callers(ctx)
+            return cached_callers
+
+        if kind in ("GetFileAttributesW", "GetFileAttributesA", "FindFirstFileW"):
             low = path_str.lower()
-            if not low.endswith((".dll", ".mui", ".nls", ".exe")):
-                if low not in self.seen_loose:
-                    self.seen_loose.add(low)
-                    callers_va, callers_static = self.capture_main_callers(ctx)
-                    self.loose_probes.append(
-                        {
-                            "api": kind,
-                            "path": path_str,
-                            "callers_va": callers_va,
-                            "callers_static_va": callers_static,
-                        }
-                    )
+            sandbox_or_rel = is_relative_or_sandbox_probe_path(path_str, self.cwd)
+            if is_overlay or (sandbox_or_rel and not low.endswith((".dll", ".mui", ".nls", ".exe"))):
+                c_va, c_static = get_callers()
+                if is_overlay:
+                    self.overlay_watch_map[ov_key]["probed"] += 1
+                    self._record_overlay_callers(ov_key, c_static)
+                self.record_loose_probe_bucket(kind, path_str, matched, has_filter, is_overlay, c_va, c_static)
+            elif noise_skip or (not inside_cwd and not sandbox_or_rel):
+                self.os_noise_skipped += 1
+                counted_noise = True
 
-        if has_filter:
-            if not matched:
-                if is_os_noise_path(path_str) or self.unmatched_events_count >= 15:
-                    return
-                self.unmatched_events_count += 1
+        if not is_overlay and (noise_skip or counted_noise):
+            if not counted_noise:
+                self.os_noise_skipped += 1
+            return None
+
+        self.total_io_events += 1
+        if not is_overlay:
+            if has_filter:
+                if not matched:
+                    if self.unmatched_events_count >= self.UNMATCHED_EVENTS_CAP:
+                        return None
+                    self.unmatched_events_count += 1
+                else:
+                    if self.matched_events_count >= self.args.max_events:
+                        return None
+                    self.matched_events_count += 1
             else:
-                if self.matched_events_count >= self.args.max_events:
-                    return
-                self.matched_events_count += 1
-        else:
-            if len(self.events) >= self.args.max_events:
-                return
-            if not matched and len(self.events) > 25 and kind in ("GetFileAttributesW", "GetFileAttributesA"):
-                return
+                if len(self.events) >= self.args.max_events:
+                    return None
+                if not matched and len(self.events) > 40 and kind in ("GetFileAttributesW", "GetFileAttributesA"):
+                    return None
+        elif len(self.events) >= self.args.max_events + 40:
+            return None
 
-        if len(self.events) >= self.args.max_events + 20:
-            return
+        if not is_overlay and len(self.events) >= self.args.max_events + 20:
+            return None
 
-        callers_va, callers_static = self.capture_main_callers(ctx)
+        callers_va, callers_static = get_callers()
         ev = {
             "api": kind,
             "path": path_str,
-            "matched_filter": matched,
+            "matched_filter": matched or is_overlay,
             "callers_va": callers_va,
             "callers_static_va": callers_static,
         }
         if extra:
             ev.update(extra)
         self.events.append(ev)
+        return ev
 
     def on_load_dll(self, info):
         base = ctypes.c_void_p(info.lpBaseOfDll).value
@@ -803,10 +1207,16 @@ class Win32Tracer:
             if n > 0:
                 dll_path = buf.value
             k32.CloseHandle(info.hFile)
+        if dll_path:
+            ov_key = self.match_overlay_path(dll_path)
+            if ov_key:
+                self.overlay_watch_map[ov_key]["dll_loaded"] = True
         if not mod:
             return
         mod["name"] = os.path.basename(dll_path) if dll_path else ""
         self.modules.append(mod)
+        if self.args.mode == "va_snapshot" and not (self.args.target_filter or "").strip() and not self.overlay_watch_map:
+            return
         low_path = dll_path.lower()
         if "kernelbase.dll" in low_path or "kernel32.dll" in low_path:
             dll_name, exps = parse_exports(self.h_proc, mod, self.TARGET_APIS)
@@ -822,9 +1232,14 @@ class Win32Tracer:
         if api_name in ("CreateFileW", "CreateFileA"):
             p = read_wstr(self.h_proc, args[0]) if api_name.endswith("W") else read_cstr(self.h_proc, args[0])
             if p:
-                self.record_io_event(api_name, p, ctx)
-                if self.match_target(p) and ret_addr:
-                    self.add_bp(ret_addr, "ret", ("CreateFile_ret", tid, p))
+                ov_key = self.match_overlay_path(p)
+                if ov_key:
+                    self.overlay_watch_map[ov_key]["create_attempts"] += 1
+                    _, callers_static = self.capture_main_callers(ctx)
+                    self._record_overlay_callers(ov_key, callers_static)
+                ev = self.record_io_event(api_name, p, ctx)
+                if ret_addr and (self.match_target(p) or ov_key is not None or (self.args.mode == "io_trace" and ev is not None)):
+                    self.add_bp(ret_addr, "ret", ("CreateFile_ret", tid, p, ev, ov_key))
         elif api_name in ("GetFileAttributesW", "GetFileAttributesA", "FindFirstFileW"):
             p = read_wstr(self.h_proc, args[0]) if api_name.endswith("W") else read_cstr(self.h_proc, args[0])
             if p:
@@ -857,28 +1272,33 @@ class Win32Tracer:
         elif api_name == "ReadFile":
             h, buf_ptr, to_read, nread_ptr = args[0], args[1], args[2], args[3]
             info = self.open_handles.get(h)
-            if info and self.match_target(info["path"]) and ret_addr:
+            if info and ret_addr and (self.match_target(info["path"]) or info.get("ov_key") is not None):
                 cur_off = info["offset"]
                 if cur_off >= self.args.min_offset and (self.args.max_offset < 0 or cur_off <= self.args.max_offset):
                     if to_read >= self.args.min_size:
                         self.add_bp(
                             ret_addr,
                             "ret",
-                            ("ReadFile_ret", tid, h, info["path"], cur_off, buf_ptr, to_read, nread_ptr),
+                            ("ReadFile_ret", tid, h, info["path"], cur_off, buf_ptr, to_read, nread_ptr, info.get("ov_key")),
                         )
 
     def handle_ret_bp(self, tid: int, h_thread, ctx, meta):
         kind = meta[0]
         if kind == "CreateFile_ret":
-            _, orig_tid, p = meta
+            _, orig_tid, p, ev, ov_key = meta
             if tid != orig_tid:
                 return
             handle_val = ctx.Eax if self.is_wow64 else ctx.Rax
             invalid = 0xFFFFFFFF if self.is_wow64 else 0xFFFFFFFFFFFFFFFF
-            if handle_val and handle_val != invalid:
-                self.open_handles[handle_val] = {"path": p, "offset": 0}
+            ok_handle = bool(handle_val and handle_val != invalid)
+            if ev is not None:
+                ev["opened"] = ok_handle
+            if ok_handle:
+                self.open_handles[handle_val] = {"path": p, "offset": 0, "ov_key": ov_key}
+                if ov_key and ov_key in self.overlay_watch_map:
+                    self.overlay_watch_map[ov_key]["opened"] += 1
         elif kind == "ReadFile_ret":
-            _, orig_tid, h, p, cur_off, buf_ptr, to_read, nread_ptr = meta
+            _, orig_tid, h, p, cur_off, buf_ptr, to_read, nread_ptr, ov_key = meta
             if tid != orig_tid:
                 return
             ok_ret = ctx.Eax if self.is_wow64 else ctx.Rax
@@ -889,6 +1309,9 @@ class Win32Tracer:
                     actual_read = struct.unpack("<I", raw_n)[0]
             if h in self.open_handles and ok_ret:
                 self.open_handles[h]["offset"] = cur_off + actual_read
+            if ok_ret and ov_key and ov_key in self.overlay_watch_map:
+                self.overlay_watch_map[ov_key]["read_calls"] += 1
+                self.overlay_watch_map[ov_key]["read_bytes"] += int(actual_read or 0)
             sample = read_mem(self.h_proc, buf_ptr, min(32, actual_read))
             self.record_io_event(
                 "ReadFile",
@@ -983,6 +1406,148 @@ class Win32Tracer:
             ctx.Dr7 &= ~0x3
         set_thread_ctx(h_thread, ctx, self.is_wow64)
 
+    def capture_full_regs(self, ctx) -> dict:
+        if self.is_wow64:
+            return {
+                "eax": ctx.Eax,
+                "ecx": ctx.Ecx,
+                "edx": ctx.Edx,
+                "ebx": ctx.Ebx,
+                "esp": ctx.Esp,
+                "ebp": ctx.Ebp,
+                "esi": ctx.Esi,
+                "edi": ctx.Edi,
+                "eip": ctx.Eip,
+                "eflags": ctx.EFlags,
+            }
+        return {
+            "rax": ctx.Rax,
+            "rcx": ctx.Rcx,
+            "rdx": ctx.Rdx,
+            "rbx": ctx.Rbx,
+            "rsp": ctx.Rsp,
+            "rbp": ctx.Rbp,
+            "rsi": ctx.Rsi,
+            "rdi": ctx.Rdi,
+            "r8": ctx.R8,
+            "r9": ctx.R9,
+            "r10": ctx.R10,
+            "r11": ctx.R11,
+            "r12": ctx.R12,
+            "r13": ctx.R13,
+            "r14": ctx.R14,
+            "r15": ctx.R15,
+            "rip": ctx.Rip,
+            "eflags": ctx.EFlags,
+        }
+
+    def capture_stack_top(self, ctx, count: int = 8) -> list:
+        sp = ctx.Esp if self.is_wow64 else ctx.Rsp
+        raw = read_mem(self.h_proc, sp, self.ptr_size * count)
+        out = []
+        fmt = "<I" if self.ptr_size == 4 else "<Q"
+        for i in range(0, len(raw) - self.ptr_size + 1, self.ptr_size):
+            val = struct.unpack_from(fmt, raw, i)[0]
+            slot = {"offset": hex(i), "value": hex(val)}
+            if self.in_main_exec(val):
+                s_va = self.to_static_main_va(val)
+                if s_va:
+                    slot["static_va"] = s_va
+            out.append(slot)
+        return out
+
+    def arm_va_snapshot_bps(self):
+        if self.va_bps_armed:
+            return
+        self.va_bps_armed = True
+        if not self.main_mod:
+            for raw_va in (getattr(self.args, "va", None) or [])[:16]:
+                self.va_unresolved.append({"input": raw_va, "reason": "main module unavailable"})
+            return
+        seen_runtime = set()
+        for raw_va in (getattr(self.args, "va", None) or [])[:16]:
+            try:
+                spec = parse_va_spec(raw_va)
+            except ValueError as ex:
+                self.va_unresolved.append({"input": raw_va, "reason": str(ex)})
+                continue
+            runtime_va = resolve_va_spec(
+                spec,
+                self.main_mod["base"],
+                self.main_mod["end"],
+                self.preferred_image_base,
+            )
+            if runtime_va is None or not (self.main_mod["base"] <= runtime_va < self.main_mod["end"]):
+                self.va_unresolved.append({"input": raw_va, "reason": "VA/RVA out of main image bounds"})
+                continue
+            if runtime_va in seen_runtime:
+                continue
+            seen_runtime.add(runtime_va)
+            static_va = self.to_static_main_va(runtime_va)
+            if self.add_bp(runtime_va, "va_snapshot", {"raw": raw_va, "static_va": static_va}):
+                self.va_armed.append({"input": raw_va, "va": hex(runtime_va), "static_va": static_va})
+            else:
+                self.va_unresolved.append({"input": raw_va, "reason": "failed to patch INT3 breakpoint"})
+
+    def handle_va_snapshot(self, tid: int, h_thread, ctx, exc_addr: int, meta):
+        raw_regs = self.capture_full_regs(ctx)
+        regs_hex = {k: hex(v) for k, v in raw_regs.items()}
+        callers_va, callers_static = self.capture_main_callers(ctx)
+        stack_top = self.capture_stack_top(ctx, 8)
+        exprs = list(getattr(self.args, "mem_expr", None) or [])
+        if not exprs:
+            exprs = (
+                ["eax", "ecx", "edx", "esi", "edi", "[esp+4]", "[esp+8]", "[esp+0xc]"]
+                if self.is_wow64
+                else ["rcx", "rdx", "r8", "r9", "rax", "rsi", "rdi"]
+            )
+        dump_bytes = max(16, min(512, int(getattr(self.args, "dump_bytes", 64) or 64)))
+        mem_dumps = []
+        for expr in exprs[:8]:
+            addr = eval_mem_expr(expr, raw_regs, self.ptr_read)
+            if addr is None:
+                continue
+            raw_mem = read_mem(self.h_proc, addr, dump_bytes)
+            if not raw_mem:
+                continue
+            preview = decode_mem_preview(raw_mem)
+            mem_dumps.append({"expr": expr, "addr": hex(addr), **preview})
+
+        hit_num = self.va_hit_count_by_addr.get(exc_addr, 0) + 1
+        self.va_hit_count_by_addr[exc_addr] = hit_num
+        self.va_snapshots.append(
+            {
+                "input": meta.get("raw") if isinstance(meta, dict) else None,
+                "va": hex(exc_addr),
+                "static_va": (meta.get("static_va") if isinstance(meta, dict) else None)
+                or self.to_static_main_va(exc_addr),
+                "hit_index": hit_num,
+                "tid": tid,
+                "regs": regs_hex,
+                "stack_top": stack_top,
+                "callers_va": callers_va,
+                "callers_static_va": callers_static,
+                "mem_dumps": mem_dumps,
+            }
+        )
+
+        if self.is_wow64:
+            ctx.Eip = exc_addr
+        else:
+            ctx.Rip = exc_addr
+        if len(self.va_snapshots) >= self.args.max_hits or hit_num >= self.va_per_addr_cap:
+            self.remove_bp(exc_addr)
+            set_thread_ctx(h_thread, ctx, self.is_wow64)
+        else:
+            orig = self.bps.get(exc_addr)
+            if orig is not None:
+                write_mem(self.h_proc, exc_addr, orig)
+                ctx.EFlags |= 0x100
+                set_thread_ctx(h_thread, ctx, self.is_wow64)
+                self.pending_step[tid] = exc_addr
+            else:
+                set_thread_ctx(h_thread, ctx, self.is_wow64)
+
     def run(self):
         sa_job = k32.CreateJobObjectW(None, None)
         if not sa_job:
@@ -1071,6 +1636,8 @@ class Win32Tracer:
                 if exc_code in (EXCEPTION_BREAKPOINT, STATUS_WX86_BREAKPOINT):
                     if not seen_init_bp and exc_addr not in self.bps:
                         seen_init_bp = True
+                        if self.args.mode == "va_snapshot":
+                            self.arm_va_snapshot_bps()
                     elif exc_addr in self.bps and h_thread:
                         ctx, _holder = get_thread_ctx(h_thread, self.is_wow64)
                         kind, meta = self.bp_handlers.get(exc_addr, (None, None))
@@ -1094,6 +1661,8 @@ class Win32Tracer:
                                 ctx.Rip = exc_addr
                             self.remove_bp(exc_addr)
                             set_thread_ctx(h_thread, ctx, self.is_wow64)
+                        elif kind == "va_snapshot":
+                            self.handle_va_snapshot(tid, h_thread, ctx, exc_addr, meta)
                     else:
                         cont_status = DBG_EXCEPTION_NOT_HANDLED if ev.u.Exception.dwFirstChance else DBG_CONTINUE
                 elif exc_code in (EXCEPTION_SINGLE_STEP, STATUS_WX86_SINGLE_STEP) and h_thread:
@@ -1113,6 +1682,13 @@ class Win32Tracer:
 
             k32.ContinueDebugEvent(ev.dwProcessId, tid, cont_status)
 
+            if self.args.mode == "va_snapshot":
+                if seen_init_bp and self.va_bps_armed and len(self.va_armed) == 0:
+                    stop_reason = "no_va_breakpoints_armed"
+                    break
+                if len(self.va_snapshots) >= self.args.max_hits:
+                    stop_reason = "va_snapshots_collected"
+                    break
             if self.args.mode == "read_watch" and len(self.watch_hits) >= self.args.max_hits:
                 stop_reason = "watch_hits_collected"
                 break
@@ -1122,6 +1698,7 @@ class Win32Tracer:
                 stop_reason = "max_events_collected"
                 break
 
+        loose_combined = (self.loose_probes_matched + self.loose_probes_unmatched)[: self.LOOSE_PROBES_CAP]
         return {
             "ok": True,
             "supported": True,
@@ -1131,8 +1708,12 @@ class Win32Tracer:
             "main_image_base": hex(self.main_mod["base"]) if self.main_mod else None,
             "preferred_image_base": hex(self.preferred_image_base) if self.preferred_image_base is not None else None,
             "hooked_apis": sorted(self.api_hooked),
-            "loose_file_probes": self.loose_probes[:20],
-            "io_events": self.events[:60],
+            "loose_file_probes": loose_combined,
+            "total_loose_probes": self.total_loose_probes,
+            "io_events": self.events[: self.IO_EVENTS_RETURN_CAP],
+            "total_io_events": self.total_io_events,
+            "overlay_access": list(self.overlay_watch_map.values()),
+            "os_noise_skipped": self.os_noise_skipped,
             "read_watch": {
                 "armed": self.watch_armed,
                 "file": self.watch_file,
@@ -1141,6 +1722,12 @@ class Win32Tracer:
                 "prev16_before_hex": self.watch_prev16_before_hex,
                 "before_hex": self.watch_before_hex,
                 "hits": self.watch_hits,
+            },
+            "va_snapshot": {
+                "requested_vas": list(getattr(self.args, "va", None) or []),
+                "armed_vas": self.va_armed,
+                "unresolved_vas": self.va_unresolved,
+                "hits": self.va_snapshots,
             },
         }
 
@@ -1158,13 +1745,18 @@ def main():
     parser = argparse.ArgumentParser(description="Controlled Win32 API & DR0 hardware-breakpoint tracer")
     parser.add_argument("--exe", required=True)
     parser.add_argument("--cwd", required=True)
-    parser.add_argument("--mode", choices=["io_trace", "read_watch"], default="io_trace")
+    parser.add_argument("--mode", choices=["io_trace", "read_watch", "va_snapshot"], default="io_trace")
     parser.add_argument("--target-filter", default="")
+    parser.add_argument("--overlay-root", default="")
+    parser.add_argument("--watch-overlay-file", action="append", default=[])
     parser.add_argument("--min-offset", type=int, default=0)
     parser.add_argument("--max-offset", type=int, default=-1)
     parser.add_argument("--min-size", type=int, default=1)
     parser.add_argument("--watch-offset", type=int, default=0)
-    parser.add_argument("--max-events", type=int, default=80)
+    parser.add_argument("--va", action="append", default=[])
+    parser.add_argument("--mem-expr", action="append", default=[])
+    parser.add_argument("--dump-bytes", type=int, default=64)
+    parser.add_argument("--max-events", type=int, default=120)
     parser.add_argument("--max-hits", type=int, default=12)
     parser.add_argument("--timeout-sec", type=int, default=20)
     args = parser.parse_args()

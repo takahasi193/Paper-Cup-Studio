@@ -116,7 +116,7 @@ export function CompactionDividerCard({ message }: CompactionDividerCardProps) {
 
         <div
           ref={bodyRef}
-          className="mt-2.5 rounded-xl border border-line bg-well/45 px-4 py-3 text-xs leading-6 text-ink-2"
+          className="relative mt-2.5 rounded-xl border border-line bg-well/45 px-4 py-3 text-xs leading-6 text-ink-2"
         >
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-line/70 pb-1.5 text-[11px] text-ink-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -133,7 +133,7 @@ export function CompactionDividerCard({ message }: CompactionDividerCardProps) {
           </div>
 
           {summaryText ? (
-            <div className="pc-scroller max-h-96 overflow-y-auto pr-1 text-[0.8125rem] leading-6 text-ink-2">
+            <div className="pc-scroller relative max-h-96 overflow-y-auto pr-1 text-[0.8125rem] leading-6 text-ink-2">
               <MarkdownContent content={summaryText} />
             </div>
           ) : (

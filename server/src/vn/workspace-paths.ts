@@ -31,6 +31,7 @@ export const PAPERCUP_DIR_REL = '.papercup';
 export const PAPERCUP_DATA_REL = '.papercup/data';
 export const PAPERCUP_TMP_REL = '.papercup/tmp';
 export const PAPERCUP_SKILLS_REL = '.papercup/skills';
+export const PAPERCUP_ADAPTERS_REL = '.papercup/adapters';
 export const PAPERCUP_RESEARCH_REL = '.papercup/research';
 export const PAPERCUP_SESSIONS_REL = '.papercup/sessions';
 
@@ -53,8 +54,11 @@ export const WORKSPACE_PROGRESS_REL = '.papercup/data/vn/progress.json';
 export const WORKSPACE_CHECKPOINTS_REL = '.papercup/data/vn/checkpoints.json';
 export const WORKSPACE_ACCEPTANCE_REL = '.papercup/data/vn/acceptance.json';
 export const WORKSPACE_CHARACTERS_REL = '.papercup/data/vn/characters.json';
+export const WORKSPACE_STORY_TREE_REL = '.papercup/data/vn/story_tree.json';
+export const WORKSPACE_PERSONA_REL = '.papercup/data/vn/persona.json';
 export const WORKSPACE_FORMS_DIR_REL = '.papercup/data/vn/forms';
 export const WORKSPACE_LAST_PATCH_REL = '.papercup/data/vn/last-patch.json';
+export const WORKSPACE_ADAPTER_VERIFY_REL = '.papercup/data/vn/adapter-verify.json';
 export const WORKSPACE_POST_QA_STATE_REL = '.papercup/data/vn/post_qa_state.json';
 export const WORKSPACE_POST_QA_REPORT_REL = '.papercup/data/vn/post_qa_report.json';
 export const WORKSPACE_SMOKE_DATA_REL = '.papercup/data/vn/smoke';
@@ -96,6 +100,7 @@ export interface WorkspacePaths {
   dataDir: string;
   tmpDir: string;
   skillsDir: string;
+  adaptersDir: string;
   researchDir: string;
   sessionsDir: string;
 
@@ -117,8 +122,11 @@ export interface WorkspacePaths {
   checkpointsFile: string;
   acceptanceFile: string;
   charactersFile: string;
+  storyTreeFile: string;
+  personaFile: string;
   formsDir: string;
   lastPatchFile: string;
+  adapterVerifyFile: string;
   postQaStateFile: string;
   postQaReportFile: string;
   smokeDataDir: string;
@@ -158,6 +166,7 @@ export interface WorkspacePaths {
   reTraceSandboxDir(runId: string): string;
   formFile(formId: string): string;
   skillDir(skillName: string): string;
+  adapterDir(name: string): string;
   researchEngineDir(engine: string): string;
   subagentTaskFile(taskId: string): string;
 }
@@ -178,6 +187,7 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
   const dataDir = path.join(papercupDir, 'data');
   const tmpDir = path.join(papercupDir, 'tmp');
   const skillsDir = path.join(papercupDir, 'skills');
+  const adaptersDir = path.join(papercupDir, 'adapters');
   const researchDir = path.join(papercupDir, 'research');
   const sessionsDir = path.join(papercupDir, 'sessions');
 
@@ -199,8 +209,11 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
   const checkpointsFile = path.join(vnDir, 'checkpoints.json');
   const acceptanceFile = path.join(vnDir, 'acceptance.json');
   const charactersFile = path.join(vnDir, 'characters.json');
+  const storyTreeFile = path.join(vnDir, 'story_tree.json');
+  const personaFile = path.join(vnDir, 'persona.json');
   const formsDir = path.join(vnDir, 'forms');
   const lastPatchFile = path.join(vnDir, 'last-patch.json');
+  const adapterVerifyFile = path.join(vnDir, 'adapter-verify.json');
   const postQaStateFile = path.join(vnDir, 'post_qa_state.json');
   const postQaReportFile = path.join(vnDir, 'post_qa_report.json');
   const smokeDataDir = path.join(vnDir, 'smoke');
@@ -235,6 +248,7 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
     dataDir,
     tmpDir,
     skillsDir,
+    adaptersDir,
     researchDir,
     sessionsDir,
 
@@ -256,8 +270,11 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
     checkpointsFile,
     acceptanceFile,
     charactersFile,
+    storyTreeFile,
+    personaFile,
     formsDir,
     lastPatchFile,
+    adapterVerifyFile,
     postQaStateFile,
     postQaReportFile,
     smokeDataDir,
@@ -297,6 +314,7 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
     reTraceSandboxDir: (runId: string) => path.join(reTraceTmpDir, runId),
     formFile: (formId: string) => path.join(formsDir, `${formId}.json`),
     skillDir: (skillName: string) => path.join(skillsDir, skillName),
+    adapterDir: (name: string) => path.join(adaptersDir, name),
     researchEngineDir: (engine: string) => path.join(researchDir, engine),
     subagentTaskFile: (taskId: string) => path.join(subagentTasksDir, `${taskId}.json`),
   };

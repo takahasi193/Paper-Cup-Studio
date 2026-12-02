@@ -40,6 +40,7 @@ interface EditableCharacterRow {
 export interface CharacterRosterFormCardProps {
   form: ChatFormRecord;
   isTurnBusy?: boolean;
+  defaultAutoContinue?: boolean;
   onSubmitForm: (
     formId: string,
     payload: { items: SubmitChatFormItemPayload[]; dismissedNames?: string[]; autoContinue: boolean }
@@ -105,6 +106,7 @@ function validateRow(
 export function CharacterRosterFormCard({
   form,
   isTurnBusy = false,
+  defaultAutoContinue = true,
   onSubmitForm,
   onCancelForm,
 }: CharacterRosterFormCardProps) {
@@ -389,7 +391,7 @@ export function CharacterRosterFormCard({
 
   const handleFormSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const shouldAutoContinue = form.status === 'pending' && !isTurnBusy;
+    const shouldAutoContinue = defaultAutoContinue && form.status === 'pending' && !isTurnBusy;
     void executeSubmit(shouldAutoContinue);
   };
 
@@ -445,7 +447,7 @@ export function CharacterRosterFormCard({
     return (
       <section
         aria-labelledby={headingId}
-        className="mt-3 overflow-hidden rounded-2xl border border-line-strong bg-surface-raised shadow-[var(--shadow-card)]"
+        className="relative mt-3 overflow-hidden rounded-2xl border border-line-strong bg-surface-raised shadow-[var(--shadow-card)]"
       >
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
@@ -522,7 +524,7 @@ export function CharacterRosterFormCard({
   return (
     <section
       aria-labelledby={headingId}
-      className="mt-3 overflow-hidden rounded-2xl border border-string/40 bg-surface-raised shadow-[var(--shadow-card)]"
+      className="relative mt-3 overflow-hidden rounded-2xl border border-string/40 bg-surface-raised shadow-[var(--shadow-card)]"
     >
       <div className="visually-hidden" aria-live="polite" role="status">
         {liveAnnouncement}
@@ -596,7 +598,7 @@ export function CharacterRosterFormCard({
         onSubmit={handleFormSubmit}
         noValidate
       >
-        <div className="pc-scroller max-h-[26rem] divide-y divide-line overflow-y-auto px-4 py-1">
+        <div className="pc-scroller relative max-h-[26rem] divide-y divide-line overflow-y-auto px-4 py-1">
           {visibleRows.length === 0 ? (
             <div className="py-6 text-center text-xs text-ink-3">
               没有匹配「{filterQuery}」的角色。
@@ -948,7 +950,7 @@ export function CharacterRosterFormCard({
               <span className="text-[11px] text-ink-3">{showExcluded ? '收起' : '查看/恢复'}</span>
             </button>
             {showExcluded && (
-              <div className="mt-2 max-h-[180px] space-y-1.5 overflow-y-auto pr-1">
+              <div className="relative mt-2 max-h-[180px] space-y-1.5 overflow-y-auto pr-1">
                 {excludedRows.map((ex) => (
                   <div
                     key={ex.sourceName}
@@ -1027,7 +1029,7 @@ export function CharacterRosterFormCard({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {form.status === 'pending' && (
+              {defaultAutoContinue && form.status === 'pending' && (
                 <button
                   type="button"
                   disabled={isSubmitting}
@@ -1050,13 +1052,15 @@ export function CharacterRosterFormCard({
                     ? '提交锁定中…'
                     : isReediting
                       ? '更新已锁定译名'
-                      : rows.length === 0
-                        ? isTurnBusy
-                          ? '确认无出场角色并保存'
-                          : '确认无出场角色并开始翻译'
-                        : isTurnBusy
-                          ? '保存并锁定译名'
-                          : '确认译名并开始翻译'}
+                      : !defaultAutoContinue
+                        ? '确认并锁定角色译名'
+                        : rows.length === 0
+                          ? isTurnBusy
+                            ? '确认无出场角色并保存'
+                            : '确认无出场角色并开始翻译'
+                          : isTurnBusy
+                            ? '保存并锁定译名'
+                            : '确认译名并开始翻译'}
                 </span>
               </button>
             </div>

@@ -152,9 +152,17 @@ export function ToolCallBlock({
   controlledOpen,
   onOpenChange,
 }: ToolCallBlockProps) {
-  const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle } = useGsapDetails({
+  const {
+    detailsRef,
+    bodyRef,
+    chevronRef,
+    handleSummaryClick,
+    handleToggle,
+    isContentMounted,
+  } = useGsapDetails({
     controlledOpen,
     onOpenChange,
+    lazy: true,
   });
 
   const isFinished = result !== undefined && result !== null;
@@ -216,7 +224,7 @@ export function ToolCallBlock({
       <summary
         onClick={handleSummaryClick}
         title={`${tool} · ${statusText}`}
-        className="flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-[0.8125rem] leading-5 transition-colors hover:bg-well group-open/tool:bg-well/70"
+        className="relative flex min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-[0.8125rem] leading-5 transition-colors hover:bg-well group-open/tool:bg-well/70"
       >
         <span className="flex size-3 shrink-0 items-center justify-center" aria-hidden="true">
           <span className={cn('size-1.5 rounded-full', TOOL_TONE_DOT[tone])} />
@@ -290,57 +298,61 @@ export function ToolCallBlock({
         </span>
       </summary>
 
-      <div ref={bodyRef} className="pt-1 pb-2 pl-6">
-        {savedOutputPath && (
-          <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-ink-3">
-            <FileText className="size-3 shrink-0 text-warn" aria-hidden="true" />
-            <span className="shrink-0">完整脱敏输出已落盘：</span>
-            <code className="truncate font-mono text-ink-2">{savedOutputPath}</code>
-          </p>
-        )}
-        <div className="overflow-hidden rounded-xl border border-line-strong bg-surface-raised font-mono text-[11.5px] leading-5 shadow-[var(--shadow-card)]">
-          {hasArgs && (
-            <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] border-b border-line">
-              <span className="px-2.5 py-2 text-[10px] font-semibold tracking-wider text-ink-3">IN</span>
-              <pre
-                role="region"
-                aria-label="输入"
-                tabIndex={0}
-                className="pc-scroller max-h-40 overflow-auto py-2 pr-2.5 text-ink whitespace-pre-wrap break-all"
-              >
-                <code>{formatInput(args)}</code>
-              </pre>
-            </div>
-          )}
-          <div className="grid grid-cols-[2.5rem_minmax(0,1fr)]">
-            <span className="px-2.5 py-2 text-[10px] font-semibold tracking-wider text-ink-3">OUT</span>
-            {isFinished ? (
-              <pre
-                role="region"
-                aria-label="输出"
-                tabIndex={0}
-                className={cn(
-                  'pc-scroller max-h-64 overflow-auto py-2 pr-2.5 whitespace-pre-wrap break-all',
-                  tone === 'error' ? 'text-danger' : 'text-ink-2'
-                )}
-              >
-                <code>{formatOutput(result)}</code>
-              </pre>
-            ) : (
-              <p className="flex items-center gap-2 py-2 pr-2.5 font-sans text-xs text-ink-3">
-                <PixelCupLoader className="text-string" />
-                <span>
-                  {typeof liveDeltaChars === 'number' && liveDeltaChars > 0
-                    ? `等待工具返回…（已接收子代理输出 ${liveDeltaChars} 字）`
-                    : '等待工具返回…'}
-                </span>
+      <div ref={bodyRef} className="relative pt-1 pb-2 pl-6">
+        {isContentMounted && (
+          <>
+            {savedOutputPath && (
+              <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-ink-3">
+                <FileText className="size-3 shrink-0 text-warn" aria-hidden="true" />
+                <span className="shrink-0">完整脱敏输出已落盘：</span>
+                <code className="truncate font-mono text-ink-2">{savedOutputPath}</code>
               </p>
             )}
-          </div>
-          {metricsBadge && (durationMs === undefined || metricsBadge !== formatToolDuration(durationMs)) && (
-            <div className="border-t border-line px-2.5 py-1 text-[10.5px] text-ink-3">{metricsBadge}</div>
-          )}
-        </div>
+            <div className="overflow-hidden rounded-xl border border-line-strong bg-surface-raised font-mono text-[11.5px] leading-5 shadow-[var(--shadow-card)]">
+              {hasArgs && (
+                <div className="grid grid-cols-[2.5rem_minmax(0,1fr)] border-b border-line">
+                  <span className="px-2.5 py-2 text-[10px] font-semibold tracking-wider text-ink-3">IN</span>
+                  <pre
+                    role="region"
+                    aria-label="输入"
+                    tabIndex={0}
+                    className="pc-scroller max-h-40 overflow-auto py-2 pr-2.5 text-ink whitespace-pre-wrap break-all"
+                  >
+                    <code>{formatInput(args)}</code>
+                  </pre>
+                </div>
+              )}
+              <div className="grid grid-cols-[2.5rem_minmax(0,1fr)]">
+                <span className="px-2.5 py-2 text-[10px] font-semibold tracking-wider text-ink-3">OUT</span>
+                {isFinished ? (
+                  <pre
+                    role="region"
+                    aria-label="输出"
+                    tabIndex={0}
+                    className={cn(
+                      'pc-scroller max-h-64 overflow-auto py-2 pr-2.5 whitespace-pre-wrap break-all',
+                      tone === 'error' ? 'text-danger' : 'text-ink-2'
+                    )}
+                  >
+                    <code>{formatOutput(result)}</code>
+                  </pre>
+                ) : (
+                  <p className="flex items-center gap-2 py-2 pr-2.5 font-sans text-xs text-ink-3">
+                    <PixelCupLoader className="text-string" />
+                    <span>
+                      {typeof liveDeltaChars === 'number' && liveDeltaChars > 0
+                        ? `等待工具返回…（已接收子代理输出 ${liveDeltaChars} 字）`
+                        : '等待工具返回…'}
+                    </span>
+                  </p>
+                )}
+              </div>
+              {metricsBadge && (durationMs === undefined || metricsBadge !== formatToolDuration(durationMs)) && (
+                <div className="border-t border-line px-2.5 py-1 text-[10.5px] text-ink-3">{metricsBadge}</div>
+              )}
+            </div>
+          </>
+        )}
       </div>
     </details>
   );

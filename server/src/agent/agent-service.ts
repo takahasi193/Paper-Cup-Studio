@@ -21,6 +21,8 @@ import {
 } from './reasoning-effort-fallback.js';
 import { createVnTools } from './vn-tools.js';
 import { createReverserTools } from './reverser-tools.js';
+import { createWebAndToolboxToolDefinitions } from './web-and-toolbox-tools.js';
+import { resolveBuiltinOssToolboxSkillDir, resolveBuiltinReverserSkillDir } from '../subagents/roles.js';
 import {
   classifySubagentError,
   SubagentManager,
@@ -63,14 +65,45 @@ import {
   toPiImageContents,
   validateAndNormalizeImageAttachments,
 } from './image-attachments.js';
-import { detectVnEngineSummary, getVnStatus } from '../vn/core.js';
+import {
+  classifyVnScripts,
+  detectVnEngineSummary,
+  getVnStatus,
+  mergeVnBatches,
+  planVnTranslation,
+  runVnSmokeTest,
+  verifyVnQa,
+} from '../vn/core.js';
+import {
+  buildPackAndSmokePrompt,
+  buildReleasePackagePrompt,
+  detectWorkbenchPipeline,
+  ensureDefaultWorkbenchProfile,
+  extractWorkbenchSummaryCounts,
+  listWorkbenchToolProviders,
+  prepareWorkbenchRosterForm,
+  queryWorkbenchCorpus,
+  readWorkbenchReleaseSummary,
+  runWorkbenchStructuredOrBuiltinExtract,
+  type WorkbenchDetectionReport,
+  type WorkbenchReleaseSummary,
+  type WorkbenchToolProvider,
+} from '../vn/workbench.js';
+import {
+  runTranslateBatches,
+  type TranslateBatchesParams,
+  type TranslateBatchesSummary,
+} from './batch-orchestrator.js';
+import { createSmokeVisionBridge } from './smoke-vision.js';
 import {
   WORKSPACE_BATCHES_MANIFEST_REL,
   WORKSPACE_CHECKPOINTS_REL,
+  WORKSPACE_PERSONA_REL,
   WORKSPACE_PLAN_REL,
   WORKSPACE_POST_QA_REPORT_REL,
   WORKSPACE_POST_QA_STATE_REL,
   WORKSPACE_PROGRESS_REL,
+  WORKSPACE_STORY_TREE_REL,
   resolveWorkspacePaths,
 } from '../vn/workspace-paths.js';
 import { detectModelFamily, estimateTextTokens } from '../vn/tokens.js';
@@ -104,6 +137,16 @@ import {
   type SmokeTestConfig,
 } from '../vn/smoke-config.js';
 import type { SmokeExecutionDriver } from '../vn/smoke.js';
+import {
+  DEFAULT_QA_ENHANCE_CONFIG,
+  loadGlobalQaEnhanceConfig,
+  loadWorkspaceQaEnhanceOverride,
+  mergeQaEnhanceConfig,
+  normalizeQaEnhanceConfig,
+  saveGlobalQaEnhanceConfig,
+  type QaEnhanceConfig,
+  type QaEnhanceConfigState,
+} from '../vn/qa-enhance-config.js';
 import {
   DEFAULT_LOCAL_TRANSLATOR_CONFIG,
   LOCAL_ENDPOINT_PRESETS,
@@ -437,11 +480,22 @@ function buildCustomOpenAIModelDefinition(
   name?: string,
   reasoningOverride?: boolean,
   baseUrlOverride?: string,
-  contextWindowOverride?: number
+  contextWindowOverride?: number,
+  inputOverride?: readonly ('text' | 'image')[]
 ) {
   const reasoning = reasoningOverride ?? spec.inferReasoning(id);
   const mandatoryThinking = reasoning && Boolean(spec.requiresMandatoryThinking?.(id));
-  const input: ('text' | 'image')[] = spec.inferInput ? spec.inferInput(id) : ['text'];
+  const validInputOverride: ('text' | 'image')[] | undefined = Array.isArray(inputOverride)
+    ? (() => {
+        const hasImage = inputOverride.includes('image');
+        const hasText = inputOverride.includes('text');
+        if (hasImage) return ['text', 'image'];
+        if (hasText) return ['text'];
+        return undefined;
+      })()
+    : undefined;
+  const input: ('text' | 'image')[] =
+    validInputOverride ?? (spec.inferInput ? spec.inferInput(id) : ['text']);
   const inferredCtx = inferContextWindowFromModelId(id);
   const contextWindow =
     typeof contextWindowOverride === 'number' &&
@@ -569,6 +623,15 @@ export interface ApiKeyDetectPreview {
   liveModelCount: number;
   filteredOutCount: number;
   sampleModels: string[];
+}
+
+export interface WorkbenchTranslateJobState {
+  status: 'idle' | 'running' | 'completed' | 'error' | 'aborted';
+  startedAt: string | null;
+  endedAt: string | null;
+  workspace: string | null;
+  summary: TranslateBatchesSummary | null;
+  error: string | null;
 }
 
 const MAX_HISTORY_TOOL_RESULT_TEXT_CHARS = 4096;
@@ -865,6 +928,7 @@ export class AgentService extends EventEmitter {
   private smokeDriver?: SmokeExecutionDriver;
   private translatorConfig: LocalTranslatorConfig = { ...DEFAULT_LOCAL_TRANSLATOR_CONFIG };
   private smokeConfig: SmokeTestConfig = { ...DEFAULT_SMOKE_CONFIG };
+  private qaEnhanceConfig: QaEnhanceConfig = { ...DEFAULT_QA_ENHANCE_CONFIG };
   private pickFolderInFlight: Promise<FolderPickResult> | null = null;
   private pickOllamaInFlight: Promise<FolderPickResult> | null = null;
   private pickSmokeToolInFlight: Promise<FolderPickResult> | null = null;
@@ -940,6 +1004,17 @@ export class AgentService extends EventEmitter {
   private turnUsageStartEntryIndex = 0;
   private inFlightMainStreamText = '';
   private lastLiveUsageEmitMs = 0;
+  private hasKnowledgeLookup = false;
+  private adapterResearchHintEmitted = false;
+  private workbenchTranslateAbortController: AbortController | null = null;
+  private workbenchTranslateJob: WorkbenchTranslateJobState = {
+    status: 'idle',
+    startedAt: null,
+    endedAt: null,
+    workspace: null,
+    summary: null,
+    error: null,
+  };
 
   private workspaceKey(workspace: string): string {
     const resolved = path.resolve(workspace);
@@ -973,6 +1048,8 @@ export class AgentService extends EventEmitter {
     this.pendingCompactionReasonOverride = undefined;
     this.lastCompletedCompactionInfo = null;
     this.turnOverflowCompactionAttempted = false;
+    this.hasKnowledgeLookup = false;
+    this.adapterResearchHintEmitted = false;
     this.settingsManager = null;
     if (this.activeDirectSubagentTaskId) {
       const reason = '会话或工作区已切换，已中止子代理对话。';
@@ -1052,13 +1129,24 @@ export class AgentService extends EventEmitter {
       this.turnLock ||
       this.isCompacting ||
       this.directSubagentLock ||
-      Boolean(this.activeDirectSubagentTaskId)
+      Boolean(this.activeDirectSubagentTaskId) ||
+      this.workbenchTranslateJob.status === 'running'
     );
   }
 
   private collectSkillPaths(): string[] {
     const globalConfigDir = this.resolveGlobalConfigDir();
-    return collectDeduplicatedSkillDirs(this.activeWorkspace, { homeDir: globalConfigDir });
+    const skillDirs = collectDeduplicatedSkillDirs(this.activeWorkspace, { homeDir: globalConfigDir });
+    const builtinSkillDirs = [resolveBuiltinReverserSkillDir(), resolveBuiltinOssToolboxSkillDir()];
+    for (const builtinSkillDir of builtinSkillDirs) {
+      if (builtinSkillDir) {
+        const canonicalBuiltin = realpathSafe(builtinSkillDir);
+        if (!skillDirs.some((dir) => realpathSafe(dir) === canonicalBuiltin)) {
+          skillDirs.push(canonicalBuiltin);
+        }
+      }
+    }
+    return skillDirs;
   }
 
   private invalidateEngineeringStatusCache(workspace?: string): void {
@@ -1105,6 +1193,10 @@ export class AgentService extends EventEmitter {
       this.sessionMode === 'persist'
         ? loadGlobalSmokeConfig(this.resolveGlobalConfigDir())
         : { ...DEFAULT_SMOKE_CONFIG };
+    this.qaEnhanceConfig =
+      this.sessionMode === 'persist'
+        ? loadGlobalQaEnhanceConfig(this.resolveGlobalConfigDir())
+        : { ...DEFAULT_QA_ENHANCE_CONFIG };
     this.persistedAuth = this.loadPersistedAuth();
     if (this.persistedAuth.preferredThinkingLevel) {
       this.preferredThinkingLevel = this.persistedAuth.preferredThinkingLevel;
@@ -1340,6 +1432,31 @@ export class AgentService extends EventEmitter {
 
   getLatestSmokeReport(cwd = this.activeWorkspace): SmokeReport | null {
     return readSmokeReport(cwd);
+  }
+
+  getQaEnhanceConfigState(cwd = this.activeWorkspace): QaEnhanceConfigState {
+    const wsOverride = loadWorkspaceQaEnhanceOverride(cwd);
+    const effective = mergeQaEnhanceConfig(this.qaEnhanceConfig, wsOverride);
+    return {
+      global: { ...this.qaEnhanceConfig },
+      workspaceOverride: wsOverride,
+      effective,
+    };
+  }
+
+  updateQaEnhanceConfig(patch: Partial<QaEnhanceConfig>): QaEnhanceConfigState {
+    const next = normalizeQaEnhanceConfig(
+      { ...this.qaEnhanceConfig, ...patch },
+      this.qaEnhanceConfig
+    );
+    this.qaEnhanceConfig = next;
+    if (this.sessionMode === 'persist') {
+      saveGlobalQaEnhanceConfig(next, this.resolveGlobalConfigDir());
+    }
+    this.invalidateEngineeringStatusCache();
+    const state = this.getQaEnhanceConfigState();
+    this.emitEvent('qa_enhance_config_updated', state);
+    return state;
   }
 
   private emitTranslatorSyncStatus(payload: {
@@ -1949,9 +2066,11 @@ export class AgentService extends EventEmitter {
                 ? block.arguments.role
                 : block.name === 'vn_translate_batches'
                   ? 'translator'
-                  : block.name === 'vn_post_qa_parallel'
-                    ? 'role-checker'
-                    : undefined;
+                  : block.name === 'vn_build_persona'
+                    ? 'story-analyst'
+                    : block.name === 'vn_post_qa_parallel'
+                      ? 'role-checker'
+                      : undefined;
             const call: PersistedToolCall = {
               ...(typeof block.id === 'string' && block.id ? { callId: block.id } : {}),
               tool: block.name,
@@ -2404,7 +2523,9 @@ export class AgentService extends EventEmitter {
               ? breakdown.cloudTranslator
               : kind === 'subagent:cloud_escalation'
                 ? breakdown.cloudEscalation
-                : kind === 'subagent:role-checker'
+                : kind === 'subagent:role-checker' ||
+                    kind === 'subagent:scene-summarizer' ||
+                    kind === 'subagent:story-analyst'
                   ? breakdown.roleChecker
                   : kind === 'subagent:reverser'
                     ? breakdown.reverser
@@ -3151,6 +3272,22 @@ export class AgentService extends EventEmitter {
         : {}),
     };
 
+    const qaEnhanceState = this.getQaEnhanceConfigState(this.activeWorkspace);
+    const storyTreeDoc = this.readWorkspaceJson(WORKSPACE_STORY_TREE_REL);
+    const qaEnhance = {
+      enabled: qaEnhanceState.effective.enabled,
+      model: qaEnhanceState.effective.model,
+      autoApplyFixes: qaEnhanceState.effective.autoApplyFixes,
+      maxMapChunkLines: qaEnhanceState.effective.maxMapChunkLines,
+      hasWorkspaceOverride: Boolean(qaEnhanceState.workspaceOverride),
+      hasStoryTree: Boolean(storyTreeDoc?.tree),
+      storyTreeChunks:
+        storyTreeDoc?.chunks && typeof storyTreeDoc.chunks === 'object'
+          ? Object.keys(storyTreeDoc.chunks).length
+          : 0,
+      hasPersona: fs.existsSync(wsPaths.personaFile),
+    };
+
     const statusDoc = {
       workspace: this.activeWorkspace,
       engine: detectedEngine,
@@ -3165,6 +3302,7 @@ export class AgentService extends EventEmitter {
       batchProgress,
       checkpoints,
       postQa,
+      qaEnhance,
       translator,
     };
     this.engineeringStatusCache.set(cacheKey, {
@@ -3334,6 +3472,52 @@ export class AgentService extends EventEmitter {
     }
 
     throw new Error(`Model not found or unavailable: ${trimmed}`);
+  }
+
+  private resolveSmokeVisionFallbackModel(): any {
+    const runtime = this.currentSession?.modelRuntime;
+    if (!runtime) return undefined;
+    const configured = this.getSmokeConfigState(this.activeWorkspace).effective.visionModel.trim();
+    if (!configured) return undefined;
+    const available = this.getAvailableModels(runtime);
+    const lower = configured.toLowerCase();
+    const exactAvailable = available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
+    if (exactAvailable) return exactAvailable;
+    const bareAvailable = available.filter((m) => String(m.id).toLowerCase() === lower);
+    if (bareAvailable.length === 1) return bareAvailable[0];
+    try {
+      const resolved = this.resolveModelFromRuntime(configured);
+      if (resolved && this.isProviderConfiguredInRuntime(runtime, String(resolved.provider))) {
+        return resolved;
+      }
+    } catch {
+      // Ignore missing or unavailable vision fallback model
+    }
+    return undefined;
+  }
+
+  private resolveQaEnhanceModel(requireEnabled = false): any {
+    const runtime = this.currentSession?.modelRuntime;
+    if (!runtime) return undefined;
+    const effective = this.getQaEnhanceConfigState(this.activeWorkspace).effective;
+    if (requireEnabled && !effective.enabled) return undefined;
+    const configured = effective.model.trim();
+    if (!configured) return undefined;
+    const available = this.getAvailableModels(runtime);
+    const lower = configured.toLowerCase();
+    const exactAvailable = available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
+    if (exactAvailable) return exactAvailable;
+    const bareAvailable = available.filter((m) => String(m.id).toLowerCase() === lower);
+    if (bareAvailable.length === 1) return bareAvailable[0];
+    try {
+      const resolved = this.resolveModelFromRuntime(configured);
+      if (resolved && this.isProviderConfiguredInRuntime(runtime, String(resolved.provider))) {
+        return resolved;
+      }
+    } catch {
+      // Ignore missing or unavailable QA enhance model
+    }
+    return undefined;
   }
 
   private buildProvidersList(runtime: any, available: readonly any[]): ProviderStatusInfo[] {
@@ -3598,13 +3782,20 @@ export class AgentService extends EventEmitter {
             liveItem.contextWindow >= 2048
               ? Math.floor(liveItem.contextWindow)
               : undefined;
+          const validInput =
+            Array.isArray(liveItem.input) && liveItem.input.length > 0
+              ? [...liveItem.input]
+              : undefined;
           ordered.push(
-            preset.baseUrl === effectiveBaseUrl && validCtx === undefined
+            preset.baseUrl === effectiveBaseUrl &&
+              validCtx === undefined &&
+              validInput === undefined
               ? preset
               : {
                   ...preset,
                   baseUrl: effectiveBaseUrl,
                   ...(validCtx !== undefined ? { contextWindow: validCtx } : {}),
+                  ...(validInput !== undefined ? { input: validInput } : {}),
                 }
           );
         }
@@ -3618,7 +3809,8 @@ export class AgentService extends EventEmitter {
               item.name,
               item.reasoning,
               effectiveBaseUrl,
-              item.contextWindow
+              item.contextWindow,
+              item.input
             )
           );
         }
@@ -3663,12 +3855,15 @@ export class AgentService extends EventEmitter {
         item.contextWindow >= 2048
           ? Math.floor(item.contextWindow)
           : inferContextWindowFromModelId(item.id);
+      const validInput =
+        Array.isArray(item.input) && item.input.length > 0 ? [...item.input] : undefined;
       synthesized.push({
         ...template,
         id: item.id,
         name: item.name || item.id,
         reasoning: item.reasoning,
         ...(validCtx !== undefined ? { contextWindow: validCtx } : {}),
+        ...(validInput !== undefined ? { input: validInput } : {}),
         ...(clonedCompat ? { compat: clonedCompat } : {}),
       });
     }
@@ -4218,12 +4413,44 @@ export class AgentService extends EventEmitter {
           }
         }
 
-        if (activeRec.liveModels && activeRec.liveModels.length > 0) {
+        let hydratedLiveModels = activeRec.liveModels;
+        const needsMetadataRefresh =
+          !hydratedLiveModels?.length ||
+          hydratedLiveModels.some((m) => m.input === undefined || m.contextWindow === undefined);
+        if (needsMetadataRefresh && (process.env.PI_OFFLINE === undefined || Boolean(this.probeFetch))) {
+          try {
+            const refreshBaseUrl =
+              isCustomOpenAIProviderId(activeProvider) &&
+              CUSTOM_OPENAI_PROVIDERS[activeProvider].supportsBaseUrl
+                ? this.getCustomProviderBaseUrl(activeProvider)
+                : activeRec.baseUrl;
+            const discovery = await discoverProviderAndModels({
+              requestedProvider: activeProvider,
+              apiKey: activeRec.apiKey || '',
+              ...(refreshBaseUrl ? { baseUrl: refreshBaseUrl } : {}),
+              fetchImpl: this.probeFetch,
+              timeoutMs: 2000,
+            });
+            if (discovery.liveModels && discovery.liveModels.length > 0) {
+              hydratedLiveModels = discovery.liveModels;
+              activeRec.liveModels = [...discovery.liveModels];
+              try {
+                this.savePersistedAuth();
+              } catch {
+                // Non-fatal: runtime still receives refreshed live metadata
+              }
+            }
+          } catch {
+            // Non-fatal: fall back to persisted liveModels snapshot when offline/unreachable
+          }
+        }
+
+        if (hydratedLiveModels && hydratedLiveModels.length > 0) {
           this.applyDiscoveredLiveModels(
             runtime,
             activeProvider,
-            activeRec.liveModels,
-            activeRec.liveModels.length
+            hydratedLiveModels,
+            hydratedLiveModels.length
           );
         }
 
@@ -4444,6 +4671,7 @@ export class AgentService extends EventEmitter {
               (t) =>
                 (t.tool === 'delegate_task' ||
                   t.tool === 'vn_translate_batches' ||
+                  t.tool === 'vn_build_persona' ||
                   t.tool === 'vn_post_qa_parallel') &&
                 (t.result === undefined || t.result === null)
             );
@@ -4495,9 +4723,12 @@ export class AgentService extends EventEmitter {
         onSkillChanged: () => this.refreshLoadedSkills(),
         getTurnSignal: () => this.activeTurnAbortController?.signal,
         getKnownSecrets: () => this.getAllKnownSecrets(),
+        getHomeDir: () => this.resolveGlobalConfigDir(),
         subagentManager: this.subagentManager,
         getModel: () => this.currentSession?.model,
         getModelRuntime: () => this.currentSession?.modelRuntime,
+        getVisionFallbackModel: () => this.resolveSmokeVisionFallbackModel(),
+        getQaEnhanceModel: (requireEnabled) => this.resolveQaEnhanceModel(Boolean(requireEnabled)),
         getSessionId: () => this.sessionManager?.getSessionId?.() ?? null,
         shouldRecordDiagnostics: () => this.sessionMode === 'persist',
         onSubagentActivity: emitSubagentActivity,
@@ -4509,37 +4740,8 @@ export class AgentService extends EventEmitter {
         getTranslatorConfig: () => this.getEffectiveTranslatorConfig(),
         getPublicTranslatorConfig: () => toPublicTranslatorConfig(this.getEffectiveTranslatorConfig()),
         localTranslatorFetch: this.localTranslatorFetch,
-        ensureLocalEndpointReady: async (cfg) => {
-          if (
-            cfg.mode === 'local_mt' &&
-            isLocalOllamaCandidate(cfg.baseUrl) &&
-            (this.ollamaSyncer || this.sessionMode === 'persist')
-          ) {
-            const res = await this.runOllamaSyncManaged({
-              baseUrl: cfg.baseUrl,
-              concurrency: cfg.concurrency,
-              ollamaPath: cfg.ollamaPath,
-              forceRestart: false,
-            });
-            if (res.status === 'failed') {
-              throw new LocalTranslatorEndpointError(res.message || '自动启动本机 Ollama 失败。');
-            }
-          }
-        },
-        onLocalUsage: (delta: LocalUsageDelta) => {
-          const piUsage: Usage = {
-            input: delta.input,
-            output: delta.output,
-            cacheRead: 0,
-            cacheWrite: 0,
-            totalTokens: delta.totalTokens,
-            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-          };
-          this.recordSessionUsage('local_mt:translator', 'local_mt', delta.model || 'local', piUsage, {
-            sessionId: this.sessionManager?.getSessionId?.() ?? null,
-            note: delta.estimated ? 'estimated' : undefined,
-          });
-        },
+        ensureLocalEndpointReady: (cfg) => this.ensureLocalTranslatorEndpointReady(cfg),
+        onLocalUsage: (delta) => this.recordLocalTranslatorUsage(delta),
         smokeDriver: this.smokeDriver,
         onVisionUsage: (provider, modelId, usage) => {
           this.recordSessionUsage('cloud:smoke-vision', provider, modelId, usage, {
@@ -4551,14 +4753,40 @@ export class AgentService extends EventEmitter {
           this.emitEvent('chat_form_updated', form);
         },
       });
+      this.hasKnowledgeLookup = false;
+      this.adapterResearchHintEmitted = false;
+      const markKnowledgeLookup = () => {
+        if (epoch === this.sessionEpoch) {
+          this.hasKnowledgeLookup = true;
+        }
+      };
+      const buildAdapterResearchPostWriteNotice = (relPosix: string): string | null => {
+        if (epoch !== this.sessionEpoch) return null;
+        const normalized = relPosix.replace(/\\/g, '/');
+        if (
+          /(?:^|\/)\.papercup\/adapters\/[^/]+\/adapter\.json$/i.test(normalized) &&
+          !this.hasKnowledgeLookup &&
+          !this.adapterResearchHintEmitted
+        ) {
+          this.adapterResearchHintEmitted = true;
+          return '[Research Hint] Writing adapter.json without prior web_search / vn_re_lookup / tool_cache lookup in this session. If you are unfamiliar with this engine/variant, verify public engine docs, OSS tools, and font/encoding quirks via web_search / vn_re_lookup / tool_cache.';
+        }
+        return null;
+      };
       const reverserTools = createReverserTools(() => this.activeWorkspace, {
         getKnownSecrets: () => this.getAllKnownSecrets(),
+        onKnowledgeLookup: markKnowledgeLookup,
+      });
+      const webAndToolboxTools = createWebAndToolboxToolDefinitions(this.activeWorkspace, {
+        homeDir: this.resolveGlobalConfigDir(),
+        getKnownSecrets: () => this.getAllKnownSecrets(),
+        onKnowledgeLookup: markKnowledgeLookup,
       });
       const subagentTools = this.subagentManager.createTools(
         () => this.activeWorkspace,
         emitSubagentActivity,
         () => this.currentSession?.model,
-        () => [...vnTools, ...reverserTools],
+        () => [...vnTools, ...reverserTools, ...webAndToolboxTools],
         () => this.currentSession?.modelRuntime,
         {
           turnAbortSignalProvider: () => this.activeTurnAbortController?.signal,
@@ -4566,6 +4794,7 @@ export class AgentService extends EventEmitter {
           sessionIdProvider: () => this.sessionManager?.getSessionId?.() ?? null,
           recordDiagnosticsProvider: () => this.sessionMode === 'persist',
           onTaskUpdated: handleSubagentTaskUpdated,
+          onPostWriteNotice: buildAdapterResearchPostWriteNotice,
         }
       );
 
@@ -4659,9 +4888,20 @@ export class AgentService extends EventEmitter {
           defaultBashTimeoutSec: researchCfg.mainBashTimeoutSec,
           maxBashTimeoutSec: Math.max(researchCfg.mainBashTimeoutSec, DEFAULT_MAIN_BASH_MAX_TIMEOUT_SEC),
           agentRole: 'main',
+          supportsImageInput: () => {
+            const activeModel = this.currentSession?.model;
+            return activeModel ? modelSupportsImageInput(activeModel) : true;
+          },
+          onPostWriteNotice: buildAdapterResearchPostWriteNotice,
         }
       );
-      const customTools = [...guardedBuiltins, ...vnTools, ...subagentTools];
+      const customTools = [
+        ...guardedBuiltins,
+        ...vnTools,
+        ...reverserTools,
+        ...webAndToolboxTools,
+        ...subagentTools,
+      ];
       const hasHistoryEntries = (this.sessionManager.getEntryCount?.() ?? 0) > 0;
       const initialThinking: ThinkingLevel | undefined =
         this.preferredThinkingLevel ?? (!hasHistoryEntries ? 'low' : undefined);
@@ -4977,9 +5217,11 @@ export class AgentService extends EventEmitter {
           ? safeArgs.role
           : event.toolName === 'vn_translate_batches'
             ? 'translator'
-            : event.toolName === 'vn_post_qa_parallel'
-              ? 'role-checker'
-              : undefined;
+            : event.toolName === 'vn_build_persona'
+              ? 'story-analyst'
+              : event.toolName === 'vn_post_qa_parallel'
+                ? 'role-checker'
+                : undefined;
       if (this.activeTurnSnapshot) {
         this.activeTurnSnapshot.isThinking = false;
         this.activeTurnSnapshot.phase = 'tool';
@@ -5886,6 +6128,23 @@ export class AgentService extends EventEmitter {
       );
     }
 
+    const qaEnhanceEffective = this.getQaEnhanceConfigState().effective;
+    const storyTreeDoc = this.readWorkspaceJson(WORKSPACE_STORY_TREE_REL);
+    const hasPersonaFile = fs.existsSync(resolveWorkspacePaths(this.activeWorkspace).personaFile);
+    if (storyTreeDoc && (!storyTreeDoc.tree || !hasPersonaFile)) {
+      const cachedChunks =
+        storyTreeDoc.chunks && typeof storyTreeDoc.chunks === 'object'
+          ? Object.keys(storyTreeDoc.chunks).length
+          : 0;
+      lines.push(
+        `- build_persona: qa_enhance=${qaEnhanceEffective.enabled ? 'enabled' : 'disabled'} cached_chunks=${cachedChunks} has_tree=${Boolean(storyTreeDoc.tree)} has_persona=${hasPersonaFile} state=${WORKSPACE_STORY_TREE_REL} -> 直接调用 vn_build_persona 续跑剩余剧情分片并生成 ${WORKSPACE_PERSONA_REL}`
+      );
+    } else if (qaEnhanceEffective.enabled && lines.length > 0) {
+      lines.push(
+        `- qa_enhance: enabled=true autoApplyFixes=${qaEnhanceEffective.autoApplyFixes} has_tree=${Boolean(storyTreeDoc?.tree)} has_persona=${hasPersonaFile}`
+      );
+    }
+
     const progressDoc = this.readWorkspaceJson(WORKSPACE_PROGRESS_REL);
     const summary = progressDoc?.summary;
     const totalBatches = Number(summary?.total_batches || 0);
@@ -6272,6 +6531,388 @@ export class AgentService extends EventEmitter {
         // Ignore non-fatal session summary refresh failure
       }
     }
+  }
+
+  private async ensureLocalTranslatorEndpointReady(cfg: LocalTranslatorConfig): Promise<void> {
+    if (
+      cfg.mode === 'local_mt' &&
+      isLocalOllamaCandidate(cfg.baseUrl) &&
+      (this.ollamaSyncer || this.sessionMode === 'persist')
+    ) {
+      const res = await this.runOllamaSyncManaged({
+        baseUrl: cfg.baseUrl,
+        concurrency: cfg.concurrency,
+        ollamaPath: cfg.ollamaPath,
+        forceRestart: false,
+      });
+      if (res.status === 'failed') {
+        throw new LocalTranslatorEndpointError(res.message || '自动启动本机 Ollama 失败。');
+      }
+    }
+  }
+
+  private recordLocalTranslatorUsage(delta: LocalUsageDelta): void {
+    const piUsage: Usage = {
+      input: delta.input,
+      output: delta.output,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: delta.totalTokens,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    };
+    this.recordSessionUsage('local_mt:translator', 'local_mt', delta.model || 'local', piUsage, {
+      sessionId: this.sessionManager?.getSessionId?.() ?? null,
+      note: delta.estimated ? 'estimated' : undefined,
+    });
+  }
+
+  getActiveWorkspace(): string {
+    return this.activeWorkspace;
+  }
+
+  getGlobalHomeDir(): string | null {
+    return this.resolveGlobalConfigDir();
+  }
+
+  invalidateWorkbenchCache(): void {
+    this.invalidateEngineeringStatusCache();
+  }
+
+  async pickWorkbenchImportFolder(initialDir?: string): Promise<FolderPickResult> {
+    if (this.pickFolderInFlight) {
+      return this.pickFolderInFlight;
+    }
+    const pending = this.folderPicker({
+      initialDir: initialDir?.trim() || this.activeWorkspace,
+      title: '选择外部已解包目录',
+    }).finally(() => {
+      if (this.pickFolderInFlight === pending) {
+        this.pickFolderInFlight = null;
+      }
+    });
+    this.pickFolderInFlight = pending;
+    return pending;
+  }
+
+  async pickWorkbenchToolFolder(initialDir?: string): Promise<FolderPickResult> {
+    if (this.pickFolderInFlight) {
+      return this.pickFolderInFlight;
+    }
+    const pending = this.folderPicker({
+      initialDir: initialDir?.trim() || this.getGlobalHomeDir() || this.activeWorkspace,
+      title: '选择本机工具目录（如 GARbro 文件夹）',
+    }).finally(() => {
+      if (this.pickFolderInFlight === pending) {
+        this.pickFolderInFlight = null;
+      }
+    });
+    this.pickFolderInFlight = pending;
+    return pending;
+  }
+
+  getWorkbenchTranslateJobState(): WorkbenchTranslateJobState {
+    return {
+      ...this.workbenchTranslateJob,
+      ...(this.workbenchTranslateJob.summary ? { summary: { ...this.workbenchTranslateJob.summary } } : {}),
+    };
+  }
+
+  async getWorkbenchState(options?: { forceRefresh?: boolean }): Promise<{
+    workspace: string;
+    detection: WorkbenchDetectionReport;
+    toolProviders: WorkbenchToolProvider[];
+    engineeringStatus: any;
+    formsState: { forms: ChatFormRecord[]; roster: CharacterRosterStore | null };
+    corpusStats: { total: number; translated: number; untranslated: number; qaIssues: number } | null;
+    summaryCounts: { scenarioTotal: number; uiTotal: number; batchesTotal: number };
+    smokeReport: (SmokeReport & {
+      screenshotUrls: Array<{
+        label: string;
+        step: number;
+        filename: string;
+        kind: 'frames' | 'failures';
+        url: string;
+        width: number;
+        height: number;
+      }>;
+    }) | null;
+    releaseSummary: WorkbenchReleaseSummary;
+    translateJob: WorkbenchTranslateJobState;
+    prompts: {
+      packAndSmoke: string;
+      releasePackage: string;
+    };
+  }> {
+    const homeDir = this.resolveGlobalConfigDir();
+    const detection = detectWorkbenchPipeline(this.activeWorkspace, { homeDir });
+    const toolProviders = listWorkbenchToolProviders(this.activeWorkspace, { homeDir, detection });
+    const engineeringStatus = await this.getEngineeringStatus({ forceRefresh: options?.forceRefresh });
+    const formsState = this.getChatFormsState();
+    const summaryCounts = extractWorkbenchSummaryCounts(this.activeWorkspace);
+
+    let corpusStats: { total: number; translated: number; untranslated: number; qaIssues: number } | null = null;
+    if (summaryCounts.scenarioTotal > 0 || summaryCounts.uiTotal > 0) {
+      const corpus = queryWorkbenchCorpus(this.activeWorkspace, {
+        track: 'all',
+        filter: 'all',
+        page: 1,
+        pageSize: 1,
+        homeDir,
+      });
+      corpusStats = corpus.stats;
+    }
+
+    const rawSmoke = readSmokeReport(this.activeWorkspace);
+    const smokeReport = rawSmoke
+      ? {
+          ...rawSmoke,
+          screenshotUrls: (rawSmoke.screenshots || []).map((s) => {
+            const rawRel = String(s.relPath || s.path || '').replace(/\\/g, '/');
+            const kind: 'frames' | 'failures' = rawRel.includes('/failures/') ? 'failures' : 'frames';
+            const filename = path.basename(s.path || s.relPath || '');
+            return {
+              label: s.label,
+              step: s.step,
+              filename,
+              kind,
+              url: `/api/workbench/smoke/frame/${kind}/${encodeURIComponent(filename)}`,
+              width: s.width,
+              height: s.height,
+            };
+          }),
+        }
+      : null;
+
+    const releaseSummary = readWorkbenchReleaseSummary(this.activeWorkspace);
+    const translateJob = this.getWorkbenchTranslateJobState();
+
+    return {
+      workspace: this.activeWorkspace,
+      detection,
+      toolProviders,
+      engineeringStatus,
+      formsState,
+      corpusStats,
+      summaryCounts,
+      smokeReport,
+      releaseSummary,
+      translateJob,
+      prompts: {
+        packAndSmoke: buildPackAndSmokePrompt({
+          workspace: this.activeWorkspace,
+          detection,
+          corpusStats,
+        }),
+        releasePackage: buildReleasePackagePrompt({
+          workspace: this.activeWorkspace,
+          detection,
+          releaseSummary,
+        }),
+      },
+    };
+  }
+
+  prepareWorkbenchRoster() {
+    const res = prepareWorkbenchRosterForm(this.activeWorkspace);
+    this.invalidateEngineeringStatusCache();
+    if (res.form) {
+      this.emitEvent('chat_form_updated', res.form);
+    }
+    return res;
+  }
+
+  async runWorkbenchExtract(options?: { engine?: string }) {
+    const text = await runWorkbenchStructuredOrBuiltinExtract(this.activeWorkspace, {
+      homeDir: this.resolveGlobalConfigDir(),
+      engine: options?.engine,
+    });
+    this.invalidateEngineeringStatusCache();
+    return { ok: true, text, counts: extractWorkbenchSummaryCounts(this.activeWorkspace) };
+  }
+
+  runWorkbenchPlan(options?: { force?: boolean; generateBatches?: boolean }) {
+    ensureDefaultWorkbenchProfile(this.activeWorkspace);
+    const translatorConfig = this.getEffectiveTranslatorConfig();
+    const model = this.currentSession?.model;
+    const modelId = model ? `${model.provider}/${model.id}` : undefined;
+    const result = planVnTranslation(this.activeWorkspace, {
+      model: modelId,
+      generateBatches: options?.generateBatches ?? true,
+      force: options?.force ?? false,
+      translatorConfig,
+    });
+    this.invalidateEngineeringStatusCache();
+    return result;
+  }
+
+  startWorkbenchBatchTranslation(params: TranslateBatchesParams = {}): {
+    ok: boolean;
+    started: boolean;
+    job: WorkbenchTranslateJobState;
+  } {
+    if (this.isBusy()) {
+      throw new AppError('当前正在执行 AI 对话、子代理或批译任务，请等待完成或先中止。', 409, 'CONFLICT');
+    }
+    const workspace = this.activeWorkspace;
+    ensureDefaultWorkbenchProfile(workspace);
+    const controller = new AbortController();
+    this.workbenchTranslateAbortController = controller;
+    const startedAt = new Date().toISOString();
+    this.workbenchTranslateJob = {
+      status: 'running',
+      startedAt,
+      endedAt: null,
+      workspace,
+      summary: null,
+      error: null,
+    };
+    this.emitEvent('workbench_translate_state', this.getWorkbenchTranslateJobState());
+
+    void (async () => {
+      try {
+        const summary = await runTranslateBatches(
+          {
+            cwd: workspace,
+            subagentManager: this.subagentManager,
+            model: this.currentSession?.model,
+            modelRuntime: this.currentSession?.modelRuntime,
+            signal: controller.signal,
+            sessionId: this.sessionManager?.getSessionId?.() ?? null,
+            recordDiagnostics: this.sessionMode === 'persist',
+            getKnownSecrets: () => this.getAllKnownSecrets(),
+            onBatchProgress: (progress) => {
+              this.invalidateEngineeringStatusCache(workspace);
+              this.emitEvent('batch_progress', progress);
+            },
+            translatorConfig: this.getEffectiveTranslatorConfig(),
+            localFetch: this.localTranslatorFetch,
+            onLocalUsage: (delta) => this.recordLocalTranslatorUsage(delta),
+            ensureLocalEndpointReady: (cfg) => this.ensureLocalTranslatorEndpointReady(cfg),
+          },
+          params
+        );
+        const endedAt = new Date().toISOString();
+        const finalStatus: WorkbenchTranslateJobState['status'] = controller.signal.aborted
+          ? 'aborted'
+          : summary.ok
+            ? 'completed'
+            : 'error';
+        this.workbenchTranslateJob = {
+          status: finalStatus,
+          startedAt,
+          endedAt,
+          workspace,
+          summary,
+          error: summary.ok ? null : summary.interruptReason || summary.failedBatches?.[0]?.error || '部分批次翻译未完成',
+        };
+      } catch (err: any) {
+        const endedAt = new Date().toISOString();
+        const safeMsg = redactSecrets(String(err?.message || err), this.getAllKnownSecrets());
+        this.workbenchTranslateJob = {
+          status: controller.signal.aborted ? 'aborted' : 'error',
+          startedAt,
+          endedAt,
+          workspace,
+          summary: null,
+          error: safeMsg,
+        };
+      } finally {
+        if (this.workbenchTranslateAbortController === controller) {
+          this.workbenchTranslateAbortController = null;
+        }
+        this.invalidateEngineeringStatusCache(workspace);
+        this.emitEvent('workbench_translate_state', this.getWorkbenchTranslateJobState());
+      }
+    })();
+
+    return {
+      ok: true,
+      started: true,
+      job: this.getWorkbenchTranslateJobState(),
+    };
+  }
+
+  abortWorkbenchBatchTranslation(): {
+    ok: boolean;
+    aborted: boolean;
+    job: WorkbenchTranslateJobState;
+  } {
+    const controller = this.workbenchTranslateAbortController;
+    if (!controller || this.workbenchTranslateJob.status !== 'running') {
+      return { ok: true, aborted: false, job: this.getWorkbenchTranslateJobState() };
+    }
+    controller.abort();
+    return { ok: true, aborted: true, job: this.getWorkbenchTranslateJobState() };
+  }
+
+  runWorkbenchQa(options?: { track?: string }) {
+    ensureDefaultWorkbenchProfile(this.activeWorkspace);
+    const homeDir = this.resolveGlobalConfigDir();
+    let mergeSummary: ReturnType<typeof mergeVnBatches> | null = null;
+    let mergeNotice: string | null = null;
+    try {
+      mergeSummary = mergeVnBatches(this.activeWorkspace, {
+        track: options?.track,
+        allowPartial: true,
+      });
+    } catch (err: any) {
+      mergeNotice = String(err?.message || err);
+    }
+    const corpus = queryWorkbenchCorpus(this.activeWorkspace, {
+      track: options?.track === 'scenario' || options?.track === 'ui' ? options.track : 'all',
+      filter: 'all',
+      page: 1,
+      pageSize: 1,
+      homeDir,
+    });
+    let verifyReport: { text: string; blocked: boolean } | null = null;
+    if (mergeSummary?.tracks?.length) {
+      const firstResults = mergeSummary.tracks[0].results_path;
+      try {
+        verifyReport = verifyVnQa(this.activeWorkspace, { pairs: firstResults, json: true });
+      } catch {
+        verifyReport = null;
+      }
+    }
+    this.invalidateEngineeringStatusCache();
+    return {
+      ok: corpus.stats.qaIssues === 0 && !(verifyReport?.blocked ?? false),
+      mergeSummary,
+      mergeNotice,
+      stats: corpus.stats,
+      verifyReport,
+    };
+  }
+
+  async runWorkbenchSmoke(options?: {
+    smokeMode?: 'boot' | 'direct_scene' | 'auto';
+    skipVision?: boolean;
+  }) {
+    ensureDefaultWorkbenchProfile(this.activeWorkspace);
+    const hasVisionModel = Boolean(this.currentSession?.model && this.currentSession?.modelRuntime);
+    const skipVision = options?.skipVision ?? !hasVisionModel;
+    const vision =
+      !skipVision && this.currentSession?.model && this.currentSession?.modelRuntime
+        ? createSmokeVisionBridge({
+            getModel: () => this.currentSession?.model,
+            getModelRuntime: () => this.currentSession?.modelRuntime,
+            getVisionFallbackModel: () => this.resolveSmokeVisionFallbackModel(),
+            onUsage: (provider, modelId, usage) => {
+              this.recordSessionUsage('cloud:smoke-vision', provider, modelId, usage, {
+                sessionId: this.sessionManager?.getSessionId?.() ?? null,
+              });
+            },
+          })
+        : undefined;
+
+    const report = await runVnSmokeTest(this.activeWorkspace, {
+      smokeMode: options?.smokeMode,
+      skipVision,
+      driver: this.smokeDriver,
+      vision,
+    });
+    this.invalidateEngineeringStatusCache();
+    return report;
   }
 
   emitEvent(type: string, data: any): void {

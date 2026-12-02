@@ -26,6 +26,8 @@ import {
   detectBlockedProtectedFilePath,
   diffProtectedWorkspaceSnapshots,
   isPathInsideSkillReadRoots,
+  isPathInsideSystemReadAllowlist,
+  isProtectedGameArchiveRel,
   isProtectedGameFontRel,
   readVnResearchConfig,
 } from '../src/security/guarded-tools.js';
@@ -41,17 +43,23 @@ import {
   detectHostSearchInScriptContent,
   detectProcessControlInScriptContent,
   extractBashWriteTargets,
+  getPapercupToolAllowlistDirs,
+  getSystemFontAllowlistDirs,
+  getSystemReadAllowlistDirs,
   isPathInsideWorkspace,
   isRestrictedSecretPath,
   redactSecrets,
 } from '../src/security/secrets.js';
 import { BUILTIN_SUBAGENTS } from '../src/subagents/roles.js';
+import { createVnTools } from '../src/agent/vn-tools.js';
+import { bindWorkbenchLocalToolDir } from '../src/vn/workbench.js';
 import {
   SubagentManager,
   toSubagentTaskSummary,
   type SubagentTaskSnapshot,
   type SubagentTaskSummary,
 } from '../src/subagents/subagent-manager.js';
+import { learnUnpackSkill } from '../src/vn/workflow.js';
 
 interface IsolatedSandbox {
   root: string;
@@ -2412,185 +2420,338 @@ describe('TODO #121 Host Registry/Font Mutation, Game Font Auto-Rollback & Main-
     });
   });
 
-  test('blocks main-agent reverse-engineering and fontTools/binary scripts while allowing reverser subagent and normal main-agent docs/reads', async () => {
-    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+  test('v2 3-invariant contract: main agent can author/run reverse & font scripts in .papercup/ and read allowlisted fonts/tools while 3 hard invariants & adopted-skill protection stay enforced', async () => {
+    await withIsolatedSandbox(async ({ root, homeDir, workspace }) => {
       const tmpDir = path.join(workspace, '.papercup', 'tmp');
+      const adapterDir = path.join(workspace, '.papercup', 'adapters', 'custom_gdat');
       const logsDir = path.join(workspace, '.papercup', 'data', 'logs');
+      const resultsDir = path.join(workspace, '.papercup', 'data', 'results');
+      const gameDir = path.join(workspace, 'game');
+      const papercupHomeDir = path.join(homeDir, '.papercup');
+      const toolsDir = path.join(papercupHomeDir, 'tools', 'rpatool');
+      const globalAdapterDir = path.join(papercupHomeDir, 'adapters', 'demo-global');
+      const awsDir = path.join(homeDir, '.aws');
+      const outsideDir = path.join(root, 'outside-host');
+
       fs.mkdirSync(tmpDir, { recursive: true });
+      fs.mkdirSync(adapterDir, { recursive: true });
       fs.mkdirSync(logsDir, { recursive: true });
-      fs.writeFileSync(path.join(workspace, 'Game.exe'), 'MZ-DUMMY', 'utf8');
+      fs.mkdirSync(resultsDir, { recursive: true });
+      fs.mkdirSync(gameDir, { recursive: true });
+      fs.mkdirSync(toolsDir, { recursive: true });
+      fs.mkdirSync(globalAdapterDir, { recursive: true });
+      fs.mkdirSync(awsDir, { recursive: true });
+      fs.mkdirSync(outsideDir, { recursive: true });
 
-      // Seed an existing script that already imports fontTools (to test edit-time detection on existing file)
-      const existingReScript = path.join(tmpDir, 'existing_font_script.py');
-      fs.writeFileSync(existingReScript, 'from fontTools.ttLib import TTFont\nprint("old")\n', 'utf8');
+      const origExeBytes = Buffer.from('MZ-ORIGINAL-GAME-EXE');
+      const origFontBytes = Buffer.from('TTF-ORIGINAL-GAME-FONT');
+      const origResultsText = '{"id":"1","source":"おはよう","target":"早上好","ok":true}\n';
+      fs.writeFileSync(path.join(workspace, 'Game.exe'), origExeBytes);
+      fs.writeFileSync(path.join(gameDir, 'GameFont.ttf'), origFontBytes);
+      fs.writeFileSync(path.join(resultsDir, 'scenario.jsonl'), origResultsText, 'utf8');
+      fs.writeFileSync(path.join(workspace, '.env'), 'GEMINI_API_KEY=AIzaSyMainAgentSecretTest123456\n', 'utf8');
+      fs.writeFileSync(path.join(papercupHomeDir, 'auth.json'), '{"version":1,"providers":{"demo":"secret"}}\n', 'utf8');
+      fs.writeFileSync(path.join(awsDir, 'credentials'), '[default]\naws_secret_access_key=dummy\n', 'utf8');
+      fs.writeFileSync(path.join(outsideDir, 'outside.txt'), 'OUTSIDE_HOST_DATA\n', 'utf8');
+      fs.writeFileSync(path.join(toolsDir, 'rpatool.py'), 'print("RPATOOL_READ_OK")\n', 'utf8');
+      fs.writeFileSync(
+        path.join(globalAdapterDir, 'adapter.json'),
+        JSON.stringify({ schema: 2, name: 'demo-global', engine: 'demo' }) + '\n',
+        'utf8'
+      );
 
-      const innocuousScript = path.join(tmpDir, 'helper_note.py');
-      fs.writeFileSync(innocuousScript, 'print("hello")\n', 'utf8');
+      // Deprecated v2 compatibility stub always returns null
+      assert.equal(
+        detectBlockedMainAgentReverseOrFontAction(
+          'write',
+          { path: '.papercup/tmp/patch_font_manual.py', content: 'from fontTools.ttLib import TTFont\n' },
+          workspace
+        ),
+        null
+      );
+      assert.equal(
+        detectBlockedMainAgentReverseOrFontAction(
+          'bash',
+          { command: 'python -c "import pefile; print(pefile)"' },
+          workspace
+        ),
+        null
+      );
 
       const mainTools = createGuardedBuiltinToolDefinitions(
         workspace,
         ['read', 'write', 'edit', 'bash', 'ls', 'find'],
         {
           bashPath: config.bashPath,
-          homeDir,
+          homeDir: papercupHomeDir,
           agentRole: 'main',
         }
       );
-      const subagentTools = createGuardedBuiltinToolDefinitions(
-        workspace,
-        ['read', 'write', 'edit', 'bash', 'ls', 'find'],
-        {
-          bashPath: config.bashPath,
-          homeDir,
-          agentRole: 'subagent',
-        }
-      );
-
+      const mainRead = mainTools.find((t) => t.name === 'read')!;
       const mainWrite = mainTools.find((t) => t.name === 'write')!;
       const mainEdit = mainTools.find((t) => t.name === 'edit')!;
       const mainBash = mainTools.find((t) => t.name === 'bash')!;
       const mainLs = mainTools.find((t) => t.name === 'ls')!;
       const mainFind = mainTools.find((t) => t.name === 'find')!;
 
-      const subWrite = subagentTools.find((t) => t.name === 'write')!;
-      const subEdit = subagentTools.find((t) => t.name === 'edit')!;
-      const subBash = subagentTools.find((t) => t.name === 'bash')!;
+      const getText = (res: any): string =>
+        Array.isArray(res?.content) ? res.content.map((c: any) => String(c?.text || '')).join('\n') : '';
 
-      // Direct detector + main tool blocking for write/edit/bash
-      const blockedWriteCases = [
-        {
-          path: '.papercup/tmp/patch_font_manual.py',
-          content: 'from fontTools.ttLib import TTFont\ntt = TTFont("a.ttf")\n',
-        },
-        {
-          path: '.papercup/tmp/hmtx_tweak.py',
-          content: 'import struct\ndata = open("a.ttf", "rb").read()\n# tweak hmtx\nprint("hmtx")\n',
-        },
-        {
-          path: '.papercup/tmp/pe_audit.py',
-          content: 'import pefile\npe = pefile.PE("Game.exe")\n',
-        },
-        {
-          path: '.papercup/tmp/shiftjis_scan.py',
-          content: 'raw = open("Game.exe", "rb").read()\nprint("SHIFTJIS", 0x80)\n',
-        },
-      ];
+      // 1. Main agent IS allowed to write/edit/run reverse-engineering & font scripts in .papercup/tmp/
+      const rePyContent = [
+        'import struct',
+        'raw = open("Game.exe", "rb").read()',
+        'print("SHIFTJIS_PROBE_OK", len(raw), struct.unpack("<2s", raw[:2])[0].decode("ascii"))',
+      ].join('\n') + '\n';
+      const wReRes = (await mainWrite.execute(
+        'v2-mw-re',
+        { path: '.papercup/tmp/pe_probe.py', content: rePyContent },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(wReRes?.isError, true, getText(wReRes));
 
-      for (const c of blockedWriteCases) {
-        const directMsg = detectBlockedMainAgentReverseOrFontAction('write', c, workspace);
-        assert.ok(directMsg && directMsg.includes('delegate_task(role="reverser"'), `Expected main write block: ${c.path}`);
+      const eReRes = (await mainEdit.execute(
+        'v2-me-re',
+        {
+          path: '.papercup/tmp/pe_probe.py',
+          edits: [{ oldText: 'SHIFTJIS_PROBE_OK', newText: 'SHIFTJIS_FONTTOOLS_EDITED_OK' }],
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(eReRes?.isError, true, getText(eReRes));
 
-        const toolRes = (await mainWrite.execute('t-mw-block', c, undefined, undefined, {} as any)) as any;
-        assert.equal(toolRes?.isError, true, `Expected main write tool to block: ${c.path}`);
-        assert.ok(String(toolRes?.content?.[0]?.text || '').includes('delegate_task(role="reverser"'));
+      const bReRes = (await mainBash.execute(
+        'v2-mb-re',
+        { command: 'python .papercup/tmp/pe_probe.py' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(bReRes?.isError, true, getText(bReRes));
+      assert.ok(getText(bReRes).includes('SHIFTJIS_FONTTOOLS_EDITED_OK'), getText(bReRes));
+
+      // 2. .papercup/adapters/<name>/* IS freely writable & editable during development (even with sha256_files present)
+      const adapterManifest = JSON.stringify(
+        {
+          schema: 2,
+          name: 'custom_gdat',
+          engine: 'gdat',
+          extract: { command: ['python', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+          build_patch: { command: ['python', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+          sha256_files: { 'extract.py': '0'.repeat(64) },
+        },
+        null,
+        2
+      );
+      assert.equal(detectBlockedProtectedFilePath('.papercup/adapters/custom_gdat/adapter.json', workspace, 'write', papercupHomeDir), null);
+      assert.equal(detectBlockedProtectedFilePath('.papercup/adapters/custom_gdat/extract.py', workspace, 'edit', papercupHomeDir), null);
+
+      const wAdManifest = (await mainWrite.execute(
+        'v2-mw-ad-json',
+        { path: '.papercup/adapters/custom_gdat/adapter.json', content: adapterManifest },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(wAdManifest?.isError, true, getText(wAdManifest));
+
+      const wAdScript = (await mainWrite.execute(
+        'v2-mw-ad-py',
+        { path: '.papercup/adapters/custom_gdat/extract.py', content: 'print("v1")\n' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(wAdScript?.isError, true, getText(wAdScript));
+
+      const eAdScript = (await mainEdit.execute(
+        'v2-me-ad-py',
+        {
+          path: '.papercup/adapters/custom_gdat/extract.py',
+          edits: [{ oldText: 'print("v1")', newText: 'print("v2_adapter_edit")' }],
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(eAdScript?.isError, true, getText(eAdScript));
+
+      const eAdManifest = (await mainEdit.execute(
+        'v2-me-ad-json',
+        {
+          path: '.papercup/adapters/custom_gdat/adapter.json',
+          edits: [{ oldText: '"engine": "gdat"', newText: '"engine": "gdat_v2"' }],
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(eAdManifest?.isError, true, getText(eAdManifest));
+
+      // 3. Main agent CAN read/list/find allowlisted ~/.papercup/tools/, ~/.papercup/adapters/, and OS system fonts (read-only),
+      //    and bash can inspect allowlisted tools/fonts or invoke cached .exe tools inside ~/.papercup/tools/
+      assert.ok(getSystemReadAllowlistDirs(papercupHomeDir).some((d) => d.includes('tools')));
+      assert.ok(getPapercupToolAllowlistDirs(papercupHomeDir).length > 0);
+      assert.equal(isPathInsideSystemReadAllowlist(path.join(toolsDir, 'rpatool.py'), papercupHomeDir), true);
+      assert.equal(isPathInsideSystemReadAllowlist(path.join(globalAdapterDir, 'adapter.json'), papercupHomeDir), true);
+      assert.equal(isPathInsideSystemReadAllowlist(path.join(papercupHomeDir, 'auth.json'), papercupHomeDir), false);
+      assert.equal(isPathInsideSystemReadAllowlist(path.join(outsideDir, 'outside.txt'), papercupHomeDir), false);
+
+      const readToolRes = (await mainRead.execute(
+        'v2-mr-tool',
+        { path: path.join(toolsDir, 'rpatool.py') },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(readToolRes?.isError, true, getText(readToolRes));
+      assert.ok(getText(readToolRes).includes('RPATOOL_READ_OK'));
+
+      const readAdapterRes = (await mainRead.execute(
+        'v2-mr-gadapter',
+        { path: path.join(globalAdapterDir, 'adapter.json') },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(readAdapterRes?.isError, true, getText(readAdapterRes));
+      assert.ok(getText(readAdapterRes).includes('demo-global'));
+
+      const lsToolsRes = (await mainLs.execute('v2-mls-tools', { path: toolsDir }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(lsToolsRes?.isError, true, getText(lsToolsRes));
+      assert.ok(getText(lsToolsRes).includes('rpatool.py'));
+
+      const findToolsRes = (await mainFind.execute(
+        'v2-mfind-tools',
+        { path: path.join(papercupHomeDir, 'tools'), pattern: '*.py' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(findToolsRes?.isError, true, getText(findToolsRes));
+      assert.ok(getText(findToolsRes).includes('rpatool.py'));
+
+      // Allowlisted OS system font dir check (when an existing font file is present on host)
+      const sysFontDir = getSystemFontAllowlistDirs().find((d) => fs.existsSync(d));
+      if (sysFontDir) {
+        const fontFiles = fs.readdirSync(sysFontDir).filter((f) => /\.(?:ttf|otf|ttc)$/i.test(f));
+        if (fontFiles.length > 0) {
+          const sampleFontAbs = path.join(sysFontDir, fontFiles[0]);
+          assert.equal(isPathInsideSystemReadAllowlist(sampleFontAbs, papercupHomeDir), true);
+          const lsFontRes = (await mainLs.execute('v2-mls-font', { path: sysFontDir }, undefined, undefined, {} as any)) as any;
+          assert.notEqual(lsFontRes?.isError, true, getText(lsFontRes));
+          assert.equal(detectBlockedHostSearchCommand(`ls "${sysFontDir.replace(/\\/g, '/')}"`, workspace), null);
+        }
       }
 
-      // Main edit blocked both when newText introduces binary/fontTools AND when editing an existing fontTools script
-      const editInjectRes = (await mainEdit.execute(
-        't-me-inject',
-        { path: '.papercup/tmp/helper_note.py', edits: [{ oldText: 'print("hello")', newText: 'import pefile\nprint("hmtx")' }] },
-        undefined,
-        undefined,
-        {} as any
-      )) as any;
-      assert.equal(editInjectRes?.isError, true);
-      assert.ok(String(editInjectRes?.content?.[0]?.text || '').includes('delegate_task(role="reverser"'));
+      // Allowlisted tools .exe execution passes detectBlockedProcessControlCommand while game .exe remains blocked
+      const cachedExe = path.join(toolsDir, 'GARbro.Console.exe').replace(/\\/g, '/');
+      assert.equal(detectBlockedProcessControlCommand(`"${cachedExe}" --help`, workspace), null);
+      assert.notEqual(detectBlockedProcessControlCommand('Game.exe', workspace), null);
+      assert.notEqual(detectBlockedProcessControlCommand('game/StartGame.bat', workspace), null);
 
-      const editExistingRes = (await mainEdit.execute(
-        't-me-existing',
-        { path: '.papercup/tmp/existing_font_script.py', edits: [{ oldText: 'print("old")', newText: 'print("new")' }] },
-        undefined,
-        undefined,
-        {} as any
-      )) as any;
-      assert.equal(editExistingRes?.isError, true);
-      assert.ok(String(editExistingRes?.content?.[0]?.text || '').includes('delegate_task(role="reverser"'));
-
-      // Main bash blocked for fontTools/TTFont/pefile/objdump/strings/existing RE script
-      const blockedMainBashCmds = [
-        'python -c "from fontTools.ttLib import TTFont; print(TTFont)"',
-        'python -m fontTools.ttLib Game.ttf',
-        'fonttools subset Demo.ttf',
-        'ttx -l Demo.ttf',
-        'objdump -p Game.exe',
-        'strings Game.exe',
-        'python .papercup/tmp/existing_font_script.py',
-        'python -c "import pefile; print(pefile)"',
-      ];
-      for (const cmd of blockedMainBashCmds) {
-        const directMsg = detectBlockedMainAgentReverseOrFontAction('bash', { command: cmd }, workspace);
-        assert.ok(directMsg && directMsg.includes('delegate_task(role="reverser"'), `Expected main bash block: ${cmd}`);
-        const res = (await mainBash.execute('t-mb-block', { command: cmd }, undefined, undefined, {} as any)) as any;
-        assert.equal(res?.isError, true, `Expected main bash tool to block: ${cmd}`);
-        assert.ok(String(res?.content?.[0]?.text || '').includes('delegate_task(role="reverser"'));
+      // Symlink inside ~/.papercup/tools escaping to outsideDir or auth.json MUST still be blocked
+      const toolEscapeLink = path.join(toolsDir, 'escape_out');
+      if (tryCreateSymlinkOrJunction(outsideDir, toolEscapeLink, true)) {
+        assert.equal(isPathInsideSystemReadAllowlist(path.join(toolEscapeLink, 'outside.txt'), papercupHomeDir), false);
+        const rEsc = (await mainRead.execute(
+          'v2-mr-tool-esc',
+          { path: path.join(toolEscapeLink, 'outside.txt') },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(rEsc?.isError, true);
+        assert.equal(rEsc?.details?.blocked, true);
       }
 
-      // Same operations under agentRole: 'subagent' pass the role guard
-      const subWriteRes = (await subWrite.execute(
-        't-sw-ok',
-        { path: '.papercup/tmp/subagent_re.py', content: 'from fontTools.ttLib import TTFont\nprint("SUBAGENT_RE_OK")\n' },
-        undefined,
-        undefined,
-        {} as any
-      )) as any;
-      assert.notEqual(subWriteRes?.isError, true);
+      // Writing/editing inside allowlisted tools/adapters/fonts MUST still be blocked (outside workspace)
+      for (const externalWritePath of [
+        path.join(toolsDir, 'injected.py'),
+        path.join(globalAdapterDir, 'adapter.json'),
+        ...(sysFontDir ? [path.join(sysFontDir, 'evil.ttf')] : []),
+      ]) {
+        const wExt = (await mainWrite.execute(
+          'v2-mw-ext',
+          { path: externalWritePath, content: 'blocked' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(wExt?.isError, true, `write(${externalWritePath}) must be blocked`);
+        assert.equal(wExt?.details?.blocked, true);
+      }
 
-      const subEditRes = (await subEdit.execute(
-        't-se-ok',
-        { path: '.papercup/tmp/existing_font_script.py', edits: [{ oldText: 'print("old")', newText: 'print("SUBAGENT_EDIT_OK")' }] },
-        undefined,
-        undefined,
-        {} as any
-      )) as any;
-      assert.notEqual(subEditRes?.isError, true);
+      // 4. Hard Invariant (a): Secrets strictly blocked for main agent
+      for (const secretTarget of ['.env', path.join(papercupHomeDir, 'auth.json'), path.join(awsDir, 'credentials')]) {
+        const rSec = (await mainRead.execute('v2-mr-sec', { path: secretTarget }, undefined, undefined, {} as any)) as any;
+        assert.equal(rSec?.isError, true, `read(${secretTarget}) must be blocked`);
+        assert.equal(rSec?.details?.blocked, true);
+      }
+      const bSec = (await mainBash.execute('v2-mb-sec', { command: 'echo $GEMINI_API_KEY' }, undefined, undefined, {} as any)) as any;
+      assert.equal(bSec?.isError, true);
+      assert.equal(bSec?.details?.blocked, true);
 
-      const subBashRes = (await subBash.execute(
-        't-sb-ok',
-        { command: 'python -c "from fontTools.ttLib import TTFont; print(\'SUBAGENT_FONTTOOLS_OK\')"' },
-        undefined,
-        undefined,
-        {} as any
-      )) as any;
-      assert.notEqual(subBashRes?.isError, true);
-      assert.ok(String(subBashRes?.content?.[0]?.text || '').includes('SUBAGENT_FONTTOOLS_OK'));
+      // 5. Hard Invariant (b): Original game files & .papercup/data/results/*.jsonl strictly protected (plus rollback)
+      for (const protectedTarget of ['Game.exe', 'game/GameFont.ttf', '.papercup/data/results/scenario.jsonl']) {
+        const wProt = (await mainWrite.execute(
+          'v2-mw-prot',
+          { path: protectedTarget, content: 'TAMPER' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(wProt?.isError, true, `write(${protectedTarget}) must be blocked`);
+        assert.equal(wProt?.details?.blocked, true);
 
-      // Normal main-agent writes (papercup.toml, HANDOFF.md) and reads/lists (ls, find, bash status) are NOT false-positived
-      const mainTomlRes = (await mainWrite.execute(
-        't-mw-toml',
-        {
-          path: 'papercup.toml',
-          content: '[vn.localization]\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n[vn.patch]\nruntime_charset = "shift_jis"\n',
-        },
+        const eProt = (await mainEdit.execute(
+          'v2-me-prot',
+          { path: protectedTarget, edits: [{ oldText: 'MZ', newText: 'XX' }] },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(eProt?.isError, true, `edit(${protectedTarget}) must be blocked`);
+        assert.equal(eProt?.details?.blocked, true);
+      }
+      const bBypass = (await mainBash.execute(
+        'v2-mb-bypass',
+        { command: `python -c "import pathlib; pathlib.Path('game/GameFont.ttf').write_bytes(b'BAD'); pathlib.Path('.papercup/data/results/scenario.jsonl').write_text('BAD')"` },
         undefined,
         undefined,
         {} as any
       )) as any;
-      assert.notEqual(mainTomlRes?.isError, true);
+      assert.equal(bBypass?.isError, true);
+      assert.ok(getText(bBypass).includes('PROTECTED FILE MUTATION DETECTED'));
+      assert.deepEqual(fs.readFileSync(path.join(workspace, 'Game.exe')), origExeBytes);
+      assert.deepEqual(fs.readFileSync(path.join(gameDir, 'GameFont.ttf')), origFontBytes);
+      assert.equal(fs.readFileSync(path.join(resultsDir, 'scenario.jsonl'), 'utf8'), origResultsText);
 
-      const mainHandoffRes = (await mainWrite.execute(
-        't-mw-handoff',
-        {
-          path: '.papercup/data/logs/HANDOFF.md',
-          content: '# Handoff\n- Observed SHIFTJIS_CHARSET overlap; delegated fontTools inspection to reverser.\n',
-        },
+      // 6. Hard Invariant (c): Writing outside workspace & mutating host OS remain strictly blocked
+      const bHostMut = (await mainBash.execute(
+        'v2-mb-hostmut',
+        { command: 'python -c "import winreg; winreg.SetValueEx(None, \'Demo\', 0, winreg.REG_SZ, \'Demo.ttf\')"' },
         undefined,
         undefined,
         {} as any
       )) as any;
-      assert.notEqual(mainHandoffRes?.isError, true);
+      assert.equal(bHostMut?.isError, true);
+      assert.equal(bHostMut?.details?.blocked, true);
 
-      const mainLsRes = (await mainLs.execute('t-mls', {}, undefined, undefined, {} as any)) as any;
-      assert.notEqual(mainLsRes?.isError, true);
-      const mainFindRes = (await mainFind.execute('t-mfind', { pattern: '*.md' }, undefined, undefined, {} as any)) as any;
-      assert.notEqual(mainFindRes?.isError, true);
-      const mainSafeBashRes = (await mainBash.execute(
-        't-mbash-safe',
-        { command: 'ls .papercup/data/logs && head -n 1 .papercup/data/logs/HANDOFF.md' },
+      const bExtWrite = (await mainBash.execute(
+        'v2-mb-extwrite',
+        { command: `python -c "open(r'${path.join(outsideDir, 'pwn.txt').replace(/\\/g, '/')}', 'w').write('x')"` },
         undefined,
         undefined,
         {} as any
       )) as any;
-      assert.notEqual(mainSafeBashRes?.isError, true);
+      assert.equal(bExtWrite?.isError, true);
+      assert.equal(bExtWrite?.details?.blocked, true);
+      assert.equal(fs.existsSync(path.join(outsideDir, 'pwn.txt')), false);
     });
   });
 });
@@ -2714,6 +2875,150 @@ describe('TODO #123 Strict read Workspace Allowlist & Unified bash Local-Script 
         )) as any;
         assert.equal(svcBlockPapercup?.isError, true);
         assert.ok(getText(svcBlockPapercup).includes('Security guard:'));
+      } finally {
+        (svc as any).currentSession?.dispose?.();
+      }
+    });
+  });
+
+  test('ls and find allow mounted skillReadRoots (including relative fallback & vn-reverser/references) while blocking repo source, host outside & credentials', async () => {
+    await withIsolatedSandbox(async ({ root, homeDir, workspace }) => {
+      const outsideDir = path.join(root, 'outside-ls-host');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'outside_only.txt'), 'OUTSIDE\n', 'utf8');
+
+      const papercupDataDir = path.join(homeDir, '.papercup');
+      const awsDir = path.join(homeDir, '.aws');
+      fs.mkdirSync(awsDir, { recursive: true });
+      fs.writeFileSync(path.join(papercupDataDir, 'auth.json'), '{"version":1,"providers":{}}\n', 'utf8');
+      fs.writeFileSync(path.join(awsDir, 'credentials'), '[default]\nsecret=1\n', 'utf8');
+
+      const skillRoot = path.join(papercupDataDir, 'skills', 'vn-reverser');
+      const skillRefsDir = path.join(skillRoot, 'references');
+      fs.mkdirSync(skillRefsDir, { recursive: true });
+      fs.writeFileSync(path.join(skillRoot, 'SKILL.md'), '# Reverser\n', 'utf8');
+      fs.writeFileSync(path.join(skillRefsDir, 'adapter-contract.md'), '# Contract\n', 'utf8');
+
+      const skillEscapeLink = path.join(skillRefsDir, 'escape_out');
+      assert.equal(tryCreateSymlinkOrJunction(outsideDir, skillEscapeLink, true), true);
+
+      const repoSrcDir = path.resolve(process.cwd(), 'src');
+      assert.equal(fs.existsSync(repoSrcDir), true, 'Expected server/src to exist for boundary check');
+
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['ls', 'find'], {
+        homeDir: papercupDataDir,
+        skillReadRoots: [skillRoot],
+      });
+      const lsTool = tools.find((t) => t.name === 'ls')!;
+      const findTool = tools.find((t) => t.name === 'find')!;
+      const getText = (res: any): string =>
+        Array.isArray(res?.content) ? res.content.map((c: any) => String(c?.text || '')).join('\n') : '';
+
+      // 1) Allowed: absolute skillRoot, absolute references/, and relative fallback paths
+      for (const [dirArg, expectedFile] of [
+        [skillRoot, 'SKILL.md'],
+        [skillRefsDir, 'adapter-contract.md'],
+        ['vn-reverser', 'SKILL.md'],
+        ['vn-reverser/references', 'adapter-contract.md'],
+        ['references', 'adapter-contract.md'],
+        ...(process.platform === 'win32' ? ([[toMsysPath(skillRefsDir), 'adapter-contract.md']] as const) : []),
+      ] as const) {
+        const lsRes = (await lsTool.execute('ls-skill-ok', { path: dirArg }, undefined, undefined, {} as any)) as any;
+        assert.notEqual(lsRes?.isError, true, `ls("${dirArg}") must succeed, got: ${getText(lsRes)}`);
+        assert.ok(getText(lsRes).includes(expectedFile), `ls("${dirArg}") missing ${expectedFile}: ${getText(lsRes)}`);
+
+        const findRes = (await findTool.execute(
+          'find-skill-ok',
+          { path: dirArg, pattern: '*.md' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.notEqual(findRes?.isError, true, `find("${dirArg}") must succeed, got: ${getText(findRes)}`);
+        assert.ok(
+          getText(findRes).includes(expectedFile),
+          `find("${dirArg}") missing ${expectedFile}: ${getText(findRes)}`
+        );
+      }
+
+      // 2) Blocked: repo server/src, outside host dir, skill symlink escape, ~/.papercup & ~/.aws
+      for (const blockedTarget of [
+        repoSrcDir,
+        outsideDir,
+        '../outside-ls-host',
+        path.join(skillRefsDir, 'escape_out'),
+        papercupDataDir,
+        awsDir,
+        '~/.aws',
+        ...(process.platform === 'win32' ? [toMsysPath(repoSrcDir), toMsysPath(outsideDir)] : []),
+      ]) {
+        const lsBlocked = (await lsTool.execute('ls-blk', { path: blockedTarget }, undefined, undefined, {} as any)) as any;
+        assert.equal(lsBlocked?.isError, true, `ls("${blockedTarget}") must be blocked`);
+        assert.equal(lsBlocked?.details?.blocked, true);
+        assert.ok(getText(lsBlocked).includes('Security guard:'));
+        assert.equal(getText(lsBlocked).includes('outside_only.txt'), false);
+        assert.equal(getText(lsBlocked).includes('auth.json'), false);
+
+        const findBlocked = (await findTool.execute(
+          'find-blk',
+          { path: blockedTarget, pattern: '*' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(findBlocked?.isError, true, `find("${blockedTarget}") must be blocked`);
+        assert.equal(findBlocked?.details?.blocked, true);
+        assert.ok(getText(findBlocked).includes('Security guard:'));
+        assert.equal(getText(findBlocked).includes('outside_only.txt'), false);
+        assert.equal(getText(findBlocked).includes('auth.json'), false);
+      }
+
+      // Relative skill symlink escape path must never resolve to the escaped target via fallback
+      await assert.rejects(
+        () =>
+          lsTool.execute(
+            'ls-rel-esc',
+            { path: 'vn-reverser/references/escape_out' },
+            undefined,
+            undefined,
+            {} as any
+          ),
+        /Path not found/i
+      );
+
+      // 3) AgentService main session integration: wires builtin vn-reverser skillReadRoots for ls/find
+      const svc = new AgentService(workspace, { sessionMode: 'memory' });
+      try {
+        await svc.initSession();
+        const session = (svc as any).currentSession;
+        const customTools = (session?._customTools || session?.agent?.state?.tools || []) as any[];
+        const mainLs = customTools.find((t) => t?.name === 'ls');
+        const mainFind = customTools.find((t) => t?.name === 'find');
+        assert.ok(mainLs && mainFind, 'Expected main session ls and find tools');
+
+        const svcLsRef = (await mainLs.execute(
+          'ls-svc-ref',
+          { path: 'vn-reverser/references' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.notEqual(svcLsRef?.isError, true, getText(svcLsRef));
+        assert.ok(getText(svcLsRef).includes('adapter-contract.md'));
+
+        const svcFindRef = (await mainFind.execute(
+          'find-svc-ref',
+          { path: 'references', pattern: 'adapter-contract.md' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.notEqual(svcFindRef?.isError, true, getText(svcFindRef));
+        assert.ok(getText(svcFindRef).includes('adapter-contract.md'));
+
+        const svcLsRepoBlocked = (await mainLs.execute('ls-svc-repo', { path: repoSrcDir }, undefined, undefined, {} as any)) as any;
+        assert.equal(svcLsRepoBlocked?.isError, true);
+        assert.ok(getText(svcLsRepoBlocked).includes('Security guard:'));
       } finally {
         (svc as any).currentSession?.dispose?.();
       }
@@ -2933,6 +3238,564 @@ describe('TODO #123 Strict read Workspace Allowlist & Unified bash Local-Script 
         assert.notEqual(psOkRes?.isError, true, String(psOkRes?.content?.[0]?.text || ''));
         assert.ok(String(psOkRes?.content?.[0]?.text || '').includes('LEGIT_PS1_OK'));
       }
+    });
+  });
+});
+
+describe('Adopted-Skill In-Place Write/Edit Guard (guarded-tools.ts)', () => {
+  test('write and edit block in-place mutation of adopted .papercup/skills/engine-*/apply.py while allowing .papercup/tmp/<engine>/ drafts', async () => {
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      fs.mkdirSync(path.join(workspace, 'data'), { recursive: true });
+      fs.mkdirSync(path.join(workspace, '.papercup', 'tmp'), { recursive: true });
+      fs.writeFileSync(
+        path.join(workspace, 'data', 'pack.bin'),
+        Buffer.concat([Buffer.from('GRD1', 'ascii'), Buffer.from('アリス\t「おはよう」\n', 'utf8')])
+      );
+
+      const unpackPy = [
+        'import pathlib, sys',
+        'raw = pathlib.Path(sys.argv[1]).read_bytes()',
+        'if not raw.startswith(b"GRD1"): raise ValueError("bad magic")',
+        'out = pathlib.Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)',
+        '(out / "sc.txt").write_bytes(raw[4:])',
+      ].join('\n') + '\n';
+      const repackPy = [
+        'import pathlib, sys',
+        'data = (pathlib.Path(sys.argv[1]) / "sc.txt").read_bytes()',
+        'pathlib.Path(sys.argv[2]).write_bytes(b"GRD1" + data)',
+      ].join('\n') + '\n';
+      const extractPy = [
+        'import json, pathlib, sys',
+        'p = pathlib.Path(sys.argv[1]) / "sc.txt"',
+        'rows = []',
+        'for i, line in enumerate(p.read_text("utf-8").splitlines(), 1):',
+        '    if not line.strip(): continue',
+        '    spk, txt = line.split("\\t", 1)',
+        '    rows.append({"id": f"sc#{i}", "file": "sc.txt", "line": i, "kind": "say", "speaker": spk, "source": txt})',
+        'pathlib.Path(sys.argv[2]).write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n", "utf-8")',
+      ].join('\n') + '\n';
+      const applyPy = [
+        'import json, pathlib, sys',
+        'rows = [json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text("utf-8").splitlines() if l.strip()]',
+        'p = pathlib.Path(sys.argv[2]) / "sc.txt"',
+        'orig = p.read_bytes().decode("utf-8").splitlines()',
+        'by_line = {int(r["line"]): str(r.get("target") or r["source"]) for r in rows}',
+        'out = []',
+        'for i, line in enumerate(orig, 1):',
+        '    spk, txt = line.split("\\t", 1)',
+        '    out.append(f"{spk}\\t{by_line.get(i, txt)}")',
+        'p.write_bytes(("\\n".join(out) + "\\n").encode("utf-8"))',
+      ].join('\n') + '\n';
+
+      fs.writeFileSync(path.join(workspace, '.papercup', 'tmp', 'unpack.py'), unpackPy, 'utf8');
+      fs.writeFileSync(path.join(workspace, '.papercup', 'tmp', 'repack.py'), repackPy, 'utf8');
+      fs.writeFileSync(path.join(workspace, '.papercup', 'tmp', 'extract.py'), extractPy, 'utf8');
+      fs.writeFileSync(path.join(workspace, '.papercup', 'tmp', 'apply.py'), applyPy, 'utf8');
+
+      const adopted = await learnUnpackSkill(workspace, {
+        engine: 'guardtest',
+        archive: 'data/pack.bin',
+        unpackScript: '.papercup/tmp/unpack.py',
+        repackScript: '.papercup/tmp/repack.py',
+        extractScript: '.papercup/tmp/extract.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'utf-8',
+        magicHex: '47524431',
+        homeDir,
+      });
+      assert.equal(adopted.status, 'adopted', adopted.summary);
+
+      const adoptedApplyRel = '.papercup/skills/engine-guardtest/apply.py';
+      const adoptedApplyAbs = path.join(workspace, ...adoptedApplyRel.split('/'));
+      const originalApplyBytes = fs.readFileSync(adoptedApplyAbs, 'utf8');
+
+      for (const rel of [
+        adoptedApplyRel,
+        '.papercup/skills/engine-guardtest/unpack.py',
+        '.papercup/skills/engine-guardtest/SKILL.md',
+      ]) {
+        const writeReason = detectBlockedProtectedFilePath(rel, workspace, 'write', homeDir);
+        const editReason = detectBlockedProtectedFilePath(rel, workspace, 'edit', homeDir);
+        assert.ok(writeReason && writeReason.includes('.papercup/tmp/guardtest/'), `Expected write block on ${rel}, got: ${writeReason}`);
+        assert.ok(editReason && editReason.includes('vn_learn_skill'), `Expected edit block on ${rel}, got: ${editReason}`);
+      }
+
+      // Un-adopted skill directory without engine.json digest is NOT blocked by this guard
+      assert.equal(
+        detectBlockedProtectedFilePath('.papercup/skills/engine-unadopted/apply.py', workspace, 'write', homeDir),
+        null
+      );
+
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['write', 'edit'], {
+        homeDir,
+        agentRole: 'reverser',
+      });
+      const writeTool = tools.find((t) => t.name === 'write')!;
+      const editTool = tools.find((t) => t.name === 'edit')!;
+
+      const blockedWrite = (await writeTool.execute(
+        'w-adopted-1',
+        { path: adoptedApplyRel, content: '# tampered\n' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockedWrite?.isError, true);
+      assert.equal(blockedWrite?.details?.blocked, true);
+      assert.ok(String(blockedWrite?.content?.[0]?.text || '').includes('.papercup/tmp/guardtest/'));
+
+      const blockedEdit = (await editTool.execute(
+        'e-adopted-1',
+        { path: adoptedApplyRel, edits: [{ oldText: 'import json', newText: 'import json # tampered' }] },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockedEdit?.isError, true);
+      assert.equal(blockedEdit?.details?.blocked, true);
+      assert.ok(String(blockedEdit?.content?.[0]?.text || '').includes('vn_learn_skill'));
+
+      // Adopted apply.py remains untouched on disk
+      assert.equal(fs.readFileSync(adoptedApplyAbs, 'utf8'), originalApplyBytes);
+
+      // Drafting in .papercup/tmp/guardtest/apply.py is allowed for both write & edit
+      const draftRel = '.papercup/tmp/guardtest/apply.py';
+      const draftWrite = (await writeTool.execute(
+        'w-draft-1',
+        { path: draftRel, content: applyPy },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(draftWrite?.isError, true, String(draftWrite?.content?.[0]?.text || ''));
+
+      const draftEdit = (await editTool.execute(
+        'e-draft-1',
+        { path: draftRel, edits: [{ oldText: 'import json, pathlib, sys', newText: 'import json, pathlib, sys\n# draft' }] },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(draftEdit?.isError, true, String(draftEdit?.content?.[0]?.text || ''));
+    });
+  });
+
+  test('read blocks raster images when supportsImageInput() returns false and allows them when true or omitted', async () => {
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      const pngBytes = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      );
+      fs.mkdirSync(path.join(workspace, 'smoke'), { recursive: true });
+      fs.writeFileSync(path.join(workspace, 'smoke', 'frame.png'), pngBytes);
+      fs.writeFileSync(path.join(workspace, 'smoke', 'SHOT.PNG'), pngBytes);
+      fs.writeFileSync(path.join(workspace, 'smoke', 'pic.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+      fs.writeFileSync(path.join(workspace, 'smoke', 'anim.webp'), Buffer.from('RIFF\x00\x00\x00\x00WEBP', 'ascii'));
+      fs.writeFileSync(path.join(workspace, 'smoke', 'report.json'), '{"ok":true}\n', 'utf8');
+      fs.writeFileSync(path.join(workspace, 'notes.txt'), 'TEXT_OK\n', 'utf8');
+
+      const getText = (res: any): string =>
+        Array.isArray(res?.content) ? res.content.map((c: any) => String(c?.text || '')).join('\n') : '';
+
+      let allowImages = false;
+      const gatedTools = createGuardedBuiltinToolDefinitions(workspace, ['read'], {
+        homeDir,
+        supportsImageInput: () => allowImages,
+      });
+      const gatedRead = gatedTools.find((t) => t.name === 'read')!;
+
+      for (const imgPath of ['smoke/frame.png', 'smoke/SHOT.PNG', 'smoke/pic.jpg', 'smoke/anim.webp']) {
+        const res = (await gatedRead.execute('r-img-block', { path: imgPath }, undefined, undefined, {} as any)) as any;
+        const txt = getText(res);
+        assert.equal(res?.isError, true, `Expected ${imgPath} to be blocked when supportsImageInput()===false, got: ${txt}`);
+        assert.equal(res?.details?.blocked, true);
+        assert.ok(txt.includes('supportsImage=false'), txt);
+        assert.ok(txt.includes('smoke/report.json'), txt);
+        assert.ok(txt.includes('vision_model'), txt);
+      }
+
+      // Non-image files remain readable when supportsImageInput() === false
+      const jsonRes = (await gatedRead.execute('r-json', { path: 'smoke/report.json' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(jsonRes?.isError, true, getText(jsonRes));
+      assert.ok(getText(jsonRes).includes('"ok":true'));
+
+      const txtRes = (await gatedRead.execute('r-txt', { path: 'notes.txt' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(txtRes?.isError, true, getText(txtRes));
+      assert.ok(getText(txtRes).includes('TEXT_OK'));
+
+      // Dynamic evaluation: switching supportsImageInput() to true allows reading .png on the same tool instance
+      allowImages = true;
+      const allowedDyn = (await gatedRead.execute('r-img-allow', { path: 'smoke/frame.png' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(allowedDyn?.isError, true, getText(allowedDyn));
+
+      // Omitted supportsImageInput option allows reading .png
+      const defaultTools = createGuardedBuiltinToolDefinitions(workspace, ['read'], { homeDir });
+      const defaultRead = defaultTools.find((t) => t.name === 'read')!;
+      const allowedOmitted = (await defaultRead.execute('r-img-omit', { path: 'smoke/frame.png' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(allowedOmitted?.isError, true, getText(allowedOmitted));
+    });
+  });
+});
+
+describe('Game Archive Pre-Execution Creation & Copy/Move Guard (isProtectedGameArchiveRel)', () => {
+  test('blocks creating/copying/moving brand-new .xp3/.pac archives into non-excluded game dirs while allowing .papercup/tmp/ and patch/', async () => {
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      const gameSubdir = path.join(workspace, 'GameSubdir');
+      const tmpDir = path.join(workspace, '.papercup', 'tmp');
+      const patchFilesDir = path.join(workspace, 'patch', 'files');
+      fs.mkdirSync(gameSubdir, { recursive: true });
+      fs.mkdirSync(tmpDir, { recursive: true });
+      fs.mkdirSync(patchFilesDir, { recursive: true });
+
+      const fooXp3 = path.join(tmpDir, 'foo.xp3');
+      const fooPac = path.join(tmpDir, 'foo.pac');
+      fs.writeFileSync(fooXp3, Buffer.from('XP3-DRAFT-PAYLOAD', 'ascii'));
+      fs.writeFileSync(fooPac, Buffer.from('PAC-DRAFT-PAYLOAD', 'ascii'));
+
+      // 1. Direct isProtectedGameArchiveRel boundary assertions
+      for (const rel of [
+        'voice.xp3',
+        'GameSubdir/voice.xp3',
+        'GameSubdir/bgm.pac',
+        'archive/scene.rpa',
+        'arc.nsa',
+        'data/script.pck',
+      ]) {
+        assert.equal(isProtectedGameArchiveRel(rel), true, `Expected protected archive rel: ${rel}`);
+      }
+      for (const rel of [
+        '.papercup/tmp/foo.xp3',
+        '.papercup/tmp/sub/foo.pac',
+        'patch/files/patch.xp3',
+        'patch/patch.pac',
+        'unpacked/data.xp3',
+        'GameSubdir/readme.txt',
+      ]) {
+        assert.equal(isProtectedGameArchiveRel(rel), false, `Expected allowed non-game-archive rel: ${rel}`);
+      }
+
+      const snap = collectProtectedWorkspaceSnapshot(workspace, homeDir);
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['write', 'edit', 'bash'], {
+        bashPath: config.bashPath,
+        homeDir,
+        agentRole: 'main',
+      });
+      const writeTool = tools.find((t) => t.name === 'write')!;
+      const editTool = tools.find((t) => t.name === 'edit')!;
+      const bashTool = tools.find((t) => t.name === 'bash')!;
+
+      // 2. write & edit targeting brand-new .xp3/.pac in game dir/subdir are blocked BEFORE execution (zero file created)
+      for (const rel of ['brand_new.xp3', 'GameSubdir/brand_new.xp3', 'GameSubdir/new_pack.pac']) {
+        assert.notEqual(detectBlockedProtectedFilePath(rel, workspace, 'write', homeDir), null);
+        assert.notEqual(detectBlockedProtectedFilePath(rel, workspace, 'edit', homeDir), null);
+
+        const wRes = (await writeTool.execute(
+          'w-arc-block',
+          { path: rel, content: 'NEW_ARCHIVE' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(wRes?.isError, true, `write(${rel}) must be blocked`);
+        assert.equal(wRes?.details?.blocked, true);
+
+        const eRes = (await editTool.execute(
+          'e-arc-block',
+          { path: rel, edits: [{ oldText: 'A', newText: 'B' }] },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(eRes?.isError, true, `edit(${rel}) must be blocked`);
+        assert.equal(eRes?.details?.blocked, true);
+        assert.equal(fs.existsSync(path.join(workspace, ...rel.split('/'))), false, `${rel} must NOT be created`);
+      }
+
+      // 3. bash cp / mv creating or copying a brand-new .xp3/.pac into game dir/subdir are blocked BEFORE execution
+      const blockedBashCmds = [
+        'cp .papercup/tmp/foo.xp3 GameSubdir/voice.xp3',
+        'cp .papercup/tmp/foo.xp3 GameSubdir/',
+        'mv .papercup/tmp/foo.pac GameSubdir/new_arc.pac',
+        'mv .papercup/tmp/foo.pac GameSubdir',
+        'cp .papercup/tmp/foo.xp3 root_drop.xp3',
+      ];
+      for (const cmd of blockedBashCmds) {
+        assert.notEqual(
+          detectBlockedProtectedBashCommand(cmd, workspace, snap),
+          null,
+          `Expected detectBlockedProtectedBashCommand to block: ${cmd}`
+        );
+        const bRes = (await bashTool.execute('b-arc-block', { command: cmd }, undefined, undefined, {} as any)) as any;
+        assert.equal(bRes?.isError, true, `bash("${cmd}") must be blocked`);
+        assert.equal(bRes?.details?.blocked, true);
+      }
+
+      assert.equal(fs.existsSync(path.join(gameSubdir, 'voice.xp3')), false);
+      assert.equal(fs.existsSync(path.join(gameSubdir, 'foo.xp3')), false);
+      assert.equal(fs.existsSync(path.join(gameSubdir, 'new_arc.pac')), false);
+      assert.equal(fs.existsSync(path.join(gameSubdir, 'foo.pac')), false);
+      assert.equal(fs.existsSync(path.join(workspace, 'root_drop.xp3')), false);
+      assert.equal(fs.existsSync(fooXp3), true, 'Blocked mv/cp must leave source intact');
+      assert.equal(fs.existsSync(fooPac), true, 'Blocked mv must leave .papercup/tmp/foo.pac intact');
+
+      // 4. .papercup/tmp/ and patch/ remain allowed for both write and bash cp
+      for (const allowedRel of ['.papercup/tmp/draft.xp3', 'patch/files/patch.xp3']) {
+        assert.equal(detectBlockedProtectedFilePath(allowedRel, workspace, 'write', homeDir), null);
+        const wOk = (await writeTool.execute(
+          'w-arc-ok',
+          { path: allowedRel, content: 'ALLOWED_ARCHIVE' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.notEqual(wOk?.isError, true, `write(${allowedRel}) should succeed`);
+      }
+
+      const cpPatchOk = (await bashTool.execute(
+        'b-arc-ok-patch',
+        { command: 'cp .papercup/tmp/foo.xp3 patch/files/copied.xp3' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(cpPatchOk?.isError, true, String(cpPatchOk?.content?.[0]?.text || ''));
+      assert.equal(fs.existsSync(path.join(patchFilesDir, 'copied.xp3')), true);
+
+      const cpTmpOk = (await bashTool.execute(
+        'b-arc-ok-tmp',
+        { command: 'cp .papercup/tmp/foo.pac .papercup/tmp/copied.pac' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(cpTmpOk?.isError, true, String(cpTmpOk?.content?.[0]?.text || ''));
+      assert.equal(fs.existsSync(path.join(tmpDir, 'copied.pac')), true);
+    });
+  });
+});
+
+describe('OSS Toolbox Security Invariants (vn_oss_tool)', () => {
+  test('rejects path traversal (../), symlinks, insert outDir outside .papercup/tmp/, garbro-gui, and setup.exe installers', async () => {
+    await withIsolatedSandbox(async ({ root, homeDir, workspace }) => {
+      const outsideDir = path.join(root, 'outside-secret');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'ep01.cst'), 'OUTSIDE_ORIG', 'utf8');
+      fs.writeFileSync(path.join(outsideDir, 'ep01.json'), '[{"message":"x"}]', 'utf8');
+
+      const srcDir = path.join(workspace, '.papercup', 'tmp', 'unpacked', 'raw_cst');
+      const jsonDir = path.join(workspace, '.papercup', 'tmp', 'unpacked', 'vntextpatch_json');
+      const patchDir = path.join(workspace, 'patch');
+      const resultsDir = path.join(workspace, '.papercup', 'data', 'results');
+      const gameScriptsDir = path.join(workspace, 'game_scripts');
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(jsonDir, { recursive: true });
+      fs.mkdirSync(patchDir, { recursive: true });
+      fs.mkdirSync(resultsDir, { recursive: true });
+      fs.mkdirSync(gameScriptsDir, { recursive: true });
+      fs.writeFileSync(path.join(srcDir, 'ep01.cst'), 'ORIG_CST', 'utf8');
+      fs.writeFileSync(path.join(jsonDir, 'ep01.json'), '[{"message":"你好"}]', 'utf8');
+
+      // Bind a dummy VNTextPatch.exe (never reached when security guards reject upfront)
+      const boundVntDir = path.join(root, 'bound-vnt-sec');
+      fs.mkdirSync(boundVntDir, { recursive: true });
+      fs.writeFileSync(path.join(boundVntDir, 'VNTextPatch.exe'), Buffer.from('MZ-STUB', 'ascii'));
+      bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: boundVntDir, homeDir });
+
+      const tools = createVnTools(() => workspace, { getHomeDir: () => homeDir });
+      const ossTool = tools.find((t) => t.name === 'vn_oss_tool')!;
+      assert.ok(ossTool);
+
+      // 1) Path traversal (../) in insert sourceDir, jsonDir, and outDir
+      for (const args of [
+        {
+          action: 'insert',
+          tool: 'vntextpatch',
+          sourceDir: '../../outside-secret',
+          jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+        },
+        {
+          action: 'insert',
+          tool: 'vntextpatch',
+          sourceDir: '.papercup/tmp/unpacked/raw_cst',
+          jsonDir: '../../outside-secret',
+        },
+        {
+          action: 'insert',
+          tool: 'vntextpatch',
+          sourceDir: '.papercup/tmp/unpacked/raw_cst',
+          jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+          outDir: '../../../outside-secret/rebuilt',
+        },
+      ]) {
+        const res = (await ossTool.execute('sec-trav', args as any, undefined, undefined, {} as any)) as any;
+        assert.equal(res.isError, true, `Expected traversal rejection for ${JSON.stringify(args)}`);
+        assert.equal(fs.existsSync(path.join(outsideDir, 'rebuilt')), false);
+      }
+
+      // 2) outDir outside .papercup/tmp/ subdirectories (patch/, .papercup/data/results/, game_scripts/, bare .papercup/tmp)
+      for (const badOutDir of ['patch', '.papercup/data/results', 'game_scripts', '.papercup/tmp']) {
+        const res = (await ossTool.execute(
+          'sec-outdir',
+          {
+            action: 'insert',
+            tool: 'vntextpatch',
+            sourceDir: '.papercup/tmp/unpacked/raw_cst',
+            jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+            outDir: badOutDir,
+          },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(res.isError, true, `Expected outDir outside .papercup/tmp/ to be blocked: ${badOutDir}`);
+        assert.ok(String(res.content?.[0]?.text || '').includes('.papercup/tmp/'));
+      }
+      assert.equal(fs.readdirSync(patchDir).length, 0);
+      assert.equal(fs.readdirSync(resultsDir).length, 0);
+      assert.equal(fs.readdirSync(gameScriptsDir).length, 0);
+
+      // 3) Symlink rejections on insert dirs and import_dir
+      const symOut = path.join(workspace, '.papercup', 'tmp', 'sym_rebuilt');
+      if (tryCreateSymlinkOrJunction(outsideDir, symOut, true)) {
+        const resSymOut = (await ossTool.execute(
+          'sec-sym-out',
+          {
+            action: 'insert',
+            tool: 'vntextpatch',
+            sourceDir: '.papercup/tmp/unpacked/raw_cst',
+            jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+            outDir: '.papercup/tmp/sym_rebuilt',
+          },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(resSymOut.isError, true, 'Symlink outDir must be rejected');
+      }
+
+      const symSrc = path.join(workspace, '.papercup', 'tmp', 'sym_src');
+      if (tryCreateSymlinkOrJunction(srcDir, symSrc, true)) {
+        const resSymSrc = (await ossTool.execute(
+          'sec-sym-src',
+          {
+            action: 'insert',
+            tool: 'vntextpatch',
+            sourceDir: '.papercup/tmp/sym_src',
+            jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+          },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(resSymSrc.isError, true, 'Symlink sourceDir must be rejected');
+      }
+
+      const extWithSym = path.join(root, 'ext-with-sym');
+      fs.mkdirSync(extWithSym, { recursive: true });
+      fs.writeFileSync(path.join(extWithSym, 'ok.ks'), '*start\nテスト\n', 'utf8');
+      const innerSymFile = path.join(extWithSym, 'leak.ks');
+      if (tryCreateSymlinkOrJunction(path.join(outsideDir, 'ep01.cst'), innerSymFile, false)) {
+        const resImportSym = (await ossTool.execute(
+          'sec-import-sym',
+          { action: 'import_dir', sourceDir: extWithSym },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(resImportSym.isError, true, 'import_dir must reject symlinks inside sourceDir');
+      }
+
+      const symImportRoot = path.join(root, 'sym-import-root');
+      if (tryCreateSymlinkOrJunction(extWithSym, symImportRoot, true)) {
+        const resImportRootSym = (await ossTool.execute(
+          'sec-import-root-sym',
+          { action: 'import_dir', sourceDir: symImportRoot },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(resImportRootSym.isError, true, 'import_dir must reject symlink sourceDir');
+      }
+
+      // 4) setup.exe installer rejection in install, unpack, and insert
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            tag_name: 'v1.0',
+            assets: [
+              {
+                name: 'VNTextPatch-setup.exe',
+                browser_download_url: 'https://github.com/arcusmaximus/VNTranslationTools/releases/download/v1.0/VNTextPatch-setup.exe',
+                size: 512,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+      try {
+        const installErr = (await ossTool.execute(
+          'sec-setup-install',
+          { action: 'install', tool: 'vntextpatch' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(installErr.isError, true);
+        const body = JSON.parse(installErr.content[0].text);
+        assert.equal(body.statusCode, 422);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      // Legacy cache containing only GARbro-setup.exe must NOT be treated as installed
+      const legacyGarbroDir = path.join(homeDir, 'tools', 'garbro-cli');
+      fs.mkdirSync(legacyGarbroDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyGarbroDir, 'GARbro-v1.5.44-setup.exe'), 'MZ-SETUP', 'ascii');
+      fs.writeFileSync(path.join(workspace, 'script.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(64)]));
+
+      const unpackSetupRes = (await ossTool.execute(
+        'sec-setup-unpack',
+        { action: 'unpack', tool: 'garbro-cli' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(unpackSetupRes.isError, true);
+      const unpackSetupJson = JSON.parse(unpackSetupRes.content[0].text);
+      assert.equal(unpackSetupJson.installed, false);
+      assert.ok(String(unpackSetupJson.installWarning || '').includes('setup.exe'));
+
+      // Tampered custom-bindings.json pointing directly to a setup.exe directory must also fail safely
+      fs.writeFileSync(
+        path.join(homeDir, 'tools', 'custom-bindings.json'),
+        JSON.stringify({ schema: 1, bindings: { vntextpatch: { dir: legacyGarbroDir } } }),
+        'utf8'
+      );
+      const insertSetupRes = (await ossTool.execute(
+        'sec-setup-insert',
+        {
+          action: 'insert',
+          tool: 'vntextpatch',
+          sourceDir: '.papercup/tmp/unpacked/raw_cst',
+          jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(insertSetupRes.isError, true);
+
+      // 5) garbro-gui blocked
+      const guiRes = (await ossTool.execute(
+        'sec-gui',
+        { action: 'unpack', tool: 'garbro-gui' as any },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(guiRes.isError, true);
+      assert.ok(String(guiRes.content?.[0]?.text || '').includes('garbro-gui is excluded'));
     });
   });
 });

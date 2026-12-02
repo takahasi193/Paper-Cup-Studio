@@ -10,9 +10,37 @@
  */
 
 import fs from 'node:fs';
+import path from 'node:path';
 import type { AssistantMessage, Context, ImageContent, Model, TextContent, Usage } from '@earendil-works/pi-ai';
 import type { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import type { SmokeVisionBridge, SmokeVisionDefect } from '../vn/smoke.js';
+
+export const MAX_VISION_SAMPLE_FRAMES = 6;
+
+/**
+ * Evenly sample up to `maxCount` frames for a single multimodal vision request while
+ * always preserving the first and last frame so large screenshot runs stay within
+ * payload / timeout limits without discarding frames from disk.
+ */
+export function selectVisionSampleFrames<T>(
+  frames: readonly T[],
+  maxCount = MAX_VISION_SAMPLE_FRAMES
+): T[] {
+  const limit = Number.isFinite(maxCount) ? Math.max(1, Math.floor(maxCount)) : MAX_VISION_SAMPLE_FRAMES;
+  if (frames.length <= limit) return [...frames];
+  if (limit === 1) return [frames[0]];
+
+  const picked: T[] = [];
+  const seen = new Set<number>();
+  for (let i = 0; i < limit; i++) {
+    const idx = Math.round((i * (frames.length - 1)) / (limit - 1));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      picked.push(frames[idx]);
+    }
+  }
+  return picked;
+}
 
 const REFUSAL_RE =
   /(?:content[_\s-]?filter|prohibited[_\s-]?content|safety|policy\s*violation|inappropriate|explicit|nsfw|i\s+(?:cannot|can't|am\s+unable\s+to)\s+(?:assist|help|view|analyze|process)|sorry,?\s*i\s+(?:cannot|can't)|无法(?:查看|分析|处理|协助|识别)|内容审查|敏感内容|违反.*政策)/i;
@@ -84,18 +112,52 @@ function loadPngImageContent(framePath: string): ImageContent | null {
 export function createSmokeVisionBridge(options: {
   getModel: () => Model<any> | undefined;
   getModelRuntime: () => ModelRuntime | undefined;
+  getVisionFallbackModel?: () => Model<any> | undefined;
   onUsage?: (provider: string, modelId: string, usage: Usage) => void;
 }): SmokeVisionBridge {
+  const resolveVisionModel = (): { model?: Model<any>; skipReason?: string } => {
+    const active = options.getModel();
+    if (active && modelSupportsVision(active)) {
+      return { model: active };
+    }
+    const fallback = options.getVisionFallbackModel?.();
+    if (fallback && modelSupportsVision(fallback)) {
+      return { model: fallback };
+    }
+    if (!active && !fallback) {
+      return {
+        skipReason:
+          '当前会话无可用视觉模型，可在全局 smoke.json（visionModel）或工作区 papercup.toml [vn.smoke]（vision_model = "provider/modelId"）中配置多模态视觉模型。',
+      };
+    }
+    if (active && !modelSupportsVision(active)) {
+      const fallbackNote = fallback
+        ? `；所配 fallback 模型 ${fallback.id} 同样不支持图像输入`
+        : '，且未配置支持图像的 visionModel';
+      return {
+        skipReason: `当前模型 ${active.id} 不支持图像输入${fallbackNote}（可在 smoke.json 配置 visionModel 或 papercup.toml [vn.smoke] 配置 vision_model = "provider/modelId"）。`,
+      };
+    }
+    return {
+      skipReason:
+        '当前模型不支持图像输入（可在 smoke.json 配置 visionModel 或 papercup.toml [vn.smoke] 配置 vision_model = "provider/modelId"）。',
+    };
+  };
+
   return {
     async locateStartButton(framePath, signal) {
-      const model = options.getModel();
       const runtime = options.getModelRuntime();
-      if (!model || !runtime) {
-        return { found: false, skippedReason: '当前会话无可用模型运行时，跳过标题按钮识别。' };
+      if (!runtime) {
+        return {
+          found: false,
+          skippedReason: '当前会话无可用模型运行时，跳过标题按钮识别（可在 smoke.json 或 [vn.smoke] 配置 visionModel）。',
+        };
       }
-      if (!modelSupportsVision(model)) {
-        return { found: false, skippedReason: `当前模型 ${model.id} 不支持图像输入，跳过标题按钮识别。` };
+      const resolved = resolveVisionModel();
+      if (!resolved.model) {
+        return { found: false, skippedReason: resolved.skipReason };
       }
+      const model = resolved.model;
       const img = loadPngImageContent(framePath);
       if (!img) {
         return { found: false, skippedReason: '标题截图不可读，跳过按钮识别。' };
@@ -103,14 +165,14 @@ export function createSmokeVisionBridge(options: {
 
       const context: Context = {
         systemPrompt:
-          'You inspect a visual novel screenshot to locate the main menu "Start / New Game / はじめから / START / 开始游戏" button. Distinguish carefully between: (1) splash/brand logo/disclaimer/warning screens -> no start button yet, return {"found": false}; (2) title menu screens with menu buttons -> return {"found": true, "xNorm": number, "yNorm": number, "label": string} where xNorm and yNorm are normalized [0.05..0.95] coordinates of the Start/New Game button center; (3) active in-game dialogue/gameplay screens -> already past title screen, return {"found": false}. Reply ONLY with a single JSON object.',
+          'You inspect a visual novel screenshot to classify the screen and locate the main menu "Start / New Game / はじめから / START / 开始游戏" button. Distinguish carefully between: (1) "splash": brand/engine logos, copyright, disclaimer, age-rating, or trial notices (not yet at title menu) -> {"found": false, "screenType": "splash"}; (2) "title": title menu screens with Start/New Game menu buttons -> {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} where xNorm and yNorm are normalized [0.05..0.95] coordinates of the Start/New Game button center; (3) "dialogue": active in-game dialogue, choices, or gameplay screens -> {"found": false, "screenType": "dialogue"}. Reply ONLY with a single JSON object.',
         messages: [
           {
             role: 'user',
             content: [
               {
                 type: 'text',
-                text: 'Determine whether this screenshot shows a title menu with a Start / New Game (はじめから / NEW GAME / START / 开始游戏) button. If it is a splash/logo/disclaimer screen (not yet at the title menu) or already an active dialogue/gameplay screen, return {"found": false}. Otherwise return {"found": true, "xNorm": number, "yNorm": number, "label": string}.',
+                text: 'Classify this screenshot as "splash" (brand/engine logo, disclaimer, age-rating, or trial notice), "title" (title menu with a Start / New Game / はじめから / NEW GAME / START / 开始游戏 button), or "dialogue" (active in-game dialogue, choice prompt, or gameplay). If "title", return {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string}. Otherwise return {"found": false, "screenType": "splash"|"dialogue"}.',
               },
               img,
             ],
@@ -136,16 +198,22 @@ export function createSmokeVisionBridge(options: {
         // like "explicit", "safety", or "inappropriate" in button labels is never misclassified as refusal.
         const obj = parseLooseJsonObject(text);
         if (obj && typeof obj.found === 'boolean') {
+          const rawScreenType = typeof obj.screenType === 'string' ? obj.screenType.trim().toLowerCase() : '';
+          const screenType: 'splash' | 'title' | 'dialogue' | undefined =
+            rawScreenType === 'splash' || rawScreenType === 'title' || rawScreenType === 'dialogue'
+              ? rawScreenType
+              : undefined;
           if (obj.found !== true) {
-            return { found: false };
+            return { found: false, ...(screenType ? { screenType } : {}) };
           }
           const x = Number(obj.xNorm);
           const y = Number(obj.yNorm);
           if (!Number.isFinite(x) || !Number.isFinite(y)) {
-            return { found: false };
+            return { found: false, ...(screenType ? { screenType } : {}) };
           }
           return {
             found: true,
+            screenType: screenType ?? 'title',
             xNorm: Math.max(0.05, Math.min(0.95, x)),
             yNorm: Math.max(0.05, Math.min(0.95, y)),
             label: typeof obj.label === 'string' ? obj.label : undefined,
@@ -167,42 +235,65 @@ export function createSmokeVisionBridge(options: {
     },
 
     async inspectFrames(frames, ctx, signal) {
-      const model = options.getModel();
       const runtime = options.getModelRuntime();
-      if (!model || !runtime) {
-        return { status: 'skipped', reason: '当前会话无可用模型运行时，已跳过视觉检查。', defects: [] };
-      }
-      if (!modelSupportsVision(model)) {
+      if (!runtime) {
         return {
           status: 'skipped',
-          reason: `当前模型 ${model.id} 不支持图像输入（纯文本模型），已降级为 warning。`,
+          reason: '当前会话无可用模型运行时，已跳过视觉检查（可在 smoke.json 或 [vn.smoke] 配置 visionModel）。',
           defects: [],
         };
       }
+      const resolved = resolveVisionModel();
+      if (!resolved.model) {
+        return {
+          status: 'skipped',
+          reason: resolved.skipReason,
+          defects: [],
+        };
+      }
+      const model = resolved.model;
 
+      const sampledFrames = selectVisionSampleFrames(frames, MAX_VISION_SAMPLE_FRAMES);
       const isPreTranslateProbe = ctx.probeMode === 'pre_translate';
+      const smokeMode = ctx.smokeMode ?? 'auto';
+      const isBootMode = smokeMode === 'boot';
+      const isDirectSceneMode = smokeMode === 'direct_scene';
       const contentParts: Array<TextContent | ImageContent> = [
         {
           type: 'text',
           text: [
-            `Inspect these ${frames.length} visual novel patch smoke-test screenshot(s) (target language: ${ctx.targetLang}).`,
+            `Inspect these ${sampledFrames.length} visual novel patch smoke-test screenshot(s) (target language: ${ctx.targetLang}, smokeMode: ${smokeMode}).`,
+            ...(frames.length > sampledFrames.length
+              ? [
+                  `Sampling note: showing ${sampledFrames.length} evenly sampled frames out of ${frames.length} captured frames (keeping first and last).`,
+                ]
+              : []),
             ...(isPreTranslateProbe
               ? [
                   'NOTE: This is a pre-translation 1-line smoke probe (only a single line was modified to verify engine loading/repacking/encoding). Remaining original Japanese dialogue is EXPECTED and NOT a defect.',
                 ]
               : []),
+            ...(isBootMode
+              ? [
+                  'BOOT MODE CHECK: Focus on boot health & Main Title screen rendering — verify a real title/boot screen rendered (no crash popup, not stuck on black screen) and inspect visible Title/UI text for mojibake, tofu_boxes, or text_overflow. Do NOT flag the absence of in-game dialogue or baked image title/menu buttons.',
+                ]
+              : isDirectSceneMode
+                ? [
+                    'DIRECT SCENE MODE CHECK: Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog, and untranslated_dialogue only in post-translate mode).',
+                  ]
+                : []),
             'Inspect ONLY the in-game canvas / client area; IGNORE OS non-client chrome (Windows window title bar, window borders, or native Win32 top menu bars if visible).',
             'Check ONLY for in-game localization/rendering defects:',
             '1. "error_dialog" (severity: "error"): engine crash popup or error dialog visible.',
             '2. "mojibake" (severity: "error"): garbled/corrupted characters or half-width katakana gibberish in in-game dialogue or in-game UI (ignore OS window title bar text).',
-            ...(!isPreTranslateProbe
+            ...(!isPreTranslateProbe && !isBootMode
               ? [
-                  '3. "untranslated_dialogue" (severity: "error"): dialogue box clearly still displays untranslated Japanese sentences (ignore baked image title/menu buttons).',
+                  '3. "untranslated_dialogue" (severity: "error"): applies ONLY to in-game dialogue boxes or interactive choice prompts that clearly still display untranslated Japanese sentences (explicitly IGNORE brand/engine splash logos, copyright/disclaimer/age-rating/trial notice screens, and baked image title/menu buttons).',
                 ]
               : []),
-            `${isPreTranslateProbe ? 3 : 4}. "tofu_boxes" (severity: "warning"): missing font glyphs shown as empty boxes/squares/question marks/missing-glyph middots ("·"), OR horizontally overlapping/colliding glyphs caused by GDI font fallback metrics mismatch (check carefully in both pre_translate and post_translate modes).`,
-            `${isPreTranslateProbe ? 4 : 5}. "text_overflow" (severity: "warning"): text clipping or overflowing outside the textbox.`,
-            `${isPreTranslateProbe ? 5 : 6}. "blank_or_black_screen" (severity: "error"): all or nearly all captured frames are solid black, solid white, or completely blank/unrendered (game stuck on black screen or failed to render title/dialogue).`,
+            `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "warning"): missing font glyphs shown as empty boxes/squares/question marks/missing-glyph middots ("·"), OR horizontally overlapping/colliding glyphs caused by GDI font fallback metrics mismatch (check carefully in both pre_translate and post_translate modes). IMPORTANT: IGNORE valid CJK fullwidth punctuation and corner brackets (「」「」『』【】[]（）) — never misflag closing brackets like 』 as missing-glyph boxes.`,
+            `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (severity: "warning"): text clipping or overflowing outside the textbox.`,
+            `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error"): ONLY when all or nearly all captured frames are solid black, solid white, or completely blank/unrendered (game stuck on black screen or failed to render title/dialogue). Do NOT flag a dark or black intro "title" frame as "blank_or_black_screen" when subsequent frames successfully render logos, menus, or dialogue.`,
             ctx.sampleTranslations.length
               ? `Sample expected translated lines: ${ctx.sampleTranslations.slice(0, 4).join(' | ')}`
               : '',
@@ -214,10 +305,10 @@ export function createSmokeVisionBridge(options: {
       ];
 
       let loadedCount = 0;
-      for (const f of frames) {
+      for (const f of sampledFrames) {
         const img = loadPngImageContent(f.path);
         if (!img) continue;
-        contentParts.push({ type: 'text', text: `Frame label: ${f.label}` });
+        contentParts.push({ type: 'text', text: `Frame label: ${f.label} (${path.basename(f.path)})` });
         contentParts.push(img);
         loadedCount++;
       }

@@ -16,13 +16,23 @@ import {
 } from '@/components/chat/MarkdownContent.js';
 import { getActiveSubagentRoles, getToolDisplayLabel } from '@/lib/toolLabels.js';
 import {
+  bindWorkbenchLocalTool,
+  buildWorkbenchReleaseZip,
   compactSession,
   compactSubagent,
   EngineeringStatus,
+  fetchQaEnhanceConfig,
+  fetchWorkbenchCorpus,
+  installWorkbenchTool,
+  openWorkbenchFolder,
   parseSlashCompactCommand,
+  pickWorkbenchToolDir,
   resolveEngineDisplay,
   submitChatForm,
+  unbindWorkbenchLocalTool,
   updateProviderApiKey,
+  updateQaEnhanceConfig,
+  updateWorkbenchCorpusRow,
 } from '@/lib/api.js';
 import {
   appendCompactionMessageIfMissing,
@@ -1102,6 +1112,317 @@ describe('Chat image attachments helper & multimodal UI contracts [imageAttachme
     assert.ok(
       appSrc.includes('modelSupportsImage={models.find((m) => m.key === (selectedModel || models[0]?.key))?.supportsImage}'),
       'App.tsx must pass active model supportsImage down to SubagentTaskView'
+    );
+  });
+});
+
+describe('Single-track Agent convergence, Settings OSS Toolbox & EngineeringPanel/CorpusEditorDialog contracts', () => {
+  it('enforces removal of web/src/components/workbench/ and absence of dual-mode AppViewMode switchers across App/TopBar/Sidebar', () => {
+    assert.equal(
+      fs.existsSync(path.join(WEB_SRC_DIR, 'components', 'workbench')),
+      false,
+      'web/src/components/workbench/ must be removed in single-track convergence'
+    );
+
+    const topBarSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'layout', 'TopBar.tsx'),
+      'utf8'
+    );
+    const sidebarSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'layout', 'Sidebar.tsx'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'App.tsx'), 'utf8');
+
+    const forbiddenDualModeTokens = [
+      'AppViewMode',
+      'APP_VIEW_MODE_KEY',
+      'WorkbenchShell',
+      'CopilotDrawer',
+      'viewMode',
+      'onChangeViewMode',
+      'ensureCopilotOpen',
+      'AI 副驾驶',
+    ];
+    for (const [label, src] of [
+      ['App.tsx', appSrc],
+      ['TopBar.tsx', topBarSrc],
+      ['Sidebar.tsx', sidebarSrc],
+    ] as const) {
+      for (const token of forbiddenDualModeTokens) {
+        assert.equal(
+          src.includes(token),
+          false,
+          `${label} must not retain dual-mode symbol/label "${token}"`
+        );
+      }
+    }
+
+    // TopBar & Sidebar always expose single-track 工程状态 controls
+    assert.ok(
+      topBarSrc.includes('aria-label="工程状态面板"') && topBarSrc.includes('title="工程状态"'),
+      'TopBar.tsx must label the right panel toggle 工程状态面板 / 工程状态'
+    );
+    assert.ok(
+      sidebarSrc.includes('>工程状态</span>') && !sidebarSrc.includes('engineeringPanelLabel'),
+      'Sidebar.tsx must render static 工程状态 button without engineeringPanelLabel'
+    );
+
+    // App.tsx single-track layout: main stage + EngineeringPanel in desktop aside & mobile Drawer + SettingsDialog wiring
+    assert.ok(
+      /new IntersectionObserver[\s\S]*?\},\s*\[activeSubagentView,\s*isEngineeringOpen\]\);/.test(appSrc),
+      'App.tsx IntersectionObserver effect must depend on [activeSubagentView, isEngineeringOpen]'
+    );
+    assert.ok(
+      /<main[\s\S]*?subagentViewProps \? \([\s\S]*?<SubagentTaskView[\s\S]*?\) : \([\s\S]*?<EmptyState[\s\S]*?<MessageItem[\s\S]*?pc-scroll-bottom-wrap[\s\S]*?<Composer[\s\S]*?<\/main>/.test(
+        appSrc
+      ),
+      'App.tsx <main> must render pure single-track Agent stage directly'
+    );
+    assert.ok(
+      /<aside[\s\S]*?<EngineeringPanel[\s\S]*?workbenchState=\{workbenchState\}[\s\S]*?<\/aside>/.test(appSrc) &&
+        /<Drawer[\s\S]*?id=\{engineeringDrawerId\}[\s\S]*?<EngineeringPanel[\s\S]*?workbenchState=\{workbenchState\}[\s\S]*?<\/Drawer>/.test(
+          appSrc
+        ),
+      'App.tsx must render <EngineeringPanel workbenchState={workbenchState} /> in both desktop <aside> and mobile <Drawer>'
+    );
+    assert.ok(
+      /<SettingsDialog[\s\S]*?onToolsUpdated=\{\(\) => void refreshEngineeringStatus\(true\)\}[\s\S]*?onShowToast=\{pushToast\}/.test(
+        appSrc
+      ),
+      'App.tsx must wire onToolsUpdated and onShowToast into SettingsDialog'
+    );
+  });
+
+  it('verifies SettingsDialog OSS Toolbox wiring (fetchWorkbenchState, install, pick/bind/unbind, installWarning) and api.ts contracts', async () => {
+    const settingsSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'dialogs', 'SettingsDialog.tsx'),
+      'utf8'
+    );
+    const apiSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'lib', 'api.ts'), 'utf8');
+
+    // api.ts Stage 2B types & OSS/corpus/release endpoints
+    assert.ok(
+      apiSrc.includes('vntextpatch_scripts?: number;') &&
+        apiSrc.includes("needsSecondaryDecode: 'freemote-psb' | 'unrpyc' | 'vntextpatch' | null;"),
+      'web/src/lib/api.ts must declare vntextpatch_scripts and vntextpatch in WorkbenchDetectionReport'
+    );
+
+    // SettingsDialog OSS Toolbox wiring
+    assert.ok(
+      settingsSrc.includes("const OSS_TOOL_IDS = ['garbro-cli', 'freemote-psb', 'vntextpatch', 'unrpyc'] as const;") &&
+        settingsSrc.includes('fetchWorkbenchState(false, signal)') &&
+        settingsSrc.includes('installWorkbenchTool(curatedId)') &&
+        settingsSrc.includes('pickWorkbenchToolDir(provider.customBoundDir || undefined)') &&
+        settingsSrc.includes('bindWorkbenchLocalTool(provider.id, picked.path)') &&
+        settingsSrc.includes('unbindWorkbenchLocalTool(provider.id)') &&
+        settingsSrc.includes('onToolsUpdated?.()') &&
+        settingsSrc.includes('provider.installWarning') &&
+        settingsSrc.includes('provider.customBoundDir') &&
+        settingsSrc.includes('provider.executablePath') &&
+        settingsSrc.includes('已绑定本机目录') &&
+        settingsSrc.includes('已缓存') &&
+        settingsSrc.includes('未安装') &&
+        settingsSrc.includes('一键安装') &&
+        settingsSrc.includes('绑定本机目录') &&
+        settingsSrc.includes('重新绑定') &&
+        settingsSrc.includes('解绑'),
+      'SettingsDialog.tsx must wire full OSS Toolbox management, status badges, installWarning, and local binding actions'
+    );
+
+    // Runtime fetch payload verification for OSS, corpus, and release API helpers
+    const origFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method, body: init?.body ? String(init.body) : undefined });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          canceled: false,
+          path: 'D:/Tools/GARbro',
+          bindingGroup: 'garbro',
+          toolId: 'garbro-mod',
+          total: 0,
+          filteredTotal: 0,
+          page: 1,
+          pageSize: 30,
+          stats: { total: 0, translated: 0, untranslated: 0, qaIssues: 0 },
+          rows: [],
+          row: {
+            id: 's#1',
+            track: 'scenario',
+            file: 'ch01.ks',
+            line: 1,
+            scene: 'ch01',
+            speaker: '',
+            kind: 'say',
+            source: 'テスト',
+            target: '测试',
+            translated: true,
+            qaIssues: [],
+          },
+          zipPath: 'E:/ws/.papercup/data/release/ws-patch.zip',
+          zipRel: '.papercup/data/release/ws-patch.zip',
+          fileCount: 2,
+          totalBytes: 128,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      await installWorkbenchTool('garbro-mod');
+      await pickWorkbenchToolDir('D:/Tools');
+      await bindWorkbenchLocalTool('garbro-cli', 'D:/Tools/GARbro');
+      await unbindWorkbenchLocalTool('garbro-cli');
+      await fetchWorkbenchCorpus({ track: 'scenario', filter: 'qa_issue', search: 'foo', page: 2, pageSize: 30 });
+      await updateWorkbenchCorpusRow({ id: 's#1', track: 'scenario', target: '测试' });
+      await buildWorkbenchReleaseZip();
+      await openWorkbenchFolder('patch');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    assert.equal(calls[0].url, '/api/workbench/tools/garbro-mod/install');
+    assert.equal(calls[0].method, 'POST');
+    assert.equal(calls[1].url, '/api/workbench/tools/pick-dir');
+    assert.equal(calls[1].method, 'POST');
+    assert.deepEqual(JSON.parse(calls[1].body || '{}'), { initialDir: 'D:/Tools' });
+    assert.equal(calls[2].url, '/api/workbench/tools/garbro-cli/bind-local');
+    assert.equal(calls[2].method, 'POST');
+    assert.deepEqual(JSON.parse(calls[2].body || '{}'), { dirPath: 'D:/Tools/GARbro' });
+    assert.equal(calls[3].url, '/api/workbench/tools/garbro-cli/bind-local');
+    assert.equal(calls[3].method, 'DELETE');
+    assert.equal(calls[4].url, '/api/workbench/corpus?track=scenario&filter=qa_issue&search=foo&page=2&pageSize=30');
+    assert.equal(calls[5].url, '/api/workbench/corpus/row');
+    assert.equal(calls[5].method, 'PATCH');
+    assert.deepEqual(JSON.parse(calls[5].body || '{}'), { id: 's#1', track: 'scenario', target: '测试' });
+    assert.equal(calls[6].url, '/api/workbench/release/zip');
+    assert.equal(calls[6].method, 'POST');
+    assert.equal(calls[7].url, '/api/workbench/open-folder');
+    assert.equal(calls[7].method, 'POST');
+    assert.deepEqual(JSON.parse(calls[7].body || '{}'), { target: 'patch' });
+  });
+
+  it('verifies EngineeringPanel & CorpusEditorDialog wire corpus inline edit + QA refresh, smoke screenshot preview, and release ZIP / open folder', () => {
+    const engPanelSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'engineering', 'EngineeringPanel.tsx'),
+      'utf8'
+    );
+    const corpusDialogSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'dialogs', 'CorpusEditorDialog.tsx'),
+      'utf8'
+    );
+
+    // EngineeringPanel.tsx workspace utilities & artifacts
+    assert.ok(
+      engPanelSrc.includes('工作区工具与产物') &&
+        engPanelSrc.includes('精修双语语料') &&
+        engPanelSrc.includes('setCorpusDialogOpen(true)') &&
+        engPanelSrc.includes('<CorpusEditorDialog') &&
+        engPanelSrc.includes('onCorpusUpdated={() => void handleRefresh()}') &&
+        engPanelSrc.includes('查看冒烟截图') &&
+        engPanelSrc.includes('setScreenshotDialogOpen(true)') &&
+        engPanelSrc.includes('smokeReport?.screenshotUrls') &&
+        engPanelSrc.includes('activeShot.url') &&
+        engPanelSrc.includes('上一张') &&
+        engPanelSrc.includes('下一张') &&
+        engPanelSrc.includes('打包发布 ZIP') &&
+        engPanelSrc.includes('buildWorkbenchReleaseZip()') &&
+        engPanelSrc.includes('打开补丁目录') &&
+        engPanelSrc.includes("openWorkbenchFolder('patch')"),
+      'EngineeringPanel.tsx must wire CorpusEditorDialog, smoke screenshot preview dialog, release ZIP build, and patch folder opening'
+    );
+
+    // CorpusEditorDialog.tsx inline edit + QA refresh + filters/pagination
+    assert.ok(
+      corpusDialogSrc.includes('fetchWorkbenchCorpus({') &&
+        corpusDialogSrc.includes('updateWorkbenchCorpusRow({') &&
+        corpusDialogSrc.includes('onCorpusUpdated?.()') &&
+        corpusDialogSrc.includes('row.qaIssues.map') &&
+        corpusDialogSrc.includes('<textarea') &&
+        corpusDialogSrc.includes('QA 告警') &&
+        corpusDialogSrc.includes('handleSaveRow(row)'),
+      'CorpusEditorDialog.tsx must wire bilingual corpus query, inline textarea edit, row save with QA refresh, and QA badge rendering'
+    );
+  });
+
+  it('verifies api.ts fetchQaEnhanceConfig/updateQaEnhanceConfig contracts and SettingsDialog QA Enhance wiring', async () => {
+    const apiSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'lib', 'api.ts'), 'utf8');
+    const settingsSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'dialogs', 'SettingsDialog.tsx'),
+      'utf8'
+    );
+
+    // 1. api.ts exports types & fetch/update helpers
+    assert.ok(
+      apiSrc.includes('export interface QaEnhanceConfig') &&
+        apiSrc.includes('export interface QaEnhanceWorkspaceOverride') &&
+        apiSrc.includes('export interface QaEnhanceConfigState') &&
+        apiSrc.includes('export async function fetchQaEnhanceConfig(') &&
+        apiSrc.includes('export async function updateQaEnhanceConfig('),
+      'web/src/lib/api.ts must export QaEnhanceConfig types and fetchQaEnhanceConfig/updateQaEnhanceConfig helpers'
+    );
+
+    // 2. Runtime fetch contract verification for fetchQaEnhanceConfig & updateQaEnhanceConfig
+    const origFetch = globalThis.fetch;
+    const calls: Array<{ url: string; method?: string; body?: string }> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method, body: init?.body ? String(init.body) : undefined });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          global: { enabled: true, model: 'deepseek/deepseek-chat', autoApplyFixes: true, maxMapChunkLines: 300 },
+          workspaceOverride: null,
+          effective: { enabled: true, model: 'deepseek/deepseek-chat', autoApplyFixes: true, maxMapChunkLines: 300 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    try {
+      const cfg = await fetchQaEnhanceConfig();
+      assert.equal(cfg.effective.maxMapChunkLines, 300);
+      const updated = await updateQaEnhanceConfig({
+        enabled: true,
+        model: 'deepseek/deepseek-chat',
+        autoApplyFixes: true,
+        maxMapChunkLines: 300,
+      });
+      assert.equal(updated.ok, true);
+      assert.equal(updated.global.enabled, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    assert.equal(calls[0].url, '/api/qa-enhance/config');
+    assert.equal(calls[0].method, undefined);
+    assert.equal(calls[1].url, '/api/qa-enhance/config');
+    assert.equal(calls[1].method, 'POST');
+    assert.deepEqual(JSON.parse(calls[1].body || '{}'), {
+      enabled: true,
+      model: 'deepseek/deepseek-chat',
+      autoApplyFixes: true,
+      maxMapChunkLines: 300,
+    });
+
+    // 3. SettingsDialog.tsx wires QA enhance load, toggles, model input, chunk lines input, workspace override badge, and save handler
+    assert.ok(
+      settingsSrc.includes('fetchQaEnhanceConfig(controller.signal)') &&
+        settingsSrc.includes('updateQaEnhanceConfig({') &&
+        settingsSrc.includes('handleSaveQaEnhance') &&
+        settingsSrc.includes('翻译质量增强（剧情树与人物画像 QA）') &&
+        settingsSrc.includes('name="qaEnhanceEnabled"') &&
+        settingsSrc.includes('启用翻译后剧情树与人物画像 QA 增强') &&
+        settingsSrc.includes('name="qaEnhanceAutoApplyFixes"') &&
+        settingsSrc.includes('高置信度语义修订自动回写') &&
+        settingsSrc.includes('name="qaEnhanceModel"') &&
+        settingsSrc.includes('摘要与分析模型（可选）') &&
+        settingsSrc.includes('name="qaEnhanceMaxMapChunkLines"') &&
+        settingsSrc.includes('papercup.toml [vn.qa_enhance]') &&
+        settingsSrc.includes('工作区覆写') &&
+        settingsSrc.includes('保存增强配置'),
+      'SettingsDialog.tsx must wire QA enhance toggles, optional model input, max chunk lines input, workspace override indicator, and save handler'
     );
   });
 });

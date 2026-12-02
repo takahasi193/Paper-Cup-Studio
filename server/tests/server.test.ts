@@ -780,9 +780,10 @@ async function runTests() {
 
       assert(
         !capturedReverserSystem.includes('EARLY_BLOCKER: CP932_VS_ZH_CN') &&
-          capturedReverserSystem.includes('PAPERCUP_TARGET_ENCODING') &&
+          capturedReverserSystem.includes('PAPERCUP_CHAR_REMAP_PATH') &&
+          capturedReverserSystem.includes('vn_adapter_verify') &&
           capturedReverserSystem.includes('vn_learn_skill'),
-        `Reverser system prompt should embed non-blocking CP932 delta-patch reversing guidelines`
+        `Reverser system prompt should embed non-blocking v2/CP932 delta-patch reversing guidelines`
       );
       assert(
         learnEvents.some(
@@ -2910,12 +2911,11 @@ async function runTests() {
               const revPrompt = sysMsg ? getSystemMessageText(sysMsg) : String((res.session as any).agent.state.systemPrompt || '');
               // Generic reverser contract assertions (no single-game file literals)
               assert(
-                revPrompt.includes('extract.py') &&
-                  revPrompt.includes('03-text-mapping.json') &&
-                  revPrompt.includes('raster') &&
-                  revPrompt.includes('unpackedDir') &&
+                revPrompt.includes('vn-reverse-engineering') &&
+                  revPrompt.includes('vn_adapter_verify') &&
+                  revPrompt.includes('vn_learn_skill') &&
                   revPrompt.includes('system/UI'),
-                `reverser prompt must instruct generic system/UI audit & post-unpack skill packaging, got: ${revPrompt.slice(0, 400)}`
+                `reverser prompt must instruct generic system/UI audit & v2/legacy skill packaging, got: ${revPrompt.slice(0, 400)}`
               );
               return fauxAssistantMessage([
                 fauxToolCall(
@@ -7807,7 +7807,31 @@ async function runTests() {
       const relSkipped = releaseVnPatch(ws31, { dryRun: true });
       assert(relSkipped.includes('已显式跳过门禁'), `Expected release note to record skip override: ${relSkipped}`);
 
-      // Passing run (with non-blocking vision warning) resets repairRound=0 and unlocks normal vn_accept
+      // Pre-launch hard-block: re-running formal manifest smoke with identical results/scenario.jsonl after repairLimitReached=true MUST NOT invoke driver
+      let blockedDriverCalls = 0;
+      const blockedDriver: SmokeExecutionDriver = {
+        async run() {
+          blockedDriverCalls += 1;
+          throw new Error('blocked driver must not be invoked');
+        },
+      };
+      const smokeHardBlocked = await runVnSmokeTest(ws31, {
+        driver: blockedDriver,
+        skipVision: true,
+      });
+      assert(
+        smokeHardBlocked.ok === false &&
+          smokeHardBlocked.repairLimitReached === true &&
+          smokeHardBlocked.repairRound === 2 &&
+          blockedDriverCalls === 0,
+        `Expected pre-launch hard-block without spawning driver when resultsDigest unchanged, got: ${JSON.stringify(smokeHardBlocked)}`
+      );
+
+      // Modifying results/scenario.jsonl & rebuilding patch unlocks smoke gate; passing run (with non-blocking vision warning) resets repairRound=0 and unlocks normal vn_accept
+      writeResults31('早安，世界！（已修复）[p]');
+      const patchDir31Pass = path.join(root31, 'patch-31-pass');
+      const wb31Pass = await writebackVnCopy(ws31, { dest: patchDir31Pass });
+      const manifest31Pass = String(wb31Pass.manifest_path);
       const mockPassDriver: SmokeExecutionDriver = {
         async run(input) {
           const f1 = path.join(input.framesDir, '01_title.png');
@@ -7829,11 +7853,12 @@ async function runTests() {
               { label: 'title', step: 0, path: f1, hash: 'h1', width: 1, height: 1 },
               { label: 'dialogue_start', step: 2, path: f2, hash: 'h2', width: 1, height: 1 },
             ],
-            textractorLines: ['早上好，世界。', '今天天气真好呢。'],
+            textractorLines: ['早安，世界！（已修复）', '今天天气真好呢。'],
           };
         },
       };
       const smokePass = await runVnSmokeTest(ws31, {
+        patchManifest: manifest31Pass,
         driver: mockPassDriver,
         vision: {
           inspectFrames: async () => ({
@@ -7853,7 +7878,7 @@ async function runTests() {
       );
 
       const accAfterPass = acceptVnRelease(ws31, {
-        archive: manifest31,
+        archive: manifest31Pass,
         track: 'scenario',
         input: '.papercup/data/results/scenario.jsonl',
       });
@@ -8467,7 +8492,25 @@ async function runTests() {
       `Failure diagnostics retention must be capped at 3 runs (ran 6 failures), got ${failureRuns.length}: ${JSON.stringify(failureRuns)}`
     );
 
-    // Passing smoke run must NOT create a new failure directory and keeps cap at 3
+    // Updating results/scenario.jsonl unlocks formal smoke after repairLimitReached; passing run must NOT create a new failure directory and keeps cap at 3
+    fs.writeFileSync(
+      path.join(ws32, '.papercup', 'data', 'results', 'scenario.jsonl'),
+      buildRows32
+        .map((r, i) =>
+          JSON.stringify({
+            id: r.id,
+            file: r.file,
+            line: r.line,
+            kind: r.kind,
+            track: 'scenario',
+            source: r.source ?? r.text,
+            target: i === 0 ? '测试台词一（已修复）。[p]' : '测试台词二。[p]',
+            ok: true,
+          })
+        )
+        .join('\n') + '\n',
+      'utf8'
+    );
     const passRep32 = await runVnSmokeTest(ws32, {
       patchManifest: manifest32,
       driver: {
@@ -8484,7 +8527,7 @@ async function runTests() {
             hungDetected: false,
             frozenScreen: false,
             frames: [],
-            textractorLines: ['测试台词一。', '测试台词二。'],
+            textractorLines: ['测试台词一（已修复）。', '测试台词二。'],
           };
         },
       },
@@ -11560,6 +11603,472 @@ async function runTests() {
         await new Promise<void>((resolve) => httpServer37!.close(() => resolve()));
       }
       (svc37 as any).disposeCurrentSessionState?.(true);
+    }
+  });
+
+  console.log('\n38. Verifying Integrated VN Localization Workbench HTTP API routes & security bounds...');
+  await withIsolatedHomeAndEnv('papercup-wb-http-', async ({ root: root38, ws: ws38 }) => {
+    fs.writeFileSync(
+      path.join(ws38, 'papercup.toml'),
+      '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nresidue_check = true\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(ws38, 'Game.exe'), Buffer.concat([Buffer.from('MZ'), Buffer.alloc(62, 0)]));
+
+    const extDir38 = path.join(root38, 'external_kag');
+    fs.mkdirSync(path.join(extDir38, 'scenario'), { recursive: true });
+    fs.writeFileSync(
+      path.join(extDir38, 'scenario', 'first.ks'),
+      [
+        '*start',
+        '[title name="第一章"]',
+        '[ptext layer="0" text="セーブ"]',
+        '【アリス】「おはようございます！」[p]',
+        '【ボブ】「今日もいい天気ですね。」',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const localGarbroDir38 = path.join(root38, 'local_garbro_portable');
+    fs.mkdirSync(localGarbroDir38, { recursive: true });
+    fs.writeFileSync(path.join(localGarbroDir38, 'GARbro.Console.exe'), Buffer.concat([Buffer.from('MZ'), Buffer.alloc(62, 0)]));
+    fs.writeFileSync(path.join(localGarbroDir38, 'GARbro.GUI.exe'), Buffer.concat([Buffer.from('MZ'), Buffer.alloc(62, 0)]));
+
+    const svc38 = new AgentService(ws38, {
+      sessionMode: 'memory',
+      folderPicker: async () => ({ canceled: false, path: localGarbroDir38 }),
+    });
+    const router38 = createApiRouter(svc38);
+    try {
+      // 1) GET /api/workbench/state
+      const stateRes = await router38.request('/api/workbench/state');
+      assert(stateRes.status === 200, `Expected 200 from GET /api/workbench/state, got ${stateRes.status}`);
+      const stateBody = await stateRes.json();
+      assert(
+        path.resolve(stateBody.workspace) === path.resolve(ws38) &&
+          Array.isArray(stateBody.toolProviders) &&
+          stateBody.toolProviders.length >= 5 &&
+          stateBody.detection?.container?.primaryExe?.name === 'Game.exe',
+        `Unexpected initial workbench state: ${JSON.stringify(stateBody)}`
+      );
+
+      // 2) POST /api/workbench/detect
+      const detectRes = await router38.request('/api/workbench/detect', { method: 'POST' });
+      assert(detectRes.status === 200, `Expected 200 from POST /api/workbench/detect, got ${detectRes.status}`);
+      const detectBody = await detectRes.json();
+      assert(
+        detectBody.ok === true && detectBody.detection?.container?.primaryExe?.name === 'Game.exe',
+        `Unexpected detect response: ${JSON.stringify(detectBody)}`
+      );
+
+      // 3) POST /api/workbench/unpack/import
+      const importRes = await router38.request('/api/workbench/unpack/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sourceDir: extDir38 }),
+      });
+      assert(importRes.status === 200, `Expected 200 from POST /api/workbench/unpack/import, got ${importRes.status}`);
+      const importBody = await importRes.json();
+      assert(
+        importBody.ok === true &&
+          importBody.fileCount === 1 &&
+          importBody.payload?.counts?.kag_ks === 1 &&
+          importBody.payload?.readyForBuiltinClassify === true,
+        `Unexpected unpack/import response: ${JSON.stringify(importBody)}`
+      );
+
+      // 4) POST /api/workbench/extract
+      const extractRes = await router38.request('/api/workbench/extract', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ engine: 'kirikiri' }),
+      });
+      assert(extractRes.status === 200, `Expected 200 from POST /api/workbench/extract, got ${extractRes.status}`);
+      const extractBody = await extractRes.json();
+      assert(
+        extractBody.ok === true && extractBody.counts?.scenarioTotal >= 2 && extractBody.counts?.uiTotal >= 2,
+        `Unexpected extract counts: ${JSON.stringify(extractBody)}`
+      );
+
+      // 5) POST /api/workbench/roster/prepare
+      const rosterRes = await router38.request('/api/workbench/roster/prepare', { method: 'POST' });
+      assert(rosterRes.status === 200, `Expected 200 from POST /api/workbench/roster/prepare, got ${rosterRes.status}`);
+      const rosterBody = await rosterRes.json();
+      assert(
+        rosterBody.ok === true &&
+          rosterBody.form?.kind === 'character_roster' &&
+          rosterBody.form?.status === 'pending' &&
+          rosterBody.form?.items?.some((it: any) => it.sourceName === 'アリス'),
+        `Unexpected roster/prepare response: ${JSON.stringify(rosterBody)}`
+      );
+
+      // 6) GET /api/workbench/corpus
+      const corpusRes = await router38.request('/api/workbench/corpus?track=scenario&page=1&pageSize=20');
+      assert(corpusRes.status === 200, `Expected 200 from GET /api/workbench/corpus, got ${corpusRes.status}`);
+      const corpusBody = await corpusRes.json();
+      assert(
+        corpusBody.filteredTotal >= 2 && Array.isArray(corpusBody.rows) && corpusBody.rows.length >= 2,
+        `Unexpected corpus query response: ${JSON.stringify(corpusBody)}`
+      );
+      const targetRow = corpusBody.rows.find((r: any) => String(r.source).includes('おはようございます')) ?? corpusBody.rows[0];
+      assert(targetRow && targetRow.id, 'Expected a scenario corpus row');
+
+      // 7) PATCH /api/workbench/corpus/row (with QA issue -> POST /api/workbench/qa blocked, then fixed -> ok)
+      const badPatchRes = await router38.request('/api/workbench/corpus/row', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: targetRow.id, track: 'scenario', target: '早上好！あ[p' }),
+      });
+      assert(badPatchRes.status === 200, `Expected 200 from PATCH /api/workbench/corpus/row (bad target), got ${badPatchRes.status}`);
+      const badPatchBody = await badPatchRes.json();
+      assert(
+        badPatchBody.ok === true && Array.isArray(badPatchBody.row?.qaIssues) && badPatchBody.row.qaIssues.length > 0,
+        `Expected refreshed qaIssues on bad inline edit, got ${JSON.stringify(badPatchBody)}`
+      );
+
+      const qaBadRes = await router38.request('/api/workbench/qa', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert(qaBadRes.status === 200, `Expected 200 from POST /api/workbench/qa, got ${qaBadRes.status}`);
+      const qaBadBody = await qaBadRes.json();
+      assert(
+        qaBadBody.ok === false && qaBadBody.stats?.qaIssues >= 1,
+        `Expected QA failure when corpus row has qaIssues, got ${JSON.stringify(qaBadBody)}`
+      );
+
+      const cleanTarget = String(targetRow.source).includes('[p]') ? '早上好！[p]' : '早上好！';
+      const fixPatchRes = await router38.request('/api/workbench/corpus/row', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: targetRow.id, track: 'scenario', target: cleanTarget }),
+      });
+      assert(fixPatchRes.status === 200, `Expected 200 from PATCH /api/workbench/corpus/row (clean target), got ${fixPatchRes.status}`);
+      const fixPatchBody = await fixPatchRes.json();
+      assert(
+        fixPatchBody.ok === true && Array.isArray(fixPatchBody.row?.qaIssues) && fixPatchBody.row.qaIssues.length === 0,
+        `Expected zero qaIssues after clean inline edit, got ${JSON.stringify(fixPatchBody)}`
+      );
+
+      const qaOkRes = await router38.request('/api/workbench/qa', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert(qaOkRes.status === 200, `Expected 200 from POST /api/workbench/qa after fix, got ${qaOkRes.status}`);
+      const qaOkBody = await qaOkRes.json();
+      assert(
+        qaOkBody.ok === true && qaOkBody.stats?.qaIssues === 0,
+        `Expected QA pass after fixing corpus row, got ${JSON.stringify(qaOkBody)}`
+      );
+
+      // 8) POST /api/workbench/release/zip (400 when patch/ missing, then 200 after staging dummy patch/)
+      const zipMissingRes = await router38.request('/api/workbench/release/zip', { method: 'POST' });
+      assert(zipMissingRes.status === 400, `Expected 400 from POST /api/workbench/release/zip when patch/ missing, got ${zipMissingRes.status}`);
+
+      fs.mkdirSync(path.join(ws38, 'patch'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws38, 'patch', 'patch_manifest.json'),
+        JSON.stringify({ schema: 1, format: 'papercup-delta-patch', artifacts: [{ target: 'patch/data.txt', kind: 'file', bytes: 5 }] }),
+        'utf8'
+      );
+      fs.writeFileSync(path.join(ws38, 'patch', 'data.txt'), 'hello', 'utf8');
+      fs.writeFileSync(path.join(ws38, '补丁说明.md'), '# 补丁说明\n仅供个人学习。\n', 'utf8');
+
+      const zipOkRes = await router38.request('/api/workbench/release/zip', { method: 'POST' });
+      assert(zipOkRes.status === 200, `Expected 200 from POST /api/workbench/release/zip, got ${zipOkRes.status}`);
+      const zipOkBody = await zipOkRes.json();
+      assert(
+        zipOkBody.ok === true && zipOkBody.fileCount === 3 && fs.existsSync(zipOkBody.zipPath),
+        `Unexpected release/zip response: ${JSON.stringify(zipOkBody)}`
+      );
+      const zipFileBytes = fs.readFileSync(zipOkBody.zipPath);
+      assert(
+        zipFileBytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])) &&
+          zipFileBytes.includes(Buffer.from([0x50, 0x4b, 0x05, 0x06])),
+        'Created release ZIP must contain valid local file header and EOCD signatures'
+      );
+
+      // 9) Security negative checks
+      const badFrameRes = await router38.request('/api/workbench/smoke/frame/frames/..%2Fsecret.png');
+      assert(
+        badFrameRes.status === 400 || badFrameRes.status === 403,
+        `Expected 400/403 on path traversal smoke frame request, got ${badFrameRes.status}`
+      );
+
+      const badFolderRes = await router38.request('/api/workbench/open-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ target: 'etc' }),
+      });
+      assert(
+        badFolderRes.status === 400,
+        `Expected 400 on unallowlisted open-folder target, got ${badFolderRes.status}`
+      );
+
+      // 10) Local tool directory pick, bind-local (negative 400/404 -> positive 200 -> state check -> DELETE unbind -> restored)
+      const pickToolRes = await router38.request('/api/workbench/tools/pick-dir', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      assert(pickToolRes.status === 200, `Expected 200 from POST /api/workbench/tools/pick-dir, got ${pickToolRes.status}`);
+      const pickToolBody = await pickToolRes.json();
+      assert(
+        pickToolBody.ok === true && pickToolBody.canceled === false && pickToolBody.path === localGarbroDir38,
+        `Unexpected pick-dir response: ${JSON.stringify(pickToolBody)}`
+      );
+
+      const bindMissingRes = await router38.request('/api/workbench/tools/garbro-cli/bind-local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dirPath: path.join(root38, 'nonexistent_garbro') }),
+      });
+      assert(bindMissingRes.status === 404, `Expected 404 binding nonexistent dir, got ${bindMissingRes.status}`);
+
+      const bindInvalidDirRes = await router38.request('/api/workbench/tools/garbro-cli/bind-local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dirPath: extDir38 }),
+      });
+      assert(bindInvalidDirRes.status === 400, `Expected 400 binding dir without GARbro exes, got ${bindInvalidDirRes.status}`);
+
+      const bindOkRes = await router38.request('/api/workbench/tools/garbro-cli/bind-local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dirPath: localGarbroDir38 }),
+      });
+      assert(bindOkRes.status === 200, `Expected 200 binding valid local GARbro dir, got ${bindOkRes.status}`);
+      const bindOkBody = await bindOkRes.json();
+      const localGarbroReal38 = fs.realpathSync(localGarbroDir38);
+      assert(
+        bindOkBody.ok === true &&
+          bindOkBody.bindingGroup === 'garbro' &&
+          bindOkBody.boundDir === localGarbroReal38 &&
+          Array.isArray(bindOkBody.detectedExecutables) &&
+          bindOkBody.detectedExecutables.includes('GARbro.Console.exe'),
+        `Unexpected bind-local response: ${JSON.stringify(bindOkBody)}`
+      );
+
+      const stateBoundRes = await router38.request('/api/workbench/state?refresh=1');
+      assert(stateBoundRes.status === 200, `Expected 200 from GET /api/workbench/state?refresh=1, got ${stateBoundRes.status}`);
+      const stateBoundBody = await stateBoundRes.json();
+      const cliBoundProvider = stateBoundBody.toolProviders?.find((p: any) => p.id === 'garbro-cli');
+      const guiBoundProvider = stateBoundBody.toolProviders?.find((p: any) => p.id === 'garbro-gui');
+      assert(
+        cliBoundProvider?.installed === true &&
+          cliBoundProvider?.source === 'custom_dir' &&
+          cliBoundProvider?.customBoundDir === localGarbroReal38 &&
+          guiBoundProvider?.installed === true &&
+          guiBoundProvider?.source === 'custom_dir' &&
+          guiBoundProvider?.customBoundDir === localGarbroReal38,
+        `Expected garbro-cli & garbro-gui bound in /api/workbench/state: ${JSON.stringify({ cliBoundProvider, guiBoundProvider })}`
+      );
+
+      const unbindRes = await router38.request('/api/workbench/tools/garbro-cli/bind-local', {
+        method: 'DELETE',
+      });
+      assert(unbindRes.status === 200, `Expected 200 from DELETE /api/workbench/tools/garbro-cli/bind-local, got ${unbindRes.status}`);
+      const unbindBody = await unbindRes.json();
+      assert(unbindBody.ok === true && unbindBody.bindingGroup === 'garbro', `Unexpected unbind response: ${JSON.stringify(unbindBody)}`);
+
+      const stateUnboundRes = await router38.request('/api/workbench/state?refresh=1');
+      assert(stateUnboundRes.status === 200);
+      const stateUnboundBody = await stateUnboundRes.json();
+      const cliUnboundProvider = stateUnboundBody.toolProviders?.find((p: any) => p.id === 'garbro-cli');
+      const guiUnboundProvider = stateUnboundBody.toolProviders?.find((p: any) => p.id === 'garbro-gui');
+      assert(
+        cliUnboundProvider?.customBoundDir === undefined &&
+          cliUnboundProvider?.source !== 'custom_dir' &&
+          guiUnboundProvider?.customBoundDir === undefined &&
+          guiUnboundProvider?.source !== 'custom_dir',
+        `Expected garbro custom_dir binding cleared after DELETE: ${JSON.stringify({ cliUnboundProvider, guiUnboundProvider })}`
+      );
+
+      // 11) Stage 2B (VNTextPatch JSON) -> Stage 3 structured extract -> roster/prepare -> corpus query
+      const ws38Vnt = path.join(root38, 'ws_vntextpatch');
+      fs.mkdirSync(path.join(ws38Vnt, '.papercup', 'tmp', 'unpacked', 'vntextpatch_json'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws38Vnt, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nresidue_check = true\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws38Vnt, '.papercup', 'tmp', 'unpacked', 'vntextpatch_json', 'ch01.json'),
+        JSON.stringify([
+          { name: 'ミサキ', message: '放課後、屋上で待ってるね。' },
+          { kind: 'choice', message: '屋上へ向かう' },
+        ]),
+        'utf8'
+      );
+      const svc38Vnt = new AgentService(ws38Vnt, { sessionMode: 'memory' });
+      const router38Vnt = createApiRouter(svc38Vnt);
+      try {
+        const vntExtRes = await router38Vnt.request('/api/workbench/extract', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        assert(vntExtRes.status === 200, `Expected 200 from VNTextPatch structured extract, got ${vntExtRes.status}`);
+        const vntExtBody = await vntExtRes.json();
+        assert(
+          vntExtBody.ok === true &&
+            String(vntExtBody.text).includes('VNTextPatch') &&
+            vntExtBody.counts?.scenarioTotal > 0 &&
+            vntExtBody.counts?.uiTotal > 0,
+          `Unexpected VNTextPatch extract response: ${JSON.stringify(vntExtBody)}`
+        );
+
+        const vntRosterRes = await router38Vnt.request('/api/workbench/roster/prepare', { method: 'POST' });
+        assert(vntRosterRes.status === 200, `Expected 200 from VNTextPatch roster/prepare, got ${vntRosterRes.status}`);
+        const vntRosterBody = await vntRosterRes.json();
+        assert(
+          vntRosterBody.ok === true &&
+            vntRosterBody.form?.kind === 'character_roster' &&
+            vntRosterBody.form?.status === 'pending' &&
+            vntRosterBody.form?.items?.some((it: any) => it.sourceName === 'ミサキ'),
+          `Unexpected VNTextPatch roster/prepare response: ${JSON.stringify(vntRosterBody)}`
+        );
+
+        const vntCorpusRes = await router38Vnt.request('/api/workbench/corpus?track=all&page=1&pageSize=20');
+        assert(vntCorpusRes.status === 200, `Expected 200 from VNTextPatch corpus query, got ${vntCorpusRes.status}`);
+        const vntCorpusBody = await vntCorpusRes.json();
+        assert(
+          vntCorpusBody.total === 2 &&
+            vntCorpusBody.rows?.some((r: any) => r.track === 'scenario' && r.speaker === 'ミサキ') &&
+            vntCorpusBody.rows?.some((r: any) => r.track === 'ui' && r.kind === 'choice' && r.source === '屋上へ向かう'),
+          `Unexpected VNTextPatch corpus rows: ${JSON.stringify(vntCorpusBody)}`
+        );
+      } finally {
+        (svc38Vnt as any).disposeCurrentSessionState?.(true);
+      }
+
+      console.log('Step 38 passed (Workbench state, detect, unpack/import, extract, roster/prepare, corpus query & PATCH QA refresh, release/zip 400->200, local tool pick/bind/unbind, VNTextPatch structured extract E2E, and security negative guards).');
+    } finally {
+      (svc38 as any).disposeCurrentSessionState?.(true);
+    }
+  });
+
+  console.log('\n39. Verifying GET/POST /api/qa-enhance/config persistence, validation, workspace override & vn_build_persona tool exposure...');
+  await withIsolatedHomeAndEnv('papercup-qa-enhance-http-', async ({ ws: ws39 }) => {
+    let svc39: AgentService | null = null;
+    let svc39Reload: AgentService | null = null;
+    try {
+      svc39 = new AgentService(ws39, { sessionMode: 'persist' });
+      const router39 = createApiRouter(svc39);
+
+      // 1) Default GET /api/qa-enhance/config -> enabled: false
+      const initRes = await router39.request('/api/qa-enhance/config');
+      assert(initRes.status === 200, `Expected 200 from GET /api/qa-enhance/config, got ${initRes.status}`);
+      const initBody = await initRes.json();
+      assert(
+        initBody.global?.enabled === false &&
+          initBody.global?.model === '' &&
+          initBody.global?.autoApplyFixes === true &&
+          initBody.global?.maxMapChunkLines === 260 &&
+          initBody.workspaceOverride === null &&
+          initBody.effective?.enabled === false,
+        `Unexpected default /api/qa-enhance/config state: ${JSON.stringify(initBody)}`
+      );
+
+      // 2) Invalid payloads -> 400
+      for (const badBody of ['not-json', JSON.stringify([1, 2, 3]), JSON.stringify('plain-string')]) {
+        const badRes = await router39.request('/api/qa-enhance/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: badBody,
+        });
+        assert(badRes.status === 400, `Expected 400 for invalid /api/qa-enhance/config payload ${badBody}, got ${badRes.status}`);
+      }
+
+      // 3) Valid POST update + clamping + global persistence across AgentService restart
+      const saveRes = await router39.request('/api/qa-enhance/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          enabled: true,
+          model: 'deepseek/deepseek-chat',
+          autoApplyFixes: false,
+          maxMapChunkLines: 999, // must clamp to 500
+        }),
+      });
+      assert(saveRes.status === 200, `Expected 200 from POST /api/qa-enhance/config, got ${saveRes.status}`);
+      const saveBody = await saveRes.json();
+      assert(
+        saveBody.ok === true &&
+          saveBody.global?.enabled === true &&
+          saveBody.global?.model === 'deepseek/deepseek-chat' &&
+          saveBody.global?.autoApplyFixes === false &&
+          saveBody.global?.maxMapChunkLines === 500 &&
+          saveBody.effective?.enabled === true &&
+          saveBody.effective?.maxMapChunkLines === 500,
+        `Unexpected saved /api/qa-enhance/config state: ${JSON.stringify(saveBody)}`
+      );
+
+      (svc39 as any).disposeCurrentSessionState?.(true);
+      svc39 = null;
+
+      // 4) Reload across restart + workspace papercup.toml [vn.qa_enhance] override precedence
+      fs.writeFileSync(
+        path.join(ws39, 'papercup.toml'),
+        '[vn.qa_enhance]\nenabled = false\nauto_apply_fixes = true\nmax_map_chunk_lines = 40\n',
+        'utf8'
+      );
+      svc39Reload = new AgentService(ws39, { sessionMode: 'persist' });
+      const router39Reload = createApiRouter(svc39Reload);
+      const reloadedRes = await router39Reload.request('/api/qa-enhance/config');
+      assert(reloadedRes.status === 200, `Expected 200 after reload, got ${reloadedRes.status}`);
+      const reloadedBody = await reloadedRes.json();
+      assert(
+        reloadedBody.global?.enabled === true &&
+          reloadedBody.global?.model === 'deepseek/deepseek-chat' &&
+          reloadedBody.global?.autoApplyFixes === false &&
+          reloadedBody.global?.maxMapChunkLines === 500 &&
+          reloadedBody.workspaceOverride?.enabled === false &&
+          reloadedBody.workspaceOverride?.autoApplyFixes === true &&
+          reloadedBody.workspaceOverride?.maxMapChunkLines === 80 &&
+          reloadedBody.effective?.enabled === false &&
+          reloadedBody.effective?.model === 'deepseek/deepseek-chat' &&
+          reloadedBody.effective?.autoApplyFixes === true &&
+          reloadedBody.effective?.maxMapChunkLines === 80,
+        `Unexpected reloaded + workspace-overridden QA enhance state: ${JSON.stringify(reloadedBody)}`
+      );
+
+      // 5) Tool exposure: vn_build_persona registered & vn_post_qa_parallel exposes autoApplyFixes; new subagent roles registered with 0 tools
+      const vnTools39 = createVnTools(() => ws39);
+      const buildPersonaTool = vnTools39.find((t) => t.name === 'vn_build_persona');
+      assert(Boolean(buildPersonaTool), 'vn_build_persona must be registered in createVnTools');
+      const postQaTool = vnTools39.find((t) => t.name === 'vn_post_qa_parallel');
+      const postQaProps = (postQaTool?.parameters as { properties?: Record<string, unknown> })?.properties ?? {};
+      assert(Boolean(postQaProps.autoApplyFixes), 'vn_post_qa_parallel must expose autoApplyFixes parameter');
+
+      await svc39Reload.initSession();
+      const activeToolNames: string[] = (svc39Reload as any).currentSession.getActiveToolNames();
+      assert(activeToolNames.includes('vn_build_persona'), `Expected vn_build_persona in active session tools: ${activeToolNames.join(', ')}`);
+
+      const subMgr39 = new SubagentManager();
+      const sumSub = await subMgr39.createSubagentSession('scene-summarizer', { cwd: ws39 });
+      const anaSub = await subMgr39.createSubagentSession('story-analyst', { cwd: ws39 });
+      try {
+        assert(
+          sumSub.session.getActiveToolNames().length === 0,
+          `scene-summarizer must have 0 tools, got: ${sumSub.session.getActiveToolNames().join(', ')}`
+        );
+        assert(
+          anaSub.session.getActiveToolNames().length === 0,
+          `story-analyst must have 0 tools, got: ${anaSub.session.getActiveToolNames().join(', ')}`
+        );
+      } finally {
+        sumSub.session.dispose();
+        anaSub.session.dispose();
+      }
+
+      console.log('Step 39 passed (GET/POST /api/qa-enhance/config defaults, 400 validation, persistence, clamping, workspace override, vn_build_persona tool & zero-tool subagent roles).');
+    } finally {
+      (svc39 as any)?.disposeCurrentSessionState?.(true);
+      (svc39Reload as any)?.disposeCurrentSessionState?.(true);
     }
   });
 

@@ -67,7 +67,15 @@ export function ToolCallGroup({
   onOpenSubagentTask,
 }: ToolCallGroupProps) {
   const [open, setOpen] = React.useState(false);
-  const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle } = useGsapDetails({
+  const {
+    detailsRef,
+    bodyRef,
+    chevronRef,
+    handleSummaryClick,
+    handleToggle,
+    isContentMounted,
+  } = useGsapDetails({
+    lazy: true,
     onOpenChange: setOpen,
   });
 
@@ -139,8 +147,8 @@ export function ToolCallGroup({
             <span className="font-mono tabular-nums">· {formatToolDuration(totalDurationMs)}</span>
           )}
         </summary>
-        <div ref={bodyRef} className="mt-0.5 ml-[7px] border-l border-line pl-2">
-          {tools.map((t, index) => renderRow(t, index))}
+        <div ref={bodyRef} className="relative mt-0.5 ml-[7px] border-l border-line pl-2">
+          {isContentMounted ? tools.map((t, index) => renderRow(t, index)) : null}
         </div>
       </details>
 

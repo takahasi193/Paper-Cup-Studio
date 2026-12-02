@@ -1432,6 +1432,50 @@ export async function pickSmokeToolBinary(
   return res.json();
 }
 
+export interface QaEnhanceConfig {
+  enabled: boolean;
+  model: string;
+  autoApplyFixes: boolean;
+  maxMapChunkLines: number;
+}
+
+export interface QaEnhanceWorkspaceOverride {
+  enabled?: boolean;
+  model?: string;
+  autoApplyFixes?: boolean;
+  maxMapChunkLines?: number;
+}
+
+export interface QaEnhanceConfigState {
+  global: QaEnhanceConfig;
+  workspaceOverride: QaEnhanceWorkspaceOverride | null;
+  effective: QaEnhanceConfig;
+}
+
+export async function fetchQaEnhanceConfig(signal?: AbortSignal): Promise<QaEnhanceConfigState> {
+  const res = await fetch('/api/qa-enhance/config', { signal });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '读取翻译质量增强配置失败' }));
+    throw new Error(err.error || '读取翻译质量增强配置失败');
+  }
+  return res.json();
+}
+
+export async function updateQaEnhanceConfig(
+  payload: Partial<QaEnhanceConfig>
+): Promise<QaEnhanceConfigState & { ok: boolean }> {
+  const res = await fetch('/api/qa-enhance/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '保存翻译质量增强配置失败' }));
+    throw new Error(err.error || '保存翻译质量增强配置失败');
+  }
+  return res.json();
+}
+
 export async function fetchChatForms(
   signal?: AbortSignal
 ): Promise<{ forms: ChatFormRecord[]; roster: unknown }> {
@@ -1475,4 +1519,464 @@ export async function cancelChatFormRequest(
     throw new ApiRequestError(body.error || '取消角色确认表单失败', res.status, body.code);
   }
   return body;
+}
+
+/* ========================= Integrated Workbench API ========================= */
+
+export type ToolExecutionMode = 'headless' | 'assisted_gui' | 'manual_import';
+export type ToolStage = 'unpack_archive' | 'decode_script';
+
+export interface WorkbenchDetectionReport {
+  checkedAt: string;
+  container: {
+    engineId: string | null;
+    engineName: string | null;
+    engineKnown: boolean;
+    confidence: 'high' | 'medium' | 'low';
+    archiveHits: Array<{
+      engine: string;
+      path: string;
+      kind: string;
+      version: string;
+      extra: Record<string, string | number>;
+    }>;
+    fingerprintHints: Array<{
+      engine: string;
+      displayName: string;
+      confidence: 'high' | 'medium';
+      evidence: string[];
+    }>;
+    primaryExe: {
+      name: string | null;
+      rel: string | null;
+      arch: 'x86' | 'x64' | 'unknown';
+      size: number;
+    };
+    unknownCount: number;
+    unpackedSummary: {
+      exists: boolean;
+      fileCount: number;
+      totalBytes: number;
+      importedSource?: string;
+    };
+  };
+  payload: {
+    hasUnpackedFiles: boolean;
+    totalFiles: number;
+    counts: {
+      kag_ks: number;
+      renpy_rpy: number;
+      renpy_rpyc: number;
+      psb_scn: number;
+      artemis_ast: number;
+      vntextpatch_scripts?: number;
+      json_scripts: number;
+      plain_txt: number;
+      unknown_binary: number;
+    };
+    dominantFormat: string;
+    needsSecondaryDecode: 'freemote-psb' | 'unrpyc' | 'vntextpatch' | null;
+    readyForBuiltinClassify: boolean;
+    sampleScriptPaths: string[];
+  };
+  hostTooling: {
+    checkedAt: string;
+    probes: Array<{
+      id: 'python' | 'fonttools' | 'mingw-x86' | 'mingw-x64';
+      available: boolean;
+      path?: string;
+      version?: string;
+      detail?: string;
+    }>;
+  };
+}
+
+export interface WorkbenchToolProvider {
+  id: string;
+  name: string;
+  stage: ToolStage;
+  executionMode: ToolExecutionMode;
+  description: string;
+  supportedEngines: string[];
+  priority: number;
+  recommended: boolean;
+  recommendedReason?: string;
+  curatedToolId?: string;
+  installed: boolean;
+  installable: boolean;
+  executablePath?: string;
+  source?: 'builtin' | 'cache' | 'custom_dir';
+  customBoundDir?: string;
+  bindable?: boolean;
+  installWarning?: string;
+  guideSteps?: string[];
+}
+
+export interface WorkbenchQaFinding {
+  rule: string;
+  severity: 'error' | 'warning';
+  message: string;
+}
+
+export interface WorkbenchCorpusRow {
+  id: string;
+  track: 'scenario' | 'ui';
+  file: string;
+  line: number;
+  scene: string;
+  speaker: string;
+  kind: string;
+  source: string;
+  target: string;
+  translated: boolean;
+  qaIssues: WorkbenchQaFinding[];
+}
+
+export interface WorkbenchCorpusResponse {
+  total: number;
+  filteredTotal: number;
+  page: number;
+  pageSize: number;
+  stats: {
+    total: number;
+    translated: number;
+    untranslated: number;
+    qaIssues: number;
+  };
+  rows: WorkbenchCorpusRow[];
+}
+
+export interface WorkbenchTranslateJobState {
+  status: 'idle' | 'running' | 'completed' | 'error' | 'aborted';
+  startedAt: string | null;
+  endedAt: string | null;
+  workspace: string | null;
+  summary: {
+    ok?: boolean;
+    mode?: string;
+    totalTargeted?: number;
+    succeeded?: number;
+    failed?: number;
+    skipped?: number;
+    durationMs?: number;
+  } | null;
+  error: string | null;
+}
+
+export interface WorkbenchSmokeScreenshot {
+  label: string;
+  step: number;
+  filename: string;
+  kind: 'frames' | 'failures';
+  url: string;
+  width: number;
+  height: number;
+}
+
+export interface WorkbenchSmokeReportSummary {
+  createdAt: string;
+  ok: boolean;
+  summary: string;
+  targetExe: string;
+  targetArch: string;
+  stepsAdvanced: number;
+  durationMs: number;
+  errorCount: number;
+  warningCount: number;
+  unverifiedRender?: boolean;
+  vision?: {
+    status: 'checked' | 'skipped';
+    reason?: string;
+    defects: Array<{ severity: 'error' | 'warning'; kind: string; description: string; frame?: string }>;
+  };
+  findings: Array<{ ruleId: string; severity: 'error' | 'warning'; message: string }>;
+  screenshotUrls: WorkbenchSmokeScreenshot[];
+}
+
+export interface WorkbenchReleaseSummary {
+  patchManifestExists: boolean;
+  patchFileCount: number;
+  artifacts: Array<{ target: string; kind: string; bytes: number }>;
+  acceptanceOk: boolean | null;
+  acceptanceSummary: string | null;
+  guideMarkdown: string;
+  guideSource: string | null;
+  zipFiles: Array<{ name: string; rel: string; bytes: number; updatedAt: string }>;
+}
+
+export interface WorkbenchState {
+  workspace: string;
+  detection: WorkbenchDetectionReport;
+  toolProviders: WorkbenchToolProvider[];
+  engineeringStatus: EngineeringStatus;
+  formsState: {
+    forms: ChatFormRecord[];
+    roster: {
+      schema: 1;
+      status: 'draft' | 'locked';
+      classifyDigest: string;
+      updatedAt: string;
+      confirmedAt?: string;
+      characters: Array<{ id: string; sourceName: string; targetName: string }>;
+    } | null;
+  };
+  corpusStats: { total: number; translated: number; untranslated: number; qaIssues: number } | null;
+  summaryCounts: { scenarioTotal: number; uiTotal: number; batchesTotal: number };
+  smokeReport: WorkbenchSmokeReportSummary | null;
+  releaseSummary: WorkbenchReleaseSummary;
+  translateJob: WorkbenchTranslateJobState;
+  prompts: {
+    packAndSmoke: string;
+    releasePackage: string;
+  };
+}
+
+async function readApiResponse<T>(res: Response, fallbackMsg: string): Promise<T> {
+  const body = await res.json().catch(() => ({ error: fallbackMsg }));
+  if (!res.ok) {
+    throw new ApiRequestError(body.error || fallbackMsg, res.status, body.code);
+  }
+  return body as T;
+}
+
+export async function fetchWorkbenchState(
+  forceRefresh = false,
+  signal?: AbortSignal
+): Promise<WorkbenchState> {
+  const res = await fetch(`/api/workbench/state${forceRefresh ? '?refresh=1' : ''}`, { signal });
+  return readApiResponse(res, '获取工作台状态失败');
+}
+
+export async function detectWorkbench(): Promise<{ ok: boolean; detection: WorkbenchDetectionReport }> {
+  const res = await fetch('/api/workbench/detect', { method: 'POST' });
+  return readApiResponse(res, '执行两阶段引擎识别失败');
+}
+
+export async function installWorkbenchTool(toolId: string): Promise<{ ok: boolean; toolId: string }> {
+  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/install`, {
+    method: 'POST',
+  });
+  return readApiResponse(res, '安装开源工具失败');
+}
+
+export async function runWorkbenchTool(toolId: string): Promise<{
+  ok: boolean;
+  toolId: string;
+  summary: string;
+  outputDir: string;
+  payload: WorkbenchDetectionReport['payload'];
+}> {
+  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/run`, {
+    method: 'POST',
+  });
+  return readApiResponse(res, '运行解包/解码工具失败');
+}
+
+export async function launchWorkbenchGuiTool(toolId: string): Promise<{
+  ok: boolean;
+  launched: boolean;
+  toolId: string;
+  executablePath: string;
+  outputDir: string;
+  guideSteps: string[];
+}> {
+  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/launch`, {
+    method: 'POST',
+  });
+  return readApiResponse(res, '拉起外部图形工具失败');
+}
+
+export async function pickWorkbenchToolDir(
+  initialDir?: string
+): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
+  const res = await fetch('/api/workbench/tools/pick-dir', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(initialDir ? { initialDir } : {}),
+  });
+  return readApiResponse(res, '选择本机工具目录失败');
+}
+
+export async function bindWorkbenchLocalTool(
+  toolId: string,
+  dirPath: string
+): Promise<{
+  ok: boolean;
+  toolId: string;
+  bindingGroup: string;
+  boundDir: string;
+  detectedExecutables: string[];
+}> {
+  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/bind-local`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ dirPath }),
+  });
+  return readApiResponse(res, '绑定本机工具目录失败');
+}
+
+export async function unbindWorkbenchLocalTool(toolId: string): Promise<{
+  ok: boolean;
+  toolId: string;
+  bindingGroup: string;
+}> {
+  const res = await fetch(`/api/workbench/tools/${encodeURIComponent(toolId)}/bind-local`, {
+    method: 'DELETE',
+  });
+  return readApiResponse(res, '解绑本机工具目录失败');
+}
+
+export async function pickWorkbenchImportDir(
+  initialDir?: string
+): Promise<{ ok: boolean; canceled: boolean; path: string | null }> {
+  const res = await fetch('/api/workbench/unpack/pick-import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(initialDir ? { initialDir } : {}),
+  });
+  return readApiResponse(res, '选择外部解包目录失败');
+}
+
+export async function importWorkbenchUnpackedDir(sourceDir: string): Promise<{
+  ok: boolean;
+  sourceDir: string;
+  destDir: string;
+  fileCount: number;
+  totalBytes: number;
+  payload: WorkbenchDetectionReport['payload'];
+}> {
+  const res = await fetch('/api/workbench/unpack/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ sourceDir }),
+  });
+  return readApiResponse(res, '导入已解包目录失败');
+}
+
+export async function extractWorkbenchScripts(engine?: string): Promise<{
+  ok: boolean;
+  text: string;
+  counts: { scenarioTotal: number; uiTotal: number; batchesTotal: number };
+}> {
+  const res = await fetch('/api/workbench/extract', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(engine ? { engine } : {}),
+  });
+  return readApiResponse(res, '提取脚本文本失败');
+}
+
+export async function prepareWorkbenchRoster(): Promise<{
+  ok: boolean;
+  extracted: { status: string; totalCharacters: number; lockedCount: number };
+  form: ChatFormRecord | null;
+}> {
+  const res = await fetch('/api/workbench/roster/prepare', { method: 'POST' });
+  return readApiResponse(res, '生成角色确认表失败');
+}
+
+export async function planWorkbenchTranslation(force = false): Promise<{ ok: boolean }> {
+  const res = await fetch('/api/workbench/plan', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force, generateBatches: true }),
+  });
+  return readApiResponse(res, '生成翻译批次计划失败');
+}
+
+export async function startWorkbenchTranslation(
+  params: { track?: 'scenario' | 'ui'; includeFailed?: boolean; force?: boolean } = {}
+): Promise<{ ok: boolean; started: boolean; job: WorkbenchTranslateJobState }> {
+  const res = await fetch('/api/workbench/translate/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return readApiResponse(res, '启动 LLM 批译失败');
+}
+
+export async function abortWorkbenchTranslation(): Promise<{
+  ok: boolean;
+  aborted: boolean;
+  job: WorkbenchTranslateJobState;
+}> {
+  const res = await fetch('/api/workbench/translate/abort', { method: 'POST' });
+  return readApiResponse(res, '停止批译失败');
+}
+
+export async function fetchWorkbenchCorpus(params: {
+  track?: 'all' | 'scenario' | 'ui';
+  filter?: 'all' | 'translated' | 'untranslated' | 'qa_issue';
+  search?: string;
+  page?: number;
+  pageSize?: number;
+} = {}): Promise<WorkbenchCorpusResponse> {
+  const q = new URLSearchParams();
+  if (params.track) q.set('track', params.track);
+  if (params.filter) q.set('filter', params.filter);
+  if (params.search) q.set('search', params.search);
+  if (params.page) q.set('page', String(params.page));
+  if (params.pageSize) q.set('pageSize', String(params.pageSize));
+  const res = await fetch(`/api/workbench/corpus?${q.toString()}`);
+  return readApiResponse(res, '获取双语对照语料失败');
+}
+
+export async function updateWorkbenchCorpusRow(params: {
+  id: string;
+  track: 'scenario' | 'ui';
+  target: string;
+}): Promise<{ ok: boolean; row: WorkbenchCorpusRow }> {
+  const res = await fetch('/api/workbench/corpus/row', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return readApiResponse(res, '保存译文修改失败');
+}
+
+export async function runWorkbenchQa(track?: 'scenario' | 'ui'): Promise<{
+  ok: boolean;
+  stats: WorkbenchCorpusResponse['stats'];
+  mergeNotice: string | null;
+}> {
+  const res = await fetch('/api/workbench/qa', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(track ? { track } : {}),
+  });
+  return readApiResponse(res, '运行确定性 QA 失败');
+}
+
+export async function runWorkbenchSmokeTest(params: {
+  smokeMode?: 'boot' | 'direct_scene' | 'auto';
+  skipVision?: boolean;
+} = {}): Promise<{ ok: boolean; report: WorkbenchSmokeReportSummary }> {
+  const res = await fetch('/api/workbench/smoke/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return readApiResponse(res, '运行真机冒烟失败');
+}
+
+export async function buildWorkbenchReleaseZip(): Promise<{
+  ok: boolean;
+  zipPath: string;
+  zipRel: string;
+  fileCount: number;
+  totalBytes: number;
+}> {
+  const res = await fetch('/api/workbench/release/zip', { method: 'POST' });
+  return readApiResponse(res, '打包发布 ZIP 失败');
+}
+
+export async function openWorkbenchFolder(
+  target: 'workspace' | 'unpacked' | 'patch' | 'release'
+): Promise<{ ok: boolean; path: string }> {
+  const res = await fetch('/api/workbench/open-folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target }),
+  });
+  return readApiResponse(res, '打开目录失败');
 }

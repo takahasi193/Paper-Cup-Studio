@@ -22,6 +22,7 @@ import {
   ThinkingLevel,
   TranslatorConfigState,
   TurnPhase,
+  WorkbenchTranslateJobState,
 } from '@/lib/api.js';
 
 export interface ToolCallItem {
@@ -119,6 +120,7 @@ export interface UseAgentStreamOptions {
   onWorkspaceChanged?: (workspace: string) => void;
   onSessionReady?: (sessionId: string | null) => void;
   onCompactionEnd?: (ev: CompactionEndEvent) => void;
+  onWorkbenchTranslateState?: (job: WorkbenchTranslateJobState) => void;
 }
 
 export const MAX_SUBAGENT_TASKS = 80;
@@ -207,6 +209,8 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   onSessionReadyRef.current = options?.onSessionReady;
   const onCompactionEndRef = useRef(options?.onCompactionEnd);
   onCompactionEndRef.current = options?.onCompactionEnd;
+  const onWorkbenchTranslateStateRef = useRef(options?.onWorkbenchTranslateState);
+  onWorkbenchTranslateStateRef.current = options?.onWorkbenchTranslateState;
 
   const nextId = () => `${Date.now()}-${++msgSeqRef.current}`;
 
@@ -559,6 +563,13 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
 
     es.addEventListener('batch_progress', () => {
       onBatchProgressRef.current?.();
+    });
+
+    es.addEventListener('workbench_translate_state', (e) => {
+      const data = parseSseJson<WorkbenchTranslateJobState>(e.data);
+      if (data) {
+        onWorkbenchTranslateStateRef.current?.(data);
+      }
     });
 
     es.addEventListener('skills_updated', (e) => {

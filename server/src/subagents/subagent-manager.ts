@@ -433,6 +433,7 @@ export interface SubagentSessionOptions {
   thinkingLevel?: ThinkingLevel;
   customTools?: ToolDefinition[];
   getKnownSecrets?: () => Iterable<string>;
+  onPostWriteNotice?: (relPosix: string) => string | null;
 }
 
 export interface SubagentRunOptions extends SubagentSessionOptions {
@@ -944,7 +945,7 @@ function inferSubagentStage(roleName: string, toolName?: string, args?: unknown)
   if (!toolName) return 'starting';
   if (toolName === 'vn_detect') return 'detect';
   if (toolName === 'vn_learn_skill') return 'verify_skill';
-  if (toolName === 'vn_re_lookup') return 'research';
+  if (toolName === 'vn_re_lookup' || toolName === 'web_search' || toolName === 'web_fetch') return 'research';
   if (toolName === 'vn_re_inspect' || toolName === 'vn_re_trace') return 'inspect';
   if (toolName === 'write' || toolName === 'edit') {
     const p = typeof (args as any)?.path === 'string' ? (args as any).path.replace(/\\/g, '/') : '';
@@ -1522,6 +1523,18 @@ function appendPivotNoticeToResult(res: any, notice: string): any {
   };
 }
 
+function ensureReverserAllowedTools(allowedTools?: readonly string[]): string[] {
+  const copy = [...(allowedTools ?? [])];
+  if (copy.includes('web_search')) return copy;
+  const fetchIdx = copy.indexOf('web_fetch');
+  if (fetchIdx >= 0) {
+    copy.splice(fetchIdx + 1, 0, 'web_search');
+  } else {
+    copy.push('web_search');
+  }
+  return copy;
+}
+
 export class SubagentManager {
   private profiles = new Map<string, SubagentProfile>();
   private customToolsProvider: (() => ToolDefinition[]) | null = null;
@@ -1542,7 +1555,14 @@ export class SubagentManager {
 
   constructor() {
     for (const [name, profile] of Object.entries(BUILTIN_SUBAGENTS)) {
-      this.profiles.set(name, profile);
+      if (name === 'reverser') {
+        this.profiles.set(name, {
+          ...profile,
+          allowedTools: ensureReverserAllowedTools(profile.allowedTools),
+        });
+      } else {
+        this.profiles.set(name, profile);
+      }
     }
   }
 
@@ -1885,7 +1905,7 @@ export class SubagentManager {
             if (def.name === 'vn_detect' && detectKnownEngineHintInText(textOut)) {
               run.knownEngineHintDetected = true;
             }
-            if (def.name === 'vn_re_lookup') {
+            if (def.name === 'vn_re_lookup' || def.name === 'web_search' || def.name === 'web_fetch') {
               run.recallLoggedInRun = true;
             }
             if (
@@ -2719,7 +2739,8 @@ export class SubagentManager {
 
     const trackerRef: { current: ActiveSubagentRunContext | null } = { current: null };
 
-    const allowedTools = profile.allowedTools ?? [];
+    const allowedTools =
+      roleName === 'reverser' ? ensureReverserAllowedTools(profile.allowedTools) : (profile.allowedTools ?? []);
     const availableCustomTools = options.customTools ?? this.customToolsProvider?.() ?? [];
     const allowedCustomTools =
       allowedTools.length > 0
@@ -2733,6 +2754,7 @@ export class SubagentManager {
         ? createGuardedBuiltinToolDefinitions(options.cwd, allowedTools, {
             bashPath: config.bashPath,
             getKnownSecrets: options.getKnownSecrets,
+            ...(options.onPostWriteNotice ? { onPostWriteNotice: options.onPostWriteNotice } : {}),
             ...(skillPaths.length > 0 ? { skillReadRoots: skillPaths } : {}),
             ...(researchCfg ? { maxBashTimeoutSec: researchCfg.reverserBashTimeoutSec } : {}),
           })
@@ -4610,6 +4632,7 @@ export class SubagentManager {
       recordDiagnosticsProvider?: () => boolean;
       onTaskUpdated?: SubagentTaskUpdatedListener;
       onUsage?: SubagentUsageListener;
+      onPostWriteNotice?: (relPosix: string) => string | null;
     }
   ) {
     if (customToolsProvider) {
@@ -4655,6 +4678,7 @@ The subagent runs in an isolated context and returns its final answer without po
             onDelta: (delta) => onSubagentActivity?.(params.role, delta, toolCallId),
             onTaskUpdated: options?.onTaskUpdated,
             onUsage: options?.onUsage,
+            ...(options?.onPostWriteNotice ? { onPostWriteNotice: options.onPostWriteNotice } : {}),
           });
           const sessionNote =
             params.role === 'reverser' && result.resumable

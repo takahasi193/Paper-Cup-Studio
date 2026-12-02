@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { Type } from '@sinclair/typebox';
 import type { Usage } from '@earendil-works/pi-ai';
 import { defineTool } from '@earendil-works/pi-coding-agent';
@@ -27,10 +28,47 @@ import {
   writebackVnCopy,
   type VnGateResult,
 } from '../vn/core.js';
+import {
+  getGameAdapterContractSpec,
+  inspectGameAdapters,
+  promoteGameAdapter,
+  resolveWorkspaceGameAdapter,
+  runAdapterBuildPatchForWorkspace,
+  runAdapterExtractToWorkspace,
+} from '../vn/adapter.js';
+import {
+  auditExtractedWorkspaceReadiness,
+  runRuntimeSmokeOracle,
+  verifyAdapterStatic,
+  type ExtractReadinessAuditResult,
+} from '../vn/oracles.js';
+import {
+  detectWorkbenchPipeline,
+  importExternalUnpackedDir,
+  installWorkbenchCuratedTool,
+  listCandidateArchivesForGarbro,
+  listWorkbenchToolProviders,
+  runVnTextPatchInsert,
+  runWorkbenchHeadlessTool,
+} from '../vn/workbench.js';
 import type { ChatFormRecord } from '../vn/roster.js';
 import type { SmokeExecutionDriver } from '../vn/smoke.js';
+import { getSmokeConfigState } from '../vn/smoke-config.js';
+import {
+  QA_ENHANCE_MAX_MAP_CHUNK_LINES,
+  QA_ENHANCE_MIN_MAP_CHUNK_LINES,
+  getQaEnhanceConfigState,
+} from '../vn/qa-enhance-config.js';
+import { hasPopulatedWorkspacePersonaFile } from '../vn/persona-builder.js';
+import { isSymlinkPath, loadProfile } from '../vn/profile.js';
+import {
+  WORKSPACE_PERSONA_REL,
+  WORKSPACE_STORY_TREE_REL,
+  resolveWorkspacePaths,
+} from '../vn/workspace-paths.js';
 import {
   type BatchProgressEvent,
+  runBuildPersona,
   runPostQaParallel,
   runTranslateBatches,
 } from './batch-orchestrator.js';
@@ -112,13 +150,26 @@ function validationError(message: string) {
   };
 }
 
+const HEURISTIC_REFERENCE_DISCLAIMER =
+  '[Reference Shortcut] Built-in vn_detect/vn_unpack/vn_classify are heuristic reference shortcuts covering only limited standard formats (NOT sole truth); if results are incomplete, zero-row, or mismatch a vendor variant, switch freely to vn_oss_tool (GARbro/FreeMote/VNTextPatch/unrpyc), search via web_search / vn_re_lookup / tool_cache, or author custom scripts + a schema: 2 adapter.';
+
+function appendHeuristicReferenceDisclaimer(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return HEURISTIC_REFERENCE_DISCLAIMER;
+  if (trimmed.includes(HEURISTIC_REFERENCE_DISCLAIMER)) return trimmed;
+  return `${trimmed}\n${HEURISTIC_REFERENCE_DISCLAIMER}`;
+}
+
 export interface VnToolOptions {
   onSkillChanged?: () => void | Promise<void>;
   getTurnSignal?: () => AbortSignal | undefined;
   getKnownSecrets?: () => Iterable<string>;
+  getHomeDir?: () => string | null;
   subagentManager?: SubagentManager;
   getModel?: () => any;
   getModelRuntime?: () => any;
+  getVisionFallbackModel?: () => any;
+  getQaEnhanceModel?: (requireEnabled?: boolean) => any;
   getSessionId?: () => string | null;
   shouldRecordDiagnostics?: () => boolean;
   onSubagentActivity?: (role: string, delta: string, callId?: string) => void;
@@ -135,6 +186,7 @@ export interface VnToolOptions {
 }
 
 export function createVnTools(cwdProvider: () => string, options?: VnToolOptions) {
+  const observedCorpusStructureFailures = new Set<string>();
   const runAction = <T>(
     fallbackText: string,
     action: (workspace: string, signal?: AbortSignal) => T | Promise<T>,
@@ -157,11 +209,82 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     signal?: AbortSignal
   ) => runAction(fallbackText, action, (text) => ({ text }), signal);
 
+  const runReferenceText = async (
+    fallbackText: string,
+    action: (workspace: string, signal?: AbortSignal) => string | Promise<string>,
+    signal?: AbortSignal
+  ) => {
+    const res = await runAction(
+      fallbackText,
+      action,
+      (text) => ({ text: appendHeuristicReferenceDisclaimer(text.trim() || fallbackText) }),
+      signal
+    );
+    if (res.isError && res.content?.[0]?.type === 'text') {
+      res.content[0].text = appendHeuristicReferenceDisclaimer(res.content[0].text);
+    }
+    return res;
+  };
+
   const runGate = (
     fallbackText: string,
     action: (workspace: string, signal?: AbortSignal) => VnGateResult | Promise<VnGateResult>,
     signal?: AbortSignal
   ) => runAction(fallbackText, action, (res) => ({ text: res.text, isError: res.blocked }), signal);
+
+  const resolveVisionFallbackModel = () => {
+    if (options?.getVisionFallbackModel) {
+      return options.getVisionFallbackModel();
+    }
+    const runtime = options?.getModelRuntime?.();
+    if (!runtime) return undefined;
+    const configured = getSmokeConfigState(cwdProvider(), options?.getHomeDir?.() ?? null).effective.visionModel.trim();
+    if (!configured) return undefined;
+    const lower = configured.toLowerCase();
+    const available: readonly any[] = runtime.getAvailableSnapshot?.() ?? [];
+    const exact = available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
+    if (exact) return exact;
+    const bare = available.filter((m) => String(m.id).toLowerCase() === lower);
+    if (bare.length === 1) return bare[0];
+    const slash = configured.indexOf('/');
+    if (slash > 0 && slash < configured.length - 1 && typeof runtime.getModel === 'function') {
+      return runtime.getModel(configured.slice(0, slash), configured.slice(slash + 1));
+    }
+    return undefined;
+  };
+
+  const resolveQaEnhanceModel = (requireEnabled: boolean) => {
+    if (options?.getQaEnhanceModel) {
+      return options.getQaEnhanceModel(requireEnabled);
+    }
+    const runtime = options?.getModelRuntime?.();
+    if (!runtime) return undefined;
+    const cfg = getQaEnhanceConfigState(cwdProvider(), options?.getHomeDir?.() ?? null).effective;
+    if (requireEnabled && !cfg.enabled) return undefined;
+    const configured = cfg.model.trim();
+    if (!configured) return undefined;
+    const lower = configured.toLowerCase();
+    const available: readonly any[] = runtime.getAvailableSnapshot?.() ?? [];
+    const exact = available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
+    if (exact) return exact;
+    const bare = available.filter((m) => String(m.id).toLowerCase() === lower);
+    if (bare.length === 1) return bare[0];
+    const slash = configured.indexOf('/');
+    if (slash > 0 && slash < configured.length - 1 && typeof runtime.getModel === 'function') {
+      return runtime.getModel(configured.slice(0, slash), configured.slice(slash + 1));
+    }
+    return undefined;
+  };
+
+  const buildVisionBridge = (skipVision?: boolean) =>
+    !skipVision && options?.getModel && options?.getModelRuntime
+      ? createSmokeVisionBridge({
+          getModel: options.getModel,
+          getModelRuntime: options.getModelRuntime,
+          getVisionFallbackModel: resolveVisionFallbackModel,
+          onUsage: options.onVisionUsage,
+        })
+      : undefined;
 
   const vnDetectTool = defineTool({
     name: 'vn_detect',
@@ -169,23 +292,44 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     description: 'Detect the visual novel engine and available archive unpack paths in the workspace.',
     parameters: Type.Object({}),
     execute: async (_toolCallId, _params, signal) =>
-      runText('No engine detected.', (ws) => detectVnEngines(ws), signal),
+      runReferenceText('No engine detected.', (ws) => detectVnEngines(ws), signal),
   });
+
+  const checkQaEnhancePersonaPending = (ws: string) => {
+    const homeDir = options?.getHomeDir?.() ?? null;
+    const cfg = getQaEnhanceConfigState(ws, homeDir).effective;
+    const wsPaths = resolveWorkspacePaths(ws);
+    const scenarioPath = wsPaths.buildTrackFile('scenario');
+    const hasScenarioBuild =
+      !isSymlinkPath(scenarioPath) &&
+      fs.existsSync(scenarioPath) &&
+      fs.statSync(scenarioPath).isFile() &&
+      fs.statSync(scenarioPath).size > 0;
+    const hasWorkspacePersona = hasPopulatedWorkspacePersonaFile(ws);
+    const loadedProfile = loadProfile(ws).profile;
+    const hasExplicitPersonaFile = Boolean(loadedProfile?.personaFile?.trim());
+    return {
+      enabled: cfg.enabled,
+      hasScenarioBuild,
+      personaMissing: cfg.enabled && hasScenarioBuild && !hasWorkspacePersona && !hasExplicitPersonaFile,
+    };
+  };
 
   const vnStatusTool = defineTool({
     name: 'vn_status',
     label: 'VN Status',
     description:
-      'Call directly as a tool (never via bash): check localization profile readiness (source_lang, target_lang, narrative_pov), acceptance state, translated/expected segment progress, and remaining batch counts.',
+      'Call directly as a tool (never via bash): check localization profile readiness (source_lang, target_lang, narrative_pov), QA enhancement state, acceptance state, translated/expected segment progress, and remaining batch counts.',
     parameters: Type.Object({}),
     execute: async (_toolCallId, _params, signal) =>
-      runText('Status check completed.', (ws) => getVnStatus(ws), signal),
+      runText('Status check completed.', (ws) => getVnStatus(ws, { homeDir: options?.getHomeDir?.() }), signal),
   });
 
   const vnUnpackTool = defineTool({
     name: 'vn_unpack',
     label: 'VN Unpack',
-    description: 'Unpack the visual novel game archive (.rpa, .xp3, .nsa, etc.) into .papercup/tmp/unpacked/<archive>.',
+    description:
+      'Unpack the visual novel game archive (.rpa, .xp3, .nsa, etc.) into .papercup/tmp/unpacked/<archive>. Optionally set provider="garbro" to dispatch commercial archives to GARbro CLI.',
     parameters: Type.Object({
       archive: Type.Optional(Type.String({ description: 'Optional specific archive filename to unpack' })),
       dest: Type.Optional(Type.String({ description: 'Optional destination directory inside workspace' })),
@@ -195,14 +339,416 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             'Optional explicit engine identifier (e.g. kirikiri, renpy, nscripter, or custom skill name — NOT archive kind like xp3/rpa)',
         })
       ),
+      provider: Type.Optional(
+        Type.Union(
+          [
+            Type.Literal('auto'),
+            Type.Literal('builtin'),
+            Type.Literal('garbro'),
+            Type.Literal('skill'),
+          ],
+          {
+            description:
+              'Optional unpack provider: auto (default builtin/skill), builtin, garbro (GARbro CLI), or skill (project engine skill)',
+          }
+        )
+      ),
     }),
     execute: async (_toolCallId, params, signal) =>
-      runText(
+      runReferenceText(
         'Unpack completed.',
-        (ws, abortSig) =>
-          unpackVnArchives(ws, { engine: params.engine, dest: params.dest, archive: params.archive }, abortSig),
+        async (ws, abortSig) => {
+          const homeDir = options?.getHomeDir?.();
+          if (params.provider === 'garbro') {
+            const res = await runWorkbenchHeadlessTool({
+              workspace: ws,
+              toolId: 'garbro-cli',
+              archives: params.archive?.trim() ? [params.archive.trim()] : undefined,
+              homeDir,
+              signal: abortSig,
+            });
+            const skippedHint =
+              res.skippedMediaCount && res.skippedMediaCount > 0
+                ? `\n已跳过媒体封包：${res.skippedMediaCount} 个`
+                : '';
+            return `${res.summary}${skippedHint}`;
+          }
+          try {
+            return await unpackVnArchives(
+              ws,
+              {
+                engine: params.engine,
+                dest: params.dest,
+                archive: params.archive,
+                ...(homeDir !== undefined ? { homeDir } : {}),
+              },
+              abortSig
+            );
+          } catch (err: any) {
+            const msg = String(err?.message || err);
+            if (/没有可解包的|no supported archive|内置解包器不支持/i.test(msg)) {
+              const candidates = listCandidateArchivesForGarbro(ws, { homeDir, includeMedia: true });
+              if (candidates.length > 0) {
+                const preview = candidates
+                  .slice(0, 5)
+                  .map((c) => c.rel)
+                  .join('、');
+                throw new Error(
+                  `${msg}\n提示：检测到 ${candidates.length} 个候选封包（${preview}${candidates.length > 5 ? ' 等' : ''}），可改用 vn_oss_tool(action="unpack", tool="garbro-cli") 或 vn_unpack(provider="garbro")。`
+                );
+              }
+            }
+            throw err;
+          }
+        },
         signal
       ),
+  });
+
+  const vnOssTool = defineTool({
+    name: 'vn_oss_tool',
+    label: 'VN OSS Unpack & Script Toolbox',
+    description:
+      'Unified headless OSS unpack and script-codec toolbox (`list`, `install`, `unpack` via GARbro CLI, `decode` via FreeMote PSB / VNTextPatch / unrpyc, `insert` via VNTextPatch insertlocal, and `import_dir`). Never launches GUI windows.',
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal('list'),
+        Type.Literal('install'),
+        Type.Literal('unpack'),
+        Type.Literal('decode'),
+        Type.Literal('insert'),
+        Type.Literal('import_dir'),
+      ]),
+      tool: Type.Optional(
+        Type.Union(
+          [
+            Type.Literal('garbro-cli'),
+            Type.Literal('garbro-mod'),
+            Type.Literal('freemote-psb'),
+            Type.Literal('freemote'),
+            Type.Literal('vntextpatch'),
+            Type.Literal('unrpyc'),
+          ],
+          {
+            description:
+              'Target OSS tool: garbro-cli / garbro-mod, freemote-psb / freemote, vntextpatch, or unrpyc.',
+          }
+        )
+      ),
+      archives: Type.Optional(
+        Type.Array(Type.String(), {
+          description:
+            'Optional archive relative paths or basenames for action="unpack" (prefer script_priority archives first).',
+        })
+      ),
+      includeMedia: Type.Optional(
+        Type.Boolean({
+          description: 'Include media-named archives (voice/bgm/cg/movie) during action="unpack" (default false).',
+        })
+      ),
+      sourceDir: Type.Optional(
+        Type.String({
+          description:
+            'Source directory path: workspace-relative original scripts dir for action="insert", or external unpacked dir for action="import_dir".',
+        })
+      ),
+      jsonDir: Type.Optional(
+        Type.String({
+          description: 'Workspace-relative VNTextPatch JSON directory for action="insert".',
+        })
+      ),
+      outDir: Type.Optional(
+        Type.String({
+          description:
+            'Optional workspace-relative output directory inside .papercup/tmp/ for action="insert" (default ".papercup/tmp/vntextpatch_rebuilt").',
+        })
+      ),
+    }),
+    execute: async (_toolCallId, params, signal) => {
+      const rawTool = String((params as { tool?: unknown }).tool ?? '').trim().toLowerCase();
+      if (rawTool === 'garbro-gui') {
+        return validationError(
+          'garbro-gui is excluded from Agent execution (GUI windows are never launched). Use tool="garbro-cli" or ask the user to extract/bind a folder in Settings.'
+        );
+      }
+
+      if (params.action === 'list') {
+        return runAction(
+          'OSS toolbox status listed.',
+          (ws) => {
+            const homeDir = options?.getHomeDir?.();
+            const detection = detectWorkbenchPipeline(ws, { homeDir });
+            const candidates = listCandidateArchivesForGarbro(ws, {
+              homeDir,
+              detection,
+              includeMedia: true,
+            });
+            const headlessIds = new Set(['garbro-cli', 'freemote-psb', 'vntextpatch', 'unrpyc']);
+            const providers = listWorkbenchToolProviders(ws, { homeDir, detection })
+              .filter((p) => headlessIds.has(p.id))
+              .map((p) => ({
+                id: p.id,
+                name: p.name,
+                stage: p.stage,
+                installed: p.installed,
+                ...(p.source ? { source: p.source } : {}),
+                ...(p.customBoundDir ? { customBoundDir: p.customBoundDir } : {}),
+                ...(p.installWarning ? { installWarning: p.installWarning } : {}),
+                recommended: p.recommended,
+                ...(p.recommendedReason ? { recommendedReason: p.recommendedReason } : {}),
+                ...(p.curatedToolId ? { curatedToolId: p.curatedToolId } : {}),
+              }));
+            return {
+              ok: true,
+              container: {
+                engineId: detection.container.engineId,
+                engineName: detection.container.engineName,
+                engineKnown: detection.container.engineKnown,
+                confidence: detection.container.confidence,
+                primaryExe: detection.container.primaryExe,
+                unpackedSummary: detection.container.unpackedSummary,
+              },
+              payload: detection.payload,
+              candidateArchives: candidates.map((c) => ({
+                rel: c.rel,
+                size: c.size,
+                category: c.category,
+              })),
+              providers,
+            };
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+          signal
+        );
+      }
+
+      if (params.action === 'install') {
+        const installAliasMap: Record<string, string> = {
+          'garbro-cli': 'garbro-mod',
+          'garbro-mod': 'garbro-mod',
+          'freemote-psb': 'freemote',
+          freemote: 'freemote',
+          vntextpatch: 'vntextpatch',
+          unrpyc: 'unrpyc',
+        };
+        const curatedId = installAliasMap[rawTool];
+        if (!curatedId) {
+          return validationError(
+            'vn_oss_tool(action="install") requires `tool` to be one of: garbro-mod (or garbro-cli), freemote (or freemote-psb), vntextpatch, unrpyc.'
+          );
+        }
+        return runAction(
+          'OSS tool installed.',
+          async (_ws, abortSig) => {
+            try {
+              const res = await installWorkbenchCuratedTool(curatedId, {
+                homeDir: options?.getHomeDir?.(),
+                signal: abortSig,
+              });
+              return {
+                ok: true,
+                toolId: res.toolId,
+                toolDir: res.installed.toolDir,
+                entryAbs: res.installed.entryAbs,
+                sha256: res.installed.entry.sha256,
+              };
+            } catch (err: any) {
+              const msg = String(err?.message || err);
+              if (err?.statusCode === 422) {
+                return {
+                  ok: false,
+                  statusCode: 422,
+                  toolId: curatedId,
+                  error: msg,
+                  guidance:
+                    'Upstream release is an interactive setup/installer executable (422) and cannot be auto-installed as a portable binary. Ask the user to install/extract it locally and bind the folder in Settings -> OSS Toolbox (or use vn_oss_tool(action="import_dir", sourceDir=...) if already unpacked).',
+                };
+              }
+              throw err;
+            }
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2), isError: !payload.ok }),
+          signal
+        );
+      }
+
+      if (params.action === 'unpack') {
+        const normalizedTool = !rawTool || rawTool === 'garbro-mod' ? 'garbro-cli' : rawTool;
+        if (normalizedTool !== 'garbro-cli') {
+          return validationError(
+            `vn_oss_tool(action="unpack") only supports garbro-cli (or alias garbro-mod), got "${rawTool}". Use action="decode" for secondary script tools.`
+          );
+        }
+        return runAction(
+          'OSS archive unpack completed.',
+          async (ws, abortSig) => {
+            const homeDir = options?.getHomeDir?.();
+            const provider = listWorkbenchToolProviders(ws, { homeDir }).find((p) => p.id === 'garbro-cli');
+            if (!provider?.installed || !provider.executablePath) {
+              return {
+                ok: false,
+                toolId: 'garbro-cli',
+                installed: false,
+                ...(provider?.installWarning ? { installWarning: provider.installWarning } : {}),
+                error:
+                  'garbro-cli is not installed. Call vn_oss_tool(action="install", tool="garbro-mod") or ask the user to bind a local GARbro directory in Settings.',
+              };
+            }
+            const archives = params.archives?.map((a) => a.trim()).filter(Boolean);
+            const res = await runWorkbenchHeadlessTool({
+              workspace: ws,
+              toolId: 'garbro-cli',
+              ...(archives && archives.length > 0 ? { archives } : {}),
+              ...(params.includeMedia !== undefined ? { includeMedia: params.includeMedia } : {}),
+              homeDir,
+              signal: abortSig,
+            });
+            return {
+              ok: res.ok,
+              toolId: res.toolId,
+              outputDir: res.outputDir,
+              summary: res.summary,
+              ...(res.extractedArchives ? { extractedArchives: res.extractedArchives } : {}),
+              ...(res.skippedMediaCount !== undefined ? { skippedMediaCount: res.skippedMediaCount } : {}),
+              payload: res.payload,
+            };
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2), isError: !payload.ok }),
+          signal
+        );
+      }
+
+      if (params.action === 'decode') {
+        const decodeAliasMap: Record<string, 'freemote-psb' | 'vntextpatch' | 'unrpyc'> = {
+          'freemote-psb': 'freemote-psb',
+          freemote: 'freemote-psb',
+          vntextpatch: 'vntextpatch',
+          unrpyc: 'unrpyc',
+        };
+        if (rawTool && !decodeAliasMap[rawTool]) {
+          return validationError(
+            `vn_oss_tool(action="decode") supports freemote-psb (or freemote), vntextpatch, or unrpyc; got "${rawTool}".`
+          );
+        }
+        return runAction(
+          'OSS secondary script decode completed.',
+          async (ws, abortSig) => {
+            const homeDir = options?.getHomeDir?.();
+            let targetTool: 'freemote-psb' | 'vntextpatch' | 'unrpyc' | null = rawTool
+              ? decodeAliasMap[rawTool]
+              : null;
+            if (!targetTool) {
+              const detection = detectWorkbenchPipeline(ws, { homeDir });
+              targetTool = detection.payload.needsSecondaryDecode;
+              if (!targetTool) {
+                return {
+                  ok: false,
+                  error:
+                    'Could not auto-detect an unambiguous secondary decode tool from .papercup/tmp/unpacked/. Specify `tool` ("freemote-psb" | "vntextpatch" | "unrpyc") or inspect vn_oss_tool(action="list").',
+                  payload: detection.payload,
+                };
+              }
+            }
+            const provider = listWorkbenchToolProviders(ws, { homeDir }).find((p) => p.id === targetTool);
+            if (!provider?.installed || !provider.executablePath) {
+              return {
+                ok: false,
+                toolId: targetTool,
+                installed: false,
+                ...(provider?.installWarning ? { installWarning: provider.installWarning } : {}),
+                error: `${targetTool} is not installed. Call vn_oss_tool(action="install", tool="${provider?.curatedToolId || targetTool}") or ask the user to bind a local tool directory in Settings.`,
+              };
+            }
+            const res = await runWorkbenchHeadlessTool({
+              workspace: ws,
+              toolId: targetTool,
+              homeDir,
+              signal: abortSig,
+            });
+            const canClassifyDirectly =
+              res.payload.readyForBuiltinClassify ||
+              res.payload.counts.json_scripts > 0 ||
+              res.payload.counts.renpy_rpy > 0 ||
+              res.payload.counts.artemis_ast > 0 ||
+              res.payload.counts.kag_ks > 0 ||
+              res.payload.counts.plain_txt > 0;
+            return {
+              ok: res.ok,
+              toolId: res.toolId,
+              outputDir: res.outputDir,
+              summary: res.summary,
+              canClassifyDirectly,
+              ...(canClassifyDirectly
+                ? {
+                    nextStepHint:
+                      'Decoded JSON/AST/RPY scripts are ready; vn_classify can now ingest them directly into .papercup/data/build/{scenario,ui}.jsonl (or wrap with a schema: 2 GameAdapter for writeback + probe smoke test).',
+                  }
+                : {}),
+              payload: res.payload,
+            };
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2), isError: !payload.ok }),
+          signal
+        );
+      }
+
+      if (params.action === 'insert') {
+        if (rawTool && rawTool !== 'vntextpatch') {
+          return validationError(
+            `vn_oss_tool(action="insert") currently supports only tool="vntextpatch", got "${rawTool}".`
+          );
+        }
+        const sourceDir = params.sourceDir?.trim() || '';
+        const jsonDir = params.jsonDir?.trim() || '';
+        const outDir = params.outDir?.trim() || '.papercup/tmp/vntextpatch_rebuilt';
+        if (!sourceDir || !jsonDir) {
+          return validationError('vn_oss_tool(action="insert") requires both `sourceDir` and `jsonDir`.');
+        }
+        return runAction(
+          'VNTextPatch insertlocal completed.',
+          async (ws, abortSig) => {
+            const homeDir = options?.getHomeDir?.();
+            const provider = listWorkbenchToolProviders(ws, { homeDir }).find((p) => p.id === 'vntextpatch');
+            if (!provider?.installed || !provider.executablePath) {
+              return {
+                ok: false,
+                toolId: 'vntextpatch',
+                installed: false,
+                ...(provider?.installWarning ? { installWarning: provider.installWarning } : {}),
+                error:
+                  'vntextpatch is not installed. Call vn_oss_tool(action="install", tool="vntextpatch") or ask the user to bind a local VNTextPatch directory in Settings.',
+              };
+            }
+            const res = await runVnTextPatchInsert({
+              workspace: ws,
+              sourceDir,
+              jsonDir,
+              outDir,
+              homeDir,
+              signal: abortSig,
+            });
+            return {
+              toolId: 'vntextpatch',
+              ...res,
+            };
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2), isError: !payload.ok }),
+          signal
+        );
+      }
+
+      // import_dir
+      const sourceDir = params.sourceDir?.trim() || '';
+      if (!sourceDir) {
+        return validationError('vn_oss_tool(action="import_dir") requires `sourceDir`.');
+      }
+      return runAction(
+        'External unpacked directory imported.',
+        (ws) => importExternalUnpackedDir(ws, sourceDir),
+        (payload) => ({ text: JSON.stringify(payload, null, 2), isError: !payload.ok }),
+        signal
+      );
+    },
   });
 
   const vnClassifyTool = defineTool({
@@ -216,7 +762,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       engine: Type.Optional(Type.String({ description: 'Optional explicit engine name for classify override lookup' })),
     }),
     execute: async (_toolCallId, params, signal) =>
-      runText(
+      runReferenceText(
         'Classification completed.',
         (ws) => classifyVnScripts(ws, { unpacked: params.unpacked, out: params.out, engine: params.engine }),
         signal
@@ -404,7 +950,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_learn_skill',
     label: 'Learn Engine Unpack & System-Text Skill',
     description:
-      'Verify candidate unpack.py/repack.py (for unknown archives or failed/protected builtin variants, setting override_builtin=true) OR unpackedDir analysis/direct scripts (extract.py/apply.py for unpacked containers or direct single-file scripts like .ain), run identity + per-format variable-length target-mutation & extract.py readback roundtrip checks, enforce scenario-coverage completeness (rejecting full-extraction skills with >=30 rows and near-zero `say` dialogue unless confirmLowScenarioCoverage=true), and package into .papercup/skills/engine-<engine>/ plus harness engine.json. For >64 MiB real `archive` files, also pass `sampleArchive` (<=64 MiB workspace subset with identical extension & magic bytes at magicOffset). Note: extract.py JSONL rows must contain id, file, positive integer line (not offset), kind (say/system/choice/name/button/menu; scenario/ui accepted as aliases), and non-empty single-line source; apply.py MUST write row["target"] (falling back to source only if target is absent).',
+      '遗留 4 脚本技能接口（主要用于维护已有旧技能）；新逆向引擎请优先编写 .papercup/adapters/<name>/adapter.json（先调 vn_adapter_run(action="schema") 查看契约）。 Verify candidate unpack.py/repack.py (for unknown archives or failed/protected builtin variants, setting override_builtin=true) OR unpackedDir analysis/direct scripts (extract.py/apply.py for unpacked containers or direct single-file scripts like .ain), run identity + per-format variable-length target-mutation & extract.py readback roundtrip checks, enforce scenario-coverage completeness (rejecting full-extraction skills with >=30 rows and near-zero `say` dialogue unless confirmLowScenarioCoverage=true), and package into .papercup/skills/engine-<engine>/ plus harness engine.json. For >64 MiB real `archive` files, also pass `sampleArchive` (<=64 MiB workspace subset with identical extension & magic bytes at magicOffset). Note: extract.py JSONL rows must contain id, file, positive integer line (not offset), kind (say/system/choice/name/button/menu; scenario/ui accepted as aliases), and non-empty single-line source; apply.py MUST write row["target"] (falling back to source only if target is absent).',
     parameters: Type.Object({
       engine: Type.String({ description: 'Lowercase engine identifier (e.g. yuris, tyrano, sys42)' }),
       pipeline: Type.Optional(
@@ -785,7 +1331,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       overlayPath: Type.Optional(
         Type.String({
           description:
-            'Optional external overlay directory (mirrored relative to game root) or single replacement archive/file to smoke test without patch_manifest.json; mutually exclusive with patchManifest and preTranslateProbe',
+            'Optional external overlay directory (mirrored relative to game root) or single replacement archive/file to smoke test without patch_manifest.json; mutually exclusive with patchManifest (can be paired with preTranslateProbe=true for pre-translation localized probe runs). Repeated failed overlayPath runs count toward maxRepairRounds and hard-block once reached, unlocking only when vn_re_trace(mode="io_trace", overlayPath=...) confirms opened > 0 (or when switching to formal vn_adapter_verify / patchManifest).',
         })
       ),
       overlayTarget: Type.Optional(
@@ -794,27 +1340,50 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             'Relative path inside game directory when overlayPath is a single file (e.g. "game/data.pac"; auto-inferred when unique in vn_detect) or optional subdir prefix when overlayPath is a directory',
         })
       ),
+      sceneJumpOverlay: Type.Optional(
+        Type.String({
+          description:
+            '可选的场景跳转触发覆盖目录（如 ".papercup/tmp/scene-jump"），仅在隔离沙箱中叠加于 patchManifest 正式补丁之上，用于 direct_scene 直达剧情渲染验证；优先跳转到立即显示可见背景与带说话人的中段对话节点（避开黑屏淡入/视频/纯独白序章），且确保该目标句已在探针补丁中翻译；严禁打入 build_patch 产物，且不可与 overlayPath 同时传入',
+        })
+      ),
+      smokeMode: Type.Optional(
+        Type.Union([Type.Literal('boot'), Type.Literal('direct_scene'), Type.Literal('auto')], {
+          description:
+            '双轨冒烟模式："boot" 仅验证启动与主标题界面渲染；"direct_scene" 跳过标题直接验证剧情场景渲染（常与 sceneJumpOverlay 搭配，优先选立即呈现背景+带说话人对话的中段场景并确保目标行已翻译）；"auto" 为全流程模式（传入 sceneJumpOverlay 时默认 "direct_scene"）',
+        })
+      ),
       preTranslateProbe: Type.Optional(
         Type.Boolean({
           description:
-            'One-click pre-translation 1-line micro-edit smoke probe for custom reverse-engineered skills (mutually exclusive with patchManifest and overlayPath). Must pass before vn_translate_batches when smoke gating is enabled.',
+            'One-click pre-translation 1-line micro-edit smoke probe for custom reverse-engineered skills (mutually exclusive with patchManifest). Can also be paired with overlayPath or sceneJumpOverlay for pre-translation localized probe runs (exempting untranslated_dialogue while still enforcing mojibake/tofu/overflow/crash checks). Must pass before vn_translate_batches when smoke gating is enabled.',
         })
       ),
       exe: Type.Optional(Type.String({ description: 'Optional relative path to game executable inside workspace' })),
-      advanceSteps: Type.Optional(Type.Number({ description: 'Optional dialogue advance steps (3..100, default from settings)' })),
+      advanceSteps: Type.Optional(
+        Type.Number({
+          description:
+            'Optional dialogue advance steps (3..100, default from settings; direct_scene mode executes up to 12 steps per run)',
+        })
+      ),
       timeoutSec: Type.Optional(Type.Number({ description: 'Optional hard timeout in seconds (15..300, default from settings)' })),
+      maxScreenshots: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          maximum: 12,
+          description:
+            'Optional maximum screenshots saved per smoke run (1..12, default 4; vision inspection evenly samples up to 6 frames while all captured PNGs stay on disk)',
+        })
+      ),
       useLocaleEmulator: Type.Optional(Type.Boolean({ description: 'Override whether to launch via configured LEProc.exe' })),
-      skipVision: Type.Optional(Type.Boolean({ description: 'Skip cloud multimodal vision inspection for this run' })),
+      skipVision: Type.Optional(
+        Type.Boolean({
+          description:
+            'Skip cloud multimodal vision inspection for this run. MUST NOT pass skipVision=true when a vision-capable model is available; only omit or leave false unless explicitly requested by the user or no vision model exists.',
+        })
+      ),
     }),
     execute: async (_toolCallId, params, signal) => {
-      const visionBridge =
-        !params.skipVision && options?.getModel && options?.getModelRuntime
-          ? createSmokeVisionBridge({
-              getModel: options.getModel,
-              getModelRuntime: options.getModelRuntime,
-              onUsage: options.onVisionUsage,
-            })
-          : undefined;
+      const visionBridge = buildVisionBridge(params.skipVision);
       const res = await runAction(
         'Runtime smoke test finished.',
         (ws, abortSig) =>
@@ -824,10 +1393,13 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               patchManifest: params.patchManifest?.trim(),
               overlayPath: params.overlayPath?.trim(),
               overlayTarget: params.overlayTarget?.trim(),
+              sceneJumpOverlay: params.sceneJumpOverlay?.trim(),
+              smokeMode: params.smokeMode,
               preTranslateProbe: params.preTranslateProbe,
               exe: params.exe?.trim(),
               advanceSteps: params.advanceSteps,
               timeoutSec: params.timeoutSec,
+              maxScreenshots: params.maxScreenshots,
               useLocaleEmulator: params.useLocaleEmulator,
               skipVision: params.skipVision,
               driver: options?.smokeDriver,
@@ -935,9 +1507,14 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           },
           params
         );
+        const qaEnhancePending = summary.ok ? checkQaEnhancePersonaPending(cwdProvider()) : null;
+        const nextStepHint = qaEnhancePending?.personaMissing
+          ? `检测到用户已开启 QA 增强（qa_enhance.enabled=true），且工作区尚未生成 ${WORKSPACE_STORY_TREE_REL} 与 ${WORKSPACE_PERSONA_REL}；调用 vn_post_qa_parallel 前请先调用 vn_build_persona 构建剧情树与人物语言画像。`
+          : undefined;
+        const payload = nextStepHint ? { ...summary, nextStepHint } : summary;
         return {
-          content: [{ type: 'text' as const, text: JSON.stringify(summary, null, 2) }],
-          details: { exitCode: summary.ok ? 0 : 1, ...summary },
+          content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
+          details: { exitCode: summary.ok ? 0 : 1, ...payload },
           ...(summary.ok ? {} : { isError: true }),
         };
       } catch (err: any) {
@@ -953,11 +1530,85 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     },
   });
 
+  const vnBuildPersonaTool = defineTool({
+    name: 'vn_build_persona',
+    label: 'VN Build Story Tree & Character Personas (Source-Only)',
+    description:
+      'Analyze read-only source script track (.papercup/data/build/scenario.jsonl — never translated outputs) via Stage 0 world primer -> Stage 1 concurrent scene-summarizer map (with incremental resume in .papercup/data/vn/story_tree.json) -> Stage 2 Story Tree (common trunk + parallel branches, with automatic hierarchical Arc Merge folding for long scripts) -> Stage 3 holistic joint character Persona Card synthesis (.papercup/data/vn/persona.json). Run only when QA enhancement is enabled or explicitly requested before vn_post_qa_parallel.',
+    parameters: Type.Object({
+      concurrency: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          maximum: MAX_CLOUD_CONCURRENCY,
+          description: `Concurrent scene-summarizer / fold workers (1..${MAX_CLOUD_CONCURRENCY}; defaults to plan.json concurrency or ${DEFAULT_CLOUD_CONCURRENCY})`,
+        })
+      ),
+      maxChunkLines: Type.Optional(
+        Type.Integer({
+          minimum: QA_ENHANCE_MIN_MAP_CHUNK_LINES,
+          maximum: QA_ENHANCE_MAX_MAP_CHUNK_LINES,
+          description: `Max source lines per Stage 1 map chunk (${QA_ENHANCE_MIN_MAP_CHUNK_LINES}..${QA_ENHANCE_MAX_MAP_CHUNK_LINES}; defaults to qa_enhance maxMapChunkLines)`,
+        })
+      ),
+      force: Type.Optional(
+        Type.Boolean({
+          description: 'Ignore cached Stage 0/Stage 1 results in story_tree.json and rebuild from scratch (default false)',
+        })
+      ),
+    }),
+    execute: async (toolCallId, params, signal) => {
+      if (!options?.subagentManager) {
+        return validationError('vn_build_persona requires subagentManager runtime context.');
+      }
+      const merged = mergeAbortSignals(signal, options.getTurnSignal?.());
+      try {
+        const summary = await runBuildPersona(
+          {
+            cwd: cwdProvider(),
+            subagentManager: options.subagentManager,
+            model: options.getModel?.(),
+            modelOverride: resolveQaEnhanceModel(false),
+            modelRuntime: options.getModelRuntime?.(),
+            homeDir: options.getHomeDir?.() ?? null,
+            signal: merged.signal,
+            sessionId: options.getSessionId?.() ?? null,
+            parentCallId: toolCallId,
+            recordDiagnostics: options.shouldRecordDiagnostics?.() ?? false,
+            getKnownSecrets: options.getKnownSecrets,
+            onDelta: (role, delta) => options.onSubagentActivity?.(role, delta, toolCallId),
+            onBatchProgress: options.onBatchProgress,
+            onTaskUpdated: options.onTaskUpdated,
+          },
+          params
+        );
+        const resumeHint =
+          !summary.ok && (summary.interrupted || summary.resumable)
+            ? 'vn_build_persona interrupted/incomplete; completed chunks and worldPrimer are persisted in .papercup/data/vn/story_tree.json. Report progress upward and re-run vn_build_persona (without force=true) to resume remaining chunks cleanly.'
+            : undefined;
+        const payload = resumeHint ? { ...summary, resumeHint } : summary;
+        return {
+          content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }],
+          details: { exitCode: summary.ok ? 0 : 1, ...payload },
+          ...(summary.ok ? {} : { isError: true }),
+        };
+      } catch (err: any) {
+        const safeErr = redactSecrets(String(err?.message || err), options.getKnownSecrets?.());
+        return {
+          content: [{ type: 'text' as const, text: safeErr }],
+          details: { exitCode: 1, error: safeErr, interrupted: Boolean(merged.signal?.aborted) },
+          isError: true,
+        };
+      } finally {
+        merged.cleanup();
+      }
+    },
+  });
+
   const vnPostQaParallelTool = defineTool({
     name: 'vn_post_qa_parallel',
     label: 'VN Post-Translation Merge, Deterministic QA & Parallel Role Check',
     description:
-      'Merge all checked-in batches into .papercup/data/results/<track>.jsonl with genuine deterministic qa_report results, then run parallel role-checker semantic reviews with incremental chunk persistence (.papercup/data/vn/post_qa_state.json) and fatal quota circuit-breaking. Re-running resumes ONLY unfinished/changed chunks cleanly.',
+      'Merge all checked-in batches into .papercup/data/results/<track>.jsonl with genuine deterministic qa_report results, then run parallel role-checker semantic reviews (with file/scene boundary-aware slicing, optional story_tree.json branch context & branch-scoped persona injection, structured JSON parsing, incremental chunk persistence in .papercup/data/vn/post_qa_state.json, fatal quota circuit-breaking, and optional anti-degradation autoApplyFixes that atomically patch affected work/out batches and re-run mergeVnBatches). Re-running resumes ONLY unfinished/changed chunks cleanly.',
     parameters: Type.Object({
       track: Type.Optional(Type.String({ description: 'Optional track filter: scenario or ui' })),
       concurrency: Type.Optional(
@@ -971,7 +1622,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         Type.Integer({
           minimum: 1,
           maximum: 200,
-          description: `Lines per role-checker review chunk (1..200, default ${DEFAULT_POST_QA_CHUNK_LINES})`,
+          description: `Max lines per file/scene boundary-aware role-checker review chunk (1..200, default ${DEFAULT_POST_QA_CHUNK_LINES})`,
         })
       ),
       skipRoleChecker: Type.Optional(
@@ -980,10 +1631,30 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             'Run deterministic merge + qa_report only without launching new LLM role-checker calls (reuses cached chunk reviews). Never use this to bypass pending/interrupted semantic QA unless explicitly instructed by user.',
         })
       ),
+      autoApplyFixes: Type.Optional(
+        Type.Boolean({
+          description:
+            'Auto-apply high-severity structured role-checker fixes that pass deterministic qaReport + cross-row name checks by atomically updating affected .papercup/tmp/work/out/batch_*.jsonl files and re-running mergeVnBatches (defaults to qa_enhance effective config).',
+        })
+      ),
+      allowSkipBuildPersona: Type.Optional(
+        Type.Boolean({
+          description:
+            'Explicitly allow running vn_post_qa_parallel when qa_enhance.enabled=true without first running vn_build_persona (ONLY when user explicitly asks to skip story-tree/persona synthesis).',
+        })
+      ),
     }),
     execute: async (toolCallId, params, signal) => {
       if (!options?.subagentManager) {
         return validationError('vn_post_qa_parallel requires subagentManager runtime context.');
+      }
+      if (!params.skipRoleChecker && !params.allowSkipBuildPersona) {
+        const qaEnhanceCheck = checkQaEnhancePersonaPending(cwdProvider());
+        if (qaEnhanceCheck.personaMissing) {
+          return validationError(
+            `QA 增强已启用（qa_enhance.enabled=true），但工作区尚未生成 ${WORKSPACE_STORY_TREE_REL} 与 ${WORKSPACE_PERSONA_REL}；请先调用 vn_build_persona 构建剧情树与人物语言画像，再运行 vn_post_qa_parallel（若用户明确要求跳过，可传 allowSkipBuildPersona=true）。`
+          );
+        }
       }
       const merged = mergeAbortSignals(signal, options.getTurnSignal?.());
       try {
@@ -992,7 +1663,9 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             cwd: cwdProvider(),
             subagentManager: options.subagentManager,
             model: options.getModel?.(),
+            modelOverride: resolveQaEnhanceModel(true),
             modelRuntime: options.getModelRuntime?.(),
+            homeDir: options.getHomeDir?.() ?? null,
             signal: merged.signal,
             sessionId: options.getSessionId?.() ?? null,
             parentCallId: toolCallId,
@@ -1090,10 +1763,17 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           { description: 'Optional non-character false positives to dismiss from the confirmation gate without polluting glossary/roster' }
         )
       ),
+      skipOracle1Reason: Type.Optional(
+        Type.String({
+          description:
+            'Optional explicit reason to bypass the Pre-Roster Oracle 1 verification gate ONLY for Hook DLL / dynamic runtime patch workflows where static roundtrip verification does not apply',
+        })
+      ),
     }),
     execute: async (_toolCallId, params, signal) => {
       const merged = mergeAbortSignals(signal, options?.getTurnSignal?.());
       try {
+        const skipOracle1Reason = params.skipOracle1Reason?.trim() || undefined;
         const form = requestVnCharacterConfirmation(
           cwdProvider(),
           {
@@ -1101,14 +1781,19 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             description: params.description,
             characters: params.characters,
             excludedNames: params.excludedNames,
+            skipOracle1Reason,
           },
-          { sessionId: options?.getSessionId?.() ?? null }
+          {
+            sessionId: options?.getSessionId?.() ?? null,
+            homeDir: options?.getHomeDir?.() ?? null,
+          }
         );
         options?.onChatFormUpdated?.(form);
         const excludedCount = form.excludedItems?.length ?? 0;
         const excludedHint = excludedCount > 0 ? `，另预排除 ${excludedCount} 项非角色候选` : '';
+        const skipNote = skipOracle1Reason ? `（已按声明原因跳过 Oracle 1 前置门禁：${skipOracle1Reason}）` : '';
         const text = [
-          `已向对话界面发送角色译名确认表单（formId=${form.formId}，共 ${form.items.length} 位角色${excludedHint}，状态=awaiting_user_confirmation）。`,
+          `已向对话界面发送角色译名确认表单（formId=${form.formId}，共 ${form.items.length} 位角色${excludedHint}，状态=awaiting_user_confirmation）${skipNote}。`,
           '表单已持久化到 .papercup/data/vn/forms/，等待用户在对话中编辑并点击提交。',
           '【指令】请简短提醒用户在下方表单核对/修改待译名并点击提交，然后立即结束当前回复并等待用户提交；在用户提交锁定前严禁调用 vn_translate_batches。',
         ].join('\n');
@@ -1135,15 +1820,353 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     },
   });
 
+  const vnAdapterVerifyTool = defineTool({
+    name: 'vn_adapter_verify',
+    label: 'Verify Game Adapter (Oracle 1 & Optional Oracle 2)',
+    description:
+      'Run Oracle 1 static roundtrip verification (`verifyAdapterStatic`: clean original view overlaying .papercup_backup/, corpus sanity + dialogue coverage gate, variable-length Chinese probe writeback & readback, untouched neighbor checks) and optionally Oracle 2 runtime smoke test (`runRuntimeSmokeOracle`).',
+    parameters: Type.Object({
+      adapterName: Type.Optional(
+        Type.String({ description: 'Optional adapter name or engine identifier (defaults to auto-matched workspace/global/repo adapter)' })
+      ),
+      gameDir: Type.Optional(
+        Type.String({ description: 'Optional workspace-relative game directory path (defaults to workspace root)' })
+      ),
+      confirmLowScenarioCoverage: Type.Optional(
+        Type.Boolean({
+          description:
+            'ONLY pass true AFTER an initial verification failed on low scenario coverage and you confirmed the game genuinely has very few or zero scenario dialogue (say) rows; MUST NOT set true on the first run',
+        })
+      ),
+      confirmEncodingAnomaly: Type.Optional(
+        Type.Boolean({
+          description:
+            'ONLY pass true AFTER an initial verification failed on encoding audit and you verified the characters are intentional source text; MUST NOT set true on the first run',
+        })
+      ),
+      confirmCorpusStructure: Type.Optional(
+        Type.Boolean({
+          description:
+            'ONLY pass true AFTER an initial vn_adapter_verify run failed on corpus structure quality and you verified the reported samples are genuinely part of the game; MUST NOT set true on the first run (runtime guard rejects preemptive true)',
+        })
+      ),
+      runSmoke: Type.Optional(
+        Type.Boolean({ description: 'Also run Oracle 2 controlled runtime smoke test on the verified probe patch (default false)' })
+      ),
+      smokeMode: Type.Optional(
+        Type.Union([Type.Literal('boot'), Type.Literal('direct_scene'), Type.Literal('auto')], {
+          description:
+            'Oracle 2 运行时冒烟模式（默认 "boot"，仅验证干净补丁启动与主标题界面渲染；可选 "direct_scene" 或 "auto"）',
+        })
+      ),
+      exeOverride: Type.Optional(
+        Type.String({ description: 'Optional workspace-relative game .exe path override for Oracle 2 smoke test' })
+      ),
+      skipVision: Type.Optional(
+        Type.Boolean({
+          description:
+            'Skip cloud multimodal vision inspection during Oracle 2 smoke test. MUST NOT pass skipVision=true when a vision-capable model is available.',
+        })
+      ),
+    }),
+    execute: async (_toolCallId, params, signal) =>
+      runAction(
+        'Adapter verification completed.',
+        async (ws, abortSig) => {
+          const homeDir = options?.getHomeDir?.();
+          const adapter = resolveWorkspaceGameAdapter(ws, {
+            adapterName: params.adapterName?.trim() || undefined,
+            homeDir,
+          });
+          if (!adapter) {
+            const { invalidAdapters } = inspectGameAdapters(ws, { homeDir });
+            if (invalidAdapters.length > 0) {
+              const details = invalidAdapters
+                .map((inv) => `- ${inv.manifestPath}: ${inv.errors.join('；')}`)
+                .join('\n');
+              throw new Error(
+                `未找到有效的游戏适配器${params.adapterName?.trim() ? ` (${params.adapterName.trim()})` : ''}，检测到无效的 adapter.json：\n${details}\n请调用 vn_adapter_run(action="schema") 或查阅 references/adapter-contract.md 修复后重试。`
+              );
+            }
+            throw new Error(
+              `未找到可用的游戏适配器${params.adapterName?.trim() ? ` (${params.adapterName.trim()})` : ''}，请先调用 vn_adapter_run(action="schema") 或查阅 references/adapter-contract.md，并在 .papercup/adapters/<name>/ 创建 adapter.json。`
+            );
+          }
+          const structureGuardKey = `${ws}::${adapter.name}`;
+          if (params.confirmCorpusStructure === true && !observedCorpusStructureFailures.has(structureGuardKey)) {
+            throw new Error(
+              '拒绝在首次验证前预填 confirmCorpusStructure=true：请先不带 confirmCorpusStructure 运行一次 vn_adapter_verify；仅当首次运行触发语料结构质量拦截并核查样本确属游戏固有结构后，才允许传 confirmCorpusStructure=true 放行。'
+            );
+          }
+          let staticRes: Awaited<ReturnType<typeof verifyAdapterStatic>>;
+          try {
+            staticRes = await verifyAdapterStatic(ws, adapter, {
+              gameDir: params.gameDir?.trim() || undefined,
+              confirmLowScenarioCoverage: Boolean(params.confirmLowScenarioCoverage),
+              confirmEncodingAnomaly: Boolean(params.confirmEncodingAnomaly),
+              confirmCorpusStructure: Boolean(params.confirmCorpusStructure),
+              saveProbePatch: Boolean(params.runSmoke),
+              homeDir,
+              signal: abortSig,
+            });
+          } catch (err) {
+            const msg = String((err as Error)?.message ?? err);
+            if (msg.includes('抽取语料结构质量体检未通过')) {
+              observedCorpusStructureFailures.add(structureGuardKey);
+            }
+            throw err;
+          }
+          if (!staticRes.structureWarnings || staticRes.structureWarnings.length === 0) {
+            observedCorpusStructureFailures.delete(structureGuardKey);
+          }
+          let smokeRes: Awaited<ReturnType<typeof runRuntimeSmokeOracle>> | undefined;
+          if (params.runSmoke) {
+            const visionBridge = buildVisionBridge(params.skipVision);
+            smokeRes = await runRuntimeSmokeOracle(ws, {
+              patchDir: staticRes.savedProbePatchDir,
+              smokeMode: params.smokeMode,
+              exeOverride: params.exeOverride?.trim() || undefined,
+              homeDir,
+              skipVision: params.skipVision,
+              driver: options?.smokeDriver,
+              vision: visionBridge,
+              signal: abortSig,
+            });
+          }
+          const ok = staticRes.ok && (!smokeRes || smokeRes.ok);
+          const hints: string[] = [];
+          if (staticRes.ok && staticRes.fontWarnings && staticRes.fontWarnings.length > 0) {
+            hints.push(
+              '检测到 fontWarnings：请在发送角色确认表单（vn_request_character_confirmation）或批译前先调用 vn_patch_font 补字，确保 build_patch 按 data["entries"][].install_rel 与 patched_rel（相对 .papercup/data/vn/fonts/）打包字体并重跑 vn_adapter_verify。'
+            );
+          }
+          if (staticRes.ok && !params.runSmoke && process.platform === 'win32') {
+            hints.push(
+              '尚未执行前置真机冒烟：建议在暂停等待用户确认角色表前调用 vn_adapter_verify(runSmoke=true)（或 vn_smoke_test(preTranslateProbe=true)）完成开场启动与渲染验证。'
+            );
+          }
+          return {
+            ok,
+            adapter: {
+              name: adapter.name,
+              engine: adapter.engine,
+              tier: adapter.tier,
+              kind: adapter.kind,
+            },
+            static: staticRes,
+            ...(smokeRes ? { smoke: smokeRes } : {}),
+            ...(hints.length > 0 ? { nextStepHint: hints.join(' ') } : {}),
+          };
+        },
+        (payload) => ({ text: JSON.stringify(payload, null, 2), isError: !payload.ok }),
+        signal
+      ),
+  });
+
+  const vnAdapterRunTool = defineTool({
+    name: 'vn_adapter_run',
+    label: 'Run, List, or Inspect Schema for v2 Game Adapters',
+    description:
+      'Inspect the v2 GameAdapter contract (`action="schema"`), list discovered & invalid adapters (`action="list"`), run `extract` (`action="extract"` -> writes .papercup/data/build/{scenario,ui}.jsonl & text.json), or run `build_patch` (`action="build_patch"` -> consumes .papercup/data/results/ and outputs patch/ + patch_manifest.json + install_patch.bat). Note: adapter.json must declare `schema: 2`, `extract.command`, and `build_patch.command`; call `action="schema"` for the full contract.',
+    parameters: Type.Object({
+      action: Type.Union([
+        Type.Literal('extract'),
+        Type.Literal('build_patch'),
+        Type.Literal('list'),
+        Type.Literal('schema'),
+      ]),
+      adapterName: Type.Optional(
+        Type.String({ description: 'Optional adapter name or engine identifier (defaults to auto-matched adapter)' })
+      ),
+      gameDir: Type.Optional(
+        Type.String({ description: 'Optional workspace-relative game directory path (defaults to workspace root)' })
+      ),
+      outPatchDir: Type.Optional(
+        Type.String({ description: 'Optional output directory for build_patch (defaults to <workspace>/patch/)' })
+      ),
+    }),
+    execute: async (_toolCallId, params, signal) => {
+      if (params.action === 'schema') {
+        return runAction(
+          'GameAdapter v2 contract schema loaded.',
+          () => getGameAdapterContractSpec(),
+          (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+          signal
+        );
+      }
+
+      if (params.action === 'list') {
+        return runAction(
+          'Adapter discovery completed.',
+          (ws) => {
+            const homeDir = options?.getHomeDir?.();
+            const { adapters, invalidAdapters } = inspectGameAdapters(ws, { homeDir });
+            let active: ReturnType<typeof resolveWorkspaceGameAdapter> = null;
+            let resolveError: string | undefined;
+            try {
+              active = resolveWorkspaceGameAdapter(ws, {
+                adapterName: params.adapterName?.trim() || undefined,
+                homeDir,
+              });
+            } catch (err: any) {
+              resolveError = String(err?.message || err);
+            }
+            return {
+              ok: true,
+              activeAdapter: active
+                ? {
+                    name: active.name,
+                    engine: active.engine,
+                    tier: active.tier,
+                    kind: active.kind,
+                    verified: active.verified,
+                  }
+                : null,
+              ...(resolveError ? { resolveError } : {}),
+              adapters: adapters.map((a) => ({
+                name: a.name,
+                engine: a.engine,
+                tier: a.tier,
+                kind: a.kind,
+                verified: a.verified,
+                ...(a.verificationErrors?.length ? { verificationErrors: a.verificationErrors } : {}),
+                directory: a.directory,
+                description: a.manifest?.description,
+                match: a.manifest?.match,
+              })),
+              invalidAdapters,
+              ...(invalidAdapters.length > 0
+                ? {
+                    hint: '发现配置无效的 adapter.json，请根据 invalidAdapters 中的 errors 修复字段，或调用 vn_adapter_run(action="schema") 获取 schema: 2 完整契约。',
+                  }
+                : {}),
+            };
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+          signal
+        );
+      }
+
+      if (params.action === 'extract') {
+        return runAction(
+          'Adapter extraction completed.',
+          async (ws, abortSig) => {
+            const homeDir = options?.getHomeDir?.();
+            const adapter = resolveWorkspaceGameAdapter(ws, {
+              adapterName: params.adapterName?.trim() || undefined,
+              homeDir,
+            });
+            if (!adapter) {
+              throw new Error(
+                `未找到可用的游戏适配器${params.adapterName?.trim() ? ` (${params.adapterName.trim()})` : ''}。`
+              );
+            }
+            const res = await runAdapterExtractToWorkspace(ws, adapter, {
+              gameDir: params.gameDir?.trim() || undefined,
+              homeDir,
+              signal: abortSig,
+            });
+            let readinessAudit: ExtractReadinessAuditResult | undefined;
+            try {
+              readinessAudit = auditExtractedWorkspaceReadiness(ws, {
+                gameDir: params.gameDir?.trim() || undefined,
+                adapterName: adapter.name,
+                homeDir,
+              });
+            } catch {
+              // Best-effort non-blocking readiness audit
+            }
+            return { ok: true, ...res, ...(readinessAudit ? { readinessAudit } : {}) };
+          },
+          (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+          signal
+        );
+      }
+
+      const res = await runAction(
+        'Adapter build_patch completed.',
+        async (ws, abortSig) => {
+          const homeDir = options?.getHomeDir?.();
+          const adapter = resolveWorkspaceGameAdapter(ws, {
+            adapterName: params.adapterName?.trim() || undefined,
+            homeDir,
+          });
+          if (!adapter) {
+            throw new Error(
+              `未找到可用的游戏适配器${params.adapterName?.trim() ? ` (${params.adapterName.trim()})` : ''}。`
+            );
+          }
+          const built = await runAdapterBuildPatchForWorkspace(ws, adapter, {
+            gameDir: params.gameDir?.trim() || undefined,
+            outPatchDir: params.outPatchDir?.trim() || undefined,
+            homeDir,
+            signal: abortSig,
+          });
+          return { ok: true, ...built };
+        },
+        (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+        signal
+      );
+      if (!res.isError) {
+        options?.onBatchProgress?.({
+          type: 'writeback',
+          summary: 'Built delta localization patch bundle via adapter',
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return res;
+    },
+  });
+
+  const vnAdapterPromoteTool = defineTool({
+    name: 'vn_adapter_promote',
+    label: 'Promote or Export Sanitized Game Adapter',
+    description:
+      'Sanitize (strip workspace-specific keys & compute sha256_files digests) and promote a verified workspace adapter (.papercup/adapters/<name>/) to global ~/.papercup/adapters/ or export a clean PR-ready bundle to `outDir`.',
+    parameters: Type.Object({
+      adapterName: Type.String({ description: 'Workspace adapter name under .papercup/adapters/<name>/' }),
+      outDir: Type.Optional(
+        Type.String({ description: 'Optional destination directory for exporting a clean PR-ready adapter bundle instead of ~/.papercup/adapters/' })
+      ),
+      overwrite: Type.Optional(
+        Type.Boolean({ description: 'Allow overwriting an existing destination adapter directory' })
+      ),
+    }),
+    execute: async (_toolCallId, params, signal) => {
+      const adapterName = params.adapterName.trim();
+      if (!adapterName) {
+        return validationError('vn_adapter_promote requires non-empty `adapterName`.');
+      }
+      return runAction(
+        'Adapter promotion completed.',
+        (ws) => {
+          const res = promoteGameAdapter(ws, adapterName, {
+            homeDir: options?.getHomeDir?.(),
+            outDir: params.outDir?.trim() || undefined,
+            overwrite: params.overwrite,
+          });
+          return { ok: true, ...res };
+        },
+        (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+        signal
+      );
+    },
+  });
+
   return [
     vnDetectTool,
     vnStatusTool,
     vnUnpackTool,
+    vnOssTool,
     vnClassifyTool,
+    vnAdapterVerifyTool,
+    vnAdapterRunTool,
+    vnAdapterPromoteTool,
     vnExtractRosterTool,
     vnRequestCharacterConfirmationTool,
     vnPlanTool,
     vnTranslateBatchesTool,
+    vnBuildPersonaTool,
     vnPostQaParallelTool,
     vnMergeTool,
     vnCheckpointTool,

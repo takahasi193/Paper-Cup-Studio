@@ -215,6 +215,7 @@ export interface PatchHookMeta {
   codepage?: number;
   charset?: number;
   font_name?: string;
+  font_file?: string;
   force_font_name?: boolean;
   enable_width_compat?: boolean;
   config_file?: string;
@@ -880,6 +881,9 @@ export function buildPatchIni(manifest: {
     `target_exe=${manifest.hook.target_exe ?? ''}`,
     `target_arch=${manifest.hook.target_arch ?? 'unknown'}`,
   ];
+  if (manifest.hook.font_file) {
+    lines.push(`font_file=${manifest.hook.font_file}`);
+  }
   if (manifest.hook.proxy_dll) {
     lines.push(`proxy_dll=${manifest.hook.proxy_dll}`);
   }
@@ -1351,7 +1355,7 @@ export async function buildPatchBundle(
   }
 
   const patchConfig = loadWorkspacePatchConfig(ws);
-  const exeInfo = inspectPrimaryGameExe(ws);
+  const exeInfo = inspectPrimaryGameExe(ws, { homeDir: options.homeDir ?? null });
 
   const validateTracksForCustomApply = (explicitEngine?: string): Record<string, number> => {
     const controlPattern = resolveWorkspaceControlPattern(ws, options.homeDir ?? null, explicitEngine || manifestFallbackEngine);
@@ -1420,6 +1424,8 @@ export async function buildPatchBundle(
 
     const allArtifacts = [...meta.artifacts];
     const patchedFonts = loadPatchedFontManifest(ws);
+    let proxyFontEntry: (typeof patchedFonts.entries)[number] | null = null;
+    let proxyFontInstallRel = '';
     for (const fontEntry of patchedFonts.entries) {
       const installRel = fontEntry.install_rel.replace(/\\/g, '/').replace(/^\/+/, '');
       if (!installRel) continue;
@@ -1441,10 +1447,38 @@ export async function buildPatchBundle(
         kind: 'font_patch',
         patch_rel: patchRel,
         install_rel: installRel,
-        action: 'replace',
+        action: fontEntry.requires_proxy_load ? 'add' : 'replace',
         sha256: sha256Hex(buf),
         bytes: buf.length,
       });
+      if (fontEntry.requires_proxy_load === true && !proxyFontEntry) {
+        proxyFontEntry = fontEntry;
+        proxyFontInstallRel = installRel;
+      }
+    }
+
+    if (proxyFontEntry) {
+      meta.hook.needed = true;
+      meta.hook.mode = 'win32_proxy';
+      if (!meta.hook.target_exe && exeInfo.exeRel) {
+        meta.hook.target_exe = exeInfo.exeRel;
+      }
+      if ((!meta.hook.target_arch || meta.hook.target_arch === 'unknown') && exeInfo.arch !== 'unknown') {
+        meta.hook.target_arch = exeInfo.arch;
+      }
+      const rawExePosix = meta.hook.target_exe ? toPosix(meta.hook.target_exe) : '';
+      const rawExeDir = rawExePosix ? toPosix(path.posix.dirname(rawExePosix)) : '';
+      const exeDirPosix = rawExeDir && rawExeDir !== '.' ? rawExeDir : '';
+      meta.hook.font_file = exeDirPosix
+        ? path.posix.relative(exeDirPosix, proxyFontInstallRel)
+        : proxyFontInstallRel;
+      meta.hook.font_name = proxyFontEntry.private_family || 'PCupFont';
+      meta.hook.force_font_name = true;
+      if (meta.targetEncoding.toLowerCase() === 'cp932') {
+        meta.hook.codepage = 0;
+        meta.hook.charset = 0;
+        meta.hook.enable_width_compat = false;
+      }
     }
 
     if (meta.hook.needed) {

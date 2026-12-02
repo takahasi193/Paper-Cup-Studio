@@ -119,27 +119,117 @@ function discoverVsWhereVcvars(arch) {
   return null;
 }
 
-function matchesGccArch(machine, arch) {
+function matchesGccArch(machine, arch, isClang = false) {
   const m = String(machine || '').trim().toLowerCase();
+  if (isClang && !/(mingw|windows-gnu)/.test(m)) {
+    return false;
+  }
   if (arch === 'x64') return m.startsWith('x86_64');
   if (arch === 'x86') return /^(i[3-6]86|x86(?!_64))/.test(m);
   return false;
 }
 
-function discoverMingw(arch) {
-  const candidates = arch === 'x64'
+function collectSubdirToolPaths(baseDir, dirPattern, exeNames, maxDepth = 2) {
+  const found = [];
+  if (!baseDir || !fs.existsSync(baseDir)) return found;
+  const walk = (dir, depth) => {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      const full = path.join(dir, ent.name);
+      if (depth === 0 && dirPattern && !dirPattern.test(ent.name)) continue;
+      const binDir = ent.name.toLowerCase() === 'bin' ? full : path.join(full, 'bin');
+      if (fs.existsSync(binDir)) {
+        for (const exe of exeNames) {
+          const p = path.join(binDir, exe);
+          if (fs.existsSync(p)) found.push(p);
+        }
+      }
+      if (depth < maxDepth) {
+        walk(full, depth + 1);
+      }
+    }
+  };
+  walk(baseDir, 0);
+  return found;
+}
+
+function collectMingwCandidates(arch) {
+  const exeNames = arch === 'x64'
+    ? ['x86_64-w64-mingw32-gcc.exe', 'gcc.exe', 'clang.exe']
+    : ['i686-w64-mingw32-gcc.exe', 'gcc.exe', 'clang.exe'];
+
+  const staticPaths = arch === 'x64'
     ? [
         'C:\\msys64\\ucrt64\\bin\\gcc.exe',
         'C:\\msys64\\mingw64\\bin\\gcc.exe',
-        'D:\\Qt\\Tools\\mingw1310_64\\bin\\gcc.exe',
-        'x86_64-w64-mingw32-gcc',
-        'gcc',
+        'C:\\msys64\\clang64\\bin\\clang.exe',
+        'D:\\msys64\\ucrt64\\bin\\gcc.exe',
+        'D:\\msys64\\mingw64\\bin\\gcc.exe',
+        'D:\\msys64\\clang64\\bin\\clang.exe',
+        'C:\\mingw64\\bin\\gcc.exe',
+        'C:\\TDM-GCC-64\\bin\\gcc.exe',
+        'C:\\ProgramData\\mingw64\\mingw64\\bin\\gcc.exe',
+        'C:\\Program Files\\LLVM\\bin\\clang.exe',
       ]
     : [
         'C:\\msys64\\mingw32\\bin\\gcc.exe',
-        'i686-w64-mingw32-gcc',
-        'gcc',
+        'C:\\msys64\\clang32\\bin\\clang.exe',
+        'D:\\msys64\\mingw32\\bin\\gcc.exe',
+        'D:\\msys64\\clang32\\bin\\clang.exe',
+        'C:\\msys64\\mingw64\\bin\\i686-w64-mingw32-gcc.exe',
+        'C:\\msys64\\ucrt64\\bin\\i686-w64-mingw32-gcc.exe',
+        'C:\\mingw32\\bin\\gcc.exe',
+        'C:\\mingw32\\bin\\i686-w64-mingw32-gcc.exe',
+        'C:\\mingw\\bin\\gcc.exe',
+        'C:\\TDM-GCC-32\\bin\\gcc.exe',
+        'C:\\Program Files\\LLVM\\bin\\clang.exe',
       ];
+
+  const dynamicPaths = [];
+  for (const qtRoot of ['C:\\Qt\\Tools', 'D:\\Qt\\Tools']) {
+    dynamicPaths.push(...collectSubdirToolPaths(qtRoot, /^mingw/i, exeNames, 1));
+  }
+
+  const userProfile = process.env.USERPROFILE || os.homedir();
+  if (userProfile) {
+    const scoopApps = path.join(userProfile, 'scoop', 'apps');
+    dynamicPaths.push(...collectSubdirToolPaths(scoopApps, /(mingw|gcc|llvm|msys)/i, exeNames, 2));
+    const scoopShims = path.join(userProfile, 'scoop', 'shims');
+    for (const exe of exeNames) {
+      dynamicPaths.push(path.join(scoopShims, exe));
+    }
+  }
+
+  const localAppData = process.env.LOCALAPPDATA;
+  if (localAppData) {
+    const wingetPkgs = path.join(localAppData, 'Microsoft', 'WinGet', 'Packages');
+    dynamicPaths.push(...collectSubdirToolPaths(wingetPkgs, /(mingw|winlibs|llvm|gcc)/i, exeNames, 3));
+  }
+
+  const pathFallbacks = arch === 'x64'
+    ? ['x86_64-w64-mingw32-gcc', 'gcc', 'clang']
+    : ['i686-w64-mingw32-gcc', 'gcc', 'clang'];
+
+  const seen = new Set();
+  const result = [];
+  for (const p of [...staticPaths, ...dynamicPaths, ...pathFallbacks]) {
+    const key = p.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(p);
+    }
+  }
+  return result;
+}
+
+function discoverMingw(arch) {
+  const candidates = collectMingwCandidates(arch);
 
   for (const candidate of candidates) {
     const isAbs = path.isAbsolute(candidate);
@@ -148,7 +238,8 @@ function discoverMingw(arch) {
     const probe = spawnSync(candidate, ['-dumpmachine'], { encoding: 'utf8', env });
     if (probe.error || probe.status !== 0) continue;
     const machine = String(probe.stdout || '').trim();
-    if (!matchesGccArch(machine, arch)) continue;
+    const isClang = /(^|[\\/])clang(\.exe)?$/i.test(candidate);
+    if (!matchesGccArch(machine, arch, isClang)) continue;
     return {
       kind: 'mingw',
       arch,

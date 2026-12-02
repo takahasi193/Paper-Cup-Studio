@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WORKSPACE_CHARACTERS_REL, resolveWorkspacePaths } from './workspace-paths.js';
+import { WORKSPACE_CHARACTERS_REL, WORKSPACE_PERSONA_REL, resolveWorkspacePaths } from './workspace-paths.js';
 import { findSkillPackageByEngine } from './skill-registry.js';
 import { normalizeProxyDllName, type ProxyDllName } from './win32-proxy.js';
 
@@ -84,21 +84,30 @@ export interface ProfileLoad {
   errors: string[];
 }
 
+export type CharacterRoleTier = 'main' | 'supporting' | 'minor';
+
 export interface PersonaStage {
   fromScene: string;
   voice: string;
+  branch?: string;
 }
 
 export interface PersonaTwist {
   atScene: string;
   note: string;
   reveals: string;
+  branch?: string;
 }
 
 export interface PersonaCard {
   base: string;
   stages: PersonaStage[];
   twists: PersonaTwist[];
+  roleTier?: CharacterRoleTier;
+  firstPerson?: string;
+  speechStyle?: string;
+  addressMap?: Record<string, string>;
+  sampleLines?: string[];
 }
 
 export interface ProjectMemory {
@@ -734,6 +743,8 @@ export function resolveWorkspaceControlPattern(
   return null;
 }
 
+const PERSONA_ROLE_TIERS = new Set<CharacterRoleTier>(['main', 'supporting', 'minor']);
+
 export function parsePersonaMap(data: Record<string, unknown>): {
   cards: Record<string, PersonaCard>;
   errors: string[];
@@ -761,6 +772,82 @@ export function parsePersonaMap(data: Record<string, unknown>): {
       errors.push(`人设「${name}」的 base 必须是字符串。`);
     }
     const base = typeof obj.base === 'string' ? obj.base.trim() : '';
+
+    let roleTier: CharacterRoleTier | undefined;
+    if (obj.roleTier !== undefined) {
+      const rawTier = typeof obj.roleTier === 'string' ? obj.roleTier.trim().toLowerCase() : '';
+      if (PERSONA_ROLE_TIERS.has(rawTier as CharacterRoleTier)) {
+        roleTier = rawTier as CharacterRoleTier;
+      } else {
+        errors.push(`人设「${name}」的 roleTier 必须是 main、supporting 或 minor。`);
+      }
+    }
+
+    let firstPerson: string | undefined;
+    if (obj.firstPerson !== undefined) {
+      if (typeof obj.firstPerson !== 'string') {
+        errors.push(`人设「${name}」的 firstPerson 必须是字符串。`);
+      } else if (obj.firstPerson.trim()) {
+        firstPerson = obj.firstPerson.trim();
+      }
+    }
+
+    let speechStyle: string | undefined;
+    if (obj.speechStyle !== undefined) {
+      if (typeof obj.speechStyle !== 'string') {
+        errors.push(`人设「${name}」的 speechStyle 必须是字符串。`);
+      } else if (obj.speechStyle.trim()) {
+        speechStyle = obj.speechStyle.trim();
+      }
+    }
+
+    let addressMap: Record<string, string> | undefined;
+    if (obj.addressMap !== undefined) {
+      if (!obj.addressMap || typeof obj.addressMap !== 'object' || Array.isArray(obj.addressMap)) {
+        errors.push(`人设「${name}」的 addressMap 必须是对象。`);
+      } else {
+        const parsedMap: Record<string, string> = {};
+        for (const [rawTarget, rawAddr] of Object.entries(obj.addressMap as Record<string, unknown>)) {
+          const targetKey = String(rawTarget).trim();
+          if (typeof rawAddr !== 'string') {
+            errors.push(`人设「${name}」的 addressMap["${rawTarget}"] 必须是字符串。`);
+            continue;
+          }
+          const addrVal = rawAddr.trim();
+          if (targetKey && addrVal) {
+            parsedMap[targetKey] = addrVal;
+          }
+        }
+        if (Object.keys(parsedMap).length > 0) {
+          addressMap = parsedMap;
+        }
+      }
+    }
+
+    let sampleLines: string[] | undefined;
+    if (obj.sampleLines !== undefined) {
+      if (!Array.isArray(obj.sampleLines)) {
+        errors.push(`人设「${name}」的 sampleLines 必须是数组。`);
+      } else {
+        const lines: string[] = [];
+        const seen = new Set<string>();
+        obj.sampleLines.forEach((item, idx) => {
+          if (typeof item !== 'string') {
+            errors.push(`人设「${name}」的 sampleLines[${idx}] 必须是字符串。`);
+            return;
+          }
+          const trimmed = item.trim();
+          if (trimmed && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            lines.push(trimmed);
+          }
+        });
+        if (lines.length > 0) {
+          sampleLines = lines;
+        }
+      }
+    }
+
     const stages: PersonaStage[] = [];
     const twists: PersonaTwist[] = [];
     if (obj.stages !== undefined) {
@@ -773,13 +860,19 @@ export function parsePersonaMap(data: Record<string, unknown>): {
             return;
           }
           const rec = st as Record<string, unknown>;
-          const from = typeof rec.from === 'string' ? rec.from.trim() : '';
+          const rawFrom = rec.from !== undefined ? rec.from : rec.fromScene;
+          const from = typeof rawFrom === 'string' ? rawFrom.trim() : '';
           const voice = typeof rec.voice === 'string' ? rec.voice.trim() : '';
+          if (rec.branch !== undefined && typeof rec.branch !== 'string') {
+            errors.push(`人设「${name}」的 stages[${idx}].branch 必须是字符串。`);
+            return;
+          }
+          const branch = typeof rec.branch === 'string' ? rec.branch.trim() : '';
           if (!from || !voice) {
             errors.push(`人设「${name}」的 stages[${idx}] 必须包含非空字符串 from 与 voice。`);
             return;
           }
-          stages.push({ fromScene: from, voice });
+          stages.push(branch ? { fromScene: from, voice, branch } : { fromScene: from, voice });
         });
       }
     }
@@ -793,26 +886,38 @@ export function parsePersonaMap(data: Record<string, unknown>): {
             return;
           }
           const rec = tw as Record<string, unknown>;
-          const at = typeof rec.at === 'string' ? rec.at.trim() : '';
+          const rawAt = rec.at !== undefined ? rec.at : rec.atScene;
+          const at = typeof rawAt === 'string' ? rawAt.trim() : '';
           const note = typeof rec.note === 'string' ? rec.note.trim() : '';
           if (rec.reveals !== undefined && typeof rec.reveals !== 'string') {
             errors.push(`人设「${name}」的 twists[${idx}].reveals 必须是字符串。`);
             return;
           }
+          if (rec.branch !== undefined && typeof rec.branch !== 'string') {
+            errors.push(`人设「${name}」的 twists[${idx}].branch 必须是字符串。`);
+            return;
+          }
           const reveals = typeof rec.reveals === 'string' ? rec.reveals.trim() : '';
+          const branch = typeof rec.branch === 'string' ? rec.branch.trim() : '';
           if (!at || !note) {
             errors.push(`人设「${name}」的 twists[${idx}] 必须包含非空字符串 at 与 note。`);
             return;
           }
-          twists.push({ atScene: at, note, reveals });
+          twists.push(branch ? { atScene: at, note, reveals, branch } : { atScene: at, note, reveals });
         });
       }
     }
-    if (!base && stages.length === 0 && twists.length === 0) {
+    if (!base && stages.length === 0 && twists.length === 0 && !firstPerson && !speechStyle && !addressMap && !sampleLines) {
       errors.push(`人设「${name}」缺少 base、stages 或 twists。`);
       continue;
     }
-    cards[name] = { base, stages, twists };
+    const card: PersonaCard = { base, stages, twists };
+    if (roleTier) card.roleTier = roleTier;
+    if (firstPerson) card.firstPerson = firstPerson;
+    if (speechStyle) card.speechStyle = speechStyle;
+    if (addressMap) card.addressMap = addressMap;
+    if (sampleLines) card.sampleLines = sampleLines;
+    cards[name] = card;
   }
   return { cards, errors };
 }
@@ -954,25 +1059,136 @@ export function readCharacterRoster(workspace: string): CharacterRosterStore | n
 
 const PURE_KANA_READING_RE = /^[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\u30FC・･\s]+$/;
 
+const SPEAKER_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ['【', '】'],
+  ['『', '』'],
+  ['「', '」'],
+  ['（', '）'],
+  ['(', ')'],
+  ['[', ']'],
+];
+
+const GENERIC_SPEAKER_LABELS = new Set([
+  // Generic Japanese role / mob / system labels (non-proper-nouns)
+  '先生',
+  '少女',
+  '少年',
+  '女の子',
+  '男の子',
+  '老婆',
+  '老人',
+  '子供',
+  '子供たち',
+  '子供達',
+  'ガキ共',
+  '店員',
+  '警官',
+  '駐在',
+  '町長',
+  '村長',
+  '看護師',
+  '医者',
+  '運転手',
+  '通行人',
+  '女学生',
+  '男学生',
+  '生徒',
+  '教師',
+  '学生',
+  '男性',
+  '女性',
+  '男子',
+  '女子',
+  '男たち',
+  '女たち',
+  '男達',
+  '女達',
+  '兵士',
+  'みんな',
+  '全員',
+  '一同',
+  'アナウンス',
+  'アナウンサー',
+  'ナレーション',
+  'ナレーター',
+  'モノローグ',
+  'システム',
+  'スタッフ',
+  '？？？',
+  '???',
+  // Generic ASCII labels (matched lowercased)
+  'voice',
+  'man',
+  'woman',
+  'boy',
+  'girl',
+  'narrator',
+  'system',
+  'unknown',
+  'everyone',
+  'all',
+  'announcer',
+  'announcement',
+  'monologue',
+  'crowd',
+  'mob',
+  'staff',
+  'doctor',
+  'nurse',
+  'police',
+  'teacher',
+  'student',
+  'students',
+  'clerk',
+  'driver',
+  'villager',
+  'mayor',
+]);
+
+/**
+ * Return true if a speaker/character label is a generic non-proper-noun role
+ * (e.g. single-character label like `声`/`男`, or generic role/mob/system label)
+ * that should be excluded from dialogue substring glossary enforcement.
+ */
+export function isGenericSpeakerForSubstringGlossary(rawName: string): boolean {
+  let s = rawName.trim();
+  let stripped = true;
+  while (stripped && s.length >= 2) {
+    stripped = false;
+    for (const [open, close] of SPEAKER_BRACKET_PAIRS) {
+      if (s.startsWith(open) && s.endsWith(close)) {
+        s = s.slice(open.length, s.length - close.length).trim();
+        stripped = true;
+        break;
+      }
+    }
+  }
+  if (!s) return false;
+  if (Array.from(s).length === 1) return true;
+  return GENERIC_SPEAKER_LABELS.has(s.toLowerCase());
+}
+
 export function compileRosterToGlossary(
   roster: CharacterRosterStore | null | undefined,
-  options?: { skipKanaIdentityAliases?: boolean }
+  options?: { skipKanaIdentityAliases?: boolean; excludeGenericSpeakers?: boolean }
 ): Record<string, string> {
   if (!roster || roster.status !== 'locked' || !Array.isArray(roster.characters)) {
     return {};
   }
   const skipKanaIdentity = Boolean(options?.skipKanaIdentityAliases);
+  const excludeGeneric = Boolean(options?.excludeGenericSpeakers);
   const out: Record<string, string> = {};
   for (const ch of roster.characters) {
     const src = ch.sourceName.trim();
     const tgt = ch.targetName.trim();
-    if (src && tgt) {
+    if (src && tgt && !(excludeGeneric && isGenericSpeakerForSubstringGlossary(src))) {
       out[src] = tgt;
     }
     for (const alias of ch.aliases || []) {
       const aSrc = alias.source.trim();
       const aTgt = alias.target.trim();
       if (!aSrc || !aTgt || aSrc in out) continue;
+      if (excludeGeneric && isGenericSpeakerForSubstringGlossary(aSrc)) continue;
       if (skipKanaIdentity && aSrc === aTgt && PURE_KANA_READING_RE.test(aTgt)) continue;
       out[aSrc] = aTgt;
     }
@@ -1002,6 +1218,27 @@ export function loadProfileMemory(workspace: string, homeDir: string | null, pro
     }
   }
 
+  // Merge workspace persona (.papercup/data/vn/persona.json) over global experience persona,
+  // before explicit profile.personaFile so precedence is: global < workspace < explicit persona_file.
+  const wsPaths = resolveWorkspacePaths(workspace);
+  const wsPersonaPath = wsPaths.personaFile;
+  if (!isSymlinkPath(wsPersonaPath) && fs.existsSync(wsPersonaPath)) {
+    try {
+      if (fs.statSync(wsPersonaPath).isFile()) {
+        const wsPersonaObj = readJsonObject(wsPersonaPath);
+        if (wsPersonaObj) {
+          const parsedWs = parsePersonaMap(wsPersonaObj);
+          persona = { ...persona, ...parsedWs.cards };
+          personaErrors.push(...parsedWs.errors);
+        } else {
+          personaErrors.push(`工作区人设文件不是合法的 JSON 对象：${WORKSPACE_PERSONA_REL}`);
+        }
+      }
+    } catch {
+      // Ignore unreadable workspace persona file
+    }
+  }
+
   if (profile.personaFile) {
     const resolved = insideWorkspace(workspace, profile.personaFile);
     if (!resolved || isSymlinkPath(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
@@ -1028,6 +1265,7 @@ export function loadProfileMemory(workspace: string, homeDir: string | null, pro
         compileRosterToGlossary(roster, {
           skipKanaIdentityAliases:
             profile.residueCheck && profile.targetLang.toLowerCase().startsWith('zh'),
+          excludeGenericSpeakers: true,
         })
       );
     }
@@ -1087,12 +1325,213 @@ export function profileDigest(profile: LocalizationProfile): string {
 }
 
 function digestCard(name: string, card: PersonaCard): unknown[] {
-  return [
+  const out: unknown[] = [
     name,
     card.base,
-    card.stages.map((s) => [s.fromScene, s.voice]),
-    card.twists.map((t) => [t.atScene, t.note, t.reveals]),
+    card.stages.map((s) => (s.branch ? [s.fromScene, s.voice, s.branch] : [s.fromScene, s.voice])),
+    card.twists.map((t) => (t.branch ? [t.atScene, t.note, t.reveals, t.branch] : [t.atScene, t.note, t.reveals])),
   ];
+  const extra: Record<string, unknown> = {};
+  if (card.roleTier) extra.roleTier = card.roleTier;
+  if (card.firstPerson) extra.firstPerson = card.firstPerson;
+  if (card.speechStyle) extra.speechStyle = card.speechStyle;
+  if (card.addressMap && Object.keys(card.addressMap).length > 0) {
+    extra.addressMap = Object.entries(card.addressMap).sort((a, b) => a[0].localeCompare(b[0]));
+  }
+  if (card.sampleLines && card.sampleLines.length > 0) {
+    extra.sampleLines = card.sampleLines;
+  }
+  if (Object.keys(extra).length > 0) {
+    out.push(extra);
+  }
+  return out;
+}
+
+export interface FormatPersonaOptions {
+  activeSpeakers?: Iterable<string>;
+  activeText?: string;
+  characters?: readonly CharacterRosterEntry[];
+  branch?: string;
+  maxChars?: number;
+}
+
+const ROLE_TIER_LABEL: Record<CharacterRoleTier, string> = {
+  main: '[主要角色]',
+  supporting: '[配角]',
+  minor: '[路人]',
+};
+
+const ROLE_TIER_ORDER: Record<CharacterRoleTier, number> = {
+  main: 0,
+  supporting: 1,
+  minor: 2,
+};
+
+function stripSpeakerOuterBrackets(raw: string): string {
+  let s = raw.trim();
+  let stripped = true;
+  while (stripped && s.length >= 2) {
+    stripped = false;
+    for (const [open, close] of SPEAKER_BRACKET_PAIRS) {
+      if (s.startsWith(open) && s.endsWith(close)) {
+        s = s.slice(open.length, s.length - close.length).trim();
+        stripped = true;
+        break;
+      }
+    }
+  }
+  return s;
+}
+
+function isAsciiSingleChar(token: string): boolean {
+  return token.length === 1 && token.charCodeAt(0) <= 0x7f;
+}
+
+function matchesPersonaBranch(entryBranch: string | undefined, targetBranch: string): boolean {
+  const b = typeof entryBranch === 'string' ? entryBranch.trim() : '';
+  if (!b || b === 'common') return true;
+  return Boolean(targetBranch && b === targetBranch);
+}
+
+export function formatPersonaForPrompt(
+  persona: Record<string, PersonaCard>,
+  options?: FormatPersonaOptions
+): string {
+  const entries = Object.entries(persona || {});
+  if (entries.length === 0) return '';
+
+  const characters = options?.characters ?? [];
+  const targetBranch = typeof options?.branch === 'string' ? options.branch.trim() : '';
+  const activeText = typeof options?.activeText === 'string' ? options.activeText : '';
+
+  const activeSpeakerLower = new Set<string>();
+  if (options?.activeSpeakers) {
+    for (const rawSpk of options.activeSpeakers) {
+      const trimmed = String(rawSpk ?? '').trim();
+      if (!trimmed) continue;
+      activeSpeakerLower.add(trimmed.toLowerCase());
+      const unwrapped = stripSpeakerOuterBrackets(trimmed);
+      if (unwrapped) activeSpeakerLower.add(unwrapped.toLowerCase());
+    }
+  }
+
+  const hasActiveFilter = activeSpeakerLower.size > 0 || activeText.trim().length > 0;
+
+  const indexed = entries.map(([key, card], origIdx) => {
+    const tokens = new Set<string>();
+    const addToken = (raw: string | undefined) => {
+      const t = typeof raw === 'string' ? raw.trim() : '';
+      if (!t) return;
+      tokens.add(t);
+      const unwrapped = stripSpeakerOuterBrackets(t);
+      if (unwrapped) tokens.add(unwrapped);
+    };
+    addToken(key);
+    const keyLowerSet = new Set(Array.from(tokens).map((t) => t.toLowerCase()));
+
+    for (const ch of characters) {
+      const chTokens: string[] = [
+        ch.sourceName,
+        ch.targetName,
+        ...(ch.speakerIds ?? []),
+        ...(ch.aliases ?? []).flatMap((a) => [a.source, a.target]),
+      ];
+      const matchesCard = chTokens.some((tok) => {
+        const clean = typeof tok === 'string' ? tok.trim() : '';
+        if (!clean) return false;
+        const low = clean.toLowerCase();
+        const unwrappedLow = stripSpeakerOuterBrackets(clean).toLowerCase();
+        return keyLowerSet.has(low) || (unwrappedLow !== '' && keyLowerSet.has(unwrappedLow));
+      });
+      if (matchesCard) {
+        for (const tok of chTokens) addToken(tok);
+      }
+    }
+
+    let matched = false;
+    if (hasActiveFilter) {
+      for (const tok of tokens) {
+        if (activeSpeakerLower.has(tok.toLowerCase())) {
+          matched = true;
+          break;
+        }
+        if (activeText && !isAsciiSingleChar(tok) && activeText.includes(tok)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+
+    return { key, card, origIdx, matched };
+  });
+
+  const selected = hasActiveFilter
+    ? (() => {
+        const hits = indexed.filter((item) => item.matched);
+        return hits.length > 0 ? hits : indexed;
+      })()
+    : indexed;
+
+  selected.sort((a, b) => {
+    const ta = a.card.roleTier ? ROLE_TIER_ORDER[a.card.roleTier] : 3;
+    const tb = b.card.roleTier ? ROLE_TIER_ORDER[b.card.roleTier] : 3;
+    return ta - tb || a.origIdx - b.origIdx;
+  });
+
+  const lines: string[] = [];
+  for (const { key, card } of selected) {
+    const tierPrefix = card.roleTier ? `${ROLE_TIER_LABEL[card.roleTier]} ` : '';
+    const parts: string[] = [];
+    if (card.base?.trim()) parts.push(card.base.trim());
+    if (card.firstPerson?.trim()) parts.push(`自称：${card.firstPerson.trim()}`);
+    if (card.speechStyle?.trim()) parts.push(`语癖：${card.speechStyle.trim()}`);
+    if (card.addressMap && Object.keys(card.addressMap).length > 0) {
+      const pairs = Object.entries(card.addressMap)
+        .filter(([k, v]) => k.trim() && v.trim())
+        .map(([k, v]) => `${k.trim()}→${v.trim()}`);
+      if (pairs.length > 0) parts.push(`称呼：${pairs.join('；')}`);
+    }
+    const filteredStages = (card.stages ?? []).filter((s) => matchesPersonaBranch(s.branch, targetBranch));
+    if (filteredStages.length > 0) {
+      parts.push(`阶段：${filteredStages.map((s) => `${s.fromScene}→${s.voice}`).join('；')}`);
+    }
+    const filteredTwists = (card.twists ?? []).filter((t) => matchesPersonaBranch(t.branch, targetBranch));
+    if (filteredTwists.length > 0) {
+      parts.push(
+        `转折：${filteredTwists.map((t) => `${t.atScene}:${t.note}${t.reveals ? `(${t.reveals})` : ''}`).join('；')}`
+      );
+    }
+    if (card.sampleLines && card.sampleLines.length > 0) {
+      const samples = card.sampleLines.map((s) => s.trim()).filter(Boolean).slice(0, 3);
+      if (samples.length > 0) parts.push(`例句：${samples.join(' / ')}`);
+    }
+    const header = `- ${tierPrefix}${key}`;
+    lines.push(parts.length > 0 ? `${header}：${parts.join(' | ')}` : header);
+  }
+
+  const maxChars =
+    typeof options?.maxChars === 'number' && Number.isFinite(options.maxChars) && options.maxChars > 0
+      ? Math.floor(options.maxChars)
+      : 0;
+  if (!maxChars) {
+    return lines.join('\n');
+  }
+
+  const out: string[] = [];
+  let used = 0;
+  for (const line of lines) {
+    const sepLen = out.length > 0 ? 1 : 0;
+    if (used + sepLen + line.length <= maxChars) {
+      out.push(line);
+      used += sepLen + line.length;
+    } else if (out.length === 0) {
+      out.push(maxChars > 1 ? `${line.slice(0, maxChars - 1)}…` : line.slice(0, maxChars));
+      break;
+    } else {
+      break;
+    }
+  }
+  return out.join('\n');
 }
 
 export function personaDigest(persona: Record<string, PersonaCard>): string {

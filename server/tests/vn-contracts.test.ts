@@ -16,10 +16,24 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { describe, it } from 'node:test';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
+
+// @ts-ignore scripts/start.mjs is plain ESM without .d.ts declarations
+import {
+  ensurePortAvailableOrRestartOwnServer,
+  isOwnPaperCupServerCommand,
+  probePortOccupied,
+} from '../../scripts/start.mjs';
+// @ts-ignore scripts/extract-distill-trace.mjs is plain ESM without .d.ts declarations
+import {
+  buildStudentTrajectory,
+  parseSessionJsonlText,
+  renderTraceMarkdown,
+} from '../../scripts/extract-distill-trace.mjs';
 
 import {
   chooseProxyDllName,
@@ -32,6 +46,7 @@ import {
 import {
   ArchiveError,
   NO_UNPACKER_KINDS,
+  SCRIPT_TIMEOUT_MS,
   adler32,
   detectEngineFingerprintHints,
   formatPythonErrorDetail,
@@ -85,15 +100,19 @@ import {
   promoteVnSkill,
   releaseVnPatch,
   repackVnArchives,
+  requestVnCharacterConfirmation,
+  runVnSmokeTest,
   unpackVnArchives,
   verifyVnQa,
   writebackVnCopy,
   type VnEngineSummary,
 } from '../src/vn/core.js';
 import {
+  isGenericSpeakerForSubstringGlossary,
   DecodeError,
   detectEncoding,
   encodeText,
+  formatPersonaForPrompt,
   insideWorkspace,
   isSafeCustomEncodingName,
   loadProfile,
@@ -103,13 +122,43 @@ import {
   normalizeEncodingName,
   parsePersonaMap,
   parseTomlSections,
+  personaDigest,
+  projectExperienceDir,
   projectHarnessDir,
   readiness,
   resolveWorkspaceControlPattern,
   type CharacterRosterEntry,
   type LocalizationProfile,
+  type PersonaCard,
   type ProjectMemory,
 } from '../src/vn/profile.js';
+import {
+  DEFAULT_QA_ENHANCE_CONFIG,
+  QA_ENHANCE_MAX_MAP_CHUNK_LINES,
+  QA_ENHANCE_MIN_MAP_CHUNK_LINES,
+  getQaEnhanceConfigState,
+  loadGlobalQaEnhanceConfig,
+  loadWorkspaceQaEnhanceOverride,
+  mergeQaEnhanceConfig,
+  normalizeQaEnhanceConfig,
+  saveGlobalQaEnhanceConfig,
+} from '../src/vn/qa-enhance-config.js';
+import {
+  bucketSummariesForFold,
+  compareNaturalStrings,
+  computeSpeakerStats,
+  hasPopulatedWorkspacePersonaFile,
+  needsHierarchicalFold,
+  normalizeSuggestedTargetNewlines,
+  partitionScenarioForStoryMap,
+  readStoryTreeFile,
+  rescueTruncatedTopLevelJsonObject,
+  resolveStoryContextForQaRows,
+  validateAndPartitionQaFixes,
+  writeStoryTreeFile,
+  type StoryMapChunkSummary,
+  type StoryTreeFile,
+} from '../src/vn/persona-builder.js';
 import { checkCrossRowNameConsistency, qaReport } from '../src/vn/qa.js';
 import {
   CHARACTERS_REL,
@@ -165,6 +214,7 @@ import {
   assertNoDestructiveShrinkReplace,
   buildInstallBatchScripts,
   buildPatchBundle,
+  buildPatchIni,
   getDestructiveShrinkReplaceReason,
   inspectPrimaryGameExe,
   readLastPatchMeta,
@@ -172,6 +222,8 @@ import {
   resolvePatchEncodingAndHook,
 } from '../src/vn/patch.js';
 import {
+  PAPERCUP_ADAPTERS_REL,
+  WORKSPACE_ADAPTER_VERIFY_REL,
   WORKSPACE_COMPACTIONS_REL,
   WORKSPACE_FONTS_MANIFEST_REL,
   WORKSPACE_FONT_REMAP_REL,
@@ -179,19 +231,24 @@ import {
   WORKSPACE_LOGS_REL,
   WORKSPACE_PATCH_GUIDE_REL,
   WORKSPACE_PATCH_REL,
+  WORKSPACE_PERSONA_REL,
   WORKSPACE_RE_TRACE_TMP_REL,
   WORKSPACE_SMOKE_LAST_PROBE_REL,
   WORKSPACE_SMOKE_PRE_TRANSLATE_REL,
+  WORKSPACE_STORY_TREE_REL,
   WORKSPACE_TMP_RESERVED_SUBDIRS,
   resolveWorkspacePaths,
 } from '../src/vn/workspace-paths.js';
 import {
   ZH_SC_ONLY_PROBE_CHARS,
   applyCharRemapText,
+  findSystemBaseFont,
+  findSystemFallbackCjkFont,
   inspectFontBuffer,
   loadPatchedFontManifest,
   loadWorkspaceCharRemap,
   scanWorkspaceBundledFonts,
+  suggestInstallRelForTmpFont,
 } from '../src/vn/fonts.js';
 import type { AgentMessage, StreamFn } from '@earendil-works/pi-agent-core';
 import {
@@ -225,10 +282,20 @@ import {
   planToolResultPruneEdits,
   readPaperCupCompactionConfig,
 } from '../src/agent/compaction.js';
-import { discoverProviderAndModels, inferContextWindowFromModelId } from '../src/agent/provider-discovery.js';
+import {
+  discoverProviderAndModels,
+  extractModelInputModalities,
+  inferContextWindowFromModelId,
+} from '../src/agent/provider-discovery.js';
+import {
+  loadPersistedAuthState,
+  normalizePersistedAuthState,
+  savePersistedAuthState,
+} from '../src/agent/auth-store.js';
 import {
   SkillRegistryError,
   assertSkillScriptVerified,
+  auditExportDirectorySafety,
   bindSkillToWorkspace,
   collectDeduplicatedSkillDirs,
   discoverSkillPackages,
@@ -240,16 +307,25 @@ import {
 } from '../src/vn/skill-registry.js';
 import { AgentService } from '../src/agent/agent-service.js';
 import {
+  SMOKE_HARNESS_ERROR_RULES,
   SMOKE_PRE_TRANSLATE_REL,
+  SMOKE_REPAIR_REL,
   SmokeError,
   buildPreTranslateProbeTarget,
   checkPreTranslateSmokeGate,
   computeCustomSkillDigest,
+  computeProbeFuseKey,
+  countDialogueRegionTransitions,
   createTextractorStreamParser,
+  evaluateSmokeFindings,
   evaluateSmokeRules,
   getWindowsSmokeDriverSource,
+  isHarnessOnlyErrors,
+  isNonDialogueConfigPath,
+  isPreTranslateProbeManifestPath,
   isTestOrTemplateScriptPath,
   isUniformColorPng,
+  mergeSmokeStages,
   pickPreTranslateProbeRow,
   pickPreTranslateProbeRows,
   prepareReadOnlyTraceSandbox,
@@ -257,6 +333,8 @@ import {
   prepareSmokeSandboxFromOverlay,
   readPreTranslateSmokeRecord,
   readSmokeRepairState,
+  readSmokeReport,
+  recordOverlayTraceUnlock,
   resolveActiveCustomSkillForPreTranslateSmoke,
   runSmokeTest,
   writeWindowsSmokeDriverScript,
@@ -266,16 +344,27 @@ import {
   DEFAULT_SMOKE_CONFIG,
   findLocaleEmulatorProfileGuid,
   inspectSmokeTools,
+  loadWorkspaceSmokeOverride,
+  mergeSmokeConfig,
+  normalizeSmokeConfig,
   saveGlobalSmokeConfig,
   selectTextractorCliForArch,
 } from '../src/vn/smoke-config.js';
-import { createSmokeVisionBridge } from '../src/agent/smoke-vision.js';
-import { runPostQaParallel, runTranslateBatches } from '../src/agent/batch-orchestrator.js';
+import {
+  MAX_VISION_SAMPLE_FRAMES,
+  createSmokeVisionBridge,
+  selectVisionSampleFrames,
+} from '../src/agent/smoke-vision.js';
+import { runBuildPersona, runPostQaParallel, runTranslateBatches } from '../src/agent/batch-orchestrator.js';
 import { DEFAULT_LOCAL_TRANSLATOR_CONFIG } from '../src/agent/local-translator.js';
 import { PAPERCUP_SYSTEM_PROMPT } from '../src/agent/prompt.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
-import { BUILTIN_SUBAGENTS, resolveBuiltinReverserSkillDir } from '../src/subagents/roles.js';
+import {
+  BUILTIN_SUBAGENTS,
+  resolveBuiltinOssToolboxSkillDir,
+  resolveBuiltinReverserSkillDir,
+} from '../src/subagents/roles.js';
 import {
   REASONING_OFF_FALLBACK_LADDER,
   applyReasoningOffCandidateToModel,
@@ -348,6 +437,81 @@ import {
   type QueueCapableSession,
 } from '../src/agent/message-queue.js';
 import { config } from '../src/config.js';
+import {
+  CURATED_VN_TOOLS,
+  TOOL_DOWNLOAD_ALLOWED_HOSTS,
+  extractZipSafely,
+  fetchWebDocument,
+  installToolFromUrl,
+  listInstalledTools,
+  listUnmanagedToolDirs,
+  locateTool,
+  probeHostTooling,
+  readCustomToolBindingDirs,
+  resolveBoundToolDirectory,
+  resolveGithubLatestReleaseAsset,
+  resolveToolsCacheDir,
+  searchWebDocuments,
+  validatePublicHttpsUrl,
+  validateToolDownloadUrl,
+} from '../src/vn/toolbox.js';
+import { createWebAndToolboxToolDefinitions } from '../src/agent/web-and-toolbox-tools.js';
+import {
+  ADAPTER_SCHEMA_VERSION,
+  AdapterError,
+  discoverGameAdapters,
+  getGameAdapterContractSpec,
+  inspectGameAdapters,
+  parseAndValidateCorpusJsonl,
+  promoteGameAdapter,
+  resolveWorkspaceGameAdapter,
+  runAdapterBuildPatchForWorkspace,
+  runAdapterCommand,
+  runAdapterExtractToWorkspace,
+  validateAdapterManifestDetailed,
+  validatePatchManifestBundle,
+} from '../src/vn/adapter.js';
+import {
+  OracleError,
+  auditAdapterFontCoverage,
+  auditCorpusStructureQuality,
+  auditExtractedWorkspaceReadiness,
+  auditSourceCorpusEncoding,
+  auditUiTechnicalKeyLeakage,
+  pickRepresentativeProbeRows,
+  runRuntimeSmokeOracle,
+  verifyAdapterStatic,
+  type ExtractReadinessAuditResult,
+} from '../src/vn/oracles.js';
+import {
+  WorkbenchError,
+  bindWorkbenchLocalToolDir,
+  buildReleaseZip,
+  detectWorkbenchPipeline,
+  importExternalUnpackedDir,
+  installWorkbenchCuratedTool,
+  listCandidateArchivesForGarbro,
+  listWorkbenchToolProviders,
+  prepareWorkbenchRosterForm,
+  queryWorkbenchCorpus,
+  readWorkbenchCustomBindings,
+  resolveBoundToolExecutables,
+  resolveSafeSmokeFramePath,
+  resolveSafeWorkbenchFolder,
+  runVnTextPatchInsert,
+  runWorkbenchHeadlessTool,
+  runWorkbenchStructuredOrBuiltinExtract,
+  unbindWorkbenchLocalToolDir,
+  updateWorkbenchCorpusRow,
+} from '../src/vn/workbench.js';
+import {
+  extractStructuredUnpackedCorpus,
+  parseArtemisAst,
+  parsePsbDecompileJson,
+  parseVnTextPatchJson,
+} from '../src/vn/structured-extract.js';
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 /* ========================= Isolated Temp & Binary Builders ========================= */
 
@@ -1184,7 +1348,7 @@ describe('3. Archive formats, security boundaries & malformed inputs', () => {
     });
   });
 
-  it('supports XP3 v2 40B header roundtrip and rejects protected 0x80000000 entries, bad Adler32, truncation & Zip-Slip', async () => {
+  it('supports XP3 v2 40B header roundtrip, dummy 0x80000000 tolerance & anti-rip decoy skip, and rejects encrypted/corrupt 0x80000000, bad Adler32, truncation & Zip-Slip', async () => {
     await withTempWorkspace(({ root }) => {
       // XP3 v2 40-byte header
       const v2Path = path.join(root, 'v2.xp3');
@@ -1200,10 +1364,50 @@ describe('3. Archive formats, security boundaries & malformed inputs', () => {
       repackXp3(outV2, repackedV2);
       assert.equal(parseXp3Header(fs.readFileSync(repackedV2).subarray(0, 64), fs.statSync(repackedV2).size)?.version, 'extra');
 
-      // Protected entry (TVP_XP3_FILE_PROTECTED = 0x80000000)
+      // Dummy-protected unencrypted entry (flags = 0x80000000 with matching Adler-32) unpacks cleanly + records metadata
+      const dummyProtPath = path.join(root, 'dummy-protected-v2.xp3');
+      const dummyData = Buffer.from('dummy-protected-plain', 'utf8');
+      fs.writeFileSync(
+        dummyProtPath,
+        buildXp3Custom([{ name: 'a.ks', data: dummyData, infoFlags: 0x80000000 }], { extraHeader: true })
+      );
+      const dummyOut = path.join(root, 'dummy-prot-out');
+      assert.deepEqual(unpackXp3(dummyProtPath, dummyOut), ['a.ks']);
+      assert.ok(fs.readFileSync(path.join(dummyOut, 'a.ks')).equals(dummyData));
+      const dummyManifest = JSON.parse(fs.readFileSync(path.join(dummyOut, '.xp3-manifest.json'), 'utf8'));
+      assert.equal(dummyManifest.dummy_protected_tolerated, 1);
+      assert.equal(dummyManifest.skipped_decoys, 0);
+      assert.ok(Array.isArray(dummyManifest.warnings) && dummyManifest.warnings.some((w: string) => w.includes('flags !== 0')));
+
+      // Truly encrypted/corrupt protected entry (flags = 0x80000000 with mismatched Adler-32) still throws ArchiveError
       const protPath = path.join(root, 'protected.xp3');
-      fs.writeFileSync(protPath, buildXp3Custom([{ name: 'a.ks', data: Buffer.from('secret'), infoFlags: 0x80000000 }]));
+      fs.writeFileSync(
+        protPath,
+        buildXp3Custom([{ name: 'a.ks', data: Buffer.from('secret'), infoFlags: 0x80000000, corruptAdler: true }])
+      );
       assert.throws(() => unpackXp3(protPath, path.join(root, 'prot-out')), (err: unknown) => err instanceof ArchiveError && err.message.includes('受保护'));
+
+      // Anti-rip decoy entry with illegal Windows path chars is skipped cleanly while genuine entries extract intact
+      const decoyPath = path.join(root, 'decoy.xp3');
+      const realBody = Buffer.from('*start\n本物\n', 'utf8');
+      fs.writeFileSync(
+        decoyPath,
+        buildXp3Custom([
+          { name: '*video/decoy?.mpg', data: Buffer.from('DECOY_BYTES', 'utf8') },
+          { name: 'scenario/real.ks', data: realBody },
+        ])
+      );
+      const decoyOut = path.join(root, 'decoy-out');
+      assert.deepEqual(unpackXp3(decoyPath, decoyOut), ['scenario/real.ks']);
+      assert.ok(fs.readFileSync(path.join(decoyOut, 'scenario', 'real.ks')).equals(realBody));
+      const decoyManifest = JSON.parse(fs.readFileSync(path.join(decoyOut, '.xp3-manifest.json'), 'utf8'));
+      assert.equal(decoyManifest.skipped_decoys, 1);
+      assert.ok(Array.isArray(decoyManifest.warnings) && decoyManifest.warnings.some((w: string) => w.includes('跳过 1 个')));
+
+      // Archive containing only anti-rip decoy entries throws ArchiveError (zero valid entries)
+      const onlyDecoyPath = path.join(root, 'only-decoy.xp3');
+      fs.writeFileSync(onlyDecoyPath, buildXp3Custom([{ name: '*video/decoy?.mpg', data: Buffer.from('DECOY', 'utf8') }]));
+      assert.throws(() => unpackXp3(onlyDecoyPath, path.join(root, 'only-decoy-out')), ArchiveError);
 
       // Corrupted Adler-32
       const badAdlerPath = path.join(root, 'bad-adler.xp3');
@@ -3858,7 +4062,12 @@ describe('7. Batches 1-3 contracts: smoke sandbox/vision/direct staging, ruby/gl
       assert.equal(overlayPass2.report.ok, true);
       assert.equal(readSmokeRepairState(ws)?.failedRounds, 2);
 
-      // Positive contrast: a passing manifest run resets failedRounds back to 0
+      // Positive contrast: updating results/scenario.jsonl unlocks formal smoke & passing manifest run resets failedRounds back to 0
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'data', 'results', 'scenario.jsonl'),
+        JSON.stringify({ id: 's#1', file: 'Script.pac', line: 1, track: 'scenario', source: 'おはよう', target: '早上好（已修复）', ok: true }) + '\n',
+        'utf8'
+      );
       const manifestPass = await runSmokeTest(ws, profile, {
         homeDir,
         patchManifestPath: manifestPath,
@@ -4978,7 +5187,7 @@ describe('9. Dot-directory direct_root guard, D3D9 PrintWindow fallback, smoke w
     const fallbackIfIdx = captureBody.indexOf('if (!ok || IsBitmapUniformColor(activeBmp))');
     const bringTopIdx = captureBody.indexOf('BringWindowToTop(hwnd)');
     const copyScreenIdx = captureBody.indexOf('CopyFromScreen(');
-    const keepUniformIdx = captureBody.indexOf('if (!ok || !IsBitmapUniformColor(screenBmp))');
+    const keepUniformIdx = captureBody.indexOf('if (copyOk && (!ok || !IsBitmapUniformColor(screenBmp)))');
 
     assert.ok(printIdx >= 0, 'CaptureClientPng must invoke PrintWindow with PW_CLIENTONLY | PW_RENDERFULLCONTENT');
     assert.ok(
@@ -4991,7 +5200,7 @@ describe('9. Dot-directory direct_root guard, D3D9 PrintWindow fallback, smoke w
     );
     assert.ok(
       keepUniformIdx > copyScreenIdx,
-      `CaptureClientPng must preserve real uniform-black capture via "if (!ok || !IsBitmapUniformColor(screenBmp))":\n${captureBody}`
+      `CaptureClientPng must preserve real uniform-black capture via "if (copyOk && (!ok || !IsBitmapUniformColor(screenBmp)))":\n${captureBody}`
     );
 
     // 2) On Windows, verify PowerShell AST parse, C# Add-Type compilation, and IsBitmapUniformColor runtime behavior
@@ -5016,8 +5225,10 @@ describe('9. Dot-directory direct_root guard, D3D9 PrintWindow fallback, smoke w
           '  for ($y = 0; $y -lt 16; $y++) { for ($x = 0; $x -lt 16; $x++) { $black.SetPixel($x, $y, [System.Drawing.Color]::FromArgb(255, 0, 0, 0)) } }',
           '  $isBlackUniform = [PaperCupSmoke.Native]::IsBitmapUniformColor($black)',
           '  $black.SetPixel(8, 8, [System.Drawing.Color]::FromArgb(255, 240, 240, 240))',
+          '  $isCursorNoiseUniform = [PaperCupSmoke.Native]::IsBitmapUniformColor($black)',
+          '  $black.SetPixel(9, 8, [System.Drawing.Color]::FromArgb(255, 240, 240, 240))',
           '  $isMixedUniform = [PaperCupSmoke.Native]::IsBitmapUniformColor($black)',
-          '  Write-Output ("OK:" + $isBlackUniform + ":" + $isMixedUniform)',
+          '  Write-Output ("OK:" + $isBlackUniform + ":" + $isCursorNoiseUniform + ":" + $isMixedUniform)',
           '} finally { $black.Dispose() }',
         ].join('\r\n');
         fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
@@ -5027,7 +5238,7 @@ describe('9. Dot-directory direct_root guard, D3D9 PrintWindow fallback, smoke w
           ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
           { encoding: 'utf8', timeout: 30000, windowsHide: true }
         ).trim();
-        assert.equal(out, 'OK:True:False', `Expected PS1 AST parse + Add-Type + IsBitmapUniformColor check to output OK:True:False, got: ${out}`);
+        assert.equal(out, 'OK:True:True:False', `Expected PS1 AST parse + Add-Type + IsBitmapUniformColor check to output OK:True:True:False, got: ${out}`);
       });
     }
   });
@@ -8132,17 +8343,25 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
     });
   });
 
-  it('15.2 vn_re_lookup URL allowlist, readVnResearchConfig overrides/defaults & offline mock fetch with secret redaction', async () => {
-    // 1. validateLookupUrl allowlist & SSRF/credential rejection
-    for (const allowed of [
+  it('15.2 vn_re_lookup SSRF-safe public-HTTPS validation, readVnResearchConfig overrides/defaults & offline mock fetch with secret redaction', async () => {
+    // 1. validateLookupUrl SSRF-safe public-HTTPS validation & curated RE host list
+    for (const allowedCurated of [
       'https://api.github.com/repos/morkt/GARbro',
       'https://raw.githubusercontent.com/morkt/GARbro/master/README.md',
       'https://www.cnblogs.com/example/p/12345.html',
       'https://blog.schnee.moe/posts/GalgameReverse1/',
     ]) {
-      const parsed = validateLookupUrl(allowed);
+      const parsed = validateLookupUrl(allowedCurated);
       assert.equal(parsed.protocol, 'https:');
       assert.ok(RE_LOOKUP_ALLOWED_HOSTS.has(parsed.hostname.toLowerCase()));
+    }
+    for (const allowedPublic of [
+      'https://wiki.archlinux.org/title/Main_page',
+      'https://techblog.example.org/vn-format-spec',
+      'https://vndb.org/v1',
+    ]) {
+      const parsed = validateLookupUrl(allowedPublic);
+      assert.equal(parsed.protocol, 'https:');
     }
     assert.ok(
       CURATED_VN_RE_REPOS.some((r) => r.repo === 'YuriSizuku/GalgameReverse'),
@@ -8151,11 +8370,15 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
 
     for (const blocked of [
       'http://api.github.com/repos/morkt/GARbro',
+      'https://user:pass@github.com/morkt/GARbro',
+      'https://localhost/test',
+      'https://sub.localhost/test',
       'https://127.0.0.1/test',
       'https://169.254.169.254/latest/meta-data',
-      'https://localhost/test',
-      'https://user:pass@github.com/morkt/GARbro',
-      'https://evil.example.com/payload.txt',
+      'https://192.168.1.1/admin',
+      'https://10.0.0.1/internal',
+      'https://[::1]/test',
+      'https://internal.local/secret',
     ]) {
       assert.throws(
         () => validateLookupUrl(blocked),
@@ -8554,9 +8777,18 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
     });
   });
 
-  it('15.4 Tool isolation invariant: reverser owns vn_re_* & vn_patch_font, translator/role-checker get 0 tools & main AgentService excludes them', async () => {
+  it('15.4 Tool wiring & role isolation: main AgentService exposes v2 RE/web/toolbox/adapter tools & skill while translator/role-checker stay at 0 tools', async () => {
     assert.ok(Array.isArray(BUILTIN_SUBAGENTS.reverser.allowedTools));
-    for (const toolName of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font']) {
+    assert.equal(BUILTIN_SUBAGENTS.reverser.defaultThinkingLevel, 'max');
+    for (const toolName of [
+      'vn_re_inspect',
+      'vn_re_lookup',
+      'vn_re_trace',
+      'vn_patch_font',
+      'web_fetch',
+      'tool_cache',
+      'vn_adapter_verify',
+    ]) {
       assert.ok(
         BUILTIN_SUBAGENTS.reverser.allowedTools!.includes(toolName),
         `BUILTIN_SUBAGENTS.reverser.allowedTools must include ${toolName}`
@@ -8567,21 +8799,30 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
     assert.equal(requiresResearchGuardrails('font-worker', ['vn_patch_font']), true);
     assert.equal(isReverserDeliverableProgressArtifact('.papercup/data/vn/fonts/manifest.json'), true);
 
-    await withTempWorkspace(async ({ ws }) => {
-      const vnTools = createVnTools(() => ws);
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const vnTools = createVnTools(() => ws, { getHomeDir: () => homeDir });
       const vnToolNames = new Set(vnTools.map((t) => t.name));
-      for (const revOnly of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font']) {
+      for (const adapterTool of ['vn_adapter_verify', 'vn_adapter_run', 'vn_adapter_promote']) {
+        assert.equal(vnToolNames.has(adapterTool), true, `createVnTools must expose ${adapterTool}`);
+      }
+      for (const revOnly of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font', 'web_search', 'web_fetch', 'tool_cache']) {
         assert.equal(vnToolNames.has(revOnly), false, `createVnTools must NOT expose ${revOnly}`);
       }
 
       const reverserTools = createReverserTools(() => ws);
       const reverserToolNames = new Set(reverserTools.map((t) => t.name));
-      for (const revOnly of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font']) {
-        assert.equal(reverserToolNames.has(revOnly), true, `createReverserTools must expose ${revOnly}`);
+      for (const revTool of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font']) {
+        assert.equal(reverserToolNames.has(revTool), true, `createReverserTools must expose ${revTool}`);
+      }
+
+      const webToolboxTools = createWebAndToolboxToolDefinitions(ws, { homeDir });
+      const webToolboxNames = new Set(webToolboxTools.map((t) => t.name));
+      for (const wtTool of ['web_search', 'web_fetch', 'tool_cache']) {
+        assert.equal(webToolboxNames.has(wtTool), true, `createWebAndToolboxToolDefinitions must expose ${wtTool}`);
       }
 
       const mgr = new SubagentManager();
-      mgr.setCustomToolsProvider(() => [...vnTools, ...reverserTools]);
+      mgr.setCustomToolsProvider(() => [...vnTools, ...reverserTools, ...webToolboxTools]);
 
       const translatorSub = await mgr.createSubagentSession('translator', { cwd: ws });
       try {
@@ -8600,7 +8841,18 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
       const reverserSub = await mgr.createSubagentSession('reverser', { cwd: ws });
       try {
         const revActive = reverserSub.session.getActiveToolNames();
-        for (const expected of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font', 'vn_detect', 'vn_learn_skill']) {
+        for (const expected of [
+          'vn_re_inspect',
+          'vn_re_lookup',
+          'vn_re_trace',
+          'vn_patch_font',
+          'web_search',
+          'web_fetch',
+          'tool_cache',
+          'vn_adapter_verify',
+          'vn_detect',
+          'vn_learn_skill',
+        ]) {
           assert.ok(revActive.includes(expected), `reverser session missing ${expected}, got: ${revActive.join(', ')}`);
         }
       } finally {
@@ -8611,11 +8863,33 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
       try {
         await svc.initSession();
         const mainTools: string[] = (svc as any).currentSession.getActiveToolNames();
-        assert.ok(mainTools.includes('delegate_task'));
-        assert.ok(mainTools.includes('vn_detect'));
-        for (const revOnly of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font']) {
-          assert.equal(mainTools.includes(revOnly), false, `Main AgentService must NOT expose ${revOnly}`);
+        for (const expectedMain of [
+          'delegate_task',
+          'vn_detect',
+          'vn_adapter_verify',
+          'vn_adapter_run',
+          'vn_adapter_promote',
+          'web_search',
+          'web_fetch',
+          'tool_cache',
+          'vn_re_inspect',
+          'vn_re_lookup',
+          'vn_re_trace',
+          'vn_patch_font',
+        ]) {
+          assert.equal(
+            mainTools.includes(expectedMain),
+            true,
+            `Main AgentService must expose ${expectedMain}, got: ${mainTools.join(', ')}`
+          );
         }
+        const loadedSkills: string[] =
+          (svc as any).resourceLoader?.getSkills?.()?.skills?.map((s: any) => s.name) ?? [];
+        assert.equal(
+          loadedSkills.includes('vn-reverse-engineering'),
+          true,
+          `Main AgentService must load vn-reverse-engineering skill, got: ${loadedSkills.join(', ')}`
+        );
       } finally {
         (svc as any).disposeCurrentSessionState?.(true);
       }
@@ -11812,7 +12086,7 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
         `Benign early exit must have 0 errors (ok=true): ${JSON.stringify(benignRes.findings)}`
       );
 
-      // stepsAdvanced < 3 -> runtime.crash (error)
+      // stepsAdvanced < 3 with exitCode=0 and no crashEvent -> runtime.unexpected_exit (error)
       const tooShortExit = evaluateSmokeRules({
         driverResult: makeBaseDriverResult({
           processExitedEarly: true,
@@ -11828,12 +12102,13 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
         visionEnabled: false,
       });
       assert.equal(
-        tooShortExit.findings.some((f) => f.ruleId === 'runtime.crash' && f.severity === 'error'),
+        tooShortExit.findings.some((f) => f.ruleId === 'runtime.unexpected_exit' && f.severity === 'error'),
         true
       );
       assert.equal(tooShortExit.findings.some((f) => f.ruleId === 'runtime.early_exit'), false);
+      assert.equal(tooShortExit.findings.some((f) => f.ruleId === 'runtime.crash'), false);
 
-      // All uniform frames -> runtime.crash (error)
+      // All uniform frames with exitCode=0 and no crashEvent -> runtime.unexpected_exit (error)
       const uniformOnlyExit = evaluateSmokeRules({
         driverResult: makeBaseDriverResult({
           processExitedEarly: true,
@@ -11849,13 +12124,35 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
         visionEnabled: false,
       });
       assert.equal(
-        uniformOnlyExit.findings.some((f) => f.ruleId === 'runtime.crash' && f.severity === 'error'),
+        uniformOnlyExit.findings.some((f) => f.ruleId === 'runtime.unexpected_exit' && f.severity === 'error'),
         true
       );
+      assert.equal(uniformOnlyExit.findings.some((f) => f.ruleId === 'runtime.crash'), false);
 
-      // Non-zero exitCode or crashEvent -> runtime.crash (error)
+      // Non-NTSTATUS exitCode=1 without crashEvent -> runtime.unexpected_exit (error)
+      const exitOneNoCrash = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          processExitedEarly: true,
+          exitCode: 1,
+          stepsAdvanced: 5,
+          frames: [
+            { label: 'title', step: 0, path: nonUniformPng, relPath: 'nonuniform.png', hash: 'h1', width: 32, height: 32 },
+          ],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+      });
+      assert.equal(
+        exitOneNoCrash.findings.some((f) => f.ruleId === 'runtime.unexpected_exit' && f.severity === 'error'),
+        true
+      );
+      assert.equal(exitOneNoCrash.findings.some((f) => f.ruleId === 'runtime.crash'), false);
+
+      // NTSTATUS exitCode (>=0x80000000) or crashEvent -> runtime.crash (error)
       for (const crashCase of [
-        { exitCode: 1, crashEvent: undefined },
+        { exitCode: 0xc0000005, crashEvent: undefined },
         { exitCode: 0, crashEvent: { exceptionCode: '0xc0000005', faultingModule: 'game.dll', faultOffset: '0x1234' } },
       ]) {
         const crashed = evaluateSmokeRules({
@@ -12611,9 +12908,9 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
       for (const required of [
         '.papercup/data/logs/HANDOFF.md',
         'YYYY-MM-DD.md',
-        '新对话或续跑首轮调用 `vn_status` 后',
+        'vn_status',
         '优先 `read` 接续',
-        '工作区进度日志与跨会话交接（`.papercup/data/logs/`）',
+        '跨会话进度日志（`.papercup/data/logs/`）',
         '严禁在日志中堆砌大段原文/译文 JSONL，也严禁写入任何 API Key、Token 或凭据',
       ]) {
         assert.ok(
@@ -13667,8 +13964,8 @@ describe('20. #124 Builtin archive skill override, >64 MiB sampleArchive magic a
       fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
       fs.mkdirSync(path.join(ws, '.papercup', 'tmp'), { recursive: true });
 
-      // Protected XP3 (infoFlags !== 0 causes builtin loadXp3Index/testBuiltinArchiveUnpackable to fail)
-      const protectedXp3 = buildXp3Custom([{ name: 'scene01.ks', data: Buffer.from('*start\nおはよう[p]\n', 'utf8'), infoFlags: 1 }]);
+      // Protected XP3 (infoFlags !== 0 + corrupt Adler-32 causes builtin loadXp3Index/testBuiltinArchiveUnpackable to fail)
+      const protectedXp3 = buildXp3Custom([{ name: 'scene01.ks', data: Buffer.from('*start\nおはよう[p]\n', 'utf8'), infoFlags: 1, corruptAdler: true }]);
       fs.writeFileSync(path.join(ws, 'data', 'data.xp3'), protectedXp3);
 
       // Standard passing XP3 (infoFlags === 0)
@@ -14473,6 +14770,12608 @@ describe('21. #124 Shrink-replace guard, Windows PS5.1 driver Generic.List/HashS
       const fallbackPicked = pickPreTranslateProbeRows(ws, 2);
       assert.equal(fallbackPicked.rows.length, 1);
       assert.equal(fallbackPicked.rows[0].file, 'dummy_replay.ks');
+    });
+  });
+});
+
+describe('22. Proxy DLL Binaries/Manifest, System Private Font Patching, 2-Tier Slot Pool, Smoke Probes, Backup Skill Learn & Roster/Config QA', () => {
+  it('22.1 verifies real x86/x64 win32-proxy DLLs, manifest.json SHA-256 digests, resolvePrebuiltProxyDll & buildPatchIni font_file/codepage=0/charset=0', () => {
+    const binDir = path.resolve(TEST_DIR, '../native/win32-proxy/bin');
+    const manifestPath = path.join(binDir, 'manifest.json');
+    assert.equal(fs.existsSync(manifestPath), true, `Missing proxy manifest: ${manifestPath}`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      schema: number;
+      arches: Record<
+        'x86' | 'x64',
+        { dlls: Array<{ name: string; rel: string; machine: string; bytes: number; sha256: string }> }
+      >;
+      artifacts: Array<{ arch: 'x86' | 'x64'; name: string; rel: string; machine: string; bytes: number; sha256: string }>;
+    };
+    assert.equal(manifest.schema, 1);
+
+    const expected: Array<{ arch: 'x86' | 'x64'; machine: string; name: 'version.dll' | 'winmm.dll' }> = [
+      { arch: 'x86', machine: '0x014c', name: 'version.dll' },
+      { arch: 'x86', machine: '0x014c', name: 'winmm.dll' },
+      { arch: 'x64', machine: '0x8664', name: 'version.dll' },
+      { arch: 'x64', machine: '0x8664', name: 'winmm.dll' },
+    ];
+
+    for (const spec of expected) {
+      const dllRel = `${spec.arch}/${spec.name}`;
+      const dllAbs = path.join(binDir, spec.arch, spec.name);
+      assert.equal(fs.existsSync(dllAbs), true, `Missing prebuilt proxy DLL: ${dllAbs}`);
+      const buf = fs.readFileSync(dllAbs);
+      assert.ok(buf.length > 4096, `Proxy DLL unexpectedly small: ${dllAbs} (${buf.length} B)`);
+      assert.equal(readPeMachineArch(dllAbs), spec.arch, `PE machine mismatch for ${dllRel}`);
+      const actualSha = sha256Hex(buf);
+
+      const archEntry = manifest.arches?.[spec.arch]?.dlls?.find((d) => d.name === spec.name);
+      assert.ok(archEntry, `Missing manifest.arches.${spec.arch}.dlls entry for ${spec.name}`);
+      assert.equal(archEntry!.rel, dllRel);
+      assert.equal(archEntry!.machine, spec.machine);
+      assert.equal(archEntry!.bytes, buf.length);
+      assert.equal(archEntry!.sha256, actualSha);
+
+      const flatEntry = manifest.artifacts?.find((a) => a.arch === spec.arch && a.name === spec.name);
+      assert.ok(flatEntry, `Missing manifest.artifacts entry for ${dllRel}`);
+      assert.equal(flatEntry!.rel, dllRel);
+      assert.equal(flatEntry!.machine, spec.machine);
+      assert.equal(flatEntry!.bytes, buf.length);
+      assert.equal(flatEntry!.sha256, actualSha);
+
+      const resolved = resolvePrebuiltProxyDll(spec.arch, spec.name, { binDir });
+      assert.ok(resolved, `resolvePrebuiltProxyDll returned null for ${dllRel}`);
+      assert.equal(resolved!.arch, spec.arch);
+      assert.equal(resolved!.name, spec.name);
+      assert.equal(resolved!.bytes, buf.length);
+      assert.equal(resolved!.sha256, actualSha);
+    }
+
+    const iniWithFont = buildPatchIni({
+      engine: 'custom-vn',
+      strategy: 'direct_file_replace',
+      targetLang: 'zh-CN',
+      targetEncoding: 'cp932',
+      hook: {
+        needed: true,
+        mode: 'win32_proxy',
+        codepage: 0,
+        charset: 0,
+        font_name: 'PCupFont',
+        force_font_name: true,
+        enable_width_compat: false,
+        target_exe: 'Game.exe',
+        target_arch: 'x86',
+        font_file: 'papercup_font.ttf',
+        proxy_dll: 'winmm.dll',
+      },
+    });
+    assert.ok(iniWithFont.includes('codepage=0\r\n'));
+    assert.ok(iniWithFont.includes('charset=0\r\n'));
+    assert.ok(iniWithFont.includes('font_name=PCupFont\r\n'));
+    assert.ok(iniWithFont.includes('force_font_name=1\r\n'));
+    assert.ok(iniWithFont.includes('enable_width_compat=0\r\n'));
+    assert.ok(iniWithFont.includes('font_file=papercup_font.ttf\r\n'));
+    assert.ok(iniWithFont.includes('proxy_dll=winmm.dll\r\n'));
+
+    const iniWithoutFont = buildPatchIni({
+      engine: 'custom-vn',
+      strategy: 'direct_file_replace',
+      targetLang: 'zh-CN',
+      targetEncoding: 'cp932',
+      hook: { needed: true, mode: 'win32_proxy' },
+    });
+    assert.equal(iniWithoutFont.includes('font_file='), false);
+  });
+
+  it('22.2 verifies workspace-relative fallbackFont, system: private font patching (PCupFont + OS/2 SHIFTJIS), default includeGb2312=false, 2-tier slot pool >2000 chars zero overflow, and vn_writeback action=add + Proxy DLL + font_file', async () => {
+    // A) findSystemFallbackCjkFont workspace-relative resolution & escape rejection
+    await withTempWorkspace(async ({ root, ws }) => {
+      const outsideFont = path.join(root, 'outside-fallback.ttf');
+      const wsFallback = path.join(ws, 'assets', 'FallbackRel.ttf');
+      fs.mkdirSync(path.dirname(wsFallback), { recursive: true });
+      const fallbackBytes = buildMinimalTrueTypeFont({
+        familyName: 'FallbackRel',
+        unitsPerEm: 2048,
+        xAvgCharWidth: 2000,
+        cjkAdvanceWidth: 2048,
+        hasShiftJisCodePage: false,
+        hasGb2312CodePage: true,
+        codepoints: [
+          0x0041,
+          0x4e2d,
+          0x6f22,
+          ...Array.from(ZH_SC_ONLY_PROBE_CHARS).map((c) => c.codePointAt(0)!),
+        ].map((cp) => ({ cp, advance: 2048 })),
+      });
+      fs.writeFileSync(outsideFont, fallbackBytes);
+      fs.writeFileSync(wsFallback, fallbackBytes);
+
+      const resolvedRel = findSystemFallbackCjkFont('assets/FallbackRel.ttf', ws);
+      assert.equal(path.resolve(resolvedRel || ''), path.resolve(wsFallback));
+      assert.equal(findSystemFallbackCjkFont('../outside-fallback.ttf', ws), null);
+      assert.equal(findSystemFallbackCjkFont('assets/missing.ttf', ws), null);
+
+      const symlinkCand = path.join(ws, 'assets', 'link-outside.ttf');
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(outsideFont, symlinkCand, 'file');
+        symlinkCreated = true;
+      } catch {
+        // Windows without Developer Mode may disallow symlinks
+      }
+      if (symlinkCreated) {
+        assert.equal(findSystemFallbackCjkFont('assets/link-outside.ttf', ws), null);
+      }
+
+      // findSystemBaseFont allowlist security checks
+      assert.equal(findSystemBaseFont('system:../evil.ttf'), null);
+      assert.equal(findSystemBaseFont('system:dir/msgothic.ttc'), null);
+      assert.equal(findSystemBaseFont('system:notafont.txt'), null);
+      assert.equal(findSystemBaseFont('assets/FallbackRel.ttf'), null);
+      assert.equal(findSystemBaseFont(outsideFont), null);
+
+      // B) Default includeGb2312=false when remapMode='sjis_fullwidth_slots' + workspace-relative fallbackFont
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(ws, 'GameData'), { recursive: true });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(path.join(ws, 'GameData', 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(ws, 'GameData', 'BaseJp.ttf'),
+        buildMinimalTrueTypeFont({
+          familyName: 'BaseJp',
+          unitsPerEm: 1024,
+          xAvgCharWidth: 1013,
+          cjkAdvanceWidth: 1024,
+          hasShiftJisCodePage: true,
+          hasGb2312CodePage: false,
+        })
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          id: 'r1',
+          file: 'script.txt',
+          line: 1,
+          kind: 'say',
+          track: 'scenario',
+          source: 'おはよう',
+          target: '你这说话',
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      await patchWorkspaceFont(ws, {
+        baseFont: 'GameData/BaseJp.ttf',
+        fallbackFont: 'assets/FallbackRel.ttf',
+        remapMode: 'sjis_fullwidth_slots',
+      });
+      const defaultRemap = loadWorkspaceCharRemap(ws);
+      assert.ok(defaultRemap);
+      assert.equal(defaultRemap!.overflow_count, 0);
+      assert.ok(
+        defaultRemap!.remapped_count > 0 && defaultRemap!.remapped_count < 200,
+        `Expected includeGb2312=false default to remap only target+probe chars (<200), got ${defaultRemap!.remapped_count}`
+      );
+    });
+
+    // C) 2-tier slot pool >2000 non-CP932 chars zero overflow
+    await withTempWorkspace(async ({ ws }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(ws, 'assets'), { recursive: true });
+      fs.mkdirSync(path.join(ws, 'GameData'), { recursive: true });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+
+      const nonCp932Chars: string[] = [];
+      for (let cp = 0x4e00; cp <= 0x9fff && nonCp932Chars.length < 2200; cp++) {
+        const ch = String.fromCharCode(cp);
+        try {
+          encodeText(ch, 'cp932');
+        } catch {
+          nonCp932Chars.push(ch);
+        }
+      }
+      assert.equal(nonCp932Chars.length, 2200, 'Expected at least 2200 non-CP932 CJK characters in U+4E00..U+9FFF');
+
+      fs.writeFileSync(
+        path.join(ws, 'GameData', 'Base2200.ttf'),
+        buildMinimalTrueTypeFont({
+          familyName: 'Base2200',
+          unitsPerEm: 1024,
+          xAvgCharWidth: 1013,
+          cjkAdvanceWidth: 1024,
+          hasShiftJisCodePage: true,
+          hasGb2312CodePage: false,
+        })
+      );
+
+      const fbCodepoints = Array.from(
+        new Set([
+          0x0041,
+          0x4e2d,
+          0x6f22,
+          ...Array.from(ZH_SC_ONLY_PROBE_CHARS).map((c) => c.codePointAt(0)!),
+          ...nonCp932Chars.map((c) => c.codePointAt(0)!),
+        ])
+      ).map((cp) => ({ cp, advance: 2048 }));
+      fs.writeFileSync(
+        path.join(ws, 'assets', 'Fallback2200.ttf'),
+        buildMinimalTrueTypeFont({
+          familyName: 'Fallback2200',
+          unitsPerEm: 2048,
+          xAvgCharWidth: 2000,
+          cjkAdvanceWidth: 2048,
+          hasShiftJisCodePage: false,
+          hasGb2312CodePage: true,
+          codepoints: fbCodepoints,
+        })
+      );
+
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          id: 'bulk1',
+          file: 'script.txt',
+          line: 1,
+          kind: 'say',
+          track: 'scenario',
+          source: 'テスト',
+          target: nonCp932Chars.join(''),
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      const summary2200 = await patchWorkspaceFont(ws, {
+        baseFont: 'GameData/Base2200.ttf',
+        fallbackFont: 'assets/Fallback2200.ttf',
+        remapMode: 'sjis_fullwidth_slots',
+      });
+      assert.equal(summary2200.includes('溢出'), false, `Unexpected slot overflow in summary:\n${summary2200}`);
+
+      const remap2200 = loadWorkspaceCharRemap(ws);
+      assert.ok(remap2200);
+      assert.equal(remap2200!.overflow_count, 0, '2-tier slot pool must have 0 overflow for >2000 non-CP932 chars');
+      assert.ok(
+        remap2200!.remapped_count >= 2100,
+        `Expected >= 2100 remapped non-CP932 chars, got ${remap2200!.remapped_count}`
+      );
+      const usedSlots = new Set<string>();
+      for (const [srcChar, slotChar] of Object.entries(remap2200!.char_map)) {
+        assert.equal(slotChar.length, 1);
+        assert.equal(usedSlots.has(slotChar), false, `Duplicate slot ${slotChar} for ${srcChar}`);
+        usedSlots.add(slotChar);
+        const encoded = encodeText(slotChar, 'cp932');
+        assert.equal(encoded.length, 2, `Slot ${slotChar} must be 2-byte CP932`);
+      }
+    });
+
+    // D) system: private font patching -> papercup_font.ttf + PCupFont + OS/2 SHIFTJIS + vn_writeback bundling
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(ws, 'GameData'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp'), { recursive: true });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'GameData', 'Game.exe'),
+        makeSyntheticPeWithImports('x86', ['KERNEL32.dll', 'WINMM.dll'])
+      );
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n\n[vn.patch]\nencoding = "cp932"\n',
+        'utf8'
+      );
+
+      // Verify patch_font.py --private-family PCupFont deterministically on synthetic base+fallback (and real system: font if present)
+      const patchScript = path.resolve(TEST_DIR, '../src/vn/scripts/patch_font.py');
+      const synthBase = path.join(root, 'SynthBase.ttf');
+      const synthFb = path.join(root, 'SynthFb.ttf');
+      const synthOut = path.join(root, 'SynthPrivate.ttf');
+      fs.writeFileSync(
+        synthBase,
+        buildMinimalTrueTypeFont({
+          familyName: 'OrigSysFont',
+          unitsPerEm: 1024,
+          hasShiftJisCodePage: true,
+          hasGb2312CodePage: false,
+        })
+      );
+      fs.writeFileSync(
+        synthFb,
+        buildMinimalTrueTypeFont({
+          familyName: 'SynthFb',
+          unitsPerEm: 2048,
+          hasShiftJisCodePage: false,
+          hasGb2312CodePage: true,
+          codepoints: [0x0041, 0x4e2d, 0x6f22, 0x4f60, 0x597d].map((cp) => ({ cp, advance: 2048 })),
+        })
+      );
+      const charsetTmp = path.join(root, 'cs.txt');
+      fs.writeFileSync(charsetTmp, '你好', 'utf8');
+      execFileSync(
+        config.pythonPath,
+        ['-I', patchScript, synthBase, synthFb, synthOut, '--charset-file', charsetTmp, '--private-family', 'PCupFont'],
+        { encoding: 'utf8', windowsHide: true }
+      );
+      const synthPrivBuf = fs.readFileSync(synthOut);
+      assert.equal(synthPrivBuf.readUInt32BE(0), 0x00010000);
+      const synthPrivInfo = inspectFontBuffer(synthPrivBuf);
+      assert.equal(synthPrivInfo.familyName, 'PCupFont');
+      assert.equal(synthPrivInfo.hasShiftJisCodePage, true);
+      const nameCheck = execFileSync(
+        config.pythonPath,
+        [
+          '-c',
+          [
+            'import json, sys; from fontTools.ttLib import TTFont',
+            'tt = TTFont(sys.argv[1])',
+            'nt = tt["name"]',
+            'recs = {f"{nid}:{lid:#06x}": nt.getName(nid, 3, 1, lid).toUnicode() for nid in (1,4,6,16) for lid in (0x0409, 0x0411)}',
+            'print(json.dumps(recs))',
+          ].join('; '),
+          synthOut,
+        ],
+        { encoding: 'utf8', windowsHide: true }
+      ).trim();
+      const parsedNames = JSON.parse(nameCheck) as Record<string, string>;
+      for (const [k, v] of Object.entries(parsedNames)) {
+        assert.equal(v, 'PCupFont', `Expected name record ${k} to be PCupFont, got ${v}`);
+      }
+
+      // Exercise real system: font path through patchWorkspaceFont when OS has system fonts + fallback
+      const sysBaseHit = findSystemBaseFont('system:auto');
+      const sysFbHit = findSystemFallbackCjkFont();
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          id: 's1',
+          file: 'script.txt',
+          line: 1,
+          kind: 'say',
+          track: 'scenario',
+          source: 'おはよう',
+          target: '你这说话',
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      if (sysBaseHit && sysFbHit) {
+        const sysSummary = await patchWorkspaceFont(ws, {
+          remapMode: 'sjis_fullwidth_slots',
+        });
+        assert.ok(sysSummary.includes('requires_proxy_load=true'));
+        const mf = loadPatchedFontManifest(ws);
+        assert.equal(mf.entries.length, 1);
+        const ent = mf.entries[0];
+        assert.equal(ent.install_rel, 'GameData/papercup_font.ttf');
+        assert.equal(ent.source_kind, 'system');
+        assert.equal(ent.private_family, 'PCupFont');
+        assert.equal(ent.requires_proxy_load, true);
+        assert.equal(ent.remap_mode, 'sjis_fullwidth_slots');
+
+        const patchedAbs = path.join(wsPaths.fontsDataDir, ...ent.patched_rel.split('/'));
+        const patchedBuf = fs.readFileSync(patchedAbs);
+        assert.notEqual(patchedBuf.subarray(0, 4).toString('ascii'), 'ttcf', 'TTC must be extracted to standalone TTF');
+        const info = inspectFontBuffer(patchedBuf);
+        assert.equal(info.familyName, 'PCupFont');
+        assert.equal(info.hasShiftJisCodePage, true);
+      } else {
+        // Fallback environment without OS CJK system fonts: seed manifest with our PCupFont output
+        const patchedRel = 'files/GameData/papercup_font.ttf';
+        const patchedAbs = path.join(wsPaths.fontsDataDir, ...patchedRel.split('/'));
+        fs.mkdirSync(path.dirname(patchedAbs), { recursive: true });
+        fs.writeFileSync(patchedAbs, synthPrivBuf);
+        fs.writeFileSync(
+          wsPaths.fontsManifestFile,
+          JSON.stringify(
+            {
+              schema: 1,
+              updated_at: '2026-11-26T00:00:00Z',
+              entries: [
+                {
+                  install_rel: 'GameData/papercup_font.ttf',
+                  patched_rel: patchedRel,
+                  base_sha256: sha256Hex(fs.readFileSync(synthBase)),
+                  sha256: sha256Hex(synthPrivBuf),
+                  bytes: synthPrivBuf.length,
+                  base_family: 'PCupFont',
+                  fallback_font: 'SynthFb.ttf',
+                  added_glyphs: 2,
+                  still_missing_count: 0,
+                  created_at: '2026-11-26T00:00:00Z',
+                  source_kind: 'system',
+                  private_family: 'PCupFont',
+                  requires_proxy_load: true,
+                },
+              ],
+            },
+            null,
+            2
+          ) + '\n',
+          'utf8'
+        );
+      }
+
+      // Wire direct cp932 skill and verify writebackVnCopy (vn_writeback) auto-bundles action='add' + Proxy DLL + font_file
+      fs.writeFileSync(
+        path.join(ws, 'GameData', 'script.txt'),
+        encodeText('おはよう\n', 'cp932')
+      );
+      const extractPy = [
+        'import json, pathlib, sys',
+        'p = pathlib.Path(sys.argv[1]) / "script.txt"',
+        'lines = [l for l in p.read_bytes().decode("cp932").splitlines() if l.strip()]',
+        'rows = [{"id": f"s{i}", "file": "script.txt", "line": i, "kind": "say", "source": t} for i, t in enumerate(lines, 1)]',
+        'pathlib.Path(sys.argv[2]).write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n", "utf-8")',
+      ].join('\n') + '\n';
+      const applyPy = [
+        'import json, os, pathlib, sys',
+        'enc = os.environ.get("PAPERCUP_TARGET_ENCODING") or "cp932"',
+        'rows = [json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text("utf-8").splitlines() if l.strip()]',
+        'p = pathlib.Path(sys.argv[2]) / "script.txt"',
+        'orig = p.read_bytes().decode("cp932").splitlines()',
+        'by_line = {int(r["line"]): str(r.get("target") or r["source"]) for r in rows}',
+        'p.write_bytes(("\\n".join(by_line.get(i, l) for i, l in enumerate(orig, 1)) + "\\n").encode(enc))',
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'extract.py'), extractPy, 'utf8');
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'apply.py'), applyPy, 'utf8');
+
+      const learned = await learnVnSkill(ws, {
+        engine: 'privfontwb',
+        pipeline: 'direct',
+        unpackedDir: 'GameData',
+        extractScript: '.papercup/tmp/extract.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'cp932',
+      });
+      assert.equal(learned.status, 'adopted');
+      await classifyVnScripts(ws, {});
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          id: 's1',
+          file: 'script.txt',
+          line: 1,
+          kind: 'say',
+          track: 'scenario',
+          source: 'おはよう',
+          target: '早安',
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      const wb = (await writebackVnCopy(ws, {})) as {
+        ok: boolean;
+        artifacts: Array<{ kind: string; action: string; install_rel: string; patch_rel: string }>;
+        hook: {
+          needed: boolean;
+          mode?: string;
+          phase?: string;
+          proxy_bundled?: boolean;
+          proxy_dll?: string;
+          font_file?: string;
+          font_name?: string;
+          force_font_name?: boolean;
+          codepage?: number;
+          charset?: number;
+          enable_width_compat?: boolean;
+        };
+      };
+      assert.equal(wb.ok, true);
+      const fontArt = wb.artifacts.find((a) => a.kind === 'font_patch');
+      const proxyArt = wb.artifacts.find((a) => a.kind === 'hook_proxy');
+      const iniArt = wb.artifacts.find((a) => a.kind === 'hook_config');
+      assert.ok(fontArt && proxyArt && iniArt, `Missing expected artifacts: ${JSON.stringify(wb.artifacts)}`);
+      assert.equal(fontArt!.action, 'add');
+      assert.equal(fontArt!.install_rel, 'GameData/papercup_font.ttf');
+      assert.equal(proxyArt!.install_rel, 'GameData/winmm.dll');
+      assert.equal(proxyArt!.action, 'add');
+      assert.equal(wb.hook.needed, true);
+      assert.equal(wb.hook.mode, 'win32_proxy');
+      assert.equal(wb.hook.phase, 'phase2_proxy_bundled');
+      assert.equal(wb.hook.proxy_bundled, true);
+      assert.equal(wb.hook.font_file, 'papercup_font.ttf');
+      assert.equal(wb.hook.font_name, 'PCupFont');
+      assert.equal(wb.hook.force_font_name, true);
+      assert.equal(wb.hook.codepage, 0);
+      assert.equal(wb.hook.charset, 0);
+      assert.equal(wb.hook.enable_width_compat, false);
+
+      const iniText = fs.readFileSync(path.join(wsPaths.patchDir, 'files', 'GameData', 'papercup_patch.ini'), 'utf8');
+      assert.ok(iniText.includes('font_file=papercup_font.ttf'));
+      assert.ok(iniText.includes('font_name=PCupFont'));
+      assert.ok(iniText.includes('force_font_name=1'));
+      assert.ok(iniText.includes('codepage=0'));
+      assert.ok(iniText.includes('charset=0'));
+      assert.ok(iniText.includes('enable_width_compat=0'));
+    });
+  });
+
+  it('22.3 verifies smoke.ts pickPreTranslateProbeRows skipping config/nametable.csv, usedProxyDll disabling default LEProc, and probe.unverified_render warning', async () => {
+    // A) isNonDialogueConfigPath & pickPreTranslateProbeRows
+    assert.equal(isNonDialogueConfigPath('config/nametable.csv'), true);
+    assert.equal(isNonDialogueConfigPath('settings/font.xml'), true);
+    assert.equal(isNonDialogueConfigPath('system/config.ini'), true);
+    assert.equal(isNonDialogueConfigPath('scenario/ch01.ks'), false);
+
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        [
+          JSON.stringify({ id: 'cfg1', file: 'config/nametable.csv', line: 1, kind: 'say', source: '「これは設定表の長めの文字列です」' }),
+          JSON.stringify({ id: 'cfg2', file: 'config/ui.xml', line: 2, kind: 'say', source: '「メニュー設定の文字列」' }),
+          JSON.stringify({ id: 'dlg1', file: 'scenario/ch01.ks', line: 10, kind: 'say', source: '「おはようございます！」' }),
+          JSON.stringify({ id: 'dlg2', file: 'scenario/ch01.ks', line: 11, kind: 'say', source: '「今日もいい天気ですね」' }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const picked = pickPreTranslateProbeRows(ws, 3);
+      assert.equal(picked.track, 'scenario');
+      assert.deepEqual(
+        picked.rows.map((r) => r.id),
+        ['dlg1', 'dlg2']
+      );
+
+      // Fallback when only config rows exist
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        JSON.stringify({ id: 'cfgOnly', file: 'config/nametable.csv', line: 1, kind: 'say', source: '「フォールバック」' }) + '\n',
+        'utf8'
+      );
+      const cfgOnlyPick = pickPreTranslateProbeRows(ws, 2);
+      assert.deepEqual(
+        cfgOnlyPick.rows.map((r) => r.id),
+        ['cfgOnly']
+      );
+
+      // B) evaluateSmokeRules probe.unverified_render contract
+      const nonUniformPng = path.join(root, 'frame22.png');
+      fs.writeFileSync(
+        nonUniformPng,
+        buildTestPng(32, 32, 2, (x, y) => [(x * 11) & 0xff, (y * 13) & 0xff, 90])
+      );
+      const baseDriverRes = makeBaseDriverResult({
+        stepsAdvanced: 4,
+        frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'frame22.png', hash: 'h', width: 32, height: 32 }],
+      });
+
+      const blindDisabled = evaluateSmokeRules({
+        driverResult: baseDriverRes,
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+        probeMode: 'pre_translate',
+      });
+      assert.equal(
+        blindDisabled.findings.some((f) => f.ruleId === 'probe.unverified_render' && f.severity === 'warning'),
+        true,
+        `Expected probe.unverified_render warning when textractor=0 & vision disabled: ${JSON.stringify(blindDisabled.findings)}`
+      );
+
+      const blindSkipped = evaluateSmokeRules({
+        driverResult: baseDriverRes,
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: true,
+        visionEnabled: true,
+        probeMode: 'pre_translate',
+        visionInspection: { status: 'skipped', reason: 'mock skipped', defects: [] },
+      });
+      assert.equal(
+        blindSkipped.findings.some((f) => f.ruleId === 'probe.unverified_render' && f.severity === 'warning'),
+        true
+      );
+
+      const verifiedVision = evaluateSmokeRules({
+        driverResult: baseDriverRes,
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        probeMode: 'pre_translate',
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      assert.equal(verifiedVision.findings.some((f) => f.ruleId === 'probe.unverified_render'), false);
+
+      const verifiedTextractor = evaluateSmokeRules({
+        driverResult: { ...baseDriverRes, textractorLines: ['[PCUP] 中文探针测试'] },
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: true,
+        visionEnabled: false,
+        probeMode: 'pre_translate',
+        extraSampleTargets: ['[PCUP] 中文探针测试'],
+      });
+      assert.equal(verifiedTextractor.findings.some((f) => f.ruleId === 'probe.unverified_render'), false);
+
+      const postTranslateBlind = evaluateSmokeRules({
+        driverResult: baseDriverRes,
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+        probeMode: 'post_translate',
+      });
+      assert.equal(
+        postTranslateBlind.findings.some((f) => f.ruleId === 'probe.unverified_render' && f.severity === 'warning'),
+        true
+      );
+      assert.equal(postTranslateBlind.unverifiedRender, true);
+
+      // C) End-to-end runSmokeTest(preTranslateProbe=true): usedProxyDll disables default LEProc & stages papercup_font.ttf + emits probe.unverified_render
+      const leDir = path.join(root, 'le');
+      fs.mkdirSync(leDir, { recursive: true });
+      const leProc = path.join(leDir, 'LEProc.exe');
+      fs.writeFileSync(leProc, makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(leDir, 'LEConfig.xml'),
+        '<?xml version="1.0" encoding="utf-8"?><LEConfig><Profiles><Profile Name="JP" Guid="guid-jp"><Location>ja-JP</Location></Profile></Profiles></LEConfig>\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, localeEmulatorPath: leProc }, homeDir);
+
+      fs.mkdirSync(path.join(ws, 'game'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'game', 'Game.exe'),
+        makeSyntheticPeWithImports('x86', ['KERNEL32.dll', 'VERSION.dll'])
+      );
+      fs.writeFileSync(
+        path.join(ws, 'game', 'opening.txt'),
+        encodeText('「おはようございます！」\n', 'cp932')
+      );
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n\n[vn.patch]\nencoding = "cp932"\n',
+        'utf8'
+      );
+
+      // Stage private system font in font manifest
+      const privTtf = buildMinimalTrueTypeFont({ familyName: 'PCupFont', hasShiftJisCodePage: true });
+      const privAbs = path.join(wsPaths.fontsDataDir, 'files', 'game', 'papercup_font.ttf');
+      fs.mkdirSync(path.dirname(privAbs), { recursive: true });
+      fs.writeFileSync(privAbs, privTtf);
+      fs.writeFileSync(
+        wsPaths.fontsManifestFile,
+        JSON.stringify(
+          {
+            schema: 1,
+            updated_at: '2026-11-26T00:00:00Z',
+            entries: [
+              {
+                install_rel: 'game/papercup_font.ttf',
+                patched_rel: 'files/game/papercup_font.ttf',
+                base_sha256: sha256Hex(privTtf),
+                sha256: sha256Hex(privTtf),
+                bytes: privTtf.length,
+                base_family: 'PCupFont',
+                fallback_font: 'simhei.ttf',
+                added_glyphs: 1,
+                still_missing_count: 0,
+                created_at: '2026-11-26T00:00:00Z',
+                source_kind: 'system',
+                private_family: 'PCupFont',
+                requires_proxy_load: true,
+              },
+            ],
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      const extractPy = [
+        'import json, pathlib, sys',
+        'p = pathlib.Path(sys.argv[1]) / "opening.txt"',
+        'lines = [l for l in p.read_bytes().decode("cp932").splitlines() if l.strip()]',
+        'rows = [{"id": f"op#{i}", "file": "opening.txt", "line": i, "kind": "say", "source": t} for i, t in enumerate(lines, 1)]',
+        'pathlib.Path(sys.argv[2]).write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n", "utf-8")',
+      ].join('\n') + '\n';
+      const applyPy = [
+        'import json, os, pathlib, sys',
+        'enc = os.environ.get("PAPERCUP_TARGET_ENCODING") or "cp932"',
+        'rows = [json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text("utf-8").splitlines() if l.strip()]',
+        'p = pathlib.Path(sys.argv[2]) / "opening.txt"',
+        'orig = p.read_bytes().decode("cp932").splitlines()',
+        'by_line = {int(r["line"]): str(r.get("target") or r["source"]) for r in rows}',
+        'p.write_bytes(("\\n".join(by_line.get(i, l) for i, l in enumerate(orig, 1)) + "\\n").encode(enc))',
+      ].join('\n') + '\n';
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'extract.py'), extractPy, 'utf8');
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'apply.py'), applyPy, 'utf8');
+
+      const learned = await learnVnSkill(ws, {
+        engine: 'smokeproxytest',
+        pipeline: 'direct',
+        unpackedDir: 'game',
+        extractScript: '.papercup/tmp/extract.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'cp932',
+      });
+      assert.equal(learned.status, 'adopted');
+      await classifyVnScripts(ws, {});
+
+      const profile = loadProfile(ws).profile!;
+      let seenUseLe: boolean | undefined;
+      let seenSandboxProxy = false;
+      let seenSandboxFont = false;
+      let seenIniFontFile = false;
+
+      const smokeDefaultLe = await runSmokeTest(ws, profile, {
+        homeDir,
+        preTranslateProbe: true,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            seenUseLe = input.useLocaleEmulator;
+            seenSandboxProxy = fs.existsSync(path.join(input.sandboxDir, 'game', 'version.dll'));
+            seenSandboxFont = fs.existsSync(path.join(input.sandboxDir, 'game', 'papercup_font.ttf'));
+            const iniPath = path.join(input.sandboxDir, 'game', 'papercup_patch.ini');
+            seenIniFontFile =
+              fs.existsSync(iniPath) &&
+              fs.readFileSync(iniPath, 'utf8').includes('font_file=papercup_font.ttf') &&
+              fs.readFileSync(iniPath, 'utf8').includes('codepage=0');
+            return makeBaseDriverResult({
+              stepsAdvanced: 4,
+              frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'frame22.png', hash: 'h', width: 32, height: 32 }],
+            });
+          },
+        },
+      });
+      assert.equal(seenUseLe, false, 'usedProxyDll must disable default Locale Emulator launch');
+      assert.equal(seenSandboxProxy, true);
+      assert.equal(seenSandboxFont, true);
+      assert.equal(seenIniFontFile, true);
+      assert.equal(smokeDefaultLe.report.usedProxyDll, 'version.dll');
+      assert.equal(
+        smokeDefaultLe.report.findings.some((f) => f.ruleId === 'probe.unverified_render' && f.severity === 'warning'),
+        true
+      );
+
+      // Explicit useLocaleEmulator=true vs usedProxyDll suppression with a matching LE profile (codepage=936 -> zh-CN)
+      fs.writeFileSync(
+        path.join(leDir, 'LEConfig.xml'),
+        '<?xml version="1.0" encoding="utf-8"?><LEConfig><Profiles><Profile Name="SC" Guid="guid-sc"><Location>zh-CN</Location></Profile></Profiles></LEConfig>\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n\n[vn.patch]\nencoding = "gbk"\nhook_mode = "win32_proxy"\n',
+        'utf8'
+      );
+      fs.rmSync(wsPaths.fontsManifestFile, { force: true });
+
+      let defaultWithMatchingLeProfile: boolean | undefined;
+      const proxyMatchingLeRes = await runSmokeTest(ws, profile, {
+        homeDir,
+        preTranslateProbe: true,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            defaultWithMatchingLeProfile = input.useLocaleEmulator;
+            return makeBaseDriverResult({
+              stepsAdvanced: 4,
+              frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'frame22.png', hash: 'h', width: 32, height: 32 }],
+            });
+          },
+        },
+      });
+      assert.equal(proxyMatchingLeRes.report.usedProxyDll, 'version.dll');
+      assert.equal(defaultWithMatchingLeProfile, false, 'usedProxyDll must suppress default LE even when matching LE profile exists');
+
+      let explicitUseLe: boolean | undefined;
+      await runSmokeTest(ws, profile, {
+        homeDir,
+        preTranslateProbe: true,
+        skipVision: true,
+        useLocaleEmulator: true,
+        driver: {
+          run: async (input) => {
+            explicitUseLe = input.useLocaleEmulator;
+            return makeBaseDriverResult({
+              stepsAdvanced: 4,
+              frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'frame22.png', hash: 'h', width: 32, height: 32 }],
+            });
+          },
+        },
+      });
+      assert.equal(explicitUseLe, true);
+
+      // Without Proxy DLL (empty proxyBinDir), hook.needed=true defaults useLocaleEmulator=true
+      const emptyProxyDir = path.join(root, 'empty-proxy-bin');
+      fs.mkdirSync(emptyProxyDir, { recursive: true });
+      let defaultWithoutProxy: boolean | undefined;
+      const noProxyRes = await runSmokeTest(ws, profile, {
+        homeDir,
+        preTranslateProbe: true,
+        skipVision: true,
+        proxyBinDir: emptyProxyDir,
+        driver: {
+          run: async (input) => {
+            defaultWithoutProxy = input.useLocaleEmulator;
+            return makeBaseDriverResult({
+              stepsAdvanced: 4,
+              frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'frame22.png', hash: 'h', width: 32, height: 32 }],
+            });
+          },
+        },
+      });
+      assert.equal(noProxyRes.report.usedProxyDll, undefined);
+      assert.equal(defaultWithoutProxy, true);
+    });
+  });
+
+  it('22.4 verifies learnUnpackSkill auto-uses .papercup_backup/<rel> when live archive was patched while keeping original source-sample', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup_backup', 'data'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp'), { recursive: true });
+
+      const origBody = Buffer.from('アリス\t「おはよう」\r\n\tセーブ\r\n', 'utf8');
+      const validPak = Buffer.concat([Buffer.from('PAK1', 'ascii'), origBody]);
+      const patchedInvalidLive = Buffer.from('PATCHED_OR_MODIFIED_ARCHIVE', 'utf8');
+
+      fs.writeFileSync(path.join(ws, '.papercup_backup', 'data', 'arc.pak'), validPak);
+      fs.writeFileSync(path.join(ws, 'data', 'arc.pak'), patchedInvalidLive);
+
+      const unpackPy = [
+        'import pathlib, sys',
+        'raw = pathlib.Path(sys.argv[1]).read_bytes()',
+        'if not raw.startswith(b"PAK1"): raise ValueError("bad magic")',
+        'out = pathlib.Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)',
+        '(out / "sc.txt").write_bytes(raw[4:])',
+      ].join('\n') + '\n';
+      const repackPy = [
+        'import pathlib, sys',
+        'data = (pathlib.Path(sys.argv[1]) / "sc.txt").read_bytes()',
+        'pathlib.Path(sys.argv[2]).write_bytes(b"PAK1" + data)',
+      ].join('\n') + '\n';
+      const extractPy = [
+        'import json, pathlib, sys',
+        'p = pathlib.Path(sys.argv[1]) / "sc.txt"',
+        'rows = []',
+        'for i, line in enumerate(p.read_text("utf-8").splitlines(), 1):',
+        '    if not line.strip(): continue',
+        '    spk, txt = line.split("\\t", 1)',
+        '    rec = {"id": f"sc#{i}", "file": "sc.txt", "line": i, "kind": "say" if spk else "system", "source": txt}',
+        '    if spk: rec["speaker"] = spk',
+        '    rows.append(rec)',
+        'pathlib.Path(sys.argv[2]).write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n", "utf-8")',
+      ].join('\n') + '\n';
+      const applyPy = [
+        'import json, pathlib, sys',
+        'rows = [json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text("utf-8").splitlines() if l.strip()]',
+        'p = pathlib.Path(sys.argv[2]) / "sc.txt"',
+        'orig = p.read_text("utf-8").splitlines()',
+        'by_line = {int(r["line"]): str(r.get("target") or r["source"]) for r in rows}',
+        'out = []',
+        'for i, line in enumerate(orig, 1):',
+        '    spk, txt = line.split("\\t", 1)',
+        '    out.append(f"{spk}\\t{by_line.get(i, txt)}")',
+        'p.write_text("\\n".join(out) + "\\n", "utf-8")',
+      ].join('\n') + '\n';
+
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'unpack.py'), unpackPy, 'utf8');
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'repack.py'), repackPy, 'utf8');
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'extract.py'), extractPy, 'utf8');
+      fs.writeFileSync(path.join(ws, '.papercup', 'tmp', 'apply.py'), applyPy, 'utf8');
+
+      const res = await learnUnpackSkill(ws, {
+        engine: 'backuparc',
+        archive: 'data/arc.pak',
+        unpackScript: '.papercup/tmp/unpack.py',
+        repackScript: '.papercup/tmp/repack.py',
+        extractScript: '.papercup/tmp/extract.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'utf-8',
+        magicHex: '50414b31',
+        homeDir,
+      });
+      assert.equal(res.status, 'adopted', `Expected backup verification to adopt skill, got: ${JSON.stringify(res)}`);
+      assert.ok(res.summary.includes('.papercup_backup/data/arc.pak'), `Expected backup note in summary: ${res.summary}`);
+
+      const skillMd = fs.readFileSync(path.join(ws, '.papercup', 'skills', 'engine-backuparc', 'SKILL.md'), 'utf8');
+      assert.ok(skillMd.includes('source-sample: data/arc.pak\n'), `Expected original source-sample in SKILL.md:\n${skillMd}`);
+      assert.equal(skillMd.includes('source-sample: .papercup_backup/'), false);
+    });
+  });
+
+  it('22.5 verifies generic speaker exclusion in compileRosterToGlossary/loadProfileMemory vs checkCrossRowNameConsistency, classifyPlain config font-tag skip, and qaReport font-tag residue exemption', async () => {
+    // A) Generic speaker exclusion from dialogue substring glossary vs strict kind='name' check
+    for (const genericLabel of ['声', '男', '先生', '少女', '【少女】', '『Voice』', '(System)']) {
+      assert.equal(isGenericSpeakerForSubstringGlossary(genericLabel), true, `Expected generic: ${genericLabel}`);
+    }
+    for (const namedLabel of ['アリス', '田中太郎', 'Alice']) {
+      assert.equal(isGenericSpeakerForSubstringGlossary(namedLabel), false, `Expected proper noun: ${namedLabel}`);
+    }
+
+    await withTempWorkspace(({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      writeCharacterRoster(ws, {
+        schema: 1,
+        status: 'locked',
+        updatedAt: '2026-11-26T00:00:00Z',
+        characters: [
+          {
+            id: 'c_voice',
+            sourceName: '声',
+            targetName: '声音',
+            gender: 'unknown',
+            aliases: [],
+            appearances: 2,
+            sources: ['speaker'],
+          },
+          {
+            id: 'c_man',
+            sourceName: '男',
+            targetName: '男人',
+            gender: 'male',
+            aliases: [],
+            appearances: 2,
+            sources: ['speaker'],
+          },
+          {
+            id: 'c_sensei',
+            sourceName: '先生',
+            targetName: '老师',
+            gender: 'unknown',
+            aliases: [],
+            appearances: 3,
+            sources: ['speaker'],
+          },
+          {
+            id: 'c_girl',
+            sourceName: '少女',
+            targetName: '少女',
+            gender: 'female',
+            aliases: [],
+            appearances: 3,
+            sources: ['speaker'],
+          },
+          {
+            id: 'c_alice',
+            sourceName: 'アリス',
+            targetName: '爱丽丝',
+            gender: 'female',
+            aliases: [],
+            appearances: 5,
+            sources: ['speaker'],
+          },
+        ],
+      });
+
+      const roster = readCharacterRoster(ws)!;
+      const compiledDefault = compileRosterToGlossary(roster);
+      assert.equal(compiledDefault['声'], '声音');
+      const compiledExcluded = compileRosterToGlossary(roster, { excludeGenericSpeakers: true });
+      assert.equal('声' in compiledExcluded, false);
+      assert.equal('男' in compiledExcluded, false);
+      assert.equal('先生' in compiledExcluded, false);
+      assert.equal('少女' in compiledExcluded, false);
+      assert.equal(compiledExcluded['アリス'], '爱丽丝');
+
+      const profile = loadProfile(ws).profile!;
+      const memory = loadProfileMemory(ws, homeDir, profile);
+      assert.equal('声' in memory.glossary, false);
+      assert.equal('男' in memory.glossary, false);
+      assert.equal('先生' in memory.glossary, false);
+      assert.equal('少女' in memory.glossary, false);
+      assert.equal(memory.glossary['アリス'], '爱丽丝');
+      assert.equal(memory.characters?.length, 5);
+
+      // Dialogue substring QA does NOT enforce generic speakers as glossary.missing
+      const dlgQa = qaReport('声と男と少女が先生に話しかけた', '那个声音对众人开口说道', profile, memory.glossary);
+      assert.equal(dlgQa.findings.some((f) => f.rule === 'glossary.missing'), false);
+
+      // Named character IS still enforced in dialogue substring QA
+      const namedQa = qaReport('アリスが来た', '她来了', profile, memory.glossary);
+      assert.equal(namedQa.findings.some((f) => f.rule === 'glossary.missing'), true);
+
+      // checkCrossRowNameConsistency STILL catches kind='name' mismatch on generic speakers
+      const crossFindings = checkCrossRowNameConsistency(
+        [
+          { id: 'n1', kind: 'name', source: '少女', target: '女孩' },
+          { id: 'n2', kind: 'name', source: '先生', target: '师傅' },
+          { id: 'n3', kind: 'name', source: '男', target: '男人' },
+        ],
+        { characters: memory.characters }
+      );
+      assert.ok(crossFindings.get('n1')?.some((f) => f.rule === 'character.name_mismatch'));
+      assert.ok(crossFindings.get('n2')?.some((f) => f.rule === 'character.name_mismatch'));
+      assert.equal(crossFindings.has('n3'), false);
+
+      // B) classifyPlain skips font-declaration lines in .xml/.ini/.cfg while keeping real UI text
+      fs.mkdirSync(wsPaths.unpackedDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'fontconfig.xml'),
+        [
+          '<config>',
+          '  <f00>ＭＳ ゴシック</f00>',
+          '  <face>ＭＳ Ｐゴシック</face>',
+          '  <faceruby>ＭＳ ゴシック</faceruby>',
+          '  <msg>設定を開く</msg>',
+          '</config>',
+        ].join('\n'),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'font.ini'),
+        ['[font]', 'font_name=ＭＳ ゴシック', 'face=ＭＳ 明朝', 'title=ゲーム開始'].join('\n'),
+        'utf8'
+      );
+      const classified = classifyUnpacked(wsPaths.unpackedDir, {
+        engineProfile: { classify: { profile: 'plain', extensions: ['.xml', '.ini', '.cfg'] } },
+      });
+      const extractedSources = classified.lines.map((r) => r.source);
+      assert.equal(extractedSources.some((s) => s.includes('ＭＳ ゴシック') || s.includes('ＭＳ Ｐゴシック') || s.includes('ＭＳ 明朝')), false);
+      assert.ok(extractedSources.some((s) => s.includes('設定を開く')));
+      assert.ok(extractedSources.some((s) => s.includes('ゲーム開始')));
+
+      // C) qaReport exempts preserved XML font-declaration tags from source.residue
+      for (const fontLine of ['<f00>ＭＳ ゴシック</f00>', '<face>ＭＳ Ｐゴシック</face>', '<faceruby>ＭＳ ゴシック</faceruby>']) {
+        const rep = qaReport(fontLine, fontLine, profile, {});
+        assert.equal(rep.blocked, false, `Preserved font tag must not fail QA: ${fontLine} -> ${JSON.stringify(rep.findings)}`);
+        assert.equal(rep.findings.some((f) => f.rule === 'source.residue'), false);
+      }
+
+      // Contrast: mutated target or non-font XML tag still flags source.residue
+      const mutatedFontQa = qaReport('<f00>ＭＳ ゴシック</f00>', '<f00>MS ゴシック</f00>', profile, {});
+      assert.equal(mutatedFontQa.findings.some((f) => f.rule === 'source.residue'), true);
+      const nonFontTagQa = qaReport('<msg>ＭＳ ゴシック</msg>', '<msg>ＭＳ ゴシック</msg>', profile, {});
+      assert.equal(nonFontTagQa.findings.some((f) => f.rule === 'source.residue'), true);
+    });
+  });
+});
+
+/* ========================= Suite 23: v2 Toolbox & SSRF-Safe Web Fetch ========================= */
+
+function buildTestZip(
+  entries: Array<{
+    name: string;
+    data: Buffer;
+    method?: 0 | 8;
+    unixMode?: number;
+    isDir?: boolean;
+    flags?: number;
+  }>
+): Buffer {
+  const lfhChunks: Buffer[] = [];
+  const cdChunks: Buffer[] = [];
+  let localOffset = 0;
+
+  for (const ent of entries) {
+    const method = ent.method ?? 0;
+    const isDir = Boolean(ent.isDir);
+    const rawData = isDir ? Buffer.alloc(0) : ent.data;
+    const payload = isDir ? Buffer.alloc(0) : method === 8 ? zlib.deflateRawSync(rawData) : rawData;
+    const crc = zlib.crc32(rawData) >>> 0;
+    const nameBuf = Buffer.from(ent.name, 'utf8');
+    const flags = ent.flags ?? 0x800;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(flags, 6);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(crc, 14);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(rawData.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    lfhChunks.push(lfh, nameBuf, payload);
+
+    const dosAttr = isDir ? 0x10 : 0;
+    const unixMode = ent.unixMode ?? (isDir ? 0o040755 : 0o100644);
+    const externalAttrs = (((unixMode & 0xffff) << 16) | dosAttr) >>> 0;
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE((3 << 8) | 20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(flags, 8);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(crc, 16);
+    cd.writeUInt32LE(payload.length, 20);
+    cd.writeUInt32LE(rawData.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(externalAttrs, 38);
+    cd.writeUInt32LE(localOffset, 42);
+    cdChunks.push(cd, nameBuf);
+
+    localOffset += lfh.length + nameBuf.length + payload.length;
+  }
+
+  const cdBuf = Buffer.concat(cdChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(localOffset, 16);
+  return Buffer.concat([...lfhChunks, cdBuf, eocd]);
+}
+
+describe('23. v2 Toolbox & SSRF-Safe Web Fetch (toolbox.ts, web-and-toolbox-tools.ts)', () => {
+  it('23.1 validatePublicHttpsUrl & validateToolDownloadUrl reject SSRF, private/mapped IPs, non-HTTPS, credentials & non-allowlisted hosts', () => {
+    assert.equal(validatePublicHttpsUrl('https://example.com/docs/spec.html').hostname, 'example.com');
+    assert.equal(
+      validateToolDownloadUrl('https://github.com/morkt/GARbro/releases/download/v1.0/GARbro.zip').hostname,
+      'github.com'
+    );
+    assert.equal(
+      validateToolDownloadUrl('https://raw.githubusercontent.com/Shizmob/rpatool/master/rpatool').hostname,
+      'raw.githubusercontent.com'
+    );
+    assert.ok(TOOL_DOWNLOAD_ALLOWED_HOSTS.has('files.pythonhosted.org'));
+
+    const badPublicUrls = [
+      '',
+      'not-a-url',
+      'http://example.com/plain',
+      'file:///C:/Windows/System32/drivers/etc/hosts',
+      'ftp://example.com/archive.zip',
+      'https://user:pass@example.com/secret',
+      'https://token@github.com/org/repo',
+      'https://localhost/api',
+      'https://sub.localhost/api',
+      'https://printer.local/status',
+      'https://metadata.internal/latest',
+      'https://127.0.0.1:8080/health',
+      'https://10.0.0.5/internal',
+      'https://172.16.0.1/admin',
+      'https://172.31.255.254/admin',
+      'https://192.168.1.1/router',
+      'https://169.254.169.254/latest/meta-data/',
+      'https://100.64.0.1/cgnat',
+      'https://0.0.0.0/',
+      'https://224.0.0.1/',
+      'https://[::1]/',
+      'https://[::]/',
+      'https://[fc00::1]/',
+      'https://[fd12:3456:789a::1]/',
+      'https://[fe80::1]/',
+      'https://[fe80::1%eth0]/',
+      'https://[::ffff:127.0.0.1]/',
+      'https://[::ffff:169.254.169.254]/',
+    ];
+    for (const bad of badPublicUrls) {
+      assert.throws(() => validatePublicHttpsUrl(bad), `validatePublicHttpsUrl must reject: ${bad}`);
+      assert.throws(() => validateToolDownloadUrl(bad), `validateToolDownloadUrl must reject: ${bad}`);
+    }
+
+    // Public non-allowlisted HTTPS hosts pass validatePublicHttpsUrl but fail validateToolDownloadUrl
+    for (const nonAllowlisted of [
+      'https://example.com/tool.zip',
+      'https://evil-mirror.org/GARbro.zip',
+      'https://gist.github.com/user/123',
+    ]) {
+      assert.ok(validatePublicHttpsUrl(nonAllowlisted));
+      assert.throws(
+        () => validateToolDownloadUrl(nonAllowlisted),
+        /allowlist/i,
+        `validateToolDownloadUrl must reject non-allowlisted host: ${nonAllowlisted}`
+      );
+    }
+  });
+
+  it('23.2 fetchWebDocument strips HTML, redacts secrets, enforces redirect SSRF & maxChars truncation with mocked fetchImpl', async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      calls.push({ url, init });
+
+      if (url === 'https://docs.example.org/start') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://docs.example.org/final?token=CUSTOM_RUNTIME_SECRET_999' },
+        });
+      }
+      if (url.startsWith('https://docs.example.org/final')) {
+        const html = [
+          '<!doctype html><html><head><style>.hidden{display:none}</style>',
+          '<script>const apiKey="AIzaSyMockedWebSecret123456789";</script></head>',
+          '<body><!-- secret comment --><h1>Engine &amp; Format Spec</h1>',
+          '<p>Header magic: <code>XP3</code> &lt;v2&gt; Bearer super_secret_token_abc</p>',
+          '<p>Key leak: CUSTOM_RUNTIME_SECRET_999 and sk-proj-MockedOpenAiKey123456</p>',
+          '</body></html>',
+        ].join('');
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      if (url === 'https://docs.example.org/ssrf-redirect') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'https://127.0.0.1/secret-admin' },
+        });
+      }
+      if (url === 'https://docs.example.org/long') {
+        return new Response('A'.repeat(600), {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    };
+
+    const doc = await fetchWebDocument('https://docs.example.org/start', {
+      fetchImpl: mockFetch,
+      getKnownSecrets: () => ['CUSTOM_RUNTIME_SECRET_999'],
+    });
+    assert.equal(doc.status, 200);
+    assert.equal(doc.truncated, false);
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].init?.credentials, 'omit');
+    assert.equal(calls[0].init?.redirect, 'manual');
+    assert.ok(doc.text.includes('Engine & Format Spec'));
+    assert.ok(doc.text.includes('Header magic: XP3 <v2>'));
+    assert.equal(doc.text.includes('display:none'), false, '<style> must be stripped');
+    assert.equal(doc.text.includes('MockedWebSecret'), false, '<script> and AIzaSy must be stripped/redacted');
+    assert.equal(doc.text.includes('secret comment'), false, 'HTML comments must be stripped');
+    assert.equal(doc.text.includes('super_secret_token_abc'), false, 'Bearer token must be redacted');
+    assert.equal(doc.text.includes('sk-proj-MockedOpenAiKey'), false, 'sk-proj token must be redacted');
+    assert.equal(doc.text.includes('CUSTOM_RUNTIME_SECRET_999'), false, 'Known secret must be redacted from text');
+    assert.equal(doc.finalUrl.includes('CUSTOM_RUNTIME_SECRET_999'), false, 'Known secret must be redacted from finalUrl');
+
+    // Redirect to loopback IP is blocked before second fetch
+    await assert.rejects(
+      () => fetchWebDocument('https://docs.example.org/ssrf-redirect', { fetchImpl: mockFetch }),
+      /Private\/loopback/i
+    );
+    assert.equal(calls.some((c) => c.url.includes('127.0.0.1')), false);
+
+    // maxChars truncation
+    const longDoc = await fetchWebDocument('https://docs.example.org/long', {
+      fetchImpl: mockFetch,
+      maxChars: 120,
+    });
+    assert.equal(longDoc.truncated, true);
+    assert.equal(longDoc.text.length, 120);
+  });
+
+  it('23.3 extractZipSafely rejects Zip Slip, absolute paths, drive prefixes, NUL bytes, symlinks & bombs while extracting stored+deflate ZIPs', async () => {
+    await withTempWorkspace(({ root }) => {
+      // Valid stored + deflate extraction
+      const validDir = path.join(root, 'zip-valid');
+      const validZip = buildTestZip([
+        { name: 'bin/', data: Buffer.alloc(0), isDir: true },
+        { name: 'bin/readme.txt', data: Buffer.from('Stored README\n', 'utf8'), method: 0 },
+        { name: 'bin/tool.py', data: Buffer.from('print("DEFLATE_TOOL_OK")\n'.repeat(10), 'utf8'), method: 8 },
+      ]);
+      const extracted = extractZipSafely(validZip, validDir);
+      assert.deepEqual(extracted.files, ['bin/readme.txt', 'bin/tool.py']);
+      assert.equal(fs.readFileSync(path.join(validDir, 'bin', 'readme.txt'), 'utf8'), 'Stored README\n');
+      assert.ok(fs.readFileSync(path.join(validDir, 'bin', 'tool.py'), 'utf8').includes('DEFLATE_TOOL_OK'));
+
+      // Malicious Zip Slip, absolute paths, drive prefixes, NUL bytes, symlinks
+      const maliciousEntries: Array<{ label: string; entry: Parameters<typeof buildTestZip>[0][number]; pattern: RegExp }> = [
+        {
+          label: 'parent traversal ../',
+          entry: { name: '../pwn.txt', data: Buffer.from('x') },
+          pattern: /Zip Slip|traversal/i,
+        },
+        {
+          label: 'nested traversal sub/../../',
+          entry: { name: 'sub/../../pwn.txt', data: Buffer.from('x') },
+          pattern: /Zip Slip|traversal/i,
+        },
+        {
+          label: 'leading forward slash',
+          entry: { name: '/etc/passwd', data: Buffer.from('x') },
+          pattern: /leading slash/i,
+        },
+        {
+          label: 'leading backslash',
+          entry: { name: '\\Windows\\win.ini', data: Buffer.from('x') },
+          pattern: /leading slash/i,
+        },
+        {
+          label: 'Windows drive letter',
+          entry: { name: 'C:evil.txt', data: Buffer.from('x') },
+          pattern: /drive prefix/i,
+        },
+        {
+          label: 'NUL byte',
+          entry: { name: 'bad\0.txt', data: Buffer.from('x') },
+          pattern: /null byte/i,
+        },
+        {
+          label: 'Unix symlink mode 0o120000',
+          entry: { name: 'link_out', data: Buffer.from('/etc/passwd'), unixMode: 0o120777 },
+          pattern: /Symlink/i,
+        },
+      ];
+
+      for (const tc of maliciousEntries) {
+        const badDest = path.join(root, 'zip-bad-' + Math.random().toString(36).slice(2, 8));
+        const badZip = buildTestZip([tc.entry]);
+        assert.throws(
+          () => extractZipSafely(badZip, badDest),
+          tc.pattern,
+          `extractZipSafely must reject ${tc.label}`
+        );
+      }
+      assert.equal(fs.existsSync(path.join(root, 'pwn.txt')), false);
+
+      // maxFiles & maxTotalBytes bomb guards
+      assert.throws(
+        () =>
+          extractZipSafely(
+            buildTestZip([
+              { name: 'a.txt', data: Buffer.from('1'), method: 0 },
+              { name: 'b.txt', data: Buffer.from('2'), method: 0 },
+            ]),
+            path.join(root, 'zip-limit-files'),
+            { maxFiles: 1 }
+          ),
+        /maximum file count/i
+      );
+      assert.throws(
+        () =>
+          extractZipSafely(
+            buildTestZip([{ name: 'big.txt', data: Buffer.alloc(1024, 0x41), method: 8 }]),
+            path.join(root, 'zip-limit-bytes'),
+            { maxTotalBytes: 256 }
+          ),
+        /maximum uncompressed size/i
+      );
+    });
+  });
+
+  it('23.4 installToolFromUrl + listInstalledTools + locateTool + probeHostTooling + web_fetch/tool_cache tools roundtrip', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      assert.equal(resolveToolsCacheDir(homeDir), path.join(homeDir, 'tools'));
+      assert.ok(CURATED_VN_TOOLS.some((t) => t.id === 'garbro-cli'));
+      assert.ok(CURATED_VN_TOOLS.some((t) => t.id === 'rpatool'));
+
+      const singleScript = Buffer.from('#!/usr/bin/env python3\nprint("RPATOOL_MOCK_OK")\n', 'utf8');
+      const singleSha = crypto.createHash('sha256').update(singleScript).digest('hex');
+
+      const zipPayload = buildTestZip([
+        { name: 'nested/garbro-cli.py', data: Buffer.from('print("GARBRO_MOCK_OK")\n', 'utf8'), method: 8 },
+        { name: 'nested/LICENSE.txt', data: Buffer.from('MIT\n', 'utf8'), method: 0 },
+      ]);
+      const zipSha = crypto.createHash('sha256').update(zipPayload).digest('hex');
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === 'https://raw.githubusercontent.com/Shizmob/rpatool/master/rpatool') {
+          return new Response(singleScript, { status: 200 });
+        }
+        if (url === 'https://github.com/morkt/GARbro/releases/download/v1.0/garbro.zip') {
+          return new Response(zipPayload, { status: 200 });
+        }
+        if (url === 'https://docs.example.org/guide') {
+          return new Response('<main><h1>GARbro Guide</h1><p>TOKEN_IN_PAGE</p></main>', {
+            status: 200,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response('missing', { status: 404 });
+      };
+
+      // Rejects bad toolId & SHA-256 mismatch without polluting registry
+      await assert.rejects(
+        () =>
+          installToolFromUrl({
+            toolId: '../bad',
+            url: 'https://raw.githubusercontent.com/Shizmob/rpatool/master/rpatool',
+            homeDir,
+            fetchImpl: mockFetch,
+          }),
+        /Invalid toolId/i
+      );
+      await assert.rejects(
+        () =>
+          installToolFromUrl({
+            toolId: 'rpatool',
+            url: 'https://raw.githubusercontent.com/Shizmob/rpatool/master/rpatool',
+            sha256: '0'.repeat(64),
+            homeDir,
+            fetchImpl: mockFetch,
+          }),
+        /SHA-256 mismatch/i
+      );
+      assert.deepEqual(listInstalledTools(homeDir), []);
+
+      // Tool definitions end-to-end roundtrip (web_fetch + tool_cache)
+      const tools = createWebAndToolboxToolDefinitions(ws, {
+        homeDir,
+        fetchImpl: mockFetch,
+        getKnownSecrets: () => ['TOKEN_IN_PAGE'],
+      });
+      const webFetchTool = tools.find((t) => t.name === 'web_fetch')!;
+      const toolCacheTool = tools.find((t) => t.name === 'tool_cache')!;
+      assert.ok(webFetchTool && toolCacheTool);
+
+      const wfOk = (await webFetchTool.execute(
+        'wf-1',
+        { url: 'https://docs.example.org/guide' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(wfOk.isError, true);
+      assert.ok(wfOk.content[0].text.includes('GARbro Guide'));
+      assert.equal(wfOk.content[0].text.includes('TOKEN_IN_PAGE'), false);
+
+      const wfSsrf = (await webFetchTool.execute(
+        'wf-ssrf',
+        { url: 'http://127.0.0.1:9000/secret' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(wfSsrf.isError, true);
+
+      const catRes = (await toolCacheTool.execute('tc-cat', { action: 'catalog' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(catRes.isError, true);
+      assert.ok(catRes.content[0].text.includes('garbro-cli'));
+
+      // Install single-file rpatool using curated defaultUrl
+      const instSingle = (await toolCacheTool.execute(
+        'tc-inst-1',
+        { action: 'install', toolId: 'rpatool', sha256: singleSha },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(instSingle.isError, true, instSingle.content?.[0]?.text);
+      assert.equal(instSingle.details.entry.kind, 'single_file');
+      assert.equal(fs.readFileSync(instSingle.details.entryAbs, 'utf8').includes('RPATOOL_MOCK_OK'), true);
+
+      // Install ZIP garbro-cli with explicit entryRel
+      const instZip = (await toolCacheTool.execute(
+        'tc-inst-2',
+        {
+          action: 'install',
+          toolId: 'garbro-cli',
+          url: 'https://github.com/morkt/GARbro/releases/download/v1.0/garbro.zip',
+          sha256: zipSha,
+          entryRel: 'nested/garbro-cli.py',
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(instZip.isError, true, instZip.content?.[0]?.text);
+      assert.equal(instZip.details.entry.kind, 'zip');
+
+      const listRes = (await toolCacheTool.execute('tc-list', { action: 'list' }, undefined, undefined, {} as any)) as any;
+      assert.equal(listRes.details.tools.length, 2);
+
+      const locRes = (await toolCacheTool.execute(
+        'tc-loc',
+        { action: 'locate', toolId: 'garbro-cli' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(locRes.details.found, true);
+      assert.ok(fs.readFileSync(locRes.details.entryAbs, 'utf8').includes('GARBRO_MOCK_OK'));
+
+      const locMiss = (await toolCacheTool.execute(
+        'tc-loc-miss',
+        { action: 'locate', toolId: 'missing-tool' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(locMiss.details.found, false);
+
+      const directLoc = locateTool('rpatool', homeDir);
+      assert.ok(directLoc && directLoc.entry.sha256 === singleSha);
+
+      const probeRes = (await toolCacheTool.execute('tc-probe', { action: 'probe' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(probeRes.isError, true);
+      const hostReport = probeHostTooling();
+      assert.deepEqual(
+        hostReport.probes.map((p) => p.id),
+        ['python', 'fonttools', 'mingw-x86', 'mingw-x64']
+      );
+      assert.equal(hostReport.probes.find((p) => p.id === 'python')?.available, true);
+    });
+  });
+
+  it('23.5 tool_cache auto-resolves GitHub latest releases, blocks sourceOnly install with guidance, and scans unmanaged tool dirs while rejecting symlinks', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const zipPayload = buildTestZip([
+        { name: 'VNTextPatch.py', data: Buffer.from('print("VNTEXTPATCH_REL_OK")\n', 'utf8'), method: 8 },
+        { name: 'README.txt', data: Buffer.from('VNTextPatch release\n', 'utf8'), method: 0 },
+      ]);
+      const seenUrls: string[] = [];
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        seenUrls.push(url);
+        if (url === 'https://api.github.com/repos/arcusmaximus/VNTranslationTools/releases/latest') {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v2.9.1',
+              assets: [
+                {
+                  name: 'source-notes.txt',
+                  browser_download_url: 'https://github.com/arcusmaximus/VNTranslationTools/releases/download/v2.9.1/source-notes.txt',
+                  size: 100,
+                },
+                {
+                  name: 'VNTextPatch-v2.9.1.zip',
+                  browser_download_url: 'https://objects.githubusercontent.com/arcusmaximus/VNTextPatch-v2.9.1.zip',
+                  size: zipPayload.length,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } }
+          );
+        }
+        if (url === 'https://objects.githubusercontent.com/arcusmaximus/VNTextPatch-v2.9.1.zip') {
+          return new Response(zipPayload, { status: 200 });
+        }
+        return new Response('not found', { status: 404 });
+      };
+
+      // 1. Direct resolveGithubLatestReleaseAsset prioritizes matching releaseAssetPattern
+      const resolved = await resolveGithubLatestReleaseAsset('arcusmaximus/VNTranslationTools', {
+        assetPattern: '(?:VNTranslationTools|VNTextPatch).*\\.zip$',
+        fetchImpl: mockFetch,
+      });
+      assert.equal(resolved.tagName, 'v2.9.1');
+      assert.equal(resolved.assetName, 'VNTextPatch-v2.9.1.zip');
+      assert.equal(resolved.url, 'https://objects.githubusercontent.com/arcusmaximus/VNTextPatch-v2.9.1.zip');
+
+      // 2. tool_cache(install, toolId="vntextpatch") without explicit url auto-resolves & installs
+      const tools = createWebAndToolboxToolDefinitions(ws, { homeDir, fetchImpl: mockFetch });
+      const toolCacheTool = tools.find((t) => t.name === 'tool_cache')!;
+
+      const catRes = (await toolCacheTool.execute('tc-cat-p1', { action: 'catalog' }, undefined, undefined, {} as any)) as any;
+      assert.ok(catRes.content[0].text.includes('autoInstall=github-release'));
+      assert.ok(catRes.content[0].text.includes('sourceOnly=true (use vn_re_lookup/web_fetch)'));
+
+      const autoInstallRes = (await toolCacheTool.execute(
+        'tc-auto-vntp',
+        { action: 'install', toolId: 'vntextpatch' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(autoInstallRes.isError, true, autoInstallRes.content?.[0]?.text);
+      assert.ok(autoInstallRes.content[0].text.includes('release=v2.9.1 asset=VNTextPatch-v2.9.1.zip'));
+      assert.ok(fs.readFileSync(autoInstallRes.details.entryAbs, 'utf8').includes('VNTEXTPATCH_REL_OK'));
+      assert.ok(seenUrls.includes('https://api.github.com/repos/arcusmaximus/VNTranslationTools/releases/latest'));
+
+      // 3. sourceOnly tools reject omitted url with actionable guidance
+      for (const srcId of ['galgame-reverse', 'chinesize']) {
+        const srcRes = (await toolCacheTool.execute(
+          `tc-src-${srcId}`,
+          { action: 'install', toolId: srcId },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(srcRes.isError, true);
+        assert.ok(srcRes.content[0].text.includes('vn_re_lookup'));
+        assert.ok(srcRes.content[0].text.includes('web_fetch'));
+      }
+
+      // 4. Unmanaged pre-existing directory scan + symlink rejection
+      const toolsDir = resolveToolsCacheDir(homeDir);
+      const leDir = path.join(toolsDir, 'locale-emulator');
+      fs.mkdirSync(leDir, { recursive: true });
+      const leExe = path.join(leDir, 'LEProc.exe');
+      fs.writeFileSync(leExe, 'MZ-LEPROC-MOCK', 'utf8');
+
+      const outsideTargetDir = path.join(root, 'outside-tool-target');
+      const outsideExe = path.join(outsideTargetDir, 'Evil.exe');
+      fs.mkdirSync(outsideTargetDir, { recursive: true });
+      fs.writeFileSync(outsideExe, 'MZ-EVIL', 'utf8');
+
+      let dirSymCreated = false;
+      let fileSymCreated = false;
+      try {
+        fs.symlinkSync(outsideTargetDir, path.join(toolsDir, 'evil-symlink-tool'), process.platform === 'win32' ? 'junction' : 'dir');
+        dirSymCreated = true;
+      } catch {
+        // ignore if OS disallows symlinks
+      }
+      try {
+        fs.symlinkSync(outsideExe, path.join(leDir, 'AAA_symlink_escape.exe'), 'file');
+        fileSymCreated = true;
+      } catch {
+        // ignore if OS disallows file symlinks
+      }
+
+      const unmanaged = listUnmanagedToolDirs(homeDir);
+      assert.equal(unmanaged.length, 1);
+      assert.equal(unmanaged[0].toolId, 'locale-emulator');
+      assert.equal(unmanaged[0].unmanaged, true);
+      assert.equal(path.resolve(unmanaged[0].entryAbs), path.resolve(leExe));
+      if (dirSymCreated) {
+        assert.equal(unmanaged.some((u) => u.toolId === 'evil-symlink-tool'), false);
+        assert.equal(locateTool('evil-symlink-tool', homeDir), null);
+      }
+      if (fileSymCreated) {
+        assert.equal(unmanaged[0].executables.some((e) => e.endsWith('AAA_symlink_escape.exe')), false);
+      }
+
+      const locatedLe = locateTool('LOCALE-EMULATOR', homeDir);
+      assert.ok(locatedLe);
+      assert.equal(locatedLe.unmanaged, true);
+      assert.equal(path.resolve(locatedLe.entryAbs), path.resolve(leExe));
+
+      const listRes = (await toolCacheTool.execute('tc-list-p1', { action: 'list' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(listRes.isError, true);
+      assert.ok(listRes.content[0].text.includes('locale-emulator [unmanaged]'));
+      assert.equal(listRes.details.unmanagedTools.length, 1);
+      assert.equal(listRes.details.tools.length, 1);
+
+      const locRes = (await toolCacheTool.execute(
+        'tc-loc-le',
+        { action: 'locate', toolId: 'locale-emulator' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(locRes.isError, true);
+      assert.equal(locRes.details.found, true);
+      assert.equal(locRes.details.unmanaged, true);
+      assert.ok(locRes.content[0].text.includes('[unmanaged]'));
+    });
+  });
+
+  it('23.6 searchWebDocuments & web_search tool enforce multi-source fallback, paid config/redaction, HTML cleanup/dedupe & SSRF protection', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const envKeys = [
+        'PAPERCUP_SEARCH_PROVIDER',
+        'TAVILY_API_KEY',
+        'BRAVE_API_KEY',
+        'SERPER_API_KEY',
+        'GITHUB_TOKEN',
+      ] as const;
+      const savedEnv = Object.fromEntries(envKeys.map((k) => [k, process.env[k]]));
+      for (const k of envKeys) delete process.env[k];
+
+      try {
+        // 1. Zero-config auto fallback: duckduckgo (HTTP 429) -> bing (0 valid results) -> github (success)
+        const fallbackRequests: string[] = [];
+        const fallbackFetch: typeof fetch = async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          fallbackRequests.push(url);
+          if (url.startsWith('https://html.duckduckgo.com/')) {
+            return new Response('rate limited', { status: 429 });
+          }
+          if (url.startsWith('https://www.bing.com/')) {
+            return new Response('<html><body><ol id="b_results"></ol></body></html>', {
+              status: 200,
+              headers: { 'content-type': 'text/html' },
+            });
+          }
+          if (url.startsWith('https://api.github.com/search/repositories')) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    full_name: 'morkt/GARbro',
+                    html_url: 'https://github.com/morkt/GARbro',
+                    stargazers_count: 1500,
+                    language: 'C#',
+                    description: 'Visual Novel archive tool with secret=CUSTOM_SEARCH_SECRET_1',
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          return new Response('not found', { status: 404 });
+        };
+
+        const fbRes = await searchWebDocuments('SiglusEngine archive format', {
+          homeDir,
+          fetchImpl: fallbackFetch,
+          getKnownSecrets: () => ['CUSTOM_SEARCH_SECRET_1'],
+        });
+        assert.equal(fbRes.provider, 'github');
+        assert.deepEqual(fbRes.fallbackChain, ['duckduckgo', 'bing', 'github']);
+        assert.ok(fbRes.warning?.includes('duckduckgo failed (HTTP 429'), fbRes.warning);
+        assert.ok(fbRes.warning?.includes('bing returned 0 results'), fbRes.warning);
+        assert.equal(fbRes.results.length, 1);
+        assert.equal(fbRes.results[0].url, 'https://github.com/morkt/GARbro');
+        assert.equal(fbRes.results[0].source, 'github');
+        assert.equal(fbRes.results[0].snippet.includes('CUSTOM_SEARCH_SECRET_1'), false);
+        assert.equal(fallbackRequests.length, 3);
+
+        // 2. DuckDuckGo HTML parsing (uddg unwrap, entity cleanup, URL dedupe, SSRF result filtering)
+        const ddgHtml = [
+          '<html><body>',
+          '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fsiglus%3Fa%3D1"><b>Siglus</b> &amp; PCK &#39;Spec&#39;</a>',
+          '<a class="result__snippet">Header &amp; LZSS <i>details</i></a>',
+          '<a class="result__a" href="https://docs.example.org/siglus?a=1">Duplicate Entry</a>',
+          '<a class="result__snippet">Should be deduped</a>',
+          '<a class="result__a" href="http://insecure.example.org/plain">HTTP Blocked</a>',
+          '<a class="result__snippet">Skip HTTP</a>',
+          '<a class="result__a" href="https://127.0.0.1/admin">Loopback Blocked</a>',
+          '<a class="result__snippet">Skip 127.0.0.1</a>',
+          '<a class="result__a" href="https://192.168.1.10/router">Private IP Blocked</a>',
+          '<a class="result__snippet">Skip 192.168</a>',
+          '<a class="result__a" href="https://user:pass@public.example.org/creds">Creds Blocked</a>',
+          '<a class="result__snippet">Skip creds</a>',
+          '<a class="result__a" href="https://wiki.example.org/krkr">XP3 &quot;Guide&quot;</a>',
+          '<a class="result__snippet">Valid second result</a>',
+          '</body></html>',
+        ].join('\n');
+
+        const bingTargetUrl = 'https://blog.example.org/bgi-arc?id=42';
+        const bingEncodedU = `a1${Buffer.from(bingTargetUrl, 'utf8').toString('base64url')}`;
+        const bingHtml = [
+          '<ol id="b_results"><li class="b_algo">',
+          `<h2><a href="https://www.bing.com/ck/a?!&&p=1&u=${bingEncodedU}">BGI &amp; Ethornell</a></h2>`,
+          '<p>Archive DSC &#39;format&#39;</p>',
+          '</li></ol>',
+        ].join('');
+
+        const ssrfRedirectCalls: string[] = [];
+        const providerFetch: typeof fetch = async (input, init) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          ssrfRedirectCalls.push(url);
+          if (url.startsWith('https://html.duckduckgo.com/')) {
+            if (url.includes('ssrf-redirect')) {
+              return new Response(null, {
+                status: 302,
+                headers: { location: 'https://169.254.169.254/latest/meta-data' },
+              });
+            }
+            return new Response(ddgHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+          }
+          if (url.startsWith('https://www.bing.com/')) {
+            return new Response(bingHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+          }
+          if (url === 'https://api.tavily.com/search') {
+            const body = JSON.parse(String(init?.body || '{}'));
+            return new Response(
+              JSON.stringify({
+                results: [
+                  {
+                    title: `Tavily Hit leak=${body.api_key}`,
+                    url: 'https://tavily-hit.example.org/doc',
+                    content: `Snippet with ${body.api_key}`,
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          if (url.startsWith('https://api.search.brave.com/res/v1/web/search')) {
+            const h = new Headers(init?.headers);
+            const tok = h.get('x-subscription-token') || '';
+            return new Response(
+              JSON.stringify({
+                web: {
+                  results: [
+                    {
+                      title: 'Brave Spec',
+                      url: `https://brave-hit.example.org/spec?k=${tok}`,
+                      description: `Found key ${tok}`,
+                    },
+                  ],
+                },
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          if (url === 'https://google.serper.dev/search') {
+            const h = new Headers(init?.headers);
+            const tok = h.get('x-api-key') || '';
+            return new Response(
+              JSON.stringify({
+                organic: [
+                  {
+                    title: 'Serper Spec',
+                    link: 'https://serper-hit.example.org/spec',
+                    snippet: `Echo ${tok}`,
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } }
+            );
+          }
+          return new Response('missing', { status: 404 });
+        };
+
+        const ddgRes = await searchWebDocuments('siglus', {
+          provider: 'duckduckgo',
+          homeDir,
+          fetchImpl: providerFetch,
+        });
+        assert.equal(ddgRes.provider, 'duckduckgo');
+        assert.equal(ddgRes.results.length, 2);
+        assert.equal(ddgRes.results[0].title, "Siglus & PCK 'Spec'");
+        assert.equal(ddgRes.results[0].url, 'https://docs.example.org/siglus?a=1');
+        assert.equal(ddgRes.results[0].snippet, 'Header & LZSS details');
+        assert.equal(ddgRes.results[1].title, 'XP3 "Guide"');
+        assert.equal(ddgRes.results[1].url, 'https://wiki.example.org/krkr');
+
+        const bingRes = await searchWebDocuments('bgi', {
+          provider: 'bing',
+          homeDir,
+          fetchImpl: providerFetch,
+        });
+        assert.equal(bingRes.provider, 'bing');
+        assert.equal(bingRes.results.length, 1);
+        assert.equal(bingRes.results[0].title, 'BGI & Ethornell');
+        assert.equal(bingRes.results[0].url, bingTargetUrl);
+        assert.equal(bingRes.results[0].snippet, "Archive DSC 'format'");
+
+        // 3. Redirect SSRF protection (blocks 169.254.169.254 redirect without issuing 2nd fetch)
+        await assert.rejects(
+          () => searchWebDocuments('ssrf-redirect', { provider: 'duckduckgo', homeDir, fetchImpl: providerFetch }),
+          /Private\/loopback\/link-local/i
+        );
+        const autoAfterRedirectSsrf = await searchWebDocuments('ssrf-redirect', {
+          homeDir,
+          fetchImpl: providerFetch,
+        });
+        assert.equal(autoAfterRedirectSsrf.provider, 'bing');
+        assert.ok(autoAfterRedirectSsrf.warning?.includes('duckduckgo failed'));
+        assert.equal(ssrfRedirectCalls.some((u) => u.includes('169.254.169.254')), false);
+
+        // 4. Optional Tavily (env), Brave (<homeDir>/.papercup/config.toml), Serper (<homeDir>/config.toml) + secret redaction
+        process.env.TAVILY_API_KEY = 'tvly-secret-token-999';
+        const tavilyRes = await searchWebDocuments('siglus', { homeDir, fetchImpl: providerFetch });
+        assert.equal(tavilyRes.provider, 'tavily');
+        assert.equal(tavilyRes.results[0].title.includes('tvly-secret-token-999'), false);
+        assert.equal(tavilyRes.results[0].snippet.includes('tvly-secret-token-999'), false);
+        delete process.env.TAVILY_API_KEY;
+
+        const papercupCfgDir = path.join(homeDir, '.papercup');
+        fs.mkdirSync(papercupCfgDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(papercupCfgDir, 'config.toml'),
+          '[search]\nbrave_api_key = "BSA-secret-key-888"\n',
+          'utf8'
+        );
+        const braveRes = await searchWebDocuments('siglus', { homeDir, fetchImpl: providerFetch });
+        assert.equal(braveRes.provider, 'brave');
+        assert.equal(braveRes.results[0].url.includes('BSA-secret-key-888'), false);
+        assert.equal(braveRes.results[0].snippet.includes('BSA-secret-key-888'), false);
+        fs.rmSync(path.join(papercupCfgDir, 'config.toml'), { force: true });
+
+        fs.writeFileSync(
+          path.join(homeDir, 'config.toml'),
+          '[search]\nprovider = "serper"\nserper_api_key = "serper-secret-key-777"\n',
+          'utf8'
+        );
+        const serperRes = await searchWebDocuments('siglus', { homeDir, fetchImpl: providerFetch });
+        assert.equal(serperRes.provider, 'serper');
+        assert.equal(serperRes.results[0].snippet.includes('serper-secret-key-777'), false);
+        fs.rmSync(path.join(homeDir, 'config.toml'), { force: true });
+
+        // 5. web_search tool definition formatting, onKnowledgeLookup callback & all-fail error reporting
+        let lookupHits = 0;
+        const tools = createWebAndToolboxToolDefinitions(ws, {
+          homeDir,
+          fetchImpl: fallbackFetch,
+          getKnownSecrets: () => ['CUSTOM_SEARCH_SECRET_1'],
+          onKnowledgeLookup: () => {
+            lookupHits += 1;
+          },
+        });
+        const webSearchTool = tools.find((t) => t.name === 'web_search')!;
+        assert.ok(webSearchTool, 'Expected web_search tool');
+
+        const toolRes = (await webSearchTool.execute(
+          'ws-ok-1',
+          { query: 'SiglusEngine archive' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(lookupHits, 1);
+        assert.notEqual(toolRes.isError, true);
+        const toolText = String(toolRes.content?.[0]?.text || '');
+        assert.ok(toolText.includes('provider=github results=1 chain=duckduckgo->bing->github'), toolText);
+        assert.ok(toolText.includes('fallback_notice:'), toolText);
+        assert.ok(toolText.includes('[morkt/GARbro](https://github.com/morkt/GARbro)'), toolText);
+        assert.ok(toolText.includes('[github]'), toolText);
+        assert.equal(toolText.includes('CUSTOM_SEARCH_SECRET_1'), false);
+
+        const failTools = createWebAndToolboxToolDefinitions(ws, {
+          homeDir,
+          fetchImpl: async () => new Response('down', { status: 503 }),
+        });
+        const failSearchTool = failTools.find((t) => t.name === 'web_search')!;
+        const failRes = (await failSearchTool.execute(
+          'ws-fail-1',
+          { query: 'anything' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(failRes.isError, true);
+        assert.ok(String(failRes.content?.[0]?.text || '').includes('web_search error:'));
+      } finally {
+        for (const k of envKeys) {
+          if (savedEnv[k] === undefined) delete process.env[k];
+          else process.env[k] = savedEnv[k];
+        }
+      }
+    });
+  });
+
+  it('23.7 vn_detect/vn_unpack/vn_classify include reference disclaimer & onPostWriteNotice+onKnowledgeLookup emit one-time soft adapter hint', async () => {
+    // 1. vn_detect / vn_unpack / vn_classify reference shortcut disclaimer (success + error paths)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const scriptBytes = Buffer.from('label start:\n    "おはよう"\n', 'utf8');
+      fs.writeFileSync(path.join(ws, 'archive.rpa'), buildRpaArchive('3.0', [['game/script.rpy', scriptBytes]]));
+
+      const vnTools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const vnDetect = vnTools.find((t) => t.name === 'vn_detect')!;
+      const vnUnpack = vnTools.find((t) => t.name === 'vn_unpack')!;
+      const vnClassify = vnTools.find((t) => t.name === 'vn_classify')!;
+
+      const assertHasDisclaimer = (res: any, label: string) => {
+        const text = Array.isArray(res?.content)
+          ? res.content.map((p: any) => String(p?.text || '')).join('\n')
+          : '';
+        assert.ok(text.includes('[Reference Shortcut]'), `${label} missing [Reference Shortcut]:\n${text}`);
+        assert.ok(
+          text.includes('web_search') && text.includes('vn_re_lookup') && text.includes('tool_cache'),
+          `${label} missing search/tool_cache bypass advice:\n${text}`
+        );
+        assert.ok(text.includes('schema: 2'), `${label} missing schema: 2 adapter advice:\n${text}`);
+      };
+
+      const detectRes = await vnDetect.execute('vd-1', {}, undefined, undefined, {} as any);
+      assert.notEqual(detectRes.isError, true);
+      assertHasDisclaimer(detectRes, 'vn_detect');
+
+      const unpackOk = await vnUnpack.execute('vu-ok', { archive: 'archive.rpa' }, undefined, undefined, {} as any);
+      assert.notEqual(unpackOk.isError, true);
+      assertHasDisclaimer(unpackOk, 'vn_unpack(ok)');
+
+      const unpackErr = await vnUnpack.execute('vu-err', { archive: 'missing.pac' }, undefined, undefined, {} as any);
+      assert.equal(unpackErr.isError, true);
+      assertHasDisclaimer(unpackErr, 'vn_unpack(err)');
+
+      const classifyOk = await vnClassify.execute('vc-ok', {}, undefined, undefined, {} as any);
+      assert.notEqual(classifyOk.isError, true);
+      assertHasDisclaimer(classifyOk, 'vn_classify(ok)');
+
+      const classifyErr = await vnClassify.execute(
+        'vc-err',
+        { unpacked: '.papercup/tmp/nonexistent_dir' },
+        undefined,
+        undefined,
+        {} as any
+      );
+      assert.equal(classifyErr.isError, true);
+      assertHasDisclaimer(classifyErr, 'vn_classify(err)');
+    });
+
+    // 2. Direct tool-level onPostWriteNotice + onKnowledgeLookup contract
+    const runNoticeSession = async (preLookupKind: 'none' | 'web_search' | 'web_fetch' | 'vn_re_lookup') => {
+      return await withTempWorkspace(async ({ ws, homeDir }) => {
+        let hasKnowledgeLookup = false;
+        let adapterHintEmitted = false;
+        const onKnowledgeLookup = () => {
+          hasKnowledgeLookup = true;
+        };
+        const onPostWriteNotice = (relPosix: string): string | null => {
+          const normalized = relPosix.replace(/\\/g, '/');
+          if (
+            /(?:^|\/)\.papercup\/adapters\/[^/]+\/adapter\.json$/i.test(normalized) &&
+            !hasKnowledgeLookup &&
+            !adapterHintEmitted
+          ) {
+            adapterHintEmitted = true;
+            return '[Research Hint] Writing adapter.json without prior web_search / vn_re_lookup / tool_cache lookup in this session. If you are unfamiliar with this engine/variant, verify public engine docs, OSS tools, and font/encoding quirks via web_search / vn_re_lookup / tool_cache.';
+          }
+          return null;
+        };
+
+        const mockFetch: typeof fetch = async (input) => {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+          if (url.startsWith('https://html.duckduckgo.com/')) {
+            return new Response(
+              '<a class="result__a" href="https://docs.example.org/spec">Spec</a><a class="result__snippet">OK</a>',
+              { status: 200, headers: { 'content-type': 'text/html' } }
+            );
+          }
+          if (url === 'https://docs.example.org/spec') {
+            return new Response('<p>Spec doc</p>', { status: 200, headers: { 'content-type': 'text/html' } });
+          }
+          if (url.startsWith('https://api.github.com/')) {
+            return new Response(JSON.stringify({ items: [] }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          return new Response('missing', { status: 404 });
+        };
+
+        const builtins = createGuardedBuiltinToolDefinitions(ws, ['write'], {
+          homeDir,
+          onPostWriteNotice,
+        });
+        const writeTool = builtins.find((t) => t.name === 'write')!;
+        const webTools = createWebAndToolboxToolDefinitions(ws, {
+          homeDir,
+          fetchImpl: mockFetch,
+          onKnowledgeLookup,
+        });
+        const revTools = createReverserTools(() => ws, {
+          fetchImpl: mockFetch,
+          onKnowledgeLookup,
+        });
+
+        if (preLookupKind === 'web_search') {
+          await webTools.find((t) => t.name === 'web_search')!.execute('pre-ws', { query: 'spec' }, undefined, undefined, {} as any);
+        } else if (preLookupKind === 'web_fetch') {
+          await webTools
+            .find((t) => t.name === 'web_fetch')!
+            .execute('pre-wf', { url: 'https://docs.example.org/spec' }, undefined, undefined, {} as any);
+        } else if (preLookupKind === 'vn_re_lookup') {
+          await revTools
+            .find((t) => t.name === 'vn_re_lookup')!
+            .execute('pre-rl', { action: 'search', query: 'siglus' }, undefined, undefined, {} as any);
+        }
+
+        const writeNonAdapter = (await writeTool.execute(
+          'w-non-adapter',
+          { path: '.papercup/tmp/probe.py', content: 'print(1)\n' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        const writeFirst = (await writeTool.execute(
+          'w-adapter-1',
+          { path: '.papercup/adapters/demo/adapter.json', content: '{"schema":2}\n' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        const writeSecond = (await writeTool.execute(
+          'w-adapter-2',
+          { path: '.papercup/adapters/demo/adapter.json', content: '{"schema":2,"version":2}\n' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+
+        const textOf = (res: any) =>
+          Array.isArray(res?.content) ? res.content.map((p: any) => String(p?.text || '')).join('\n') : '';
+
+        return {
+          nonAdapterText: textOf(writeNonAdapter),
+          firstIsError: writeFirst.isError,
+          firstText: textOf(writeFirst),
+          secondIsError: writeSecond.isError,
+          secondText: textOf(writeSecond),
+        };
+      });
+    };
+
+    const noLookup = await runNoticeSession('none');
+    assert.equal(noLookup.nonAdapterText.includes('[Research Hint]'), false);
+    assert.notEqual(noLookup.firstIsError, true);
+    assert.ok(noLookup.firstText.includes('[Research Hint]'), noLookup.firstText);
+    assert.ok(noLookup.firstText.includes('web_search / vn_re_lookup / tool_cache'), noLookup.firstText);
+    assert.notEqual(noLookup.secondIsError, true);
+    assert.equal(noLookup.secondText.includes('[Research Hint]'), false, 'Soft hint must fire at most once per session');
+
+    for (const lookupKind of ['web_search', 'web_fetch', 'vn_re_lookup'] as const) {
+      const afterLookup = await runNoticeSession(lookupKind);
+      assert.notEqual(afterLookup.firstIsError, true);
+      assert.equal(
+        afterLookup.firstText.includes('[Research Hint]'),
+        false,
+        `Soft hint must be suppressed after ${lookupKind}`
+      );
+    }
+
+    // 3. End-to-end AgentService session wiring (offline faux core)
+    await withTempWorkspace(async ({ ws }) => {
+      const svc = new AgentService(ws, { sessionMode: 'memory' });
+      try {
+        await svc.initSession();
+        const faux = createFauxCore({ tokensPerSecond: 100000 });
+        const session = (svc as any).currentSession;
+        session.agent.state.model = faux.getModel();
+        session._modelRuntime.hasConfiguredAuth = () => true;
+        session.agent.streamFunction = faux.streamSimple;
+
+        let firstWriteOut = '';
+        let firstWriteErr: unknown;
+        let secondWriteOut = '';
+        faux.setResponses([
+          () =>
+            fauxAssistantMessage([
+              fauxToolCall('write', { path: '.papercup/adapters/demo/adapter.json', content: '{"schema":2}\n' }, { id: 'as-w1' }),
+            ]),
+          (ctx) => {
+            const tr = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'as-w1') as any;
+            firstWriteErr = tr?.isError;
+            firstWriteOut = String(tr?.content?.[0]?.text || '');
+            return fauxAssistantMessage([
+              fauxToolCall('write', { path: '.papercup/adapters/other/adapter.json', content: '{"schema":2}\n' }, { id: 'as-w2' }),
+            ]);
+          },
+          (ctx) => {
+            const tr = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'as-w2') as any;
+            secondWriteOut = String(tr?.content?.[0]?.text || '');
+            return fauxAssistantMessage('done');
+          },
+        ]);
+        await svc.executeTurn('write adapters without lookup');
+        assert.notEqual(firstWriteErr, true);
+        assert.ok(firstWriteOut.includes('[Research Hint]'), firstWriteOut);
+        assert.equal(secondWriteOut.includes('[Research Hint]'), false, secondWriteOut);
+
+        // Fresh session: vn_re_lookup triggers onKnowledgeLookup before write -> hint suppressed
+        await svc.resetSession();
+        const session2 = (svc as any).currentSession;
+        session2.agent.state.model = faux.getModel();
+        session2._modelRuntime.hasConfiguredAuth = () => true;
+        session2.agent.streamFunction = faux.streamSimple;
+
+        let postLookupWriteOut = '';
+        faux.setResponses([
+          () => fauxAssistantMessage([fauxToolCall('vn_re_lookup', { action: 'search', query: '' }, { id: 'as-rl1' })]),
+          () =>
+            fauxAssistantMessage([
+              fauxToolCall('write', { path: '.papercup/adapters/demo2/adapter.json', content: '{"schema":2}\n' }, { id: 'as-w3' }),
+            ]),
+          (ctx) => {
+            const tr = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'as-w3') as any;
+            postLookupWriteOut = String(tr?.content?.[0]?.text || '');
+            return fauxAssistantMessage('done');
+          },
+        ]);
+        await svc.executeTurn('lookup then write adapter');
+        assert.equal(postLookupWriteOut.includes('[Research Hint]'), false, postLookupWriteOut);
+      } finally {
+        (svc as any).disposeCurrentSessionState?.(true);
+      }
+    });
+  });
+});
+
+/* ========================= Suite 24: v2 GameAdapter, Dual Oracles & Promotion ========================= */
+
+function createSyntheticGdatFixture(ws: string, options: { lineCount?: number; onlyUi?: boolean } = {}): {
+  origScriptText: string;
+  gdatRel: string;
+  adapterDir: string;
+} {
+  const totalLines = options.lineCount ?? 32;
+  const rows: string[] = ['GDAT1'];
+  for (let i = 1; i <= totalLines; i++) {
+    if (options.onlyUi) {
+      rows.push(`ui|sys|メニュー項目${i}`);
+    } else if (i === 1) {
+      rows.push('ui|sys|タイトル画面');
+    } else if (i === totalLines) {
+      rows.push('cfg|config/nametable.csv|主人公');
+    } else if (i % 8 === 0) {
+      rows.push(`ui|btn|設定メニュー${i}`);
+    } else {
+      rows.push(`say|アリス|「こんにちは、第${i}幕のテスト台詞です。」`);
+    }
+  }
+  const origScriptText = rows.join('\n') + '\n';
+  const gdatRel = 'data/script.gdat';
+  fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+  fs.writeFileSync(path.join(ws, gdatRel), origScriptText, 'utf8');
+
+  const adapterDir = path.join(ws, '.papercup', 'adapters', 'gdat-demo');
+  fs.mkdirSync(adapterDir, { recursive: true });
+
+  const extractPy = [
+    'import json, pathlib, sys',
+    'game_dir = pathlib.Path(sys.argv[1])',
+    'out_corpus = pathlib.Path(sys.argv[2])',
+    'raw = (game_dir / "data" / "script.gdat").read_text("utf-8").splitlines()',
+    'if not raw or raw[0] != "GDAT1":',
+    '    raise ValueError("bad GDAT magic")',
+    'out_rows = []',
+    'for idx, line in enumerate(raw[1:], start=1):',
+    '    tag, sub, text = line.split("|", 2)',
+    '    if tag == "cfg":',
+    '        out_rows.append({"id": f"cfg#{idx}", "file": sub, "line": idx, "kind": "system", "speaker": "", "source": text})',
+    '    elif tag == "ui":',
+    '        out_rows.append({"id": f"ui#{idx}", "file": "data/script.gdat", "line": idx, "kind": "system", "speaker": "", "source": text})',
+    '    else:',
+    '        out_rows.append({"id": f"sc#{idx}", "file": "data/script.gdat", "line": idx, "kind": "say", "speaker": sub, "source": text})',
+    'out_corpus.parent.mkdir(parents=True, exist_ok=True)',
+    'out_corpus.write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + "\\n", "utf-8")',
+  ].join('\n') + '\n';
+
+  const buildPatchPy = [
+    'import hashlib, json, pathlib, sys',
+    'game_dir = pathlib.Path(sys.argv[1])',
+    'translated_jsonl = pathlib.Path(sys.argv[2])',
+    'out_patch_dir = pathlib.Path(sys.argv[3])',
+    'raw = (game_dir / "data" / "script.gdat").read_text("utf-8").splitlines()',
+    'by_line = {}',
+    'for line in translated_jsonl.read_text("utf-8").splitlines():',
+    '    if not line.strip(): continue',
+    '    rec = json.loads(line)',
+    '    by_line[int(rec["line"])] = str(rec.get("target") or rec["source"])',
+    'out_lines = [raw[0]]',
+    'for idx, line in enumerate(raw[1:], start=1):',
+    '    tag, sub, text = line.split("|", 2)',
+    '    new_text = by_line.get(idx, text)',
+    '    out_lines.append(f"{tag}|{sub}|{new_text}")',
+    'patched_bytes = ("\\n".join(out_lines) + "\\n").encode("utf-8")',
+    'rel_file = pathlib.Path("files") / "data" / "script.gdat"',
+    'dst = out_patch_dir / rel_file',
+    'dst.parent.mkdir(parents=True, exist_ok=True)',
+    'dst.write_bytes(patched_bytes)',
+    'manifest = {',
+    '    "schema": 1,',
+    '    "format": "papercup-delta-patch",',
+    '    "engine": "gdat",',
+    '    "artifacts": [{',
+    '        "kind": "replace_file",',
+    '        "patch_rel": "files/data/script.gdat",',
+    '        "install_rel": "data/script.gdat",',
+    '        "action": "replace",',
+    '        "sha256": hashlib.sha256(patched_bytes).hexdigest(),',
+    '        "bytes": len(patched_bytes),',
+    '    }],',
+    '}',
+    '(out_patch_dir / "patch_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\\n", "utf-8")',
+  ].join('\n') + '\n';
+
+  fs.writeFileSync(path.join(adapterDir, 'extract.py'), extractPy, 'utf8');
+  fs.writeFileSync(path.join(adapterDir, 'build_patch.py'), buildPatchPy, 'utf8');
+  fs.writeFileSync(
+    path.join(adapterDir, 'adapter.json'),
+    JSON.stringify(
+      {
+        schema: ADAPTER_SCHEMA_VERSION,
+        name: 'gdat-demo',
+        engine: 'gdat',
+        description: 'Synthetic GDAT v2 adapter fixture',
+        match: { extensions: ['.gdat'], magic_hex: '4744415431' },
+        extract: { command: ['python', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+        build_patch: { command: ['python', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+      },
+      null,
+      2
+    ) + '\n',
+    'utf8'
+  );
+
+  return { origScriptText, gdatRel, adapterDir };
+}
+
+describe('24. v2 GameAdapter, Dual Oracles, Sanitized Promotion & Compatibility Bridges', () => {
+  it('24.1 verifyAdapterStatic passes with .papercup_backup/ baseline, detects empty/dropped/corrupted roundtrips & runs Oracle 2 smoke', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      assert.equal(PAPERCUP_ADAPTERS_REL, '.papercup/adapters');
+      assert.equal(WORKSPACE_ADAPTER_VERIFY_REL, '.papercup/data/vn/adapter-verify.json');
+      assert.equal(wsPaths.adapterDir('gdat-demo'), path.join(wsPaths.adaptersDir, 'gdat-demo'));
+
+      const { origScriptText, gdatRel, adapterDir } = createSyntheticGdatFixture(ws, { lineCount: 32 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+
+      // Put clean original in .papercup_backup/ while mutating live workspace copy to simulate pre-patched dir
+      const backupFile = path.join(ws, '.papercup_backup', gdatRel);
+      fs.mkdirSync(path.dirname(backupFile), { recursive: true });
+      fs.writeFileSync(backupFile, origScriptText, 'utf8');
+      const livePatchedText = origScriptText.replace('「こんにちは、第2幕のテスト台詞です。」', '「ALREADY_PATCHED_IN_LIVE_DIR」');
+      fs.writeFileSync(path.join(ws, gdatRel), livePatchedText, 'utf8');
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      assert.ok(resolved);
+      assert.equal(resolved.kind, 'v2');
+      assert.equal(resolved.tier, 'workspace');
+      assert.equal(resolved.verified, true);
+
+      const staticRes = await verifyAdapterStatic(ws, resolved, {
+        homeDir,
+        saveProbePatch: true,
+      });
+      assert.equal(staticRes.ok, true);
+      assert.equal(staticRes.usedBackupOriginals, true);
+      assert.deepEqual(staticRes.restoredBackupFiles, ['data/script.gdat']);
+      assert.equal(staticRes.counts.total, 32);
+      assert.equal(staticRes.probes.length, 3);
+      assert.ok(staticRes.neighborsChecked >= 2);
+      assert.equal(staticRes.artifactsVerified, 1);
+      // Verify config/nametable.csv was deprioritized in favor of dialogue say rows
+      assert.equal(staticRes.probes.some((p) => p.file === 'config/nametable.csv'), false);
+      for (const p of staticRes.probes) {
+        assert.ok(p.readbackSource.includes('【PCUP】中文探针'));
+        assert.equal(p.readbackSource, p.expectedTarget);
+      }
+      // Live workspace file must remain untouched by Oracle 1
+      assert.equal(fs.readFileSync(path.join(ws, gdatRel), 'utf8'), livePatchedText);
+      assert.equal(fs.existsSync(wsPaths.adapterVerifyFile), true);
+      assert.ok(staticRes.savedProbePatchDir);
+      assert.equal(fs.existsSync(path.join(ws, staticRes.savedProbePatchDir!, 'patch_manifest.json')), true);
+
+      // Oracle 2: runRuntimeSmokeOracle consumes savedProbePatchDir automatically when patch/ does not exist
+      let capturedExe = '';
+      const smokeRes = await runRuntimeSmokeOracle(ws, {
+        homeDir,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            capturedExe = input.exePath;
+            const framePath = path.join(input.framesDir, 'oracle2-frame.png');
+            fs.mkdirSync(path.dirname(framePath), { recursive: true });
+            fs.writeFileSync(
+              framePath,
+              buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [30, 60, 90]))
+            );
+            return makeBaseDriverResult({
+              stepsAdvanced: 6,
+              frames: [{ label: 'title', step: 0, path: framePath, hash: 'h', width: 32, height: 32 }],
+            });
+          },
+        },
+      });
+      assert.equal(smokeRes.ok, true, JSON.stringify(smokeRes.findings));
+      assert.ok(capturedExe.endsWith('Game.exe'));
+      assert.equal(smokeRes.screenshotPaths.length, 1);
+      assert.equal(smokeRes.crashSummary, null);
+
+      // Negative 1: build_patch drops probe mutation -> Oracle 1 must fail
+      const origBuildPatch = fs.readFileSync(path.join(adapterDir, 'build_patch.py'), 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.py'),
+        origBuildPatch.replace('new_text = by_line.get(idx, text)', 'new_text = text'),
+        'utf8'
+      );
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) => err instanceof OracleError && err.message.includes('写回后读回内容不匹配')
+      );
+
+      // Negative 2: build_patch corrupts untouched neighbor row -> Oracle 1 must fail
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.py'),
+        origBuildPatch.replace('new_text = by_line.get(idx, text)', 'new_text = by_line.get(idx, text + "_CORRUPTED")'),
+        'utf8'
+      );
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) => err instanceof OracleError && err.message.includes('未修改的相邻行')
+      );
+      fs.writeFileSync(path.join(adapterDir, 'build_patch.py'), origBuildPatch, 'utf8');
+
+      // Negative 3: extract emits empty corpus -> rejects
+      const origExtract = fs.readFileSync(path.join(adapterDir, 'extract.py'), 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'extract.py'),
+        'import pathlib, sys\npathlib.Path(sys.argv[2]).write_text("", "utf-8")\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('为空')
+      );
+      fs.writeFileSync(path.join(adapterDir, 'extract.py'), origExtract, 'utf8');
+
+      // Negative 4: zero `say` rows triggers dialogue coverage gate unless confirmLowScenarioCoverage=true
+      fs.writeFileSync(path.join(ws, gdatRel), origScriptText.replace(/^say\|/gm, 'ui|'), 'utf8');
+      fs.rmSync(backupFile, { force: true });
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) => err instanceof OracleError && err.message.includes('confirmLowScenarioCoverage')
+      );
+      const lowCovOk = await verifyAdapterStatic(ws, resolved, {
+        homeDir,
+        confirmLowScenarioCoverage: true,
+      });
+      assert.equal(lowCovOk.ok, true);
+      assert.equal(lowCovOk.counts.say, 0);
+    });
+  });
+
+  it('24.2 runAdapterExtractToWorkspace & runAdapterBuildPatchForWorkspace generate build/{scenario,ui}.jsonl, text.json, patch/ & install_patch.bat', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      createSyntheticGdatFixture(ws, { lineCount: 14 });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      const extractRes = await runAdapterExtractToWorkspace(ws, adapter, { homeDir });
+      assert.equal(extractRes.totalCount, 14);
+      assert.equal(extractRes.scenarioCount, 11);
+      assert.equal(extractRes.uiCount, 3);
+      assert.equal(fs.existsSync(wsPaths.buildTrackFile('scenario')), true);
+      assert.equal(fs.existsSync(wsPaths.buildTrackFile('ui')), true);
+      assert.equal(fs.existsSync(wsPaths.textManifestFile), true);
+
+      const textManifest = JSON.parse(fs.readFileSync(wsPaths.textManifestFile, 'utf8'));
+      assert.equal(textManifest.engine, 'gdat');
+      assert.equal(textManifest.scenario, 11);
+      assert.equal(textManifest.ui, 3);
+      assert.equal(textManifest.profile, 'gdat-demo');
+
+      // Stage translated results for both tracks
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      const scenRows = fs
+        .readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      const uiRows = fs
+        .readFileSync(wsPaths.buildTrackFile('ui'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+
+      // Missing ok=true must be rejected before running build_patch
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenRows.map((r, i) => JSON.stringify({ ...r, target: `「译文${i + 1}」`, ok: i === 0 ? false : true })).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('ui'),
+        uiRows.map((r, i) => JSON.stringify({ ...r, target: `界面${i + 1}`, ok: true })).join('\n') + '\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => runAdapterBuildPatchForWorkspace(ws, adapter, { homeDir }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('ok=true')
+      );
+
+      // Valid translated results -> patch/, patch_manifest.json, auto install_patch.bat & uninstall_patch.bat, last-patch.json
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenRows.map((r, i) => JSON.stringify({ ...r, target: `「译文${i + 1}」`, ok: true })).join('\n') + '\n',
+        'utf8'
+      );
+      const patchRes = await runAdapterBuildPatchForWorkspace(ws, adapter, { homeDir });
+      assert.equal(fs.existsSync(patchRes.manifestPath), true);
+      assert.equal(fs.existsSync(patchRes.installScript), true);
+      assert.equal(fs.existsSync(patchRes.uninstallScript), true);
+      assert.equal(fs.existsSync(patchRes.lastPatchPath), true);
+      assert.equal(patchRes.artifacts.length, 1);
+
+      const patchedGdat = fs.readFileSync(path.join(patchRes.patchDir, 'files', 'data', 'script.gdat'), 'utf8');
+      assert.ok(patchedGdat.includes('「译文1」'));
+      assert.ok(patchedGdat.includes('界面1'));
+      assert.ok(fs.readFileSync(patchRes.installScript, 'utf8').includes('data\\script.gdat'));
+    });
+  });
+
+  it('24.3 promoteGameAdapter rejects secrets/local paths/drafts and clean promotion writes sha256_files verified across 3 tiers', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const { adapterDir } = createSyntheticGdatFixture(ws, { lineCount: 12 });
+
+      // 1. Secret leak rejection
+      fs.writeFileSync(path.join(adapterDir, 'notes.txt'), 'GEMINI_API_KEY=AIzaSyPromoteSecretLeak123456789012345\n', 'utf8');
+      assert.equal(auditExportDirectorySafety(adapterDir).ok, false);
+      assert.throws(
+        () => promoteGameAdapter(ws, 'gdat-demo', { homeDir }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('安全审计')
+      );
+
+      // 2. Machine-local absolute path rejection
+      fs.writeFileSync(path.join(adapterDir, 'notes.txt'), 'local=C:\\Users\\alice\\secret-game\\script\n', 'utf8');
+      assert.throws(
+        () => promoteGameAdapter(ws, 'gdat-demo', { homeDir }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('本机绝对路径')
+      );
+
+      // 3. Draft marker rejection
+      fs.writeFileSync(path.join(adapterDir, 'notes.txt'), '# PAPERCUP_DRAFT\n', 'utf8');
+      assert.throws(
+        () => promoteGameAdapter(ws, 'gdat-demo', { homeDir }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('PAPERCUP_DRAFT')
+      );
+      fs.rmSync(path.join(adapterDir, 'notes.txt'), { force: true });
+
+      // 4. Clean promotion strips workspace keys & embeds sha256_files
+      const manifestRaw = JSON.parse(fs.readFileSync(path.join(adapterDir, 'adapter.json'), 'utf8'));
+      manifestRaw.workspace = ws;
+      manifestRaw.game_dir = root;
+      fs.writeFileSync(path.join(adapterDir, 'adapter.json'), JSON.stringify(manifestRaw, null, 2) + '\n', 'utf8');
+
+      const promoted = promoteGameAdapter(ws, 'gdat-demo', { homeDir });
+      assert.equal(promoted.adapterName, 'gdat-demo');
+      assert.ok(promoted.sha256Files['extract.py'] && /^[0-9a-f]{64}$/.test(promoted.sha256Files['extract.py']));
+      assert.ok(promoted.sha256Files['build_patch.py'] && /^[0-9a-f]{64}$/.test(promoted.sha256Files['build_patch.py']));
+      const promotedManifest = JSON.parse(fs.readFileSync(promoted.manifestPath, 'utf8'));
+      assert.equal('workspace' in promotedManifest, false);
+      assert.equal('game_dir' in promotedManifest, false);
+
+      // Remove workspace-local adapter so global tier takes effect
+      fs.rmSync(adapterDir, { recursive: true, force: true });
+      const discoveredGlobal = discoverGameAdapters(ws, { homeDir, repoAdaptersDir: null });
+      assert.equal(discoveredGlobal.length, 1);
+      assert.equal(discoveredGlobal[0].tier, 'global');
+      assert.equal(discoveredGlobal[0].verified, true);
+
+      // Tampering a promoted global adapter script fails integrity verification and blocks execution
+      fs.appendFileSync(path.join(promoted.targetDir, 'extract.py'), '\n# tampered\n', 'utf8');
+      const discoveredTampered = discoverGameAdapters(ws, { homeDir, repoAdaptersDir: null });
+      assert.equal(discoveredTampered[0].verified, false);
+      assert.throws(
+        () => resolveWorkspaceGameAdapter(ws, { adapterName: 'gdat-demo', homeDir, repoAdaptersDir: null }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('SHA-256')
+      );
+      await assert.rejects(
+        () =>
+          runAdapterCommand({
+            workspace: ws,
+            adapter: discoveredTampered[0],
+            phase: 'extract',
+            gameDir: ws,
+            outCorpus: path.join(root, 'tampered.jsonl'),
+            homeDir,
+          }),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('SHA-256')
+      );
+    });
+  });
+
+  it('24.4 resolveWorkspaceGameAdapter bridges builtin & legacy 4-script skills and vn_adapter_* tools work end-to-end', async () => {
+    // 1. Builtin RPA engine transparent bridge
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(ws, 'game'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'game', 'archive.rpa'),
+        buildRpaArchive('3.0', [
+          ['script.rpy', Buffer.from('label start:\n    "アリス" "おはよう世界"\n', 'utf8')],
+        ])
+      );
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const builtinAdapter = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      assert.ok(builtinAdapter);
+      assert.equal(builtinAdapter.kind, 'builtin');
+      assert.equal(builtinAdapter.tier, 'builtin');
+      assert.equal(builtinAdapter.engine, 'renpy');
+
+      const exRes = await runAdapterExtractToWorkspace(ws, builtinAdapter, { homeDir });
+      assert.ok(exRes.scenarioCount >= 1);
+      const scenRows = fs
+        .readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenRows.map((r) => JSON.stringify({ ...r, target: '早上好世界', ok: true })).join('\n') + '\n',
+        'utf8'
+      );
+      const patchRes = await runAdapterBuildPatchForWorkspace(ws, builtinAdapter, { homeDir });
+      assert.equal(fs.existsSync(patchRes.manifestPath), true);
+      assert.ok(patchRes.artifacts.length >= 1);
+    });
+
+    // 2. Legacy 4-script skill transparent bridge
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'data', 'pack.bin'),
+        Buffer.concat([Buffer.from('GRD1', 'ascii'), Buffer.from('アリス\t「おはよう」\n', 'utf8')])
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'unpack.py'),
+        [
+          'import pathlib, sys',
+          'raw = pathlib.Path(sys.argv[1]).read_bytes()',
+          'if not raw.startswith(b"GRD1"): raise ValueError("bad")',
+          'out = pathlib.Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)',
+          '(out / "sc.txt").write_bytes(raw[4:])',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'repack.py'),
+        'import pathlib, sys\npathlib.Path(sys.argv[2]).write_bytes(b"GRD1" + (pathlib.Path(sys.argv[1]) / "sc.txt").read_bytes())\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'extract.py'),
+        [
+          'import json, pathlib, sys',
+          'rows = []',
+          'for i, l in enumerate((pathlib.Path(sys.argv[1]) / "sc.txt").read_text("utf-8").splitlines(), 1):',
+          '    if not l.strip(): continue',
+          '    spk, txt = l.split("\\t", 1)',
+          '    rows.append({"id": f"sc#{i}", "file": "sc.txt", "line": i, "kind": "say", "speaker": spk, "source": txt})',
+          'pathlib.Path(sys.argv[2]).write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n", "utf-8")',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'apply.py'),
+        [
+          'import json, pathlib, sys',
+          'rows = [json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text("utf-8").splitlines() if l.strip()]',
+          'p = pathlib.Path(sys.argv[2]) / "sc.txt"',
+          'orig = p.read_bytes().decode("utf-8").splitlines()',
+          'by_line = {int(r["line"]): str(r.get("target") or r["source"]) for r in rows}',
+          'out = []',
+          'for i, line in enumerate(orig, 1):',
+          '    spk, txt = line.split("\\t", 1)',
+          '    out.append(f"{spk}\\t{by_line.get(i, txt)}")',
+          'p.write_bytes(("\\n".join(out) + "\\n").encode("utf-8"))',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const learned = await learnUnpackSkill(ws, {
+        engine: 'legacybridge',
+        archive: 'data/pack.bin',
+        unpackScript: '.papercup/tmp/unpack.py',
+        repackScript: '.papercup/tmp/repack.py',
+        extractScript: '.papercup/tmp/extract.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'utf-8',
+        magicHex: '47524431',
+        homeDir,
+      });
+      assert.equal(learned.status, 'adopted', learned.summary);
+
+      const legacyAdapter = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      assert.ok(legacyAdapter);
+      assert.equal(legacyAdapter.kind, 'legacy_skill');
+      assert.equal(legacyAdapter.engine, 'legacybridge');
+    });
+
+    // 3. Direct vn_adapter_verify, vn_adapter_run & vn_adapter_promote tools via createVnTools
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      createSyntheticGdatFixture(ws, { lineCount: 12 });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify')!;
+      const runTool = tools.find((t) => t.name === 'vn_adapter_run')!;
+      const promoteTool = tools.find((t) => t.name === 'vn_adapter_promote')!;
+
+      const listRes = (await runTool.execute('va-list', { action: 'list' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(listRes.isError, true);
+      const listPayload = JSON.parse(listRes.content[0].text);
+      assert.equal(listPayload.activeAdapter.name, 'gdat-demo');
+
+      const verifyRes = (await verifyTool.execute(
+        'va-verify',
+        { adapterName: 'gdat-demo', runSmoke: false },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(verifyRes.isError, true, verifyRes.content?.[0]?.text);
+      assert.equal(JSON.parse(verifyRes.content[0].text).static.ok, true);
+
+      const extractRes = (await runTool.execute(
+        'va-ext',
+        { action: 'extract', adapterName: 'gdat-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(extractRes.isError, true, extractRes.content?.[0]?.text);
+
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      for (const tr of ['scenario', 'ui'] as const) {
+        const rows = fs
+          .readFileSync(wsPaths.buildTrackFile(tr), 'utf8')
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l));
+        fs.writeFileSync(
+          wsPaths.resultsTrackFile(tr),
+          rows.map((r, i) => JSON.stringify({ ...r, target: `工具译文_${tr}_${i + 1}`, ok: true })).join('\n') + '\n',
+          'utf8'
+        );
+      }
+
+      const patchRes = (await runTool.execute(
+        'va-patch',
+        { action: 'build_patch', adapterName: 'gdat-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(patchRes.isError, true, patchRes.content?.[0]?.text);
+      assert.equal(fs.existsSync(wsPaths.patchManifestFile), true);
+
+      const promoteRes = (await promoteTool.execute(
+        'va-promote',
+        { adapterName: 'gdat-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(promoteRes.isError, true, promoteRes.content?.[0]?.text);
+      const promotedPayload = JSON.parse(promoteRes.content[0].text);
+      assert.equal(fs.existsSync(promotedPayload.manifestPath), true);
+    });
+  });
+
+  it('24.5 v2 contract self-discovery & diagnostics report invalid adapter.json fields, guide to action="schema", and return full contract spec', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const badDir = path.join(ws, '.papercup', 'adapters', 'bad-demo');
+      fs.mkdirSync(badDir, { recursive: true });
+      const badManifestPath = path.join(badDir, 'adapter.json');
+      fs.writeFileSync(
+        badManifestPath,
+        JSON.stringify(
+          {
+            schema_version: 2,
+            name: 'bad-demo',
+            engine: 'bad-engine',
+            extract: 'extract.py',
+            build_patch: 'build_patch.py',
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      const detailed = validateAdapterManifestDetailed(badManifestPath, 'bad-demo');
+      assert.equal(detailed.manifest, null);
+      assert.ok(detailed.errors.some((e) => e.includes('"schema": 2') && e.includes('schema_version')));
+      assert.ok(detailed.errors.some((e) => e.includes('extract') && e.includes('command')));
+      assert.ok(detailed.errors.some((e) => e.includes('build_patch') && e.includes('command')));
+
+      const inspected = inspectGameAdapters(ws, { homeDir, repoAdaptersDir: null });
+      assert.equal(inspected.adapters.length, 0);
+      assert.equal(inspected.invalidAdapters.length, 1);
+      assert.equal(inspected.invalidAdapters[0].name, 'bad-demo');
+      assert.ok(inspected.invalidAdapters[0].errors.some((e) => e.includes('"schema": 2')));
+
+      assert.throws(
+        () => resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null }),
+        (err: unknown) =>
+          err instanceof AdapterError &&
+          err.message.includes('"schema": 2') &&
+          err.message.includes('vn_adapter_run(action="schema")')
+      );
+      assert.throws(
+        () => resolveWorkspaceGameAdapter(ws, { adapterName: 'bad-demo', homeDir, repoAdaptersDir: null }),
+        (err: unknown) =>
+          err instanceof AdapterError &&
+          err.message.includes('bad-demo') &&
+          err.message.includes('vn_adapter_run(action="schema")')
+      );
+
+      const spec = getGameAdapterContractSpec() as any;
+      assert.equal(spec.schema, 2);
+      assert.equal(spec.directory_layout, '.papercup/adapters/<name>/adapter.json');
+      assert.ok(spec.env_vars?.PAPERCUP_EXTRACT_MODE);
+      assert.ok(spec.env_vars?.PAPERCUP_VERIFY_PATCHED_FILES);
+      assert.ok(spec.encoding_strategy_tree?.pathways);
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const runTool = tools.find((t) => t.name === 'vn_adapter_run')!;
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify')!;
+
+      const schemaRes = (await runTool.execute('va-schema', { action: 'schema' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(schemaRes.isError, true);
+      const schemaJson = JSON.parse(schemaRes.content[0].text);
+      assert.equal(schemaJson.schema, 2);
+      assert.ok(schemaJson.env_vars?.PAPERCUP_EXTRACT_MODE);
+
+      const listRes = (await runTool.execute('va-list-inv', { action: 'list' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(listRes.isError, true);
+      const listJson = JSON.parse(listRes.content[0].text);
+      assert.equal(listJson.invalidAdapters.length, 1);
+      assert.equal(listJson.invalidAdapters[0].name, 'bad-demo');
+      assert.ok(String(listJson.hint || '').includes('schema'));
+
+      const verifyErrRes = (await verifyTool.execute(
+        'va-verify-inv',
+        { adapterName: 'bad-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(verifyErrRes.isError, true);
+      const errText = String(verifyErrRes.content[0].text);
+      assert.ok(errText.includes('adapter.json'));
+      assert.ok(errText.includes('"schema": 2'));
+      assert.ok(errText.includes('vn_adapter_run(action="schema")'));
+
+      const verifyMissingRes = (await verifyTool.execute(
+        'va-verify-miss',
+        { adapterName: 'nonexistent' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(verifyMissingRes.isError, true);
+      const missErrText = String(verifyMissingRes.content[0].text);
+      assert.ok(missErrText.includes('adapter-contract.md'));
+      assert.ok(missErrText.includes('vn_adapter_run(action="schema")'));
+    });
+  });
+
+  it('24.6 Oracle 1 injects PAPERCUP_EXTRACT_MODE/PAPERCUP_VERIFY_PATCHED_FILES, blocks U+FFFD & CP932-as-GBK mojibake by default, allows confirmEncodingAnomaly, and has zero FP on normal JIS kanji', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const { gdatRel, adapterDir } = createSyntheticGdatFixture(ws, { lineCount: 16 });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      // Instrument extract.py to record env vars passed in Pass 1 & Pass 2
+      const origExtract = fs.readFileSync(path.join(adapterDir, 'extract.py'), 'utf8');
+      const instrumentedExtract = [
+        'import os',
+        origExtract,
+        'trace_p = pathlib.Path(os.environ["PAPERCUP_ADAPTER_DIR"]) / "env_trace.jsonl"',
+        'with trace_p.open("a", encoding="utf-8") as tf:',
+        '    tf.write(json.dumps({"mode": os.environ.get("PAPERCUP_EXTRACT_MODE"), "patched": os.environ.get("PAPERCUP_VERIFY_PATCHED_FILES")}) + "\\n")',
+      ].join('\n');
+      fs.writeFileSync(path.join(adapterDir, 'extract.py'), instrumentedExtract, 'utf8');
+
+      // 1. Normal Japanese JIS kanji corpus (両, 万, 丈, 三, 上, 下, 「……」) -> zero false positives & env verification
+      const normalJisLines = [
+        'GDAT1',
+        'ui|sys|タイトル画面',
+        'say|アリス|「両手で万丈の山を三つ越え、上も下も確認する。」',
+        'say|ボブ|「大丈夫、両方の道を三人で歩こう。」',
+        'say|アリス|「万が一の時は上下の階層を調べるよ。」',
+        'say|ボブ|「三度目の正直、両立できるはずだ。」',
+        'say|アリス|「上から下まで一万文字の台詞を確認した。」',
+        'say|ボブ|「丈の高い草むらを抜けて三叉路へ。」',
+      ];
+      fs.writeFileSync(path.join(ws, gdatRel), normalJisLines.join('\n') + '\n', 'utf8');
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      const normalRes = await verifyAdapterStatic(ws, resolved, { homeDir });
+      assert.equal(normalRes.ok, true);
+      assert.equal(normalRes.encodingWarnings, undefined);
+
+      const envTrace = fs
+        .readFileSync(path.join(adapterDir, 'env_trace.jsonl'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l));
+      assert.equal(envTrace.length, 2);
+      assert.equal(envTrace[0].mode, 'source');
+      assert.equal(envTrace[0].patched, null);
+      assert.equal(envTrace[1].mode, 'verify_readback');
+      assert.deepEqual(JSON.parse(envTrace[1].patched), ['data/script.gdat']);
+
+      // Direct auditSourceCorpusEncoding check on normal JIS kanji
+      const cleanAudit = auditSourceCorpusEncoding(
+        normalJisLines.slice(1).map((l, idx) => {
+          const [kind, spk, src] = l.split('|');
+          return {
+            id: `n#${idx + 1}`,
+            file: gdatRel,
+            line: idx + 1,
+            scene: '',
+            speaker: spk,
+            kind,
+            source: src,
+            track: kind === 'say' ? 'scenario' : 'ui',
+          };
+        }),
+        'ja'
+      );
+      assert.equal(cleanAudit.ok, true);
+      assert.equal(cleanAudit.fffdRows, 0);
+      assert.equal(cleanAudit.mojibakeRows, 0);
+
+      // 2. U+FFFD replacement char corruption -> blocked by default, allowed with confirmEncodingAnomaly: true
+      fs.writeFileSync(
+        path.join(ws, gdatRel),
+        [
+          'GDAT1',
+          'say|アリス|「\uFFFD\uFFFD壊れた文字列」',
+          'say|ボブ|「テスト台詞二」',
+          'say|アリス|「テスト台詞三」',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) =>
+          err instanceof OracleError &&
+          err.message.includes('U+FFFD') &&
+          err.message.includes('PAPERCUP_EXTRACT_MODE=source')
+      );
+      const fffdConfirmed = await verifyAdapterStatic(ws, resolved, {
+        homeDir,
+        confirmEncodingAnomaly: true,
+      });
+      assert.equal(fffdConfirmed.ok, true);
+      assert.ok(Array.isArray(fffdConfirmed.encodingWarnings) && fffdConfirmed.encodingWarnings.length >= 1);
+
+      // 3. CP932-as-GBK mojibake fingerprint (乽乧乧乧乧乿, 丠) -> blocked by default, allowed via vn_adapter_verify(confirmEncodingAnomaly: true)
+      fs.writeFileSync(
+        path.join(ws, gdatRel),
+        [
+          'GDAT1',
+          'say|アリス|乽乧乧乧乧乿',
+          'say|ボブ|丠乽乧テスト',
+          'say|アリス|乶乷乸文字列',
+          'say|ボブ|乹乺乻サンプル',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) =>
+          err instanceof OracleError &&
+          err.message.includes('Shift-JIS (CP932)') &&
+          err.message.includes('乽乧乧乧乧乿')
+      );
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify')!;
+      const confirmedToolRes = (await verifyTool.execute(
+        'va-verify-enc-ok',
+        { adapterName: 'gdat-demo', confirmEncodingAnomaly: true },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(confirmedToolRes.isError, true, confirmedToolRes.content?.[0]?.text);
+      const confirmedPayload = JSON.parse(confirmedToolRes.content[0].text);
+      assert.equal(confirmedPayload.static.ok, true);
+      assert.ok(confirmedPayload.static.encodingWarnings?.some((w: string) => w.includes('Shift-JIS (CP932)')));
+    });
+  });
+
+  it('24.7 SCRIPT_TIMEOUT_MS is 120s, Oracle 1 legacy_skill isolation avoids homeDir/projects pollution, and os.walk+relpath passes learnUnpackSkill & vn_adapter_run(extract)', async () => {
+    assert.equal(SCRIPT_TIMEOUT_MS, 120_000);
+
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'data', 'pack.bin'),
+        Buffer.concat([
+          Buffer.from('GRD2', 'ascii'),
+          Buffer.from('アリス\t「おはよう世界」\nボブ\t「テスト二行目」\nアリス\t「テスト三行目」\n', 'utf8'),
+        ])
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'unpack.py'),
+        [
+          'import pathlib, sys',
+          'raw = pathlib.Path(sys.argv[1]).read_bytes()',
+          'if not raw.startswith(b"GRD2"): raise ValueError("bad magic")',
+          'out = pathlib.Path(sys.argv[2]) / "sub"',
+          'out.mkdir(parents=True, exist_ok=True)',
+          '(out / "sc.txt").write_bytes(raw[4:])',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'repack.py'),
+        'import pathlib, sys\npathlib.Path(sys.argv[2]).write_bytes(b"GRD2" + (pathlib.Path(sys.argv[1]) / "sub" / "sc.txt").read_bytes())\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'extract.py'),
+        [
+          'import json, os, sys',
+          'root, out_p = sys.argv[1], sys.argv[2]',
+          'rows = []',
+          'for dirpath, _, files in os.walk(root):',
+          '    for fn in sorted(files):',
+          '        if fn != "sc.txt": continue',
+          '        fp = os.path.join(dirpath, fn)',
+          '        rel = os.path.relpath(fp, root).replace("\\\\", "/")',
+          '        for i, line in enumerate(open(fp, "r", encoding="utf-8").read().splitlines(), 1):',
+          '            if not line.strip(): continue',
+          '            spk, txt = line.split("\\t", 1)',
+          '            rows.append({"id": f"{rel}#{i}", "file": rel, "line": i, "kind": "say", "speaker": spk, "source": txt})',
+          'open(out_p, "w", encoding="utf-8").write("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n")',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'apply.py'),
+        [
+          'import json, os, sys',
+          'res_p, root = sys.argv[1], sys.argv[2]',
+          'rows = [json.loads(l) for l in open(res_p, "r", encoding="utf-8") if l.strip()]',
+          'by_file = {}',
+          'for r in rows:',
+          '    by_file.setdefault(r["file"], {})[int(r["line"])] = str(r.get("target") or r["source"])',
+          'for rel, line_map in by_file.items():',
+          '    fp = os.path.join(root, rel)',
+          '    orig = open(fp, "rb").read().decode("utf-8").splitlines()',
+          '    out = []',
+          '    for i, line in enumerate(orig, 1):',
+          '        spk, txt = line.split("\\t", 1)',
+          '        out.append(f"{spk}\\t{line_map.get(i, txt)}")',
+          '    open(fp, "wb").write(("\\n".join(out) + "\\n").encode("utf-8"))',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      // Negative check: extract.py emitting wrong-prefix / nonexistent row.file ("scene/sc.txt") must be rejected by learnUnpackSkill
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'extract_bad_rel.py'),
+        [
+          'import json, os, sys',
+          'root, out_p = sys.argv[1], sys.argv[2]',
+          'rows = []',
+          'for dirpath, _, files in os.walk(root):',
+          '    for fn in sorted(files):',
+          '        if fn != "sc.txt": continue',
+          '        fp = os.path.join(dirpath, fn)',
+          '        for i, line in enumerate(open(fp, "r", encoding="utf-8").read().splitlines(), 1):',
+          '            if not line.strip(): continue',
+          '            spk, txt = line.split("\\t", 1)',
+          '            rows.append({"id": f"bad#{i}", "file": "scene/sc.txt", "line": i, "kind": "say", "speaker": spk, "source": txt})',
+          'open(out_p, "w", encoding="utf-8").write("\\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\\n")',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const badRelLearn = await learnUnpackSkill(ws, {
+        engine: 'badrelleg',
+        archive: 'data/pack.bin',
+        unpackScript: '.papercup/tmp/unpack.py',
+        repackScript: '.papercup/tmp/repack.py',
+        extractScript: '.papercup/tmp/extract_bad_rel.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'utf-8',
+        magicHex: '47524432',
+        homeDir,
+      });
+      assert.equal(badRelLearn.status, 'diagnosed', 'Wrong-prefix row.file must be rejected by learnUnpackSkill');
+
+      // Proper os.walk + relpath extract.py passes learnUnpackSkill, verifyAdapterStatic & vn_adapter_run(extract)
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      const learned = await learnUnpackSkill(ws, {
+        engine: 'nestedleg',
+        archive: 'data/pack.bin',
+        unpackScript: '.papercup/tmp/unpack.py',
+        repackScript: '.papercup/tmp/repack.py',
+        extractScript: '.papercup/tmp/extract.py',
+        applyScript: '.papercup/tmp/apply.py',
+        encoding: 'utf-8',
+        magicHex: '47524432',
+        homeDir,
+      });
+      assert.equal(learned.status, 'adopted', learned.summary);
+
+      // Snapshot real homeDir/projects/ entries before verifyAdapterStatic
+      const projectsDir = path.join(homeDir, 'projects');
+      const beforeProjects = fs.existsSync(projectsDir) ? fs.readdirSync(projectsDir).sort() : [];
+
+      const legacyAdapter = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      assert.ok(legacyAdapter);
+      assert.equal(legacyAdapter.kind, 'legacy_skill');
+
+      const oracleRes = await verifyAdapterStatic(ws, legacyAdapter, { homeDir });
+      assert.equal(oracleRes.ok, true);
+      assert.equal(oracleRes.counts.say, 3);
+
+      // Verify zero temporary oracle sandbox directories leaked into real homeDir/projects/
+      const afterProjects = fs.existsSync(projectsDir) ? fs.readdirSync(projectsDir).sort() : [];
+      assert.deepEqual(afterProjects, beforeProjects);
+
+      // Also verify vn_adapter_run(action="extract") works end-to-end with os.walk + relpath
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const runTool = tools.find((t) => t.name === 'vn_adapter_run')!;
+      const extToolRes = (await runTool.execute(
+        'va-leg-ext',
+        { action: 'extract' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(extToolRes.isError, true, extToolRes.content?.[0]?.text);
+      const extPayload = JSON.parse(extToolRes.content[0].text);
+      assert.equal(extPayload.scenarioCount, 3);
+    });
+  });
+});
+
+/* ========================= Suite 25: scripts/start.mjs Port Reuse & Launcher Guards ========================= */
+
+describe('25. scripts/start.mjs port probe, own-server detection & stale restart guard', () => {
+  it('25.1 probePortOccupied detects free vs bound 127.0.0.1 ports and releases after server.close()', async () => {
+    const reserveFreePort = (): Promise<number> =>
+      new Promise((resolve, reject) => {
+        const probeSrv = net.createServer();
+        probeSrv.once('error', reject);
+        probeSrv.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
+          const addr = probeSrv.address();
+          const port = typeof addr === 'object' && addr ? addr.port : 0;
+          probeSrv.close((err) => (err ? reject(err) : resolve(port)));
+        });
+      });
+
+    const freePort = await reserveFreePort();
+    assert.ok(freePort > 0);
+    assert.equal(await probePortOccupied('127.0.0.1', freePort), false);
+
+    const occupiedServer = net.createServer();
+    let boundPort = 0;
+    try {
+      boundPort = await new Promise<number>((resolve, reject) => {
+        occupiedServer.once('error', reject);
+        occupiedServer.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
+          const addr = occupiedServer.address();
+          resolve(typeof addr === 'object' && addr ? addr.port : 0);
+        });
+      });
+      assert.ok(boundPort > 0);
+      assert.equal(await probePortOccupied('127.0.0.1', boundPort), true);
+    } finally {
+      await new Promise<void>((resolve) => {
+        if (!occupiedServer.listening) {
+          resolve();
+          return;
+        }
+        occupiedServer.close(() => resolve());
+      });
+    }
+
+    assert.equal(await probePortOccupied('127.0.0.1', boundPort), false);
+  });
+
+  it('25.2 isOwnPaperCupServerCommand matches quoted/unquoted dist/src/tsx entries under rootDir and rejects other repos or backup suffixes', () => {
+    const quotedRoot = path.join(os.tmpdir(), 'Paper Cup Root');
+    const unquotedRoot = path.join(os.tmpdir(), 'paper-cup-root');
+    const quotedDist = path.join(quotedRoot, 'server', 'dist', 'index.js');
+    const quotedSrc = path.join(quotedRoot, 'server', 'src', 'index.ts');
+    const unquotedDist = path.join(unquotedRoot, 'server', 'dist', 'index.js');
+    const unquotedSrc = path.join(unquotedRoot, 'server', 'src', 'index.ts');
+    const serverDir = path.join(quotedRoot, 'server');
+    const otherRepoDist = path.join(os.tmpdir(), 'Other Repo', 'server', 'dist', 'index.js');
+
+    // Quoted & unquoted dist/index.js and src/index.ts
+    assert.equal(isOwnPaperCupServerCommand(`node "${quotedDist}"`, quotedRoot), true);
+    assert.equal(isOwnPaperCupServerCommand(`"${process.execPath}" '${quotedDist}' --port=3100`, quotedRoot), true);
+    assert.equal(isOwnPaperCupServerCommand(`node ${unquotedDist}`, unquotedRoot), true);
+    assert.equal(isOwnPaperCupServerCommand(`node "${quotedSrc}"`, quotedRoot), true);
+    assert.equal(isOwnPaperCupServerCommand(`node ${unquotedSrc}`, unquotedRoot), true);
+    assert.equal(isOwnPaperCupServerCommand(`node "${quotedDist.replace(/\\/g, '/')}"`, quotedRoot), true);
+
+    // tsx watching src/index.ts under <rootDir>/server/
+    assert.equal(
+      isOwnPaperCupServerCommand(
+        `"${process.execPath}" "${path.join(serverDir, 'node_modules', 'tsx', 'dist', 'cli.mjs')}" watch src/index.ts`,
+        quotedRoot
+      ),
+      true
+    );
+    assert.equal(
+      isOwnPaperCupServerCommand(
+        `cmd.exe /c "${path.join(serverDir, 'node_modules', '.bin', 'tsx.cmd')}" watch src/index.ts`,
+        quotedRoot
+      ),
+      true
+    );
+
+    // Negative cases: another repo, unrelated Node app, .bak suffix, empty/blank
+    assert.equal(isOwnPaperCupServerCommand(`node "${otherRepoDist}"`, quotedRoot), false);
+    assert.equal(isOwnPaperCupServerCommand(`node ${otherRepoDist}`, unquotedRoot), false);
+    assert.equal(isOwnPaperCupServerCommand(`node "${path.join(quotedRoot, 'web', 'dist', 'server.js')}"`, quotedRoot), false);
+    assert.equal(isOwnPaperCupServerCommand(`node "${path.join(serverDir, 'scripts', 'helper.js')}"`, quotedRoot), false);
+    assert.equal(isOwnPaperCupServerCommand(`node "${quotedDist}.bak"`, quotedRoot), false);
+    assert.equal(isOwnPaperCupServerCommand(`node ${unquotedDist}.bak`, unquotedRoot), false);
+    assert.equal(isOwnPaperCupServerCommand('', quotedRoot), false);
+  });
+
+  it('25.3 ensurePortAvailableOrRestartOwnServer handles free port, restarts own stale PID, and rejects unrelated or unidentifiable processes without killing', async () => {
+    const rootDir = path.join(os.tmpdir(), 'Paper Cup Launcher Test');
+    const ownCmd = `"${process.execPath}" "${path.join(rootDir, 'server', 'dist', 'index.js')}"`;
+
+    // 1) Free port -> resolves { restartedPids: [] } without invoking finder/terminator
+    let findCalled = 0;
+    const terminateCalls: number[] = [];
+    const freeRes = await ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+      rootDir,
+      probePortOccupied: async () => false,
+      findListeningPidsOnPort: () => {
+        findCalled += 1;
+        return [12345];
+      },
+      readProcessCommandLine: () => ownCmd,
+      terminatePid: (pid: number) => {
+        terminateCalls.push(pid);
+      },
+    });
+    assert.deepEqual(freeRes, { restartedPids: [] });
+    assert.equal(findCalled, 0);
+    assert.deepEqual(terminateCalls, []);
+
+    // 2) Occupied by own stale server PID -> invokes terminatePid(stalePid) and resolves { restartedPids: [stalePid] } once port frees
+    const stalePid = process.pid + 10000;
+    let portBusy = true;
+    const killedOwnPids: number[] = [];
+    const restartRes = await ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+      rootDir,
+      waitMs: 2000,
+      probePortOccupied: async () => portBusy,
+      findListeningPidsOnPort: () => [stalePid],
+      readProcessCommandLine: (pid: number) => (pid === stalePid ? ownCmd : ''),
+      terminatePid: (pid: number) => {
+        killedOwnPids.push(pid);
+        if (pid === stalePid) portBusy = false;
+      },
+    });
+    assert.deepEqual(killedOwnPids, [stalePid]);
+    assert.deepEqual(restartRes, { restartedPids: [stalePid] });
+
+    // 3) Occupied by unrelated process -> rejects with clear port-occupied error and NEVER calls terminatePid
+    const unrelatedPid = process.pid + 20000;
+    const killedUnrelated: number[] = [];
+    await assert.rejects(
+      () =>
+        ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+          rootDir,
+          probePortOccupied: async () => true,
+          findListeningPidsOnPort: () => [unrelatedPid],
+          readProcessCommandLine: () => 'node "C:\\other-project\\server\\dist\\index.js"',
+          terminatePid: (pid: number) => {
+            killedUnrelated.push(pid);
+          },
+        }),
+      (err: unknown) =>
+        err instanceof Error &&
+        err.message.includes('端口 3100 已被其他进程占用') &&
+        err.message.includes(String(unrelatedPid))
+    );
+    assert.deepEqual(killedUnrelated, []);
+
+    // 4) Occupied by unidentifiable PID (empty pid list or empty command line) -> rejects cleanly and NEVER calls terminatePid
+    const killedUnknown: number[] = [];
+    await assert.rejects(
+      () =>
+        ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+          rootDir,
+          probePortOccupied: async () => true,
+          findListeningPidsOnPort: () => [],
+          readProcessCommandLine: () => '',
+          terminatePid: (pid: number) => {
+            killedUnknown.push(pid);
+          },
+        }),
+      (err: unknown) => err instanceof Error && err.message.includes('端口 3100 已被其他进程占用')
+    );
+    assert.deepEqual(killedUnknown, []);
+
+    const killedEmptyCmd: number[] = [];
+    await assert.rejects(
+      () =>
+        ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+          rootDir,
+          probePortOccupied: async () => true,
+          findListeningPidsOnPort: () => [unrelatedPid],
+          readProcessCommandLine: () => '',
+          terminatePid: (pid: number) => {
+            killedEmptyCmd.push(pid);
+          },
+        }),
+      (err: unknown) => err instanceof Error && err.message.includes('端口 3100 已被其他进程占用')
+    );
+    assert.deepEqual(killedEmptyCmd, []);
+  });
+});
+
+/* ========================= Suite 26: Smoke Hardening, Vision Fallback, Adapter Format, Font/UI Audits & re_trace OS Noise Filter ========================= */
+
+describe('26. Smoke hardening, visionModel fallback, manifest format contract, font/UI audits & re_trace noise filter', () => {
+  it('26.1 evaluateSmokeRules double-blind unverifiedRender, prepareSmokeSandbox manifest format & Windows driver guards', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const baseDriverRes = makeBaseDriverResult({
+        stepsAdvanced: 8,
+        frames: [{ label: 'title', step: 0, path: 'nonexistent.png', hash: 'h0', width: 32, height: 32 }],
+      });
+
+      // 1) post_translate double-blind (0 Textractor lines & vision skipped) -> probe.unverified_render + unverifiedRender=true
+      const postBlindSkipped = evaluateSmokeRules({
+        driverResult: baseDriverRes,
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: true,
+        visionEnabled: true,
+        probeMode: 'post_translate',
+        visionInspection: { status: 'skipped', reason: 'no vision model', defects: [] },
+      });
+      assert.equal(postBlindSkipped.unverifiedRender, true);
+      assert.equal(
+        postBlindSkipped.findings.some((f) => f.ruleId === 'probe.unverified_render' && f.severity === 'warning'),
+        true
+      );
+
+      // Verified via vision -> unverifiedRender=false
+      const postVerifiedVision = evaluateSmokeRules({
+        driverResult: baseDriverRes,
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        probeMode: 'post_translate',
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      assert.equal(postVerifiedVision.unverifiedRender, false);
+      assert.equal(postVerifiedVision.findings.some((f) => f.ruleId === 'probe.unverified_render'), false);
+
+      // 2) prepareSmokeSandbox accepts omitted format and 'papercup-delta-patch', rejects invalid format
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'script.txt'), '原文\n', 'utf8');
+      const patchDir = path.join(ws, 'patch');
+      const patchedFile = path.join(patchDir, 'files', 'script.txt');
+      fs.mkdirSync(path.dirname(patchedFile), { recursive: true });
+      const payloadBytes = Buffer.from('测试补丁\n', 'utf8');
+      fs.writeFileSync(patchedFile, payloadBytes);
+
+      const baseManifest = {
+        schema: 1,
+        artifacts: [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.txt',
+            install_rel: 'script.txt',
+            action: 'replace',
+            sha256: sha256Hex(payloadBytes),
+            bytes: payloadBytes.length,
+          },
+        ],
+      };
+
+      const omittedPath = path.join(patchDir, 'manifest_omitted.json');
+      fs.writeFileSync(omittedPath, JSON.stringify(baseManifest, null, 2), 'utf8');
+      const sbOmitted = prepareSmokeSandbox(ws, omittedPath, { homeDir, proxyBinDir: null });
+      try {
+        assert.equal(sbOmitted.manifest.format, 'papercup-delta-patch');
+      } finally {
+        sbOmitted.cleanup();
+      }
+
+      const explicitPath = path.join(patchDir, 'manifest_explicit.json');
+      fs.writeFileSync(
+        explicitPath,
+        JSON.stringify({ ...baseManifest, format: 'papercup-delta-patch' }, null, 2),
+        'utf8'
+      );
+      const sbExplicit = prepareSmokeSandbox(ws, explicitPath, { homeDir, proxyBinDir: null });
+      try {
+        assert.equal(sbExplicit.manifest.format, 'papercup-delta-patch');
+      } finally {
+        sbExplicit.cleanup();
+      }
+
+      const invalidPath = path.join(patchDir, 'manifest_invalid.json');
+      fs.writeFileSync(invalidPath, JSON.stringify({ ...baseManifest, format: 'invalid-bundle' }, null, 2), 'utf8');
+      assert.throws(
+        () => prepareSmokeSandbox(ws, invalidPath, { homeDir, proxyBinDir: null }),
+        (err: unknown) => err instanceof SmokeError && err.message.includes('补丁清单格式无效')
+      );
+
+      // End-to-end runSmokeTest on post_translate double-blind propagates report.unverifiedRender & summary note
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false }, homeDir);
+      const smokeOutcome = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: explicitPath,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            const fp = path.join(input.framesDir, '01_title.png');
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(fp, buildTestPng(16, 16, 2, (x, y) => (x < 8 && y < 8 ? [240, 240, 240] : [20, 40, 60])));
+            return makeBaseDriverResult({
+              stepsAdvanced: 5,
+              frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 16, height: 16 }],
+            });
+          },
+        },
+      });
+      assert.equal(smokeOutcome.report.ok, true);
+      assert.equal(smokeOutcome.report.unverifiedRender, true);
+      assert.ok(smokeOutcome.report.summary.includes('渲染未验证'));
+
+      // 3) Windows driver source checks: CompareBitmapDiffRatio + CopyFromScreen try/catch
+      const psSrc = getWindowsSmokeDriverSource();
+      assert.ok(psSrc.includes('public static double CompareBitmapDiffRatio(string pathA, string pathB)'));
+      assert.ok(psSrc.includes('$meaningfulTransitions'));
+      assert.ok(psSrc.includes('CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)'));
+      const capStart = psSrc.indexOf('public static string CaptureClientPng(');
+      const capEnd = psSrc.indexOf('public static void PostKey(', capStart);
+      assert.ok(capStart > 0 && capEnd > capStart);
+      const captureSection = psSrc.slice(capStart, capEnd);
+      assert.match(captureSection, /try\s*\{[\s\S]*sg\.CopyFromScreen\([\s\S]*\}\s*catch\s*\{/);
+    });
+  });
+
+  it('26.2 normalizeSmokeConfig / TOML [vn.smoke] vision_model parsing & createSmokeVisionBridge fallback', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const norm = normalizeSmokeConfig({ visionModel: '  openai/gpt-4o-mini  ' });
+      assert.equal(norm.visionModel, 'openai/gpt-4o-mini');
+      assert.equal(normalizeSmokeConfig({ visionModel: null as unknown as string }).visionModel, '');
+
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.smoke]\nenabled = true\nvision_model = "anthropic/claude-3-7-sonnet"\n',
+        'utf8'
+      );
+      const wsOverride = loadWorkspaceSmokeOverride(ws);
+      assert.ok(wsOverride);
+      assert.equal(wsOverride!.visionModel, 'anthropic/claude-3-7-sonnet');
+      const merged = mergeSmokeConfig(DEFAULT_SMOKE_CONFIG, wsOverride);
+      assert.equal(merged.enabled, true);
+      assert.equal(merged.visionModel, 'anthropic/claude-3-7-sonnet');
+
+      const framePath = path.join(ws, 'frame.png');
+      fs.writeFileSync(framePath, buildTestPng(16, 16, 2, () => [10, 20, 30]));
+
+      const textOnlyModel: any = {
+        id: 'deepseek-chat',
+        provider: 'deepseek',
+        input: ['text'],
+      };
+      const visionFallbackModel: any = {
+        id: 'gpt-4o-vision',
+        provider: 'openai',
+        input: ['text', 'image'],
+      };
+
+      const usedModels: string[] = [];
+      let callCount = 0;
+      const mockRuntime: any = {
+        completeSimple: async (model: any) => {
+          usedModels.push(`${model.provider}/${model.id}`);
+          callCount += 1;
+          const payload =
+            callCount === 1
+              ? JSON.stringify({ found: true, xNorm: 0.5, yNorm: 0.6, label: 'Start' })
+              : JSON.stringify({ defects: [] });
+          return fauxAssistantMessage(payload, {
+            provider: model.provider,
+            model: model.id,
+            usage: {
+              input: 10,
+              output: 5,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 15,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          });
+        },
+      };
+
+      // Active model lacks 'image', fallback supports 'image' -> both locateStartButton & inspectFrames use fallback
+      const bridgeWithFallback = createSmokeVisionBridge({
+        getModel: () => textOnlyModel,
+        getModelRuntime: () => mockRuntime,
+        getVisionFallbackModel: () => visionFallbackModel,
+      });
+      const located = await bridgeWithFallback.locateStartButton(framePath);
+      assert.equal(located.found, true);
+      const inspected = await bridgeWithFallback.inspectFrames(
+        [{ label: 'title', step: 0, path: framePath, relPath: 'title.png', hash: 'h', width: 16, height: 16 }],
+        { targetLang: 'zh-CN', sampleTranslations: ['开始游戏'], probeMode: 'post_translate' }
+      );
+      assert.equal(inspected.status, 'checked');
+      assert.deepEqual(usedModels, ['openai/gpt-4o-vision', 'openai/gpt-4o-vision']);
+
+      // Active lacks 'image' and no vision fallback -> skippedReason mentions visionModel / [vn.smoke]
+      const bridgeNoVision = createSmokeVisionBridge({
+        getModel: () => textOnlyModel,
+        getModelRuntime: () => mockRuntime,
+        getVisionFallbackModel: () => undefined,
+      });
+      const noVisLocate = await bridgeNoVision.locateStartButton(framePath);
+      assert.equal(noVisLocate.found, false);
+      assert.ok(noVisLocate.skippedReason?.includes('visionModel'));
+      assert.ok(noVisLocate.skippedReason?.includes('[vn.smoke]'));
+      const noVisInspect = await bridgeNoVision.inspectFrames(
+        [{ label: 'title', step: 0, path: framePath, relPath: 'title.png', hash: 'h', width: 16, height: 16 }],
+        { targetLang: 'zh-CN', sampleTranslations: ['开始游戏'], probeMode: 'post_translate' }
+      );
+      assert.equal(noVisInspect.status, 'skipped');
+      assert.ok(noVisInspect.reason?.includes('visionModel'));
+    });
+  });
+
+  it('26.3 validatePatchManifestBundle normalizes omitted format and rejects invalid format', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const patchDir = path.join(ws, 'patch');
+      const artPath = path.join(patchDir, 'files', 'data.bin');
+      fs.mkdirSync(path.dirname(artPath), { recursive: true });
+      const artBytes = Buffer.from('PATCHDATA', 'utf8');
+      fs.writeFileSync(artPath, artBytes);
+
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      const omittedRaw = JSON.stringify(
+        {
+          schema: 1,
+          artifacts: [
+            {
+              kind: 'replace_file',
+              patch_rel: 'files/data.bin',
+              install_rel: 'data.bin',
+              action: 'replace',
+              sha256: sha256Hex(artBytes),
+              bytes: artBytes.length,
+            },
+          ],
+        },
+        null,
+        2
+      );
+      fs.writeFileSync(manifestPath, omittedRaw, 'utf8');
+      const resOmitted = validatePatchManifestBundle(patchDir);
+      assert.equal(resOmitted.manifest.format, 'papercup-delta-patch');
+      // Must normalize in-memory without mutating disk
+      assert.equal(fs.readFileSync(manifestPath, 'utf8'), omittedRaw);
+
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          schema: 1,
+          format: 'wrong-format',
+          artifacts: [
+            {
+              kind: 'replace_file',
+              patch_rel: 'files/data.bin',
+              install_rel: 'data.bin',
+              action: 'replace',
+              sha256: sha256Hex(artBytes),
+              bytes: artBytes.length,
+            },
+          ],
+        }),
+        'utf8'
+      );
+      assert.throws(
+        () => validatePatchManifestBundle(patchDir),
+        (err: unknown) => err instanceof AdapterError && err.message.includes('format 无效')
+      );
+    });
+  });
+
+  it('26.4 auditAdapterFontCoverage, pickRepresentativeProbeRows & auditUiTechnicalKeyLeakage contracts', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      // A) auditAdapterFontCoverage detects SC-missing bundled TTF and clears when patched TTF covers SC probe chars
+      const cleanDir = path.join(ws, 'clean');
+      const probePatchDir = path.join(ws, 'probe_patch');
+      fs.mkdirSync(path.join(cleanDir, 'fonts'), { recursive: true });
+      fs.mkdirSync(path.join(probePatchDir, 'files', 'fonts'), { recursive: true });
+
+      const jpOnlyTtf = buildMinimalTrueTypeFont({
+        familyName: 'GameJP',
+        hasShiftJisCodePage: true,
+        codepoints: [
+          { cp: 0x0041, advance: 512 },
+          { cp: 0x3042, advance: 1024 },
+        ],
+      });
+      fs.writeFileSync(path.join(cleanDir, 'fonts', 'game.ttf'), jpOnlyTtf);
+
+      const missingWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.dat',
+            install_rel: 'script.dat',
+            action: 'replace',
+          },
+        ],
+        'zh-CN'
+      );
+      assert.equal(missingWarnings.length, 1);
+      assert.ok(missingWarnings[0].includes('fonts/game.ttf'));
+      assert.ok(missingWarnings[0].includes('_font_cache'));
+
+      // Non-zh target language skips SC font check
+      assert.deepEqual(auditAdapterFontCoverage(cleanDir, probePatchDir, [], 'en-US'), []);
+
+      // Supplying a patched TTF covering all ZH_SC_ONLY_PROBE_CHARS clears warnings
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 1024,
+      }));
+      const scTtf = buildMinimalTrueTypeFont({
+        familyName: 'GameSC',
+        hasGb2312CodePage: true,
+        codepoints: [{ cp: 0x0041, advance: 512 }, ...scCodepoints],
+      });
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'fonts', 'game.ttf'), scTtf);
+
+      const clearedWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/fonts/game.ttf',
+            install_rel: 'fonts/game.ttf',
+            action: 'replace',
+          },
+        ],
+        'zh-CN'
+      );
+      assert.deepEqual(clearedWarnings, []);
+
+      // B) pickRepresentativeProbeRows prioritizes clean say, control/placeholder say, and non-say
+      const corpus: AdapterCorpusRow[] = [
+        { id: 'cfg1', file: 'config/settings.ini', line: 1, kind: 'system', track: 'ui', source: 'auto' },
+        { id: 'say_clean', file: 'sc/01.txt', line: 10, kind: 'say', track: 'scenario', source: '「おはようございます、今日はいい天気ですね。」' },
+        { id: 'say_clean2', file: 'sc/01.txt', line: 11, kind: 'say', track: 'scenario', source: '「はい、本当に気持ちいい朝です。」' },
+        { id: 'say_ctrl', file: 'sc/01.txt', line: 12, kind: 'say', track: 'scenario', source: '「{heroname:ln}さん、おはようございます！」' },
+        { id: 'ui_choice', file: 'sc/01.txt', line: 13, kind: 'choice', track: 'ui', source: '食堂へ向かう' },
+      ];
+      const picked = pickRepresentativeProbeRows(corpus, 3);
+      assert.equal(picked.length, 3);
+      assert.equal(picked[0].id, 'say_clean');
+      assert.equal(picked[1].id, 'say_ctrl');
+      assert.equal(picked[2].id, 'ui_choice');
+
+      // C) auditUiTechnicalKeyLeakage flags prohibit punctuation, config enums & raw asset paths
+      const uiLeakRows: AdapterCorpusRow[] = [
+        { id: 'ui_ok', file: 'ui/menu.txt', line: 1, kind: 'button', track: 'ui', source: 'ニューゲーム' },
+        { id: 'ui_prohibit', file: 'ui/font.txt', line: 2, kind: 'system', track: 'ui', source: '、。，．・：；？！゛゜' },
+        { id: 'system.render_mode', file: 'ui/sys.txt', line: 3, kind: 'system', track: 'ui', source: 'auto' },
+        { id: 'ui_asset', file: 'ui/res.txt', line: 4, kind: 'system', track: 'ui', source: 'fonts/msgothic.ttf' },
+        { id: 'sc_safe', file: 'sc/01.txt', line: 5, kind: 'say', track: 'scenario', source: '……！？！？……' },
+      ];
+      const uiAudit = auditUiTechnicalKeyLeakage(uiLeakRows);
+      assert.equal(uiAudit.ok, false);
+      assert.equal(uiAudit.leakedRows, 3);
+      assert.deepEqual(
+        uiAudit.samples.map((s) => s.category),
+        ['prohibit_chars', 'config_enum', 'asset_path']
+      );
+
+      // End-to-end verifyAdapterStatic surfaces fontWarnings and uiAuditWarnings
+      const wsVerify = path.join(ws, 'verify_ws');
+      fs.mkdirSync(wsVerify, { recursive: true });
+      const { origScriptText, gdatRel } = createSyntheticGdatFixture(wsVerify, { lineCount: 16 });
+      const withUiLeak = origScriptText.replace(
+        'ui|sys|タイトル画面',
+        'ui|sys|、。，．・：；？！'
+      );
+      fs.writeFileSync(path.join(wsVerify, gdatRel), withUiLeak, 'utf8');
+      fs.mkdirSync(path.join(wsVerify, 'fonts'), { recursive: true });
+      fs.writeFileSync(path.join(wsVerify, 'fonts', 'game.ttf'), jpOnlyTtf);
+      fs.writeFileSync(
+        path.join(wsVerify, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      const adapter = resolveWorkspaceGameAdapter(wsVerify, { homeDir, repoAdaptersDir: null })!;
+      const verifyRes = await verifyAdapterStatic(wsVerify, adapter, { homeDir });
+      assert.equal(verifyRes.ok, true);
+      assert.ok((verifyRes.fontWarnings?.length ?? 0) >= 1);
+      assert.ok((verifyRes.uiAuditWarnings?.length ?? 0) >= 1);
+    });
+  });
+
+  it('26.5 re_trace.py is_os_noise_path & record_io_event filter OS noise while keeping workspace files', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+      const pyTest = [
+        'import importlib.util, json, os, sys, types',
+        'script_path, ws_dir = sys.argv[1], sys.argv[2]',
+        'spec = importlib.util.spec_from_file_location("re_trace", script_path)',
+        'mod = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(mod)',
+        'assert mod.is_os_noise_path(r"C:\\Windows\\INF\\msmouse.inf") is True',
+        'assert mod.is_os_noise_path(r"C:\\Windows\\System32\\kernel32.dll") is True',
+        'assert mod.is_os_noise_path(r"C:\\Program Files\\Common Files\\driver.drv") is True',
+        'assert mod.is_os_noise_path(os.path.join(ws_dir, "data", "script.bin")) is False',
+        'args = types.SimpleNamespace(exe="", cwd=ws_dir, target_filter="", max_events=60)',
+        'tracer = mod.Win32Tracer(args)',
+        'tracer.capture_main_callers = lambda ctx: ([], [])',
+        'tracer.record_io_event("CreateFileW", r"C:\\Windows\\INF\\msmouse.inf", None)',
+        'tracer.record_io_event("GetFileAttributesW", r"C:\\Windows\\System32\\ntdll.dll", None)',
+        'tracer.record_io_event("GetFileAttributesW", r"C:\\Windows\\System32\\drivers\\etc\\hosts", None)',
+        'tracer.record_io_event("CreateFileW", os.path.join(ws_dir, "fonts", "custom.ttf"), None)',
+        'tracer.record_io_event("GetFileAttributesW", os.path.join(ws_dir, "data", "script.bin"), None)',
+        'print(json.dumps({"os_noise_skipped": tracer.os_noise_skipped, "events": [e["path"] for e in tracer.events], "loose": [p["path"] for p in tracer.loose_probes]}))',
+      ].join('\n');
+
+      const stdout = execFileSync(config.pythonPath, ['-c', pyTest, reTraceScript, ws], {
+        encoding: 'utf8',
+      });
+      const parsed = JSON.parse(stdout.trim()) as {
+        os_noise_skipped: number;
+        events: string[];
+        loose: string[];
+      };
+      assert.equal(parsed.os_noise_skipped, 3);
+      assert.equal(parsed.events.length, 2);
+      assert.ok(parsed.events.some((p) => p.endsWith(path.join('fonts', 'custom.ttf'))));
+      assert.ok(parsed.events.some((p) => p.endsWith(path.join('data', 'script.bin'))));
+      assert.equal(parsed.loose.length, 1);
+      assert.ok(parsed.loose[0].endsWith(path.join('data', 'script.bin')));
+    });
+  });
+
+  it('26.6 live-model input modality extraction, auth-store contextWindow/input persistence & AgentService /api/models hydration contracts', async () => {
+    // 1. Unit tests for extractModelInputModalities & discoverProviderAndModels
+    assert.deepEqual(
+      extractModelInputModalities({ id: 'qoder/dfmodel', modalities: { input: ['text', 'image'], output: ['text'] } }),
+      ['text', 'image']
+    );
+    assert.deepEqual(
+      extractModelInputModalities({ id: 'opaque-arch', architecture: { input_modalities: ['text', 'image'] } }),
+      ['text', 'image']
+    );
+    assert.deepEqual(
+      extractModelInputModalities({ id: 'openrouter-style', architecture: { modality: 'text+image->text' } }),
+      ['text', 'image']
+    );
+    assert.deepEqual(
+      extractModelInputModalities({ id: 'cap-vision', capabilities: { vision: true } }),
+      ['text', 'image']
+    );
+    assert.deepEqual(
+      extractModelInputModalities({ id: 'claude-sonnet-4-5', supports_vision: false }),
+      ['text']
+    );
+    assert.equal(extractModelInputModalities({ id: 'qwen-vl-max' }), undefined);
+    assert.equal(extractModelInputModalities({ id: 'plain-alias' }), undefined);
+    assert.equal(extractModelInputModalities(null), undefined);
+
+    const discoveryFetch: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'qoder/dfmodel',
+              display_name: 'DeepSeek-Flash',
+              context_window: 1000000,
+              modalities: { input: ['text', 'image'], output: ['text'] },
+              reasoning: true,
+            },
+            {
+              id: 'arch/vision-list',
+              architecture: { input_modalities: ['text', 'image'] },
+            },
+            {
+              id: 'arch/modality-str',
+              architecture: { modality: 'text+image->text' },
+            },
+            {
+              id: 'cap/vision-flag',
+              capabilities: { vision: true },
+            },
+            {
+              id: 'gpt-4o-no-vision',
+              supports_vision: false,
+            },
+            {
+              id: 'qwen-vl-max',
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+
+    const discovered = await discoverProviderAndModels({
+      requestedProvider: 'magpie',
+      apiKey: 'magpie',
+      baseUrl: 'http://127.0.0.1:19999/v1',
+      fetchImpl: discoveryFetch,
+    });
+    assert.ok(Array.isArray(discovered.liveModels));
+    const discoveredById = new Map(discovered.liveModels!.map((m) => [m.id, m]));
+    assert.deepEqual(discoveredById.get('qoder/dfmodel')?.input, ['text', 'image']);
+    assert.equal(discoveredById.get('qoder/dfmodel')?.contextWindow, 1_000_000);
+    assert.deepEqual(discoveredById.get('arch/vision-list')?.input, ['text', 'image']);
+    assert.deepEqual(discoveredById.get('arch/modality-str')?.input, ['text', 'image']);
+    assert.deepEqual(discoveredById.get('cap/vision-flag')?.input, ['text', 'image']);
+    assert.deepEqual(discoveredById.get('gpt-4o-no-vision')?.input, ['text']);
+    assert.equal(discoveredById.get('qwen-vl-max')?.input, undefined);
+
+    // 2. Unit tests for auth-store normalizePersistedAuthState / savePersistedAuthState / loadPersistedAuthState
+    const normalizedDirect = normalizePersistedAuthState({
+      version: 1,
+      activeProvider: 'magpie',
+      preferredModel: 'magpie/qoder/dfmodel',
+      providers: {
+        magpie: {
+          apiKey: 'magpie',
+          baseUrl: 'http://127.0.0.1:19999/v1/',
+          liveModels: [
+            {
+              id: 'qoder/dfmodel',
+              name: 'DeepSeek-Flash',
+              reasoning: true,
+              contextWindow: 1000000,
+              input: ['text', 'image'],
+            },
+            {
+              id: 'invalid-ctx-and-input',
+              name: 'Invalid Metadata',
+              reasoning: false,
+              contextWindow: 128,
+              input: ['audio', 42],
+            },
+            {
+              id: 'non-int-ctx-text-only',
+              name: 'Non-Int Context',
+              reasoning: false,
+              contextWindow: 4096.5,
+              input: ['text', 'audio'],
+            },
+          ],
+        },
+      },
+    });
+    const normLiveById = new Map(
+      (normalizedDirect.providers.magpie?.liveModels ?? []).map((m) => [m.id, m])
+    );
+    assert.equal(normLiveById.get('qoder/dfmodel')?.contextWindow, 1_000_000);
+    assert.deepEqual(normLiveById.get('qoder/dfmodel')?.input, ['text', 'image']);
+    assert.equal(normLiveById.get('invalid-ctx-and-input')?.contextWindow, undefined);
+    assert.equal(normLiveById.get('invalid-ctx-and-input')?.input, undefined);
+    assert.equal(normLiveById.get('non-int-ctx-text-only')?.contextWindow, undefined);
+    assert.deepEqual(normLiveById.get('non-int-ctx-text-only')?.input, ['text']);
+
+    await withTempWorkspace(async ({ root }) => {
+      const authPath = path.join(root, '.papercup', 'auth.json');
+      savePersistedAuthState(authPath, {
+        version: 1,
+        activeProvider: 'magpie',
+        preferredModel: 'magpie/qoder/dfmodel',
+        preferredThinkingLevel: null,
+        providers: {
+          magpie: {
+            apiKey: 'magpie',
+            baseUrl: 'http://127.0.0.1:19999/v1',
+            liveModels: [
+              {
+                id: 'qoder/dfmodel',
+                name: 'DeepSeek-Flash',
+                reasoning: true,
+                contextWindow: 1000000,
+                input: ['text', 'image'],
+              },
+              {
+                id: 'too-small-ctx',
+                name: 'Too Small',
+                reasoning: false,
+                contextWindow: 128,
+                input: ['invalid' as any],
+              },
+            ],
+          },
+        },
+      });
+      const reloaded = loadPersistedAuthState(authPath);
+      const reloadedById = new Map((reloaded.providers.magpie?.liveModels ?? []).map((m) => [m.id, m]));
+      assert.equal(reloadedById.get('qoder/dfmodel')?.contextWindow, 1_000_000);
+      assert.deepEqual(reloadedById.get('qoder/dfmodel')?.input, ['text', 'image']);
+      assert.equal(reloadedById.get('too-small-ctx')?.contextWindow, undefined);
+      assert.equal(reloadedById.get('too-small-ctx')?.input, undefined);
+    });
+
+    // 3. Integration Case A (memory mode): setProviderApiKey + GET /api/models + regex fallback
+    await withTempWorkspace(async ({ ws }) => {
+      const mockGatewayFetch: typeof fetch = async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'qoder/dfmodel',
+                display_name: 'DeepSeek-Flash',
+                context_window: 1000000,
+                modalities: { input: ['text', 'image'], output: ['text'] },
+                reasoning: true,
+              },
+              {
+                id: 'plain-text-model',
+                modalities: { input: ['text'] },
+              },
+              {
+                id: 'qwen-vl-max',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+
+      const svc = new AgentService(ws, { sessionMode: 'memory', probeFetch: mockGatewayFetch });
+      const app = createApiRouter(svc);
+      try {
+        await svc.setProviderApiKey('magpie', 'magpie', undefined, {
+          baseUrl: 'http://127.0.0.1:19999/v1',
+        });
+
+        const runtime = (svc as any).sharedModelRuntime;
+        const dfModel = runtime?.getModel('magpie', 'qoder/dfmodel');
+        assert.ok(dfModel, 'Expected magpie/qoder/dfmodel in runtime');
+        assert.deepEqual(dfModel.input, ['text', 'image']);
+        assert.equal(dfModel.contextWindow, 1_000_000);
+
+        const plainModel = runtime?.getModel('magpie', 'plain-text-model');
+        assert.ok(plainModel, 'Expected magpie/plain-text-model in runtime');
+        assert.deepEqual(plainModel.input, ['text']);
+
+        const fallbackVisionModel = runtime?.getModel('magpie', 'qwen-vl-max');
+        assert.ok(fallbackVisionModel, 'Expected magpie/qwen-vl-max in runtime');
+        assert.deepEqual(fallbackVisionModel.input, ['text', 'image']);
+
+        const res = await app.request('/api/models');
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        const byKey = new Map<string, any>(body.models.map((m: any) => [m.key, m]));
+        assert.equal(byKey.get('magpie/qoder/dfmodel')?.supportsImage, true);
+        assert.equal(byKey.get('magpie/plain-text-model')?.supportsImage, false);
+        assert.equal(byKey.get('magpie/qwen-vl-max')?.supportsImage, true);
+      } finally {
+        (svc as any).disposeCurrentSessionState?.(true);
+      }
+    });
+
+    // 4. Integration Case B (persist mode): stale auth.json auto-refreshes via probeFetch & offline startup preserves persisted metadata
+    await withTempWorkspace(async ({ root, ws }) => {
+      const authPath = path.join(root, '.papercup', 'auth.json');
+      savePersistedAuthState(authPath, {
+        version: 1,
+        activeProvider: 'magpie',
+        preferredModel: 'magpie/qoder/dfmodel',
+        preferredThinkingLevel: null,
+        providers: {
+          magpie: {
+            apiKey: 'magpie',
+            baseUrl: 'http://127.0.0.1:19999/v1',
+            liveModels: [
+              { id: 'qoder/dfmodel', name: 'DeepSeek-Flash', reasoning: true },
+              { id: 'plain-text-model', name: 'plain-text-model', reasoning: false },
+            ],
+          },
+        },
+      });
+
+      let refreshCalls = 0;
+      const refreshFetch: typeof fetch = async () => {
+        refreshCalls += 1;
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'qoder/dfmodel',
+                display_name: 'DeepSeek-Flash',
+                context_window: 1000000,
+                modalities: { input: ['text', 'image'], output: ['text'] },
+                reasoning: true,
+              },
+              {
+                id: 'plain-text-model',
+                context_window: 131072,
+                modalities: { input: ['text'] },
+                reasoning: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        );
+      };
+
+      const svc = new AgentService(ws, { sessionMode: 'persist', probeFetch: refreshFetch });
+      const app = createApiRouter(svc);
+      try {
+        const state = await svc.getModelsState();
+        assert.ok(refreshCalls >= 1, 'Expected startup hydration to refresh stale persisted liveModels via probeFetch');
+
+        const runtime = (svc as any).sharedModelRuntime;
+        assert.equal(runtime?.getModel('magpie', 'qoder/dfmodel')?.contextWindow, 1_000_000);
+        assert.deepEqual(runtime?.getModel('magpie', 'qoder/dfmodel')?.input, ['text', 'image']);
+
+        const stateByKey = new Map(state.models.map((m) => [m.key, m]));
+        assert.equal(stateByKey.get('magpie/qoder/dfmodel')?.supportsImage, true);
+        assert.equal(stateByKey.get('magpie/plain-text-model')?.supportsImage, false);
+
+        const apiRes = await app.request('/api/models');
+        assert.equal(apiRes.status, 200);
+        const apiBody = await apiRes.json();
+        const apiByKey = new Map<string, any>(apiBody.models.map((m: any) => [m.key, m]));
+        assert.equal(apiByKey.get('magpie/qoder/dfmodel')?.supportsImage, true);
+        assert.equal(apiByKey.get('magpie/plain-text-model')?.supportsImage, false);
+
+        const persistedAfter = loadPersistedAuthState(authPath);
+        const persistedLiveById = new Map(
+          (persistedAfter.providers.magpie?.liveModels ?? []).map((m) => [m.id, m])
+        );
+        assert.equal(persistedLiveById.get('qoder/dfmodel')?.contextWindow, 1_000_000);
+        assert.deepEqual(persistedLiveById.get('qoder/dfmodel')?.input, ['text', 'image']);
+        assert.equal(persistedLiveById.get('plain-text-model')?.contextWindow, 131_072);
+        assert.deepEqual(persistedLiveById.get('plain-text-model')?.input, ['text']);
+      } finally {
+        (svc as any).disposeCurrentSessionState?.(true);
+      }
+
+      // Offline startup (PI_OFFLINE='1', no probeFetch) preserves pre-populated input & contextWindow from auth.json
+      const prevPiOffline = process.env.PI_OFFLINE;
+      process.env.PI_OFFLINE = '1';
+      const svcOffline = new AgentService(ws, { sessionMode: 'persist' });
+      const appOffline = createApiRouter(svcOffline);
+      try {
+        await svcOffline.getModelsState();
+        const offlineRuntime = (svcOffline as any).sharedModelRuntime;
+        assert.equal(offlineRuntime?.getModel('magpie', 'qoder/dfmodel')?.contextWindow, 1_000_000);
+        assert.deepEqual(offlineRuntime?.getModel('magpie', 'qoder/dfmodel')?.input, ['text', 'image']);
+
+        const offlineApiRes = await appOffline.request('/api/models');
+        assert.equal(offlineApiRes.status, 200);
+        const offlineBody = await offlineApiRes.json();
+        const offlineByKey = new Map<string, any>(offlineBody.models.map((m: any) => [m.key, m]));
+        assert.equal(offlineByKey.get('magpie/qoder/dfmodel')?.supportsImage, true);
+        assert.equal(offlineByKey.get('magpie/plain-text-model')?.supportsImage, false);
+      } finally {
+        (svcOffline as any).disposeCurrentSessionState?.(true);
+        if (prevPiOffline === undefined) {
+          delete process.env.PI_OFFLINE;
+        } else {
+          process.env.PI_OFFLINE = prevPiOffline;
+        }
+      }
+    });
+  });
+});
+
+/* ========================= Suite 27: WGC Smoke & Capture Attribution, Unpacked Font Patching/Oracle Audits & Trace/Distill Filters ========================= */
+
+describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, unpacked font patch/audit & trace/distill filters', () => {
+  it('27.1 smoke.ts WGC driver contracts, capture.env_black_screen repair budget protection, and vanilla baseline discrimination', async () => {
+    // 1) WGC driver structural contracts in getWindowsSmokeDriverSource()
+    const psSrc = getWindowsSmokeDriverSource();
+    assert.ok(psSrc.includes('Windows.Graphics.Capture.GraphicsCaptureSession'));
+    assert.ok(psSrc.includes('Windows.Graphics.Capture.GraphicsCaptureItem'));
+    assert.ok(psSrc.includes('Windows.Graphics.Capture.Direct3D11CaptureFramePool'));
+    assert.ok(psSrc.includes('WgcCreateForWindowDel'));
+    assert.ok(psSrc.includes('TryCaptureWindowWgc'));
+    assert.ok(psSrc.includes('CaptureWindowWgcMta'));
+    assert.ok(psSrc.includes('DWMWA_EXTENDED_FRAME_BOUNDS'));
+    assert.ok(psSrc.includes('WgcPutIsBorderRequiredDel'));
+    assert.ok(psSrc.includes('public static bool IsDesktopLocked()'));
+    assert.ok(psSrc.includes('captureMethod = (Get-EffectiveCaptureMethod)'));
+    assert.ok(psSrc.includes('function Get-DesktopDiagState()'));
+    assert.ok(psSrc.includes('[PaperCupSmoke.Native]::GetDesktopDiagnostics([ref]$dl, [ref]$inact, [ref]$td, [ref]$id)'));
+    assert.ok(psSrc.includes('desktopLocked = $readyDesk.desktopLocked'));
+    assert.ok(psSrc.includes('desktopLocked = $doneDesk.desktopLocked'));
+
+    const cap7Sig = 'public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform, out string captureMethod, out string wgcDiag)';
+    const cap6Sig = 'public static string CaptureClientPng(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform, out string captureMethod)';
+    const capStart = psSrc.indexOf(cap7Sig);
+    assert.ok(capStart >= 0, 'Expected 7-arg CaptureClientPng implementation with captureMethod and wgcDiag');
+    assert.ok(psSrc.includes(cap6Sig), 'Expected 6-arg CaptureClientPng overload with captureMethod');
+    const capBody = psSrc.slice(capStart, psSrc.indexOf('public static void PostKey(', capStart));
+    const wgcIdx = capBody.indexOf('TryCaptureWindowWgc(');
+    const pwIdx = capBody.indexOf('PrintWindow(');
+    const cfsIdx = capBody.indexOf('CopyFromScreen(');
+    assert.ok(wgcIdx > 0 && pwIdx > wgcIdx && cfsIdx > pwIdx, 'CaptureClientPng priority must be WGC -> PrintWindow -> CopyFromScreen');
+
+    // Harness-only rule registration
+    assert.equal(SMOKE_HARNESS_ERROR_RULES.has('capture.env_black_screen'), true);
+    assert.equal(isHarnessOnlyErrors(['capture.env_black_screen']), true);
+    assert.equal(isHarnessOnlyErrors(['capture.env_black_screen', 'runtime.hang']), false);
+
+    // 2) capture.env_black_screen does NOT consume patch repair budget (including preserving prior failedRounds)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'script.txt'), '原文\n', 'utf8');
+      const patchDir = path.join(ws, 'patch');
+      const patchedFile = path.join(patchDir, 'files', 'script.txt');
+      fs.mkdirSync(path.dirname(patchedFile), { recursive: true });
+      const payloadBytes = Buffer.from('测试补丁\n', 'utf8');
+      fs.writeFileSync(patchedFile, payloadBytes);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            format: 'papercup-delta-patch',
+            artifacts: [
+              {
+                kind: 'replace_file',
+                patch_rel: 'files/script.txt',
+                install_rel: 'script.txt',
+                action: 'replace',
+                sha256: sha256Hex(payloadBytes),
+                bytes: payloadBytes.length,
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 3 }, homeDir);
+
+      // 2a) desktopLocked=true + uniform black -> capture.env_black_screen (harness), failedRounds stays 0
+      const lockedOutcome = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            const fp = path.join(input.framesDir, '01_title.png');
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(fp, buildTestPng(16, 16, 2, () => [0, 0, 0]));
+            return makeBaseDriverResult({
+              stepsAdvanced: 5,
+              frozenScreen: true,
+              captureMethod: 'black_fallback',
+              desktopLocked: true,
+              frames: [{ label: 'title', step: 0, path: fp, hash: 'h0', width: 16, height: 16 }],
+            });
+          },
+        },
+      });
+      assert.equal(lockedOutcome.report.ok, false);
+      assert.equal(lockedOutcome.report.failureKind, 'harness');
+      assert.equal(
+        lockedOutcome.report.findings.some((f) => f.ruleId === 'capture.env_black_screen' && f.severity === 'error'),
+        true
+      );
+      assert.equal(lockedOutcome.report.findings.some((f) => f.ruleId === 'runtime.hang'), false);
+      assert.equal(lockedOutcome.report.repairRound, 0);
+      const stateAfterLocked = readSmokeRepairState(ws);
+      assert.ok(stateAfterLocked);
+      assert.equal(stateAfterLocked!.failedRounds, 0);
+      assert.equal(stateAfterLocked!.lastFailureKind, 'harness');
+      assert.ok(stateAfterLocked!.lastInfraError?.rules.includes('capture.env_black_screen'));
+
+      // 2b) Vanilla baseline discrimination: both patched & vanilla uniform black -> harness / capture.env_black_screen, vision skipped
+      let bothBlackCalls = 0;
+      let visionInspected = false;
+      const vanillaBlackInputs: Array<{ advanceSteps: number; maxScreenshots: number; timeoutSec: number }> = [];
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: true, maxRepairRounds: 3 }, homeDir);
+      const bothBlackOutcome = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        vision: {
+          inspectFrames: async () => {
+            visionInspected = true;
+            return { status: 'checked', defects: [] };
+          },
+        },
+        driver: {
+          run: async (input) => {
+            bothBlackCalls += 1;
+            if (bothBlackCalls === 2) {
+              vanillaBlackInputs.push({
+                advanceSteps: input.config.advanceSteps,
+                maxScreenshots: input.config.maxScreenshots,
+                timeoutSec: input.config.timeoutSec,
+              });
+            }
+            const fp = path.join(input.framesDir, `frame_${bothBlackCalls}.png`);
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(fp, buildTestPng(16, 16, 2, () => [0, 0, 0]));
+            return makeBaseDriverResult({
+              stepsAdvanced: bothBlackCalls === 1 ? 5 : 1,
+              frozenScreen: true,
+              captureMethod: 'printwindow',
+              desktopLocked: false,
+              frames: [{ label: 'title', step: 0, path: fp, hash: `hb${bothBlackCalls}`, width: 16, height: 16 }],
+            });
+          },
+        },
+      });
+      assert.equal(bothBlackCalls, 2, 'Expected patched run + vanilla baseline run');
+      assert.equal(vanillaBlackInputs.length, 1);
+      assert.equal(vanillaBlackInputs[0].advanceSteps, 1);
+      assert.equal(vanillaBlackInputs[0].maxScreenshots, 1);
+      assert.ok(vanillaBlackInputs[0].timeoutSec <= 8);
+      assert.equal(visionInspected, false, 'Vision defect inspection must be skipped when capture.env_black_screen fires');
+      assert.equal(bothBlackOutcome.report.ok, false);
+      assert.equal(bothBlackOutcome.report.failureKind, 'harness');
+      assert.equal(
+        bothBlackOutcome.report.findings.some((f) => f.ruleId === 'capture.env_black_screen' && f.severity === 'error'),
+        true
+      );
+      assert.equal(bothBlackOutcome.report.findings.some((f) => f.ruleId === 'runtime.hang'), false);
+      assert.equal(readSmokeRepairState(ws)!.failedRounds, 0);
+
+      // 2c) Vanilla baseline renders non-uniform content while patched is uniform black -> failureKind: 'patch', runtime.hang, increments failedRounds to 1
+      let patchFaultCalls = 0;
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 3 }, homeDir);
+      const patchFaultOutcome = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            patchFaultCalls += 1;
+            const fp = path.join(input.framesDir, `pf_${patchFaultCalls}.png`);
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            const png =
+              patchFaultCalls === 1
+                ? buildTestPng(16, 16, 2, () => [0, 0, 0])
+                : buildTestPng(16, 16, 2, (x, y) => (x < 8 && y < 8 ? [240, 240, 240] : [20, 40, 60]));
+            fs.writeFileSync(fp, png);
+            return makeBaseDriverResult({
+              stepsAdvanced: patchFaultCalls === 1 ? 5 : 1,
+              frozenScreen: patchFaultCalls === 1,
+              captureMethod: 'printwindow',
+              desktopLocked: false,
+              frames: [{ label: 'title', step: 0, path: fp, hash: `hpf${patchFaultCalls}`, width: 16, height: 16 }],
+            });
+          },
+        },
+      });
+      assert.equal(patchFaultCalls, 2);
+      assert.equal(patchFaultOutcome.report.ok, false);
+      assert.equal(patchFaultOutcome.report.failureKind, 'patch');
+      assert.equal(
+        patchFaultOutcome.report.findings.some((f) => f.ruleId === 'runtime.hang' && f.severity === 'error'),
+        true
+      );
+      assert.equal(patchFaultOutcome.report.findings.some((f) => f.ruleId === 'capture.env_black_screen'), false);
+      assert.equal(patchFaultOutcome.report.repairRound, 1);
+      assert.equal(readSmokeRepairState(ws)!.failedRounds, 1);
+
+      // 2d) Subsequent capture.env_black_screen must NOT increment failedRounds from 1 to 2
+      const secondEnvBlack = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            const fp = path.join(input.framesDir, 'env_again.png');
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(fp, buildTestPng(16, 16, 2, () => [0, 0, 0]));
+            return makeBaseDriverResult({
+              stepsAdvanced: 4,
+              frozenScreen: true,
+              captureMethod: 'black_fallback',
+              desktopLocked: true,
+              frames: [{ label: 'title', step: 0, path: fp, hash: 'h_env2', width: 16, height: 16 }],
+            });
+          },
+        },
+      });
+      assert.equal(secondEnvBlack.report.failureKind, 'harness');
+      assert.equal(secondEnvBlack.report.repairRound, 1);
+      assert.equal(readSmokeRepairState(ws)!.failedRounds, 1);
+      assert.ok(fs.existsSync(path.join(ws, SMOKE_REPAIR_REL)));
+    });
+  });
+
+  it('27.2 patchWorkspaceFont unpacked .papercup/tmp/ font flow, installRel validation & .papercup/data/ rejection', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp', 'unpacked', 'font'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'data', 'vn', 'fonts', 'files', 'font'), { recursive: true });
+      fs.mkdirSync(path.join(ws, '.papercup', 'adapters'), { recursive: true });
+      fs.mkdirSync(path.join(ws, 'assets'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const jpBaseBytes = buildMinimalTrueTypeFont({
+        familyName: 'NotoSansJPTest',
+        unitsPerEm: 1024,
+        hasShiftJisCodePage: true,
+        hasGb2312CodePage: false,
+      });
+      const tmpFontRel = '.papercup/tmp/unpacked/font/NotoSansJP-Medium.ttf';
+      fs.writeFileSync(path.join(ws, tmpFontRel), jpBaseBytes);
+      fs.writeFileSync(path.join(ws, '.papercup', 'data', 'vn', 'fonts', 'files', 'font', 'old.ttf'), jpBaseBytes);
+      fs.writeFileSync(path.join(ws, '.papercup', 'adapters', 'bad.ttf'), jpBaseBytes);
+      fs.writeFileSync(path.join(ws, '.papercup', 'root.ttf'), jpBaseBytes);
+
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS, '你', '好', '世', '界'].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 2048,
+      }));
+      fs.writeFileSync(
+        path.join(ws, 'assets', 'FallbackSC.ttf'),
+        buildMinimalTrueTypeFont({
+          familyName: 'FallbackSC',
+          unitsPerEm: 2048,
+          hasShiftJisCodePage: false,
+          hasGb2312CodePage: true,
+          codepoints: [{ cp: 0x0041, advance: 1024 }, ...scCodepoints],
+        })
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          id: 'r1',
+          file: 'sc/01.txt',
+          line: 1,
+          kind: 'say',
+          track: 'scenario',
+          source: 'おはよう',
+          target: '你好世界',
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      // 1) Accepts valid unpacked font in .papercup/tmp/ when explicit valid installRel is supplied
+      const summary = await patchWorkspaceFont(ws, {
+        baseFont: tmpFontRel,
+        fallbackFont: 'assets/FallbackSC.ttf',
+        installRel: 'font/NotoSansJP-Medium.ttf',
+      });
+      assert.ok(summary.includes('font/NotoSansJP-Medium.ttf'));
+      const manifest = loadPatchedFontManifest(ws);
+      const entry = manifest.entries.find((e) => e.install_rel === 'font/NotoSansJP-Medium.ttf');
+      assert.ok(entry);
+      assert.equal(entry!.patched_rel, 'files/font/NotoSansJP-Medium.ttf');
+      assert.equal(entry!.source_kind, 'bundled');
+      assert.equal(fs.existsSync(path.join(wsPaths.fontsDataDir, 'files', 'font', 'NotoSansJP-Medium.ttf')), true);
+
+      // 2) Rejects .papercup/tmp/ without installRel (or whitespace-only)
+      await assert.rejects(
+        () => patchWorkspaceFont(ws, { baseFont: tmpFontRel, fallbackFont: 'assets/FallbackSC.ttf' }),
+        /installRel/
+      );
+      await assert.rejects(
+        () => patchWorkspaceFont(ws, { baseFont: tmpFontRel, fallbackFont: 'assets/FallbackSC.ttf', installRel: '   ' }),
+        /installRel/
+      );
+
+      // 3) Rejects invalid installRel values
+      for (const badRel of ['../escape.ttf', '.papercup/foo.ttf', 'patch/foo.ttf', 'notfont.txt', '/abs/font.ttf', 'C:\\abs\\font.ttf', 'font/']) {
+        await assert.rejects(
+          () =>
+            patchWorkspaceFont(ws, {
+              baseFont: tmpFontRel,
+              fallbackFont: 'assets/FallbackSC.ttf',
+              installRel: badRel,
+            }),
+          /installRel/
+        );
+      }
+
+      // 4) Still rejects .papercup/data/, .papercup/adapters/, .papercup/ root files as baseFont
+      for (const badBase of [
+        '.papercup/data/vn/fonts/files/font/old.ttf',
+        '.papercup/adapters/bad.ttf',
+        '.papercup/root.ttf',
+      ]) {
+        await assert.rejects(
+          () =>
+            patchWorkspaceFont(ws, {
+              baseFont: badBase,
+              fallbackFont: 'assets/FallbackSC.ttf',
+              installRel: 'font/out.ttf',
+            }),
+          /内部产物目录/
+        );
+      }
+    });
+  });
+
+  it('27.3 auditAdapterFontCoverage shipped font cmap check, .papercup/tmp unpacked font check & signal-driven _font_cache reminder', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const cleanDir = path.join(ws, 'clean');
+      const probePatchDir = path.join(ws, 'probe_patch');
+      const wsAudit = path.join(ws, 'audit_ws');
+      fs.mkdirSync(cleanDir, { recursive: true });
+      fs.mkdirSync(path.join(probePatchDir, 'files', 'font'), { recursive: true });
+      fs.mkdirSync(path.join(wsAudit, '.papercup', 'tmp', 'unpacked', 'font'), { recursive: true });
+
+      const jpOnlyTtf = buildMinimalTrueTypeFont({
+        familyName: 'UnpackedJP',
+        hasShiftJisCodePage: true,
+        codepoints: [
+          { cp: 0x0041, advance: 512 },
+          { cp: 0x3042, advance: 1024 },
+        ],
+      });
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 1024,
+      }));
+      const fullScTtf = buildMinimalTrueTypeFont({
+        familyName: 'PatchedSC',
+        hasGb2312CodePage: true,
+        codepoints: [{ cp: 0x0041, advance: 512 }, ...scCodepoints],
+      });
+
+      // 1) Shipped patch replacement font cmap check
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'font', 'incomplete.ttf'), jpOnlyTtf);
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'font', 'complete.ttf'), fullScTtf);
+
+      const incompleteShippedWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/font/incomplete.ttf',
+            install_rel: 'font/incomplete.ttf',
+            action: 'replace',
+          },
+        ],
+        'zh-CN'
+      );
+      assert.equal(incompleteShippedWarnings.length, 1);
+      assert.ok(incompleteShippedWarnings[0].includes('补丁随附字体 font/incomplete.ttf'));
+
+      // Complete shipped font + NO cache clue -> ZERO warnings (zero false positives)
+      const completeNoClueWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/font/complete.ttf',
+            install_rel: 'font/complete.ttf',
+            action: 'replace',
+          },
+        ],
+        'zh-CN',
+        { workspaceDir: wsAudit }
+      );
+      assert.deepEqual(completeNoClueWarnings, []);
+
+      // 2) Unpacked .papercup/tmp/ font detection when cleanViewDir has no loose font
+      fs.writeFileSync(
+        path.join(wsAudit, '.papercup', 'tmp', 'unpacked', 'font', 'NotoSansJP-Medium.ttf'),
+        jpOnlyTtf
+      );
+      const tmpMissingWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.dat',
+            install_rel: 'script.dat',
+            action: 'replace',
+          },
+        ],
+        'zh-CN',
+        { workspaceDir: wsAudit }
+      );
+      assert.equal(tmpMissingWarnings.length, 1);
+      assert.ok(tmpMissingWarnings[0].includes('.papercup/tmp/unpacked/font/NotoSansJP-Medium.ttf'));
+      assert.ok(
+        tmpMissingWarnings[0].includes(
+          'vn_patch_font(baseFont=".papercup/tmp/unpacked/font/NotoSansJP-Medium.ttf", installRel="font/NotoSansJP-Medium.ttf")'
+        )
+      );
+
+      // End-to-end verifyAdapterStatic surfaces .papercup/tmp/ font warning
+      const wsVerify = path.join(ws, 'verify_tmp_font');
+      fs.mkdirSync(path.join(wsVerify, '.papercup', 'tmp', 'unpacked', 'font'), { recursive: true });
+      createSyntheticGdatFixture(wsVerify, { lineCount: 16 });
+      fs.writeFileSync(
+        path.join(wsVerify, '.papercup', 'tmp', 'unpacked', 'font', 'NotoSansJP-Medium.ttf'),
+        jpOnlyTtf
+      );
+      fs.writeFileSync(
+        path.join(wsVerify, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      const adapter = resolveWorkspaceGameAdapter(wsVerify, { homeDir, repoAdaptersDir: null })!;
+      const verifyRes = await verifyAdapterStatic(wsVerify, adapter, { homeDir });
+      assert.equal(verifyRes.ok, true);
+      assert.ok(
+        verifyRes.fontWarnings?.some((w) => w.includes('.papercup/tmp/unpacked/font/NotoSansJP-Medium.ttf'))
+      );
+
+      // 3) Signal-driven _font_cache reminder
+      const shippedCompleteArt = [
+        {
+          kind: 'replace_file',
+          patch_rel: 'files/font/complete.ttf',
+          install_rel: 'font/complete.ttf',
+          action: 'replace',
+        },
+      ];
+
+      // 3a) Cache clue in .papercup/tmp (e.g. config.lua with fcache_path = "_font_cache") -> emits _font_cache reminder
+      const wsAuditCache = path.join(ws, 'audit_cache_ws');
+      fs.mkdirSync(path.join(wsAuditCache, '.papercup', 'tmp', 'unpacked'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsAuditCache, '.papercup', 'tmp', 'unpacked', 'config.lua'),
+        'conf = {\n  fcache_path = "_font_cache",\n}\n',
+        'utf8'
+      );
+      const tmpCacheWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        shippedCompleteArt,
+        'zh-CN',
+        { workspaceDir: wsAuditCache }
+      );
+      assert.equal(tmpCacheWarnings.length, 1);
+      assert.ok(tmpCacheWarnings[0].includes('预渲染字模缓存提醒'));
+      assert.ok(tmpCacheWarnings[0].includes('_font_cache'));
+
+      // 3b) Cache clue in cleanViewDir (_font_cache/glyphs.bin) + loose font without cache disablement -> emits reminder
+      const cleanWithCache = path.join(ws, 'clean_with_cache');
+      fs.mkdirSync(path.join(cleanWithCache, '_font_cache'), { recursive: true });
+      fs.writeFileSync(path.join(cleanWithCache, '_font_cache', 'glyphs.bin'), Buffer.from([1, 2, 3]));
+      const cleanCacheWarnings = auditAdapterFontCoverage(cleanWithCache, probePatchDir, shippedCompleteArt, 'zh-CN');
+      assert.equal(cleanCacheWarnings.length, 1);
+      assert.ok(cleanCacheWarnings[0].includes('预渲染字模缓存提醒'));
+
+      // 3c) Suppressed when patch ships a cache-disabling config (e.g. fcache_path = nil)
+      fs.writeFileSync(
+        path.join(probePatchDir, 'files', 'system.tbl'),
+        'fcache_path = nil\n',
+        'utf8'
+      );
+      const disabledCacheWarnings = auditAdapterFontCoverage(
+        cleanWithCache,
+        probePatchDir,
+        [
+          ...shippedCompleteArt,
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/system.tbl',
+            install_rel: 'system.tbl',
+            action: 'replace',
+          },
+        ],
+        'zh-CN'
+      );
+      assert.deepEqual(disabledCacheWarnings, []);
+
+      // 3d) Suppressed when patch ships a companion archive artifact
+      const archiveSuppressedWarnings = auditAdapterFontCoverage(
+        cleanWithCache,
+        probePatchDir,
+        [
+          ...shippedCompleteArt,
+          {
+            kind: 'overlay_archive',
+            patch_rel: 'files/data.pck',
+            install_rel: 'data.pck',
+            action: 'replace',
+          },
+        ],
+        'zh-CN'
+      );
+      assert.deepEqual(archiveSuppressedWarnings, []);
+
+      // 3e) Still emitted when shipped config leaves cache enabled (fcache_path = "_font_cache")
+      fs.writeFileSync(
+        path.join(probePatchDir, 'files', 'system_enabled.tbl'),
+        'fcache_path = "_font_cache"\n',
+        'utf8'
+      );
+      const stillEnabledWarnings = auditAdapterFontCoverage(
+        cleanWithCache,
+        probePatchDir,
+        [
+          ...shippedCompleteArt,
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/system_enabled.tbl',
+            install_rel: 'system.tbl',
+            action: 'replace',
+          },
+        ],
+        'zh-CN'
+      );
+      assert.equal(stillEnabledWarnings.length, 1);
+      assert.ok(stillEnabledWarnings[0].includes('预渲染字模缓存提醒'));
+    });
+  });
+
+  it('27.4 re_trace.py probe/OS noise path filters and extract-distill-trace.mjs failed smoke screenshot capture', async () => {
+    await withTempWorkspace(async ({ root, ws }) => {
+      // 1) re_trace.py is_relative_or_sandbox_probe_path & is_os_noise_path & record_io_event via Python subprocess
+      const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+      const pyTest = [
+        'import importlib.util, json, os, sys, types',
+        'script_path, ws_dir = sys.argv[1], sys.argv[2]',
+        'spec = importlib.util.spec_from_file_location("re_trace", script_path)',
+        'mod = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(mod)',
+        'assert mod.is_os_noise_path(r"C:\\Users\\u\\AppData\\LocalLow\\Intel\\ShaderCache") is True',
+        'assert mod.is_os_noise_path(r"C:\\Windows\\System32\\x.dll") is True',
+        'assert mod.is_relative_or_sandbox_probe_path(r"C:\\Users\\u\\AppData\\LocalLow\\Intel\\ShaderCache", ws_dir) is False',
+        'assert mod.is_relative_or_sandbox_probe_path("C:", ws_dir) is False',
+        'assert mod.is_relative_or_sandbox_probe_path(r"C:\\Users", ws_dir) is False',
+        'assert mod.is_relative_or_sandbox_probe_path(r"C:\\Windows\\System32\\x.dll", ws_dir) is False',
+        'assert mod.is_relative_or_sandbox_probe_path(r"script\\0_kyo_01.ast", ws_dir) is True',
+        'assert mod.is_relative_or_sandbox_probe_path(os.path.join(ws_dir, "script", "0_kyo_01.ast"), ws_dir) is True',
+        'args = types.SimpleNamespace(exe="", cwd=ws_dir, target_filter="", max_events=60)',
+        'tracer = mod.Win32Tracer(args)',
+        'tracer.capture_main_callers = lambda ctx: ([], [])',
+        'tracer.record_io_event("GetFileAttributesW", r"C:\\Users\\u\\AppData\\LocalLow\\Intel\\ShaderCache", None)',
+        'tracer.record_io_event("FindFirstFileW", "C:", None)',
+        'tracer.record_io_event("FindFirstFileW", r"C:\\Users", None)',
+        'tracer.record_io_event("GetFileAttributesW", r"C:\\Windows\\System32\\x.dll", None)',
+        'tracer.record_io_event("GetFileAttributesW", r"script\\0_kyo_01.ast", None)',
+        'tracer.record_io_event("FindFirstFileW", os.path.join(ws_dir, "script", "0_kyo_02.ast"), None)',
+        'print(json.dumps({"os_noise_skipped": tracer.os_noise_skipped, "loose": [p["path"] for p in tracer.loose_probes], "events": [e["path"] for e in tracer.events]}))',
+      ].join('\n');
+
+      const pyOut = execFileSync(config.pythonPath, ['-c', pyTest, reTraceScript, ws], { encoding: 'utf8' });
+      const pyParsed = JSON.parse(pyOut.trim()) as {
+        os_noise_skipped: number;
+        loose: string[];
+        events: string[];
+      };
+      assert.equal(pyParsed.os_noise_skipped, 4);
+      assert.deepEqual(pyParsed.loose, ['script\\0_kyo_01.ast', path.join(ws, 'script', '0_kyo_02.ast')]);
+      assert.deepEqual(pyParsed.events, ['script\\0_kyo_01.ast', path.join(ws, 'script', '0_kyo_02.ast')]);
+
+      // 2) extract-distill-trace.mjs collects failed vn_smoke_test (ok: false) screenshots
+      const extractScript = path.resolve(TEST_DIR, '..', '..', 'scripts', 'extract-distill-trace.mjs');
+      if (fs.existsSync(extractScript)) {
+        const mod = (await import(pathToFileURL(extractScript).href)) as {
+          parseSessionJsonlText: (raw: string) => unknown[];
+          buildStudentTrajectory: (records: unknown[], opts?: Record<string, unknown>) => any;
+          renderTraceMarkdown: (traj: any) => string;
+        };
+
+        const failedShot1 = path.join(ws, '.papercup', 'tmp', 'smoke', 'frames', '01_title.png');
+        const failedShot2 = path.join(ws, '.papercup', 'tmp', 'smoke', 'frames', '02_dialogue_start.png');
+        const sessionPath = path.join(root, 'synthetic-session.jsonl');
+        const jsonlLines = [
+          JSON.stringify({
+            type: 'message',
+            timestamp: '2026-11-27T10:00:00Z',
+            message: {
+              role: 'assistant',
+              provider: 'openai',
+              model: 'gpt-5',
+              usage: { input: 100, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 120 },
+              content: [{ type: 'toolCall', id: 'call_smoke_1', name: 'vn_smoke_test', arguments: {} }],
+            },
+          }),
+          JSON.stringify({
+            type: 'message',
+            timestamp: '2026-11-27T10:00:05Z',
+            message: {
+              role: 'toolResult',
+              toolCallId: 'call_smoke_1',
+              toolName: 'vn_smoke_test',
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    ok: false,
+                    failureKind: 'harness',
+                    screenshots: [
+                      { label: 'title', path: failedShot1 },
+                      { label: 'dialogue_start', path: failedShot2 },
+                      { label: 'title_dup', path: failedShot1 },
+                    ],
+                  }),
+                },
+              ],
+            },
+          }),
+        ].join('\n') + '\n';
+        fs.writeFileSync(sessionPath, jsonlLines, 'utf8');
+
+        const traj = mod.buildStudentTrajectory(mod.parseSessionJsonlText(jsonlLines), {
+          workspace: ws,
+          sessionFile: sessionPath,
+        });
+        assert.equal(traj.verification.smoke_passed, false);
+        assert.equal(traj.tool_errors.vn_smoke_test, 1);
+        assert.deepEqual(traj.verification.screenshot_paths, [failedShot1, failedShot2]);
+
+        const md = mod.renderTraceMarkdown(traj);
+        assert.ok(md.includes('冒烟截图证据（2 张）'));
+        assert.ok(md.includes(failedShot1));
+        assert.ok(md.includes(failedShot2));
+
+        // Verify CLI invocation end-to-end
+        const outJson = path.join(root, 'out', 'trajectory.json');
+        const outMd = path.join(root, 'out', 'trace.md');
+        execFileSync(
+          process.execPath,
+          [extractScript, `--session=${sessionPath}`, `--workspace=${ws}`, `--out-json=${outJson}`, `--out-md=${outMd}`],
+          { encoding: 'utf8' }
+        );
+        const writtenTraj = JSON.parse(fs.readFileSync(outJson, 'utf8'));
+        assert.deepEqual(writtenTraj.verification.screenshot_paths, [failedShot1, failedShot2]);
+      }
+    });
+  });
+
+  it('27.5 patched_fonts_manifest spec & adapter-contract.md, suggestInstallRelForTmpFont, staged fonts/manifest.json audit & vn_adapter_verify nextStepHint', async () => {
+    // 1) getGameAdapterContractSpec().patched_fonts_manifest & adapter-contract.md doc sync
+    const spec = getGameAdapterContractSpec() as {
+      patched_fonts_manifest: {
+        path: string;
+        array_field: string;
+        item_fields: { install_rel: string; patched_rel: string };
+        resolve_rule: string;
+      };
+    };
+    assert.equal(spec.patched_fonts_manifest.path, '.papercup/data/vn/fonts/manifest.json');
+    assert.equal(spec.patched_fonts_manifest.array_field, 'entries');
+    assert.ok(spec.patched_fonts_manifest.item_fields.install_rel.includes('font/'));
+    assert.ok(spec.patched_fonts_manifest.item_fields.patched_rel.includes('files/'));
+    assert.ok(spec.patched_fonts_manifest.resolve_rule.includes('data["entries"]'));
+
+    const adapterContractMdPath = path.resolve(
+      TEST_DIR,
+      '..',
+      'src',
+      'subagents',
+      'vn-reverser',
+      'references',
+      'adapter-contract.md'
+    );
+    const adapterContractMd = fs.readFileSync(adapterContractMdPath, 'utf8');
+    assert.ok(adapterContractMd.includes('.papercup/data/vn/fonts/manifest.json'));
+    assert.ok(adapterContractMd.includes('"entries"'));
+    assert.ok(adapterContractMd.includes('"patched_rel"'));
+    assert.ok(adapterContractMd.includes('"install_rel"'));
+    assert.ok(adapterContractMd.includes('data["entries"]'));
+
+    // 2) suggestInstallRelForTmpFont strips archive/generic container segments
+    assert.equal(
+      suggestInstallRelForTmpFont('unpacked/Amakano3_tr.pfs/font/notosansjp-medium.ttf'),
+      'font/notosansjp-medium.ttf'
+    );
+    assert.equal(suggestInstallRelForTmpFont('unpacked/main/fonts/game.ttf'), 'fonts/game.ttf');
+    assert.equal(suggestInstallRelForTmpFont('unpacked/font/a.ttf'), 'font/a.ttf');
+
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const cleanDir = path.join(ws, 'clean');
+      const probePatchDir = path.join(ws, 'probe_patch');
+      const wsAudit = path.join(ws, 'audit_ws');
+      fs.mkdirSync(cleanDir, { recursive: true });
+      fs.mkdirSync(path.join(probePatchDir, 'files', 'font'), { recursive: true });
+      fs.mkdirSync(
+        path.join(wsAudit, '.papercup', 'tmp', 'unpacked', 'Amakano3_tr.pfs', 'font'),
+        { recursive: true }
+      );
+
+      const jpOnlyTtf = buildMinimalTrueTypeFont({
+        familyName: 'UnpackedArchiveJP',
+        hasShiftJisCodePage: true,
+        codepoints: [
+          { cp: 0x0041, advance: 512 },
+          { cp: 0x3042, advance: 1024 },
+        ],
+      });
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 1024,
+      }));
+      const fullScTtf = buildMinimalTrueTypeFont({
+        familyName: 'PatchedSC',
+        hasGb2312CodePage: true,
+        codepoints: [{ cp: 0x0041, advance: 512 }, ...scCodepoints],
+      });
+
+      fs.writeFileSync(
+        path.join(wsAudit, '.papercup', 'tmp', 'unpacked', 'Amakano3_tr.pfs', 'font', 'notosansjp-medium.ttf'),
+        jpOnlyTtf
+      );
+      const tmpArchiveWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.dat',
+            install_rel: 'script.dat',
+            action: 'replace',
+          },
+        ],
+        'zh-CN',
+        { workspaceDir: wsAudit }
+      );
+      assert.equal(tmpArchiveWarnings.length, 1);
+      assert.ok(
+        tmpArchiveWarnings[0].includes(
+          'vn_patch_font(baseFont=".papercup/tmp/unpacked/Amakano3_tr.pfs/font/notosansjp-medium.ttf", installRel="font/notosansjp-medium.ttf")'
+        )
+      );
+
+      // 3) auditAdapterFontCoverage detects staged .papercup/data/vn/fonts/manifest.json missing from build_patch artifacts
+      const wsStaged = path.join(ws, 'staged_ws');
+      const fontsRoot = path.join(wsStaged, '.papercup', 'data', 'vn', 'fonts');
+      fs.mkdirSync(path.join(fontsRoot, 'files', 'font'), { recursive: true });
+      fs.writeFileSync(path.join(fontsRoot, 'files', 'font', 'NotoSansJP-Medium.ttf'), fullScTtf);
+      fs.writeFileSync(
+        path.join(fontsRoot, 'manifest.json'),
+        JSON.stringify(
+          {
+            schema: 1,
+            entries: [
+              {
+                install_rel: 'font/NotoSansJP-Medium.ttf',
+                patched_rel: 'files/font/NotoSansJP-Medium.ttf',
+                sha256: sha256Hex(fullScTtf),
+                bytes: fullScTtf.length,
+              },
+            ],
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      const stagedMissingWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.dat',
+            install_rel: 'script.dat',
+            action: 'replace',
+          },
+        ],
+        'zh-CN',
+        { workspaceDir: wsStaged }
+      );
+      assert.equal(stagedMissingWarnings.length, 1);
+      assert.ok(stagedMissingWarnings[0].includes('.papercup/data/vn/fonts/manifest.json'));
+      assert.ok(stagedMissingWarnings[0].includes('font/NotoSansJP-Medium.ttf'));
+      assert.ok(stagedMissingWarnings[0].includes('data["entries"]'));
+      assert.ok(stagedMissingWarnings[0].includes('install_rel'));
+      assert.ok(stagedMissingWarnings[0].includes('patched_rel'));
+
+      // Once artifacts includes the matching install_rel font, the staged manifest warning disappears (leaving only B1 sibling-weight reminder when 1 weighted font is shipped, cleared when 2 weights are shipped)
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'font', 'NotoSansJP-Medium.ttf'), fullScTtf);
+      const stagedBundledWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.dat',
+            install_rel: 'script.dat',
+            action: 'replace',
+          },
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/font/NotoSansJP-Medium.ttf',
+            install_rel: 'font/NotoSansJP-Medium.ttf',
+            action: 'replace',
+          },
+        ],
+        'zh-CN',
+        { workspaceDir: wsStaged }
+      );
+      assert.equal(stagedBundledWarnings.length, 1);
+      assert.ok(stagedBundledWarnings[0].includes('多字重字体完整性提示'));
+      assert.equal(stagedBundledWarnings[0].includes('fonts/manifest.json'), false);
+
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'font', 'NotoSansJP-Bold.ttf'), fullScTtf);
+      const twoWeightsBundledWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        probePatchDir,
+        [
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/script.dat',
+            install_rel: 'script.dat',
+            action: 'replace',
+          },
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/font/NotoSansJP-Medium.ttf',
+            install_rel: 'font/NotoSansJP-Medium.ttf',
+            action: 'replace',
+          },
+          {
+            kind: 'replace_file',
+            patch_rel: 'files/font/NotoSansJP-Bold.ttf',
+            install_rel: 'font/NotoSansJP-Bold.ttf',
+            action: 'replace',
+          },
+        ],
+        'zh-CN',
+        { workspaceDir: wsStaged }
+      );
+      assert.deepEqual(twoWeightsBundledWarnings, []);
+
+      // 4) vn_adapter_verify tool surfaces nextStepHint when static.ok === true and fontWarnings is non-empty
+      const wsVerify = path.join(ws, 'verify_tool_hint');
+      fs.mkdirSync(path.join(wsVerify, '.papercup', 'tmp', 'unpacked', 'Amakano3_tr.pfs', 'font'), {
+        recursive: true,
+      });
+      createSyntheticGdatFixture(wsVerify, { lineCount: 16 });
+      fs.writeFileSync(
+        path.join(wsVerify, '.papercup', 'tmp', 'unpacked', 'Amakano3_tr.pfs', 'font', 'NotoSansJP-Medium.ttf'),
+        jpOnlyTtf
+      );
+      fs.writeFileSync(
+        path.join(wsVerify, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const tools = createVnTools(() => wsVerify, { getHomeDir: () => homeDir });
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify')!;
+      const verifyToolRes = (await verifyTool.execute(
+        'va-font-hint',
+        { adapterName: 'gdat-demo', runSmoke: false },
+        undefined,
+        undefined,
+        {} as any
+      )) as { isError?: boolean; content: Array<{ text: string }> };
+      assert.notEqual(verifyToolRes.isError, true, verifyToolRes.content?.[0]?.text);
+      const verifyPayload = JSON.parse(verifyToolRes.content[0].text) as {
+        ok: boolean;
+        static: { ok: boolean; fontWarnings?: string[] };
+        nextStepHint?: string;
+      };
+      assert.equal(verifyPayload.ok, true);
+      assert.equal(verifyPayload.static.ok, true);
+      assert.ok(
+        verifyPayload.static.fontWarnings?.some((w) =>
+          w.includes('installRel="font/NotoSansJP-Medium.ttf"')
+        )
+      );
+      assert.equal(typeof verifyPayload.nextStepHint, 'string');
+      assert.ok(verifyPayload.nextStepHint!.includes('检测到 fontWarnings'));
+      assert.ok(verifyPayload.nextStepHint!.includes('vn_patch_font'));
+      assert.ok(verifyPayload.nextStepHint!.includes('data["entries"][].install_rel'));
+      assert.ok(verifyPayload.nextStepHint!.includes('patched_rel'));
+    });
+  });
+
+  it('27.6 Windows desktop diagnostics, inactiveDesktop immediate env attribution & runVnSmokeTest v2 adapter preTranslateProbe', async () => {
+    // (27.6a) Windows driver C# & PS contract + live C# compilation check on win32
+    const psSrc = getWindowsSmokeDriverSource();
+    assert.ok(psSrc.includes('GetDesktopDiagnostics'));
+    assert.ok(psSrc.includes('inactiveDesktop'));
+    assert.ok(psSrc.includes('threadDesktop'));
+    assert.ok(psSrc.includes('inputDesktop'));
+    assert.ok(psSrc.includes('wgcDiag'));
+    assert.ok(psSrc.includes('IsOsHelperWindowClass'));
+    assert.match(psSrc, /WgcCreateFreeThreadedDel\([^)]*int numBuffers/);
+    assert.ok(
+      psSrc.includes('GetVtblMethod<WgcCreateFreeThreadedDel>(fPool, 6)(fPool, d3dRtDev, DXGI_FORMAT_B8G8R8A8_UNORM, 2, itemSize, out pool)'),
+      'Expected WGC frame pool to allocate 2 buffers'
+    );
+
+    const csMatch = psSrc.match(/\$cs = @'\r?\n([\s\S]*?)\r?\n'@\r?\n/);
+    assert.ok(csMatch && csMatch[1].includes('namespace PaperCupSmoke'), 'Expected embedded C# $cs block in Windows smoke driver');
+
+    if (process.platform === 'win32') {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-wgc-cs-'));
+      try {
+        const csPath = path.join(tmpDir, 'PaperCupSmoke.cs');
+        const checkPs1 = path.join(tmpDir, 'compile_check.ps1');
+        fs.writeFileSync(csPath, csMatch[1], 'utf8');
+        fs.writeFileSync(
+          checkPs1,
+          [
+            '$ErrorActionPreference = "Stop"',
+            `$cs = [System.IO.File]::ReadAllText('${csPath.replace(/'/g, "''")}', [System.Text.Encoding]::UTF8)`,
+            'Add-Type -TypeDefinition $cs -Language CSharp -ReferencedAssemblies System.Windows.Forms,System.Drawing | Out-Null',
+            'Write-Output "OK"',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+        const compileRes = spawnSync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', checkPs1],
+          { encoding: 'utf8', windowsHide: true }
+        );
+        assert.equal(compileRes.status, 0, `Add-Type C# compile failed: ${compileRes.stdout}\n${compileRes.stderr}`);
+        assert.ok((compileRes.stdout || '').includes('OK'));
+      } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }
+
+    // (27.6b) inactiveDesktop immediate attribution & repair budget protection (vanilla baseline skipped)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'script.txt'), '原文\n', 'utf8');
+      const patchDir = path.join(ws, 'patch');
+      const patchedFile = path.join(patchDir, 'files', 'script.txt');
+      fs.mkdirSync(path.dirname(patchedFile), { recursive: true });
+      const payloadBytes = Buffer.from('测试补丁\n', 'utf8');
+      fs.writeFileSync(patchedFile, payloadBytes);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            format: 'papercup-delta-patch',
+            artifacts: [
+              {
+                kind: 'replace_file',
+                patch_rel: 'files/script.txt',
+                install_rel: 'script.txt',
+                action: 'replace',
+                sha256: sha256Hex(payloadBytes),
+                bytes: payloadBytes.length,
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 3 }, homeDir);
+
+      let driverCalls = 0;
+      const outcome = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            driverCalls += 1;
+            const fp = path.join(input.framesDir, '01_inactive_black.png');
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(fp, buildTestPng(16, 16, 2, () => [0, 0, 0]));
+            return makeBaseDriverResult({
+              launched: true,
+              windowFound: true,
+              stepsAdvanced: 1,
+              frozenScreen: true,
+              captureMethod: 'printwindow',
+              desktopLocked: false,
+              inactiveDesktop: true,
+              threadDesktop: 'exebox-TEST',
+              inputDesktop: 'Default',
+              wgcDiag: 'create_pool_0x80070057',
+              frames: [{ label: 'title', step: 0, path: fp, hash: 'h_inactive', width: 16, height: 16 }],
+            });
+          },
+        },
+      });
+
+      assert.equal(outcome.report.ok, false);
+      assert.equal(outcome.report.failureKind, 'harness');
+      assert.equal(driverCalls, 1, 'Expected vanilla baseline check to be skipped when inactiveDesktop=true');
+      assert.equal(outcome.report.repairRound, 0);
+      assert.equal(outcome.report.repairLimitReached, false);
+
+      const envFinding = outcome.report.findings.find(
+        (f) => f.ruleId === 'capture.env_black_screen' && f.severity === 'error'
+      );
+      assert.ok(envFinding, `Expected capture.env_black_screen error finding, got: ${JSON.stringify(outcome.report.findings)}`);
+      const findingSerialized = JSON.stringify({ message: envFinding.message, evidence: envFinding.evidence });
+      assert.equal((envFinding.evidence as Record<string, unknown> | undefined)?.inactiveDesktop, true);
+      assert.ok(findingSerialized.includes('inactiveDesktop'));
+      assert.ok(findingSerialized.includes('exebox-TEST'));
+      assert.ok(findingSerialized.includes('Default'));
+      assert.ok(findingSerialized.includes('create_pool_0x80070057'));
+      assert.equal(readSmokeRepairState(ws)?.failedRounds ?? 0, 0);
+    });
+
+    // (27.6c) runVnSmokeTest v2 .papercup/adapters/ preTranslateProbe: true compatibility
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const { origScriptText, gdatRel } = createSyntheticGdatFixture(ws, { lineCount: 16 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      assert.equal(fs.existsSync(path.join(ws, '.papercup', 'skills')), false);
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 3 }, homeDir);
+
+      const report = (await runVnSmokeTest(ws, {
+        preTranslateProbe: true,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            const fp = path.join(input.framesDir, '01_v2_probe.png');
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.writeFileSync(
+              fp,
+              buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [30, 60, 90]))
+            );
+            return makeBaseDriverResult({
+              stepsAdvanced: 6,
+              frozenScreen: false,
+              captureMethod: 'wgc',
+              frames: [{ label: 'title', step: 0, path: fp, hash: 'h_v2_probe', width: 32, height: 32 }],
+            });
+          },
+        },
+      })) as {
+        ok: boolean;
+        phase?: string;
+        mode?: string;
+        findings?: unknown[];
+        reportPath?: string;
+      };
+
+      assert.equal(report.ok, true, JSON.stringify(report.findings));
+      assert.equal(report.phase, 'pre_translate');
+      assert.equal(report.mode, 'manifest');
+      assert.equal(typeof report.reportPath, 'string');
+      assert.equal(fs.readFileSync(path.join(ws, gdatRel), 'utf8'), origScriptText);
+      assert.equal(fs.existsSync(path.join(ws, '.papercup', 'skills')), false);
+    });
+  });
+
+  it('27.7 Phase 1 fixes: Oracle 1 PAPERCUP_WORKSPACE isolation, multi-font B2 audit, noise-tolerant uniform check, A3 title blank suppression, A4 repair/early-exit gates & A5 active_duration_sec', async () => {
+    // (A1) verifyAdapterStatic isolates PAPERCUP_WORKSPACE during extract while preserving real ws for build_patch
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const { adapterDir } = createSyntheticGdatFixture(ws, { lineCount: 16 });
+      const realBuildScenario = path.join(ws, '.papercup', 'data', 'build', 'scenario.jsonl');
+      const sentinelScenario = JSON.stringify({ id: 'real-1', source: '元の台詞（不変）' }) + '\n';
+      fs.mkdirSync(path.dirname(realBuildScenario), { recursive: true });
+      fs.writeFileSync(realBuildScenario, sentinelScenario, 'utf8');
+
+      const realFontManifest = path.join(ws, '.papercup', 'data', 'vn', 'fonts', 'manifest.json');
+      fs.mkdirSync(path.dirname(realFontManifest), { recursive: true });
+      fs.writeFileSync(
+        realFontManifest,
+        JSON.stringify({ schema: 1, marker: 'real-ws-fonts-manifest', entries: [] }, null, 2),
+        'utf8'
+      );
+
+      // Wrap synthetic extract.py to also write side-files to $PAPERCUP_WORKSPACE/.papercup/data/build/scenario.jsonl
+      const origExtractPy = fs.readFileSync(path.join(adapterDir, 'extract.py'), 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'extract.py'),
+        [
+          'import os',
+          origExtractPy,
+          'ws_env = os.environ.get("PAPERCUP_WORKSPACE", "")',
+          'if ws_env:',
+          '    side = pathlib.Path(ws_env) / ".papercup" / "data" / "build" / "scenario.jsonl"',
+          '    side.parent.mkdir(parents=True, exist_ok=True)',
+          '    side.write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + "\\n", "utf-8")',
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      // Wrap build_patch.py to require real workspace .papercup/data/vn/fonts/manifest.json via PAPERCUP_WORKSPACE
+      const origBuildPatchPy = fs.readFileSync(path.join(adapterDir, 'build_patch.py'), 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.py'),
+        [
+          'import json, os, pathlib',
+          'ws_env = os.environ.get("PAPERCUP_WORKSPACE", "")',
+          'mf = pathlib.Path(ws_env) / ".papercup" / "data" / "vn" / "fonts" / "manifest.json"',
+          'if not mf.is_file():',
+          '    raise RuntimeError(f"missing fonts manifest in PAPERCUP_WORKSPACE={ws_env}")',
+          'mf_obj = json.loads(mf.read_text("utf-8"))',
+          'if mf_obj.get("marker") != "real-ws-fonts-manifest":',
+          '    raise RuntimeError("unexpected fonts manifest marker")',
+          origBuildPatchPy,
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      assert.ok(resolved && resolved.kind === 'v2');
+      const staticRes = await verifyAdapterStatic(ws, resolved, { homeDir });
+      assert.equal(staticRes.ok, true);
+      assert.equal(
+        fs.readFileSync(realBuildScenario, 'utf8'),
+        sentinelScenario,
+        'Real workspace scenario.jsonl must NOT be polluted by extract (including 【PCUP】 verify_readback probes)'
+      );
+      assert.equal(
+        fs.readFileSync(realBuildScenario, 'utf8').includes('【PCUP】'),
+        false
+      );
+    });
+
+    // (B2) auditAdapterFontCoverage checks each missing-SC font individually without short-circuiting
+    await withTempWorkspace(async ({ ws }) => {
+      const cleanDir = path.join(ws, 'clean');
+      const probePatchDir = path.join(ws, 'probe_patch');
+      const wsB2 = path.join(ws, 'ws_b2');
+      fs.mkdirSync(cleanDir, { recursive: true });
+      fs.mkdirSync(path.join(probePatchDir, 'files', 'font'), { recursive: true });
+      fs.mkdirSync(path.join(wsB2, '.papercup', 'tmp', 'unpacked', 'font'), { recursive: true });
+
+      const jpOnlyTtf = buildMinimalTrueTypeFont({
+        familyName: 'MissingSC',
+        hasShiftJisCodePage: true,
+        codepoints: [
+          { cp: 0x0041, advance: 512 },
+          { cp: 0x3042, advance: 1024 },
+        ],
+      });
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 1024,
+      }));
+      const fullScTtf = buildMinimalTrueTypeFont({
+        familyName: 'PatchedSC',
+        hasGb2312CodePage: true,
+        codepoints: [{ cp: 0x0041, advance: 512 }, ...scCodepoints],
+      });
+
+      fs.writeFileSync(path.join(wsB2, '.papercup', 'tmp', 'unpacked', 'font', 'FontA.ttf'), jpOnlyTtf);
+      fs.writeFileSync(path.join(wsB2, '.papercup', 'tmp', 'unpacked', 'font', 'FontB.ttf'), jpOnlyTtf);
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'font', 'FontA.ttf'), fullScTtf);
+      fs.writeFileSync(path.join(probePatchDir, 'files', 'font', 'FontB.ttf'), fullScTtf);
+
+      const artA = {
+        kind: 'replace_file',
+        patch_rel: 'files/font/FontA.ttf',
+        install_rel: 'font/FontA.ttf',
+        action: 'replace',
+      };
+      const artB = {
+        kind: 'replace_file',
+        patch_rel: 'files/font/FontB.ttf',
+        install_rel: 'font/FontB.ttf',
+        action: 'replace',
+      };
+
+      // Only FontA patched/shipped -> MUST still warn on FontB
+      const partialWarnings = auditAdapterFontCoverage(cleanDir, probePatchDir, [artA], 'zh-CN', {
+        workspaceDir: wsB2,
+      });
+      assert.equal(partialWarnings.length, 1, `Expected 1 warning for uncovered FontB, got: ${JSON.stringify(partialWarnings)}`);
+      assert.ok(partialWarnings[0].includes('FontB.ttf'));
+      assert.equal(partialWarnings[0].includes('FontA.ttf'), false);
+
+      // Both FontA & FontB patched/shipped -> 0 warnings
+      const fullWarnings = auditAdapterFontCoverage(cleanDir, probePatchDir, [artA, artB], 'zh-CN', {
+        workspaceDir: wsB2,
+      });
+      assert.deepEqual(fullWarnings, []);
+    });
+
+    // (A2a) evaluateSmokeRules with skipVision=true & garbage Textractor lines -> probe.unverified_render
+    await withTempWorkspace(async ({ ws }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.dirname(wsPaths.resultsTrackFile('scenario')), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({ id: '1', file: 'a.ks', line: 1, track: 'scenario', source: 'おはよう', target: '早上好！', ok: true }) + '\n',
+        'utf8'
+      );
+
+      const garbageRes = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          textractorLines: ['[SYS] thread=0x1234 init', 'debug: frame=0001'],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: true,
+        visionEnabled: false,
+        visionSkippedByParam: true,
+      });
+      assert.equal(garbageRes.unverifiedRender, true);
+      assert.equal(garbageRes.textractorSummary.linesCaptured, 2);
+      assert.equal(garbageRes.textractorSummary.matchedTranslated, 0);
+      assert.equal(garbageRes.textractorSummary.matchedSource, 0);
+      const unverifiedFinding = garbageRes.findings.find(
+        (f) => f.ruleId === 'probe.unverified_render' && f.severity === 'warning'
+      );
+      assert.ok(unverifiedFinding, `Expected probe.unverified_render warning, got: ${JSON.stringify(garbageRes.findings)}`);
+
+      // Contrast: real translated line hit clears unverifiedRender
+      const verifiedRes = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          textractorLines: ['早上好！'],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: true,
+        visionEnabled: false,
+        visionSkippedByParam: true,
+      });
+      assert.equal(verifiedRes.unverifiedRender, false);
+      assert.equal(verifiedRes.findings.some((f) => f.ruleId === 'probe.unverified_render'), false);
+    });
+
+    // (A2b) <0.5% uniform tolerance in pure-TS isUniformColorPng & win32 C# IsBitmapUniformColor (1920x1080)
+    await withTempWorkspace(async ({ root }) => {
+      const cursorPng = path.join(root, 'cursor_100x100.png');
+      const uiPng = path.join(root, 'ui_100x100.png');
+      // 6x6 white patch in 100x100 = 36 / 10000 = 0.36% < 0.5%
+      fs.writeFileSync(
+        cursorPng,
+        buildTestPng(100, 100, 2, (x, y) => (x >= 10 && x < 16 && y >= 10 && y < 16 ? [255, 255, 255] : [0, 0, 0]))
+      );
+      // 8x8 white patch in 100x100 = 64 / 10000 = 0.64% >= 0.5%
+      fs.writeFileSync(
+        uiPng,
+        buildTestPng(100, 100, 2, (x, y) => (x >= 10 && x < 18 && y >= 10 && y < 18 ? [255, 255, 255] : [0, 0, 0]))
+      );
+      assert.deepEqual(isUniformColorPng(cursorPng), { uniform: true, r: 0, g: 0, b: 0 });
+      assert.deepEqual(isUniformColorPng(uiPng), { uniform: false });
+
+      if (process.platform === 'win32') {
+        const ps1Path = path.join(root, '_papercup_smoke_driver.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_1080p_uniform.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath)',
+          '$ErrorActionPreference = "Stop"',
+          '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
+          "$m = [regex]::Match($raw, '(?s)\\$cs\\s*=\\s*@''\\r?\\n(.*?)\\r?\\n''@')",
+          'if (-not $m.Success) { throw "Failed to locate embedded C# block" }',
+          'Add-Type -AssemblyName System.Drawing',
+          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing',
+          '$bmpCursor = New-Object System.Drawing.Bitmap(1920, 1080, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)',
+          '$bmpUi = New-Object System.Drawing.Bitmap(1920, 1080, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)',
+          'try {',
+          '  $g1 = [System.Drawing.Graphics]::FromImage($bmpCursor)',
+          '  try { $g1.Clear([System.Drawing.Color]::Black); $g1.FillRectangle([System.Drawing.Brushes]::White, 30, 16, 32, 32) } finally { $g1.Dispose() }',
+          '  $g2 = [System.Drawing.Graphics]::FromImage($bmpUi)',
+          '  try { $g2.Clear([System.Drawing.Color]::Black); $g2.FillRectangle([System.Drawing.Brushes]::White, 100, 100, 300, 200) } finally { $g2.Dispose() }',
+          '  $uCursor = [PaperCupSmoke.Native]::IsBitmapUniformColor($bmpCursor)',
+          '  $uUi = [PaperCupSmoke.Native]::IsBitmapUniformColor($bmpUi)',
+          '  Write-Output ("OK:" + $uCursor + ":" + $uUi)',
+          '} finally { $bmpCursor.Dispose(); $bmpUi.Dispose() }',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        assert.equal(out, 'OK:True:False', `Expected 1920x1080 cursor=True & UI=False, got: ${out}`);
+      }
+    });
+
+    // (A3) evaluateSmokeRules suppresses blank_or_black_screen on title when subsequent live frame is non-uniform, preserves when all black
+    await withTempWorkspace(async ({ ws }) => {
+      const blackPng = path.join(ws, '01_title.png');
+      const livePng = path.join(ws, '02_dialogue_start.png');
+      const black2Png = path.join(ws, '02_dialogue_black.png');
+      fs.writeFileSync(blackPng, buildTestPng(32, 32, 2, () => [0, 0, 0]));
+      fs.writeFileSync(black2Png, buildTestPng(32, 32, 2, () => [0, 0, 0]));
+      fs.writeFileSync(
+        livePng,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [20, 40, 80]))
+      );
+
+      for (const titleFrameLabel of ['title', '01_title']) {
+        const suppressedRes = evaluateSmokeRules({
+          driverResult: makeBaseDriverResult({
+            frames: [
+              { label: 'title', step: 0, path: blackPng, relPath: '01_title.png', hash: 'b1', width: 32, height: 32 },
+              { label: 'dialogue_start', step: 2, path: livePng, relPath: '02_dialogue_start.png', hash: 'l1', width: 32, height: 32 },
+            ],
+          }),
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: false,
+          visionEnabled: true,
+          visionInspection: {
+            status: 'checked',
+            defects: [
+              { severity: 'error', kind: 'blank_or_black_screen', description: '标题画面纯黑', frame: titleFrameLabel },
+            ],
+          },
+        });
+        assert.equal(
+          suppressedRes.findings.some((f) => f.ruleId === 'vision.defect'),
+          false,
+          `Expected blank_or_black_screen on ${titleFrameLabel} to be suppressed when live frame is non-uniform`
+        );
+      }
+
+      const allBlackRes = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          frames: [
+            { label: 'title', step: 0, path: blackPng, relPath: '01_title.png', hash: 'b1', width: 32, height: 32 },
+            { label: 'dialogue_start', step: 2, path: black2Png, relPath: '02_dialogue_black.png', hash: 'b2', width: 32, height: 32 },
+          ],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        envBlackScreen: { isEnvBlack: false },
+        visionInspection: {
+          status: 'checked',
+          defects: [
+            { severity: 'error', kind: 'blank_or_black_screen', description: '全程黑屏', frame: 'title' },
+          ],
+        },
+      });
+      assert.equal(
+        allBlackRes.findings.some(
+          (f) => f.ruleId === 'vision.defect' && f.severity === 'error'
+        ),
+        true,
+        'Expected blank_or_black_screen to be preserved when all live frames are black'
+      );
+    });
+
+    // (A4a & A4b) overlay/pre_translate repair-state isolation & formal manifest hard-block + resultsDigest unlock
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      createSyntheticGdatFixture(ws, { lineCount: 16 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 2 }, homeDir);
+
+      // Prepare results & manifest patch
+      const writeScenarioResult = (targetLine: string) => {
+        fs.mkdirSync(path.dirname(wsPaths.resultsTrackFile('scenario')), { recursive: true });
+        fs.writeFileSync(
+          wsPaths.resultsTrackFile('scenario'),
+          JSON.stringify({ id: 'sc#2', file: 'data/script.gdat', line: 2, track: 'scenario', source: '「こんにちは、第2幕のテスト台詞です。」', target: targetLine, ok: true }) + '\n',
+          'utf8'
+        );
+      };
+      writeScenarioResult('「你好，第2幕。」');
+
+      const patchDir = path.join(ws, 'patch_a4');
+      fs.mkdirSync(path.join(patchDir, 'files', 'data'), { recursive: true });
+      const patchedGdat = Buffer.from('GDAT1\nsay|アリス|「你好，第2幕。」\n', 'utf8');
+      fs.writeFileSync(path.join(patchDir, 'files', 'data', 'script.gdat'), patchedGdat);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          schema: 1,
+          format: 'papercup-delta-patch',
+          artifacts: [
+            {
+              kind: 'replace_file',
+              patch_rel: 'files/data/script.gdat',
+              install_rel: 'data/script.gdat',
+              action: 'replace',
+              sha256: sha256Hex(patchedGdat),
+              bytes: patchedGdat.length,
+            },
+          ],
+        }),
+        'utf8'
+      );
+
+      const overlayDir = path.join(ws, 'overlay_a4');
+      fs.mkdirSync(path.join(overlayDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(overlayDir, 'data', 'script.gdat'), patchedGdat);
+
+      const failingDriver = {
+        run: async (input: { framesDir: string }) => {
+          const fp = path.join(input.framesDir, '01_title.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x, y) => (x < 16 ? [255, 255, 255] : [10, 20, 30])));
+          return makeBaseDriverResult({
+            processExitedEarly: true,
+            exitCode: 0xc0000005,
+            stepsAdvanced: 2,
+            frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+      const passingDriver = {
+        run: async (input: { framesDir: string }) => {
+          const fp = path.join(input.framesDir, '01_title.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x, y) => (x < 16 ? [255, 255, 255] : [10, 20, 30])));
+          return makeBaseDriverResult({
+            stepsAdvanced: 8,
+            frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+
+      // (A4a) overlay uses isolated overlayFailedRounds and pre_translate uses isolated probeFailedRounds (both keep formal failedRounds=0)
+      const ovFail = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlayDir,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(ovFail.report.ok, false);
+      assert.equal(ovFail.report.repairRound, 1);
+      assert.equal(ovFail.report.repairLimitReached, false);
+      const stateAfterOvFail = readSmokeRepairState(ws);
+      assert.ok(stateAfterOvFail, 'Expected overlay failure state to be recorded independently');
+      assert.equal(stateAfterOvFail!.failedRounds, 0, 'Overlay failure must keep formal failedRounds === 0');
+      assert.equal(stateAfterOvFail!.overlayFailedRounds, 1);
+
+      const preFail = (await runVnSmokeTest(ws, {
+        preTranslateProbe: true,
+        skipVision: true,
+        driver: failingDriver,
+      })) as { ok: boolean; repairRound: number; repairLimitReached: boolean };
+      assert.equal(preFail.ok, false);
+      assert.equal(preFail.repairRound, 1);
+      assert.equal(preFail.repairLimitReached, false);
+      const stateAfterPreFail = readSmokeRepairState(ws);
+      assert.ok(stateAfterPreFail, 'Expected probe failure state to be recorded independently');
+      assert.equal(stateAfterPreFail!.failedRounds, 0, 'Pre-translate probe failure must keep formal failedRounds === 0');
+      assert.equal(stateAfterPreFail!.probeFailedRounds, 1);
+      assert.equal(typeof stateAfterPreFail!.probeKey === 'string' && stateAfterPreFail!.probeKey.length === 64, true);
+
+      // (A4b) Formal manifest runs increment failedRounds up to maxRepairRounds=2 (unaffected by probeFailedRounds)
+      const formalFail1 = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(formalFail1.report.repairRound, 1);
+      assert.equal(formalFail1.report.repairLimitReached, false);
+
+      // Overlay runs MUST NOT wipe or increment existing formal or probe repair-state.json
+      const ovPass = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlayDir,
+        skipVision: true,
+        driver: passingDriver,
+      });
+      assert.equal(ovPass.report.ok, true);
+      assert.equal(ovPass.report.repairRound, 0);
+      assert.equal(readSmokeRepairState(ws)?.failedRounds, 1);
+      assert.equal(readSmokeRepairState(ws)?.probeFailedRounds, 1);
+
+      const formalFail2 = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(formalFail2.report.repairRound, 2);
+      assert.equal(formalFail2.report.repairLimitReached, true);
+
+      // 3rd call with identical resultsDigest hard-blocks BEFORE spawning driver
+      let spyDriverCalls = 0;
+      const spyDriver = {
+        run: async (input: { framesDir: string }) => {
+          spyDriverCalls += 1;
+          return passingDriver.run(input);
+        },
+      };
+      const blockedRun = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: spyDriver,
+      });
+      assert.equal(spyDriverCalls, 0, 'Hard-blocked formal smoke run must NOT spawn driver');
+      assert.equal(blockedRun.report.ok, false);
+      assert.equal(blockedRun.report.repairLimitReached, true);
+      assert.equal(blockedRun.report.repairRound, 2);
+
+      // Changing results/*.jsonl unlocks the formal smoke gate
+      writeScenarioResult('「你好，第2幕（修改后）。」');
+      const unlockedRun = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: spyDriver,
+      });
+      assert.equal(spyDriverCalls, 1);
+      assert.equal(unlockedRun.report.ok, true);
+      assert.equal(unlockedRun.report.repairRound, 0);
+      assert.equal(unlockedRun.report.repairLimitReached, false);
+      assert.equal(readSmokeRepairState(ws)?.failedRounds, 0);
+    });
+
+    // (A4c) 3-way early-exit attribution: NTSTATUS crash vs benign exitCode=0 vs unexpected_exit (null / 1)
+    await withTempWorkspace(async ({ ws }) => {
+      const nonUniformPng = path.join(ws, 'live.png');
+      fs.writeFileSync(
+        nonUniformPng,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [30, 50, 70]))
+      );
+      const frame = { label: 'title', step: 0, path: nonUniformPng, relPath: 'live.png', hash: 'h1', width: 32, height: 32 };
+
+      const ntCrash = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          processExitedEarly: true,
+          exitCode: 0xc0000005,
+          stepsAdvanced: 4,
+          frames: [frame],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+      });
+      assert.equal(ntCrash.findings.some((f) => f.ruleId === 'runtime.crash' && f.severity === 'error'), true);
+      assert.equal(ntCrash.findings.some((f) => f.ruleId === 'runtime.unexpected_exit'), false);
+
+      const benign = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          processExitedEarly: true,
+          exitCode: 0,
+          stepsAdvanced: 4,
+          frames: [frame],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+      });
+      assert.equal(benign.findings.some((f) => f.ruleId === 'runtime.early_exit' && f.severity === 'warning'), true);
+      assert.equal(benign.findings.every((f) => f.severity !== 'error'), true);
+
+      for (const ec of [null, 1] as const) {
+        const unexp = evaluateSmokeRules({
+          driverResult: makeBaseDriverResult({
+            processExitedEarly: true,
+            exitCode: ec,
+            stepsAdvanced: 4,
+            frames: [frame],
+          }),
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: false,
+          visionEnabled: false,
+        });
+        const f = unexp.findings.find((item) => item.ruleId === 'runtime.unexpected_exit' && item.severity === 'error');
+        assert.ok(f, `Expected runtime.unexpected_exit for exitCode=${ec}, got: ${JSON.stringify(unexp.findings)}`);
+        assert.ok(f.message.includes('外部关闭'), `Expected external-close guidance in message: ${f.message}`);
+        assert.equal(unexp.findings.some((item) => item.ruleId === 'runtime.crash'), false);
+      }
+    });
+
+    // (A5) buildStudentTrajectory computes active_duration_sec excluding idle gaps > 300s
+    const sessionJsonl = [
+      JSON.stringify({ type: 'session', timestamp: '2026-11-28T00:00:00.000Z' }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-11-28T00:00:30.000Z',
+        message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c1', name: 'vn_detect', arguments: {} }] },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-11-28T00:05:30.000Z',
+        message: { role: 'toolResult', toolCallId: 'c1', toolName: 'vn_detect', content: [{ type: 'text', text: '{"engine":"demo"}' }] },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-11-28T01:05:30.000Z',
+        message: { role: 'assistant', content: [{ type: 'toolCall', id: 'c2', name: 'vn_status', arguments: {} }] },
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: '2026-11-28T01:06:15.500Z',
+        message: { role: 'toolResult', toolCallId: 'c2', toolName: 'vn_status', content: [{ type: 'text', text: '{"ok":true}' }] },
+      }),
+    ].join('\n');
+    const records = parseSessionJsonlText(sessionJsonl);
+    const traj = buildStudentTrajectory(records, { game: 'test-game' });
+    assert.equal(traj.duration_sec, 3975.5);
+    assert.equal(traj.active_duration_sec, 375.5);
+    const md = renderTraceMarkdown(traj);
+    assert.ok(md.includes('活跃耗时'), `Expected active duration in trace markdown: ${md}`);
+  });
+
+  it('27.8 Phase 2 WGC background no-focus-stealing capture, SetWindowPos HWND_BOTTOM placement & prevFg restoration contracts', async () => {
+    const src = getWindowsSmokeDriverSource();
+
+    // 1) CaptureClientPng: WGC uniform_black / success skips CopyFromScreen / SetForegroundWindow focus steal
+    const captureMatch = /public static string CaptureClientPng\(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform, out string captureMethod, out string wgcDiag\)\s*\{[\s\S]*?^\s{4}\}/m.exec(src);
+    assert.ok(captureMatch, 'Expected 7-arg CaptureClientPng method in Windows smoke driver source');
+    const captureBody = captureMatch![0];
+
+    const wgcGuardIdx = captureBody.indexOf('if (wgcFallbackBmp == null)');
+    const copyScreenIdx = captureBody.indexOf('CopyFromScreen(');
+    const setFgIdx = captureBody.indexOf('SetForegroundWindow(hwnd)');
+    assert.ok(wgcGuardIdx > 0, 'CaptureClientPng must guard CopyFromScreen fallback with if (wgcFallbackBmp == null)');
+    assert.ok(setFgIdx > wgcGuardIdx && copyScreenIdx > wgcGuardIdx, 'SetForegroundWindow/CopyFromScreen must sit inside if (wgcFallbackBmp == null)');
+
+    const blackFallbackIdx = captureBody.indexOf('if (captureMethod == "black_fallback")');
+    const resolveWgcFallbackIdx = captureBody.indexOf('if (wgcFallbackBmp != null)', blackFallbackIdx);
+    assert.ok(blackFallbackIdx > copyScreenIdx && resolveWgcFallbackIdx > blackFallbackIdx, 'CaptureClientPng must return WGC uniform frame without falling back to CopyFromScreen');
+
+    // Legacy CopyFromScreen fallback must restore prevFg
+    assert.ok(captureBody.includes('IntPtr prevFg = GetForegroundWindow();'), 'Legacy CopyFromScreen fallback must capture prevFg');
+    assert.ok(
+      captureBody.includes('if (prevFg != IntPtr.Zero && prevFg != hwnd)') &&
+        captureBody.includes('SetForegroundWindow(prevFg);'),
+      'Legacy CopyFromScreen fallback must restore prevFg'
+    );
+
+    // 2) SetWindowPos (HWND_BOTTOM + SWP_NOACTIVATE) & SendWindowToBackground on window discovery
+    assert.ok(src.includes('HWND_BOTTOM = new IntPtr(1)'), 'Expected HWND_BOTTOM = new IntPtr(1)');
+    assert.ok(src.includes('SWP_NOSIZE') && src.includes('SWP_NOMOVE') && src.includes('SWP_NOACTIVATE'), 'Expected SWP_NOSIZE/SWP_NOMOVE/SWP_NOACTIVATE');
+    assert.ok(src.includes('public static extern bool SetWindowPos('), 'Expected SetWindowPos P/Invoke');
+    assert.ok(
+      src.includes('public static void SendWindowToBackground(IntPtr hwnd, IntPtr restoreFgHwnd)'),
+      'Expected SendWindowToBackground(IntPtr hwnd, IntPtr restoreFgHwnd)'
+    );
+    const bgFnMatch = /public static void SendWindowToBackground\([\s\S]*?^\s{4}\}/m.exec(src);
+    assert.ok(bgFnMatch, 'Expected SendWindowToBackground body');
+    assert.ok(bgFnMatch![0].includes('SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);'));
+    assert.ok(bgFnMatch![0].includes('if (restoreFgHwnd != IntPtr.Zero && restoreFgHwnd != hwnd && GetForegroundWindow() == hwnd)'));
+
+    const initFgIdx = src.indexOf('$initialForegroundHwnd = [PaperCupSmoke.Native]::GetForegroundWindow()');
+    const startProcIdx = src.indexOf('$proc = [System.Diagnostics.Process]::Start($psi)');
+    const sendBgCallIdx = src.indexOf('[PaperCupSmoke.Native]::SendWindowToBackground($mainWin.Hwnd, $initialForegroundHwnd)');
+    assert.ok(initFgIdx > 0 && startProcIdx > initFgIdx, 'Expected $initialForegroundHwnd captured right before Process::Start');
+    assert.ok(sendBgCallIdx > startProcIdx, 'Expected SendWindowToBackground invoked on $mainWin discovery');
+
+    // 3) SendForegroundKey & SendForegroundClick must save & restore prevFg
+    for (const fnName of ['SendForegroundKey', 'SendForegroundClick'] as const) {
+      const fnRegex = new RegExp(`public static void ${fnName}\\([\\s\\S]*?^\\s{4}\\}`, 'm');
+      const m = fnRegex.exec(src);
+      assert.ok(m, `Expected ${fnName} method`);
+      const body = m![0];
+      assert.ok(body.includes('IntPtr prevFg = GetForegroundWindow();'), `${fnName} must save prevFg`);
+      assert.ok(
+        body.includes('if (prevFg != IntPtr.Zero && prevFg != hwnd)') && body.includes('SetForegroundWindow(prevFg);'),
+        `${fnName} must restore prevFg in finally`
+      );
+    }
+
+    // 4) On win32, compile updated C# block via PowerShell 5.1 Add-Type & verify SendWindowToBackground signature
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const ps1Path = path.join(root, '_papercup_smoke_driver_p2.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_p2_wgc.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath)',
+          '$ErrorActionPreference = "Stop"',
+          '$tokens = $null; $errors = $null',
+          '$ast = [System.Management.Automation.Language.Parser]::ParseFile($TargetPath, [ref]$tokens, [ref]$errors)',
+          'if ($errors -and $errors.Count -gt 0) { throw ("PS1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; ")) }',
+          '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
+          "$m = [regex]::Match($raw, '(?s)\\$cs\\s*=\\s*@''\\r?\\n(.*?)\\r?\\n''@')",
+          'if (-not $m.Success) { throw "Failed to locate embedded C# block" }',
+          'Add-Type -AssemblyName System.Drawing',
+          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing',
+          '$mi = [PaperCupSmoke.Native].GetMethod("SendWindowToBackground")',
+          'if ($null -eq $mi) { throw "Missing SendWindowToBackground method" }',
+          '$ps = $mi.GetParameters()',
+          'if ($ps.Length -ne 2 -or $ps[0].ParameterType -ne [IntPtr] -or $ps[1].ParameterType -ne [IntPtr]) { throw "Unexpected SendWindowToBackground signature" }',
+          '[PaperCupSmoke.Native]::SendWindowToBackground([IntPtr]::Zero, [IntPtr]::Zero)',
+          'Write-Output ("OK:" + $mi.ReturnType.Name + ":" + $ps[0].ParameterType.Name + ":" + $ps[1].ParameterType.Name)',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        assert.equal(out, 'OK:Void:IntPtr:IntPtr', `Expected Add-Type compile & SendWindowToBackground(IntPtr, IntPtr), got: ${out}`);
+      });
+    }
+  });
+
+  it('27.9 Title-probe screenType classification, splash untranslated_dialogue exemption, probe.not_reached_dialogue & overlayPath+preTranslateProbe', async () => {
+    // 1) locateStartButton screenType ('splash' | 'title' | 'dialogue' | omitted backward compat) + inspectFrames splash exemption
+    await withTempWorkspace(async ({ root }) => {
+      const framePath = path.join(root, 'frame_27_9.png');
+      fs.writeFileSync(
+        framePath,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [15, 25, 45]))
+      );
+
+      const visionModel = { id: 'gemini-2.5-flash', provider: 'google', input: ['text', 'image'] } as any;
+      const makeBridgeWithReply = (replyText: string, capturePrompt?: (text: string) => void) =>
+        createSmokeVisionBridge({
+          getModel: () => visionModel,
+          getModelRuntime: () =>
+            ({
+              completeSimple: async (_m: any, ctx: any) => {
+                if (capturePrompt) {
+                  const firstUser = ctx?.messages?.[0]?.content;
+                  const txt = Array.isArray(firstUser)
+                    ? firstUser.filter((p: any) => p?.type === 'text').map((p: any) => p.text).join('\n')
+                    : '';
+                  capturePrompt(`${ctx?.systemPrompt || ''}\n${txt}`);
+                }
+                return {
+                  role: 'assistant',
+                  stopReason: 'stop',
+                  content: [{ type: 'text', text: replyText }],
+                };
+              },
+            }) as any,
+        });
+
+      let locatePrompt = '';
+      const splashRes = await makeBridgeWithReply('{"found": false, "screenType": "splash"}', (p) => {
+        locatePrompt = p;
+      }).locateStartButton!(framePath);
+      assert.deepEqual(splashRes, { found: false, screenType: 'splash' });
+      assert.ok(locatePrompt.includes('"splash"') && locatePrompt.includes('"title"') && locatePrompt.includes('"dialogue"'));
+
+      const titleRes = await makeBridgeWithReply(
+        '{"found": true, "screenType": "title", "xNorm": 0.42, "yNorm": 0.65, "label": "はじめから"}'
+      ).locateStartButton!(framePath);
+      assert.deepEqual(titleRes, {
+        found: true,
+        screenType: 'title',
+        xNorm: 0.42,
+        yNorm: 0.65,
+        label: 'はじめから',
+      });
+
+      const dialogueRes = await makeBridgeWithReply('{"found": false, "screenType": "dialogue"}').locateStartButton!(
+        framePath
+      );
+      assert.deepEqual(dialogueRes, { found: false, screenType: 'dialogue' });
+
+      const compatTitleRes = await makeBridgeWithReply('{"found": true, "xNorm": 0.5, "yNorm": 0.7}').locateStartButton!(
+        framePath
+      );
+      assert.equal(compatTitleRes.found, true);
+      assert.equal(compatTitleRes.screenType, 'title');
+
+      let inspectPrompt = '';
+      const inspectRes = await makeBridgeWithReply('{"defects": []}', (p) => {
+        inspectPrompt = p;
+      }).inspectFrames!([{ label: 'title', path: framePath }], {
+        targetLang: 'zh-CN',
+        sampleTranslations: [],
+        probeMode: 'post_translate',
+      });
+      assert.equal(inspectRes.status, 'checked');
+      assert.ok(
+        inspectPrompt.includes('untranslated_dialogue') &&
+          inspectPrompt.includes('in-game dialogue boxes') &&
+          inspectPrompt.includes('splash logos') &&
+          inspectPrompt.includes('copyright/disclaimer/age-rating/trial'),
+        `Expected inspectFrames prompt to restrict untranslated_dialogue and exempt splash/disclaimer/age-rating/trial screens:\n${inspectPrompt}`
+      );
+    });
+
+    // 2) getWindowsSmokeDriverSource() title_probe protocol invariants + win32 AST/C# compile
+    const src = getWindowsSmokeDriverSource();
+    assert.ok(src.includes('$maxTitleProbes = 3'), 'Expected $maxTitleProbes = 3');
+    assert.ok(src.includes('$probeTitleEnabled -and $titleProbeCount -lt $maxTitleProbes -and $step -ge 2'));
+    assert.ok(src.includes('[PaperCupSmoke.Native]::CompareBitmapDiffRatio($lastProbeFramePath, $sampleTmpPath)'));
+    assert.ok(src.includes('if ($probeDiff -ge 0.15)'));
+    assert.ok(src.includes("event = 'title_probe'"));
+
+    const probeBlockStart = src.indexOf("event = 'title_probe'");
+    const probeBlock = src.slice(probeBlockStart, probeBlockStart + 2500);
+    assert.ok(
+      probeBlock.includes("if ($probeReply.action -eq 'click'") &&
+        probeBlock.includes('Copy-Item -LiteralPath $sampleTmpPath -Destination $titlePath -Force') &&
+        probeBlock.includes("$framesList[0] = @{ label = 'title'") &&
+        probeBlock.includes('$framesList.RemoveRange(1, $framesList.Count - 1)') &&
+        probeBlock.includes('$slotStartIdx = -1') &&
+        probeBlock.includes('$slotMidIdx = -1') &&
+        probeBlock.includes('$slotEndIdx = -1') &&
+        probeBlock.includes('$targetSteps = [Math]::Max($targetSteps,') &&
+        probeBlock.includes('$midStep = $step +') &&
+        probeBlock.includes('$probeTitleEnabled = $false'),
+      `Expected title_probe click handler to refresh 01_title.png, reset dialogue slots, extend step budget & disable further probing:\n${probeBlock}`
+    );
+    assert.ok(
+      probeBlock.includes("elseif ($probeReply.action -eq 'stop_probing')") &&
+        probeBlock.includes('$probeTitleEnabled = $false'),
+      'Expected stop_probing branch to disable $probeTitleEnabled'
+    );
+
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const ps1Path = path.join(root, '_papercup_smoke_driver_p3.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_p3_probe.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath)',
+          '$ErrorActionPreference = "Stop"',
+          '$tokens = $null; $errors = $null',
+          '$ast = [System.Management.Automation.Language.Parser]::ParseFile($TargetPath, [ref]$tokens, [ref]$errors)',
+          'if ($errors -and $errors.Count -gt 0) { throw ("PS1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; ")) }',
+          '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
+          "$m = [regex]::Match($raw, '(?s)\\$cs\\s*=\\s*@''\\r?\\n(.*?)\\r?\\n''@')",
+          'if (-not $m.Success) { throw "Failed to locate embedded C# block" }',
+          'Add-Type -AssemblyName System.Drawing',
+          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing',
+          'Write-Output "OK"',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        assert.equal(out, 'OK');
+      });
+    }
+
+    // 3) evaluateSmokeRules probe.not_reached_dialogue warning & negative contrasts
+    await withTempWorkspace(async ({ ws }) => {
+      const livePng = path.join(ws, 'live_27_9.png');
+      fs.writeFileSync(
+        livePng,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [20, 40, 60]))
+      );
+      const baseRes = makeBaseDriverResult({
+        frames: [{ label: 'title', step: 0, path: livePng, relPath: 'live_27_9.png', hash: 'h1', width: 32, height: 32 }],
+      });
+
+      const warnRes = evaluateSmokeRules({
+        driverResult: {
+          ...baseRes,
+          visionClickAttempted: true,
+          startButtonClicked: false,
+          observedDialogueScreen: false,
+          titleProbeAttempts: 2,
+        },
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      assert.equal(
+        warnRes.findings.some((f) => f.ruleId === 'probe.not_reached_dialogue' && f.severity === 'warning'),
+        true,
+        `Expected probe.not_reached_dialogue warning, got: ${JSON.stringify(warnRes.findings)}`
+      );
+      assert.equal(warnRes.findings.every((f) => f.severity !== 'error'), true);
+
+      for (const noEmitCase of [
+        { visionClickAttempted: true, startButtonClicked: true, observedDialogueScreen: false, visionEnabled: true, status: 'checked' as const },
+        { visionClickAttempted: true, startButtonClicked: false, observedDialogueScreen: true, visionEnabled: true, status: 'checked' as const },
+        { visionClickAttempted: true, startButtonClicked: false, observedDialogueScreen: false, visionEnabled: false, status: 'skipped' as const },
+        { visionClickAttempted: true, startButtonClicked: false, observedDialogueScreen: false, visionEnabled: true, status: 'skipped' as const },
+      ]) {
+        const res = evaluateSmokeRules({
+          driverResult: {
+            ...baseRes,
+            visionClickAttempted: noEmitCase.visionClickAttempted,
+            startButtonClicked: noEmitCase.startButtonClicked,
+            observedDialogueScreen: noEmitCase.observedDialogueScreen,
+          },
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: false,
+          visionEnabled: noEmitCase.visionEnabled,
+          visionInspection: { status: noEmitCase.status, defects: [] },
+        });
+        assert.equal(
+          res.findings.some((f) => f.ruleId === 'probe.not_reached_dialogue'),
+          false,
+          `Did NOT expect probe.not_reached_dialogue for ${JSON.stringify(noEmitCase)}`
+        );
+      }
+    });
+
+    // 4) overlayPath + preTranslateProbe: true compatibility, pre_translate exemption & post_translate contrast
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), 'おはよう\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: true, maxRepairRounds: 2 }, homeDir);
+
+      const overlayDir = path.join(ws, '.papercup', 'tmp', 'probe-overlay');
+      fs.mkdirSync(path.join(overlayDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(overlayDir, 'data', 'script.txt'), '[PCUP] 早上好\n', 'utf8');
+
+      const mockDriver = {
+        run: async (input: { framesDir: string }) => {
+          const fp = path.join(input.framesDir, '01_title.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(
+            fp,
+            buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [20, 40, 60]))
+          );
+          return makeBaseDriverResult({
+            stepsAdvanced: 6,
+            frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+
+      const untranslatedVision = {
+        inspectFrames: async () => ({
+          status: 'checked' as const,
+          defects: [
+            {
+              severity: 'error' as const,
+              kind: 'untranslated_dialogue',
+              description: '对话框仍为日文原文',
+              frame: 'title',
+            },
+          ],
+        }),
+      };
+
+      const preOvPass = (await runVnSmokeTest(ws, {
+        overlayPath: overlayDir,
+        preTranslateProbe: true,
+        driver: mockDriver,
+        vision: untranslatedVision,
+      })) as { ok: boolean; phase?: string; mode?: string; findings: Array<{ ruleId: string }> };
+      assert.equal(preOvPass.ok, true, `Expected overlay+preTranslateProbe to exempt untranslated_dialogue: ${JSON.stringify(preOvPass)}`);
+      assert.equal(preOvPass.phase, 'pre_translate');
+      assert.equal(preOvPass.mode, 'overlay');
+      assert.equal(preOvPass.findings.some((f) => f.ruleId === 'vision.defect'), false);
+      assert.equal(readSmokeRepairState(ws), null);
+
+      const preOvMojibakeFail = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlayDir,
+        preTranslateProbe: true,
+        driver: mockDriver,
+        vision: {
+          inspectFrames: async () => ({
+            status: 'checked',
+            defects: [{ severity: 'error', kind: 'mojibake', description: '发现乱码', frame: 'title' }],
+          }),
+        },
+      });
+      assert.equal(preOvMojibakeFail.report.ok, false);
+      assert.equal(preOvMojibakeFail.report.phase, 'pre_translate');
+      assert.equal(
+        preOvMojibakeFail.report.findings.some((f) => f.ruleId === 'vision.defect' && f.severity === 'error'),
+        true
+      );
+      const stateAfterPreOvFail = readSmokeRepairState(ws);
+      assert.ok(stateAfterPreOvFail, 'Expected overlay failure state to be recorded after preOvMojibakeFail');
+      assert.equal(stateAfterPreOvFail!.failedRounds, 0);
+      assert.equal(stateAfterPreOvFail!.overlayFailedRounds, 1);
+
+      const postOvFail = (await runVnSmokeTest(ws, {
+        overlayPath: overlayDir,
+        driver: mockDriver,
+        vision: untranslatedVision,
+      })) as { ok: boolean; phase?: string; findings: Array<{ ruleId: string; severity: string }> };
+      assert.equal(postOvFail.ok, false);
+      assert.equal(postOvFail.phase, undefined);
+      assert.equal(
+        postOvFail.findings.some((f) => f.ruleId === 'vision.defect' && f.severity === 'error'),
+        true
+      );
+    });
+  });
+
+  it('27.10 Dual-Track smoke (boot + direct_scene), sceneJumpOverlay 2-layer sandbox staging, stages aggregation & release notes', async () => {
+    // 1) prepareSmokeSandbox two-layer staging (patchManifestPath + sceneJumpOverlay) & rejections
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), 'ORIG_SCRIPT\n', 'utf8');
+
+      const patchDir = path.join(ws, 'patch_dt');
+      fs.mkdirSync(path.join(patchDir, 'files', 'data'), { recursive: true });
+      const officialBytes = Buffer.from('OFFICIAL_PATCH\n', 'utf8');
+      fs.writeFileSync(path.join(patchDir, 'files', 'data', 'script.txt'), officialBytes);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      const manifestRaw = JSON.stringify(
+        {
+          schema: 1,
+          format: 'papercup-delta-patch',
+          engine: 'custom',
+          artifacts: [
+            {
+              kind: 'replace_file',
+              patch_rel: 'files/data/script.txt',
+              install_rel: 'data/script.txt',
+              action: 'replace',
+              sha256: sha256Hex(officialBytes),
+              bytes: officialBytes.length,
+            },
+          ],
+        },
+        null,
+        2
+      );
+      fs.writeFileSync(manifestPath, manifestRaw, 'utf8');
+      const expectedManifestSha = sha256Hex(Buffer.from(manifestRaw, 'utf8'));
+
+      const jumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+      fs.mkdirSync(path.join(jumpDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(jumpDir, 'data', 'boot.cfg'), 'JUMP_BOOT_CFG\n', 'utf8');
+      fs.writeFileSync(path.join(jumpDir, 'data', 'script.txt'), 'JUMP_SCRIPT_OVERRIDE\n', 'utf8');
+
+      const sb = prepareSmokeSandbox(ws, manifestPath, {
+        homeDir,
+        sceneJumpOverlay: '.papercup/tmp/scene-jump',
+      });
+      try {
+        assert.equal(sb.manifestSha256, expectedManifestSha);
+        assert.equal(sb.sceneJumpOverlay, '.papercup/tmp/scene-jump');
+        assert.equal(sb.sceneJumpFiles?.length, 2);
+        const bootEntry = sb.sceneJumpFiles!.find((e) => e.rel === 'data/boot.cfg');
+        const scriptEntry = sb.sceneJumpFiles!.find((e) => e.rel === 'data/script.txt');
+        assert.equal(bootEntry?.existedBefore, false);
+        assert.equal(scriptEntry?.existedBefore, true);
+        assert.equal(fs.readFileSync(path.join(sb.sandboxDir, 'data', 'script.txt'), 'utf8'), 'JUMP_SCRIPT_OVERRIDE\n');
+        assert.equal(fs.readFileSync(path.join(sb.sandboxDir, 'data', 'boot.cfg'), 'utf8'), 'JUMP_BOOT_CFG\n');
+        assert.equal(fs.readFileSync(path.join(ws, 'data', 'script.txt'), 'utf8'), 'ORIG_SCRIPT\n');
+        assert.equal(fs.existsSync(path.join(ws, 'data', 'boot.cfg')), false);
+        assert.equal(fs.readFileSync(manifestPath, 'utf8'), manifestRaw);
+      } finally {
+        sb.cleanup();
+      }
+
+      // Rejections: outside workspace, non-directory, empty dir, symlink/junction, combined with overlayPath
+      const outsideDir = path.join(root, 'outside_jump');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'jump.cfg'), 'x\n', 'utf8');
+      assert.throws(
+        () => prepareSmokeSandbox(ws, manifestPath, { homeDir, sceneJumpOverlay: '../outside_jump' }),
+        SmokeError
+      );
+      assert.throws(
+        () => prepareSmokeSandbox(ws, manifestPath, { homeDir, sceneJumpOverlay: 'data/script.txt' }),
+        SmokeError
+      );
+      const emptyJumpDir = path.join(ws, '.papercup', 'tmp', 'empty-jump');
+      fs.mkdirSync(emptyJumpDir, { recursive: true });
+      assert.throws(
+        () => prepareSmokeSandbox(ws, manifestPath, { homeDir, sceneJumpOverlay: '.papercup/tmp/empty-jump' }),
+        SmokeError
+      );
+      const linkJumpDir = path.join(ws, '.papercup', 'tmp', 'link-jump');
+      fs.symlinkSync(outsideDir, linkJumpDir, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.throws(
+        () => prepareSmokeSandbox(ws, manifestPath, { homeDir, sceneJumpOverlay: '.papercup/tmp/link-jump' }),
+        SmokeError
+      );
+
+      const ovDir = path.join(ws, '.papercup', 'tmp', 'ov_only');
+      fs.mkdirSync(path.join(ovDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ovDir, 'data', 'script.txt'), 'OV\n', 'utf8');
+      await assert.rejects(
+        () =>
+          runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+            homeDir,
+            overlayPath: ovDir,
+            sceneJumpOverlay: '.papercup/tmp/scene-jump',
+            skipVision: true,
+          }),
+        (err: any) => err instanceof SmokeError && err.message.includes('不能与 overlayPath 同时指定')
+      );
+    });
+
+    // 2) getWindowsSmokeDriverSource() Dual-Track invariants + win32 PowerShell 5.1 AST & C# Add-Type compile
+    const src = getWindowsSmokeDriverSource();
+    assert.ok(src.includes("[string]$SmokeMode = 'auto'"), 'Expected -SmokeMode parameter');
+    assert.ok(src.includes("if ($SmokeMode -eq 'boot')"), 'Expected boot branch in PS1');
+    assert.ok(src.includes("elseif ($SmokeMode -eq 'direct_scene')"), 'Expected direct_scene branch in PS1');
+
+    const bootIdx = src.indexOf("if ($SmokeMode -eq 'boot')");
+    const dsIdx = src.indexOf("elseif ($SmokeMode -eq 'direct_scene')");
+    const autoIdx = src.indexOf('\n    } else {', dsIdx);
+    assert.ok(bootIdx > 0 && dsIdx > bootIdx && autoIdx > dsIdx);
+    const bootBlock = src.slice(bootIdx, dsIdx);
+    const dsBlock = src.slice(dsIdx, autoIdx);
+
+    assert.ok(
+      bootBlock.includes('$clickW * 0.08') &&
+        bootBlock.includes('$clickH * 0.08') &&
+        bootBlock.includes('[PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $safeX, $safeY)') &&
+        bootBlock.includes('$steadyStreak++') &&
+        bootBlock.includes('if ($steadyStreak -ge 3) { break }') &&
+        bootBlock.includes('$bootMaxKept = [Math]::Max(1, [Math]::Min(3, $MaxScreenshots))') &&
+        bootBlock.includes('$diffVsLastKept -ge 0.03') &&
+        bootBlock.includes("'03_title.png'"),
+      `Unexpected boot mode PS1 block:\n${bootBlock}`
+    );
+    assert.ok(
+      dsBlock.includes("'01_dialogue_start.png'") &&
+        dsBlock.includes('_dialogue_step_') &&
+        dsBlock.includes('_dialogue_end.png') &&
+        dsBlock.includes("label = 'dialogue_mid'") &&
+        dsBlock.includes("label = 'dialogue_end'") &&
+        !dsBlock.includes("event = 'title_probe'"),
+      `Expected direct_scene block to capture dynamic multi-slot dialogue frames and skip title_probe:\n${dsBlock}`
+    );
+
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const ps1Path = path.join(root, '_papercup_smoke_driver_p4.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_p4_dual.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath)',
+          '$ErrorActionPreference = "Stop"',
+          '$tokens = $null; $errors = $null',
+          '$ast = [System.Management.Automation.Language.Parser]::ParseFile($TargetPath, [ref]$tokens, [ref]$errors)',
+          'if ($errors -and $errors.Count -gt 0) { throw ("PS1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; ")) }',
+          '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
+          "$m = [regex]::Match($raw, '(?s)\\$cs\\s*=\\s*@''\\r?\\n(.*?)\\r?\\n''@')",
+          'if (-not $m.Success) { throw "Failed to locate embedded C# block" }',
+          'Add-Type -AssemblyName System.Drawing',
+          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing',
+          'Write-Output "OK"',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        assert.equal(out, 'OK');
+      });
+    }
+
+    // 3) evaluateSmokeRules & smoke-vision.ts prompts for boot / direct_scene / tofu_boxes CJK bracket exemption
+    await withTempWorkspace(async ({ ws }) => {
+      const nonUniformPng = path.join(ws, 'nu_27_10.png');
+      const blackPng = path.join(ws, 'blk_27_10.png');
+      fs.writeFileSync(
+        nonUniformPng,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [20, 40, 60]))
+      );
+      fs.writeFileSync(blackPng, buildTestPng(32, 32, 2, () => [0, 0, 0]));
+
+      for (const mode of ['boot', 'direct_scene'] as const) {
+        const staticRes = evaluateSmokeRules({
+          driverResult: makeBaseDriverResult({
+            frozenScreen: true,
+            visionClickAttempted: mode === 'boot',
+            startButtonClicked: false,
+            observedDialogueScreen: false,
+            frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'nu_27_10.png', hash: 'h1', width: 32, height: 32 }],
+          }),
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: false,
+          visionEnabled: true,
+          smokeMode: mode,
+          visionInspection: { status: 'checked', defects: [] },
+        });
+        assert.equal(staticRes.findings.some((f) => f.ruleId === 'runtime.hang'), false);
+        assert.equal(staticRes.findings.some((f) => f.ruleId === 'probe.not_reached_dialogue'), false);
+
+        const blackRes = evaluateSmokeRules({
+          driverResult: makeBaseDriverResult({
+            frozenScreen: true,
+            frames: [{ label: 'title', step: 0, path: blackPng, relPath: 'blk_27_10.png', hash: 'hb', width: 32, height: 32 }],
+          }),
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: false,
+          visionEnabled: false,
+          smokeMode: mode,
+          envBlackScreen: { isEnvBlack: false },
+        });
+        assert.equal(
+          blackRes.findings.some((f) => f.ruleId === 'runtime.hang' && f.severity === 'error'),
+          true,
+          `Expected runtime.hang error for all-black frames in ${mode} mode`
+        );
+      }
+
+      const visionModel = { id: 'gemini-2.5-flash', provider: 'google', input: ['text', 'image'] } as any;
+      const capturedPrompts: string[] = [];
+      const bridge = createSmokeVisionBridge({
+        getModel: () => visionModel,
+        getModelRuntime: () =>
+          ({
+            completeSimple: async (_m: any, ctx: any) => {
+              const firstUser = ctx?.messages?.[0]?.content;
+              const txt = Array.isArray(firstUser)
+                ? firstUser.filter((p: any) => p?.type === 'text').map((p: any) => p.text).join('\n')
+                : '';
+              capturedPrompts.push(txt);
+              return { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '{"defects": []}' }] };
+            },
+          }) as any,
+      });
+
+      await bridge.inspectFrames!([{ label: 'title', path: nonUniformPng }], {
+        targetLang: 'zh-CN',
+        sampleTranslations: [],
+        smokeMode: 'boot',
+      });
+      await bridge.inspectFrames!([{ label: 'dialogue_start', path: nonUniformPng }], {
+        targetLang: 'zh-CN',
+        sampleTranslations: [],
+        smokeMode: 'direct_scene',
+      });
+      assert.equal(capturedPrompts.length, 2);
+      assert.ok(capturedPrompts[0].includes('BOOT MODE CHECK'));
+      assert.equal(capturedPrompts[0].includes('"untranslated_dialogue"'), false);
+      assert.ok(capturedPrompts[0].includes('「」「」『』【】[]（）'));
+      assert.ok(capturedPrompts[1].includes('DIRECT SCENE MODE CHECK'));
+      assert.ok(capturedPrompts[1].includes('「」「」『』【】[]（）'));
+    });
+
+    // 4) stages aggregation across boot + direct_scene, hash reset, validateAcceptance & buildReleaseNote
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), 'おはよう\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({ id: 's1', file: 'data/script.txt', line: 1, track: 'scenario', source: 'おはよう', target: '早上好！', ok: true }) + '\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: true, maxRepairRounds: 2 }, homeDir);
+
+      const writeManifestBundle = (dirName: string, payloadStr: string) => {
+        const dir = path.join(ws, dirName);
+        fs.mkdirSync(path.join(dir, 'files', 'data'), { recursive: true });
+        const payload = Buffer.from(payloadStr, 'utf8');
+        fs.writeFileSync(path.join(dir, 'files', 'data', 'script.txt'), payload);
+        const mp = path.join(dir, 'patch_manifest.json');
+        fs.writeFileSync(
+          mp,
+          JSON.stringify({
+            schema: 1,
+            format: 'papercup-delta-patch',
+            engine: 'custom',
+            artifacts: [
+              {
+                kind: 'replace_file',
+                patch_rel: 'files/data/script.txt',
+                install_rel: 'data/script.txt',
+                action: 'replace',
+                sha256: sha256Hex(payload),
+                bytes: payload.length,
+              },
+            ],
+          }),
+          'utf8'
+        );
+        return mp;
+      };
+
+      const manifestA = writeManifestBundle('patch_a', '早上好！\n');
+      const jumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+      fs.mkdirSync(path.join(jumpDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(jumpDir, 'data', 'jump.cfg'), 'scene=1\n', 'utf8');
+
+      const seenSmokeModes: Array<string | undefined> = [];
+      const driver = {
+        run: async (input: { framesDir: string; smokeMode?: string }) => {
+          seenSmokeModes.push(input.smokeMode);
+          const fp = path.join(input.framesDir, '01_frame.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(
+            fp,
+            buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [30, 50, 70]))
+          );
+          return makeBaseDriverResult({
+            stepsAdvanced: 5,
+            frames: [{ label: input.smokeMode === 'direct_scene' ? 'dialogue_start' : 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+      const vision = {
+        inspectFrames: async () => ({ status: 'checked' as const, defects: [] }),
+      };
+
+      const bootRep = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestA,
+        smokeMode: 'boot',
+        driver,
+        vision,
+      });
+      assert.equal(bootRep.report.ok, true);
+      assert.equal(bootRep.report.smokeMode, 'boot');
+      assert.ok(bootRep.report.stages?.boot && !bootRep.report.stages?.direct_scene);
+
+      const dsRep = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestA,
+        smokeMode: 'direct_scene',
+        sceneJumpOverlay: '.papercup/tmp/scene-jump',
+        driver,
+        vision,
+      });
+      assert.equal(dsRep.report.ok, true);
+      assert.equal(dsRep.report.smokeMode, 'direct_scene');
+      assert.equal(dsRep.report.sceneJumpOverlay, '.papercup/tmp/scene-jump');
+      assert.deepEqual(seenSmokeModes, ['boot', 'direct_scene']);
+      const aggStages = readSmokeReport(ws)?.stages;
+      assert.ok(aggStages?.boot?.ok === true && aggStages?.direct_scene?.ok === true);
+
+      const profile = makeProfile({ targetLang: 'zh-CN' });
+      const mem = makeMemory();
+      const scenRep = delegatedReport(
+        ws,
+        profile,
+        mem,
+        wsPaths.resultsTrackFile('scenario'),
+        'scenario',
+        'unreviewed',
+        { homeDir }
+      );
+      const acc = validateAcceptance(ws, homeDir, profile, mem, manifestA, { report: scenRep });
+      assert.equal(acc.blocked, false, JSON.stringify(acc.findings));
+      assert.ok(
+        (acc.record as any)?.smoke?.stages?.boot?.ok === true &&
+          (acc.record as any)?.smoke?.stages?.direct_scene?.ok === true
+      );
+
+      const relNote = buildReleaseNote(profile, mem, acc.record!);
+      assert.ok(relNote.includes('启动与主界面(boot): 通过'));
+      assert.ok(relNote.includes('场景直达渲染(direct_scene): 通过'));
+
+      // Changing manifest hash resets stages
+      const manifestB = writeManifestBundle('patch_b', '早上好（新版本）！\n');
+      const bootRepB = await runSmokeTest(ws, profile, {
+        homeDir,
+        patchManifestPath: manifestB,
+        smokeMode: 'boot',
+        driver,
+        vision,
+      });
+      assert.ok(bootRepB.report.stages?.boot && !bootRepB.report.stages?.direct_scene);
+    });
+
+    // 5) runVnSmokeTest with smokeMode:'direct_scene' + sceneJumpOverlay + preTranslateProbe:true (explicit manifest & auto v2 probe patch)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      createSyntheticGdatFixture(ws, { lineCount: 16 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: true, maxRepairRounds: 2 }, homeDir);
+
+      const jumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+      fs.mkdirSync(path.join(jumpDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(jumpDir, 'data', 'jump.cfg'), 'entry=ch01\n', 'utf8');
+
+      const driver = {
+        run: async (input: { framesDir: string }) => {
+          const fp = path.join(input.framesDir, '01_dialogue_start.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(
+            fp,
+            buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [30, 50, 70]))
+          );
+          return makeBaseDriverResult({
+            stepsAdvanced: 5,
+            frames: [{ label: 'dialogue_start', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+      const untranslatedVision = {
+        inspectFrames: async () => ({
+          status: 'checked' as const,
+          defects: [{ severity: 'error' as const, kind: 'untranslated_dialogue', description: '仍含日语台词', frame: 'dialogue_start' }],
+        }),
+      };
+
+      // 5a) Auto-resolved v2 probe patch + sceneJumpOverlay + preTranslateProbe: true
+      const autoRes = (await runVnSmokeTest(ws, {
+        smokeMode: 'direct_scene',
+        sceneJumpOverlay: '.papercup/tmp/scene-jump',
+        preTranslateProbe: true,
+        driver,
+        vision: untranslatedVision,
+      })) as { ok: boolean; phase?: string; smokeMode?: string; sceneJumpOverlay?: string; patchManifestPath?: string };
+      assert.equal(autoRes.ok, true);
+      assert.equal(autoRes.phase, 'pre_translate');
+      assert.equal(autoRes.smokeMode, 'direct_scene');
+      assert.equal(autoRes.sceneJumpOverlay, '.papercup/tmp/scene-jump');
+      assert.equal(readSmokeRepairState(ws), null);
+
+      // 5b) Explicit patchManifest + sceneJumpOverlay + preTranslateProbe: true
+      const explicitRes = (await runVnSmokeTest(ws, {
+        patchManifest: autoRes.patchManifestPath,
+        smokeMode: 'direct_scene',
+        sceneJumpOverlay: '.papercup/tmp/scene-jump',
+        preTranslateProbe: true,
+        driver,
+        vision: untranslatedVision,
+      })) as { ok: boolean; phase?: string; smokeMode?: string; sceneJumpOverlay?: string };
+      assert.equal(explicitRes.ok, true);
+      assert.equal(explicitRes.phase, 'pre_translate');
+      assert.equal(explicitRes.smokeMode, 'direct_scene');
+      assert.equal(explicitRes.sceneJumpOverlay, '.papercup/tmp/scene-jump');
+      assert.equal(readSmokeRepairState(ws), null);
+    });
+  });
+
+  it('27.11 #139 fixes: isolated probe fuse, adapterVerifyDigest stage preservation, bottom-35% dialogue.not_advanced & B1/B2a/B3 font/scene/speaker rules', async () => {
+    // (A1) Probe manifest fuse isolation from formal patch fuse & reset on manifest/sceneJump change
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), 'おはよう\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({ id: 's1', file: 'data/script.txt', line: 1, track: 'scenario', source: 'おはよう', target: '早上好！', ok: true }) + '\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 2 }, homeDir);
+
+      assert.equal(isPreTranslateProbeManifestPath(ws, '.papercup/tmp/adapter-probe/patch_manifest.json'), true);
+      assert.equal(isPreTranslateProbeManifestPath(ws, 'patch/patch_manifest.json'), false);
+      const k1 = computeProbeFuseKey('shaA', [{ rel: 'data/jump.cfg', sha256: 'j1' }]);
+      const k2 = computeProbeFuseKey('shaA', [{ rel: 'data/jump.cfg', sha256: 'j2' }]);
+      const k3 = computeProbeFuseKey('shaB', [{ rel: 'data/jump.cfg', sha256: 'j1' }]);
+      assert.notEqual(k1, k2);
+      assert.notEqual(k1, k3);
+
+      const writeManifest = (relDir: string, payloadText: string) => {
+        const dir = path.join(ws, relDir);
+        fs.mkdirSync(path.join(dir, 'files', 'data'), { recursive: true });
+        const bytes = Buffer.from(payloadText, 'utf8');
+        fs.writeFileSync(path.join(dir, 'files', 'data', 'script.txt'), bytes);
+        const mp = path.join(dir, 'patch_manifest.json');
+        fs.writeFileSync(
+          mp,
+          JSON.stringify({
+            schema: 1,
+            format: 'papercup-delta-patch',
+            engine: 'custom',
+            artifacts: [
+              {
+                kind: 'replace_file',
+                patch_rel: 'files/data/script.txt',
+                install_rel: 'data/script.txt',
+                action: 'replace',
+                sha256: sha256Hex(bytes),
+                bytes: bytes.length,
+              },
+            ],
+          }),
+          'utf8'
+        );
+        return mp;
+      };
+
+      const probeManifest1 = writeManifest('.papercup/tmp/adapter-probe', '[PCUP] 早上好1\n');
+      const formalManifest = writeManifest('patch_formal', '早上好！\n');
+      const jumpRel = '.papercup/tmp/scene-jump';
+      const jumpCfg = path.join(ws, jumpRel, 'data', 'jump.cfg');
+      fs.mkdirSync(path.dirname(jumpCfg), { recursive: true });
+      fs.writeFileSync(jumpCfg, 'scene=ch01\n', 'utf8');
+
+      let failDriverCalls = 0;
+      const failDriver = {
+        run: async (input: { framesDir: string }) => {
+          failDriverCalls += 1;
+          const fp = path.join(input.framesDir, '01_frame.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x, y) => (x < 16 ? [255, 255, 255] : [20, 30, 40])));
+          return makeBaseDriverResult({
+            processExitedEarly: true,
+            exitCode: 0xc0000005,
+            stepsAdvanced: 2,
+            frames: [{ label: 'dialogue_start', step: 0, path: fp, hash: 'hf', width: 32, height: 32 }],
+          });
+        },
+      };
+      let passDriverCalls = 0;
+      const passDriver = {
+        run: async (input: { framesDir: string }) => {
+          passDriverCalls += 1;
+          const fp = path.join(input.framesDir, '01_frame.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x, y) => (x < 16 ? [255, 255, 255] : [20, 30, 40])));
+          return makeBaseDriverResult({
+            stepsAdvanced: 5,
+            frames: [{ label: 'dialogue_start', step: 0, path: fp, hash: 'hp', width: 32, height: 32 }],
+          });
+        },
+      };
+
+      // Fail identical probe twice -> trips 2/2 probe fuse, formal failedRounds stays 0
+      const pf1 = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest1,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: failDriver,
+      });
+      assert.equal(pf1.report.repairRound, 1);
+      assert.equal(pf1.report.repairLimitReached, false);
+
+      const pf2 = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest1,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: failDriver,
+      });
+      assert.equal(pf2.report.repairRound, 2);
+      assert.equal(pf2.report.repairLimitReached, true);
+      assert.equal(readSmokeRepairState(ws)?.failedRounds, 0);
+      assert.equal(readSmokeRepairState(ws)?.probeFailedRounds, 2);
+
+      // 3rd identical probe hard-blocks without spawning driver
+      const pf3Blocked = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest1,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(passDriverCalls, 0);
+      assert.equal(pf3Blocked.report.ok, false);
+      assert.equal(pf3Blocked.report.repairLimitReached, true);
+      assert.equal(pf3Blocked.report.repairRound, 2);
+
+      // Formal patch run is NOT blocked by probe 2/2 fuse
+      const formalPass = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: formalManifest,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(passDriverCalls, 1);
+      assert.equal(formalPass.report.ok, true);
+      assert.equal(formalPass.report.repairRound, 0);
+
+      // Modifying sceneJumpOverlay unlocks probe fuse cleanly
+      fs.writeFileSync(jumpCfg, 'scene=ch02_dialogue\n', 'utf8');
+      const pfUnlockedByJump = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest1,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(passDriverCalls, 2);
+      assert.equal(pfUnlockedByJump.report.ok, true);
+      assert.equal(pfUnlockedByJump.report.repairRound, 0);
+      assert.equal(readSmokeRepairState(ws)?.probeFailedRounds, 0);
+
+      // Re-trip probe fuse, then verify changing patchManifestSha256 also unlocks
+      await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest1,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: failDriver,
+      });
+      await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest1,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: failDriver,
+      });
+      const probeManifest2 = writeManifest('.papercup/tmp/adapter-probe', '[PCUP] 早上好2\n');
+      const pfUnlockedByManifest = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeManifest2,
+        sceneJumpOverlay: jumpRel,
+        smokeMode: 'direct_scene',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(passDriverCalls, 3);
+      assert.equal(pfUnlockedByManifest.report.ok, true);
+      assert.equal(pfUnlockedByManifest.report.repairRound, 0);
+
+      // Formal patch strictly hard-blocks at 2/2 on unchanged resultsDigest
+      await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: formalManifest,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver: failDriver,
+      });
+      await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: formalManifest,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver: failDriver,
+      });
+      const callsBeforeFormalBlock = passDriverCalls;
+      const formalBlocked = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: formalManifest,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(passDriverCalls, callsBeforeFormalBlock);
+      assert.equal(formalBlocked.report.ok, false);
+      assert.equal(formalBlocked.report.repairLimitReached, true);
+      assert.equal(failDriverCalls >= 4, true);
+    });
+
+    // (A2) Pre-translation probe direct_scene preserves passing stages.boot across adapterVerifyDigest, clears on digest change or formal patch
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), 'おはよう\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 2 }, homeDir);
+
+      fs.mkdirSync(path.dirname(wsPaths.adapterVerifyFile), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, digest: 'verify-digest-v1' }),
+        'utf8'
+      );
+
+      const writeProbeManifest = (relDir: string, content: string) => {
+        const dir = path.join(ws, relDir);
+        fs.mkdirSync(path.join(dir, 'files', 'data'), { recursive: true });
+        const bytes = Buffer.from(content, 'utf8');
+        fs.writeFileSync(path.join(dir, 'files', 'data', 'script.txt'), bytes);
+        const mp = path.join(dir, 'patch_manifest.json');
+        fs.writeFileSync(
+          mp,
+          JSON.stringify({
+            schema: 1,
+            format: 'papercup-delta-patch',
+            engine: 'custom',
+            artifacts: [
+              {
+                kind: 'replace_file',
+                patch_rel: 'files/data/script.txt',
+                install_rel: 'data/script.txt',
+                action: 'replace',
+                sha256: sha256Hex(bytes),
+                bytes: bytes.length,
+              },
+            ],
+          }),
+          'utf8'
+        );
+        return { mp, sha: sha256Hex(fs.readFileSync(mp)) };
+      };
+
+      const probeA = writeProbeManifest('.papercup/tmp/probe-a', 'probeA\n');
+      const probeB = writeProbeManifest('.papercup/tmp/probe-b', 'probeB\n');
+      const formalP = writeProbeManifest('patch_formal', 'formal\n');
+      const jumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+      fs.mkdirSync(path.join(jumpDir, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(jumpDir, 'data', 'jump.cfg'), 'scene=1\n', 'utf8');
+
+      const passDriver = {
+        run: async (input: { framesDir: string; smokeMode?: string }) => {
+          const fp = path.join(input.framesDir, '01_frame.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x, y) => (x < 16 ? [255, 255, 255] : [20, 30, 40])));
+          return makeBaseDriverResult({
+            stepsAdvanced: 5,
+            frames: [{ label: input.smokeMode === 'direct_scene' ? 'dialogue_start' : 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+
+      const bootRep = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeA.mp,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(bootRep.report.adapterVerifyDigest, 'verify-digest-v1');
+      assert.equal(bootRep.report.stages?.boot?.ok, true);
+      assert.equal(bootRep.report.stages?.boot?.patchManifestSha256, probeA.sha);
+
+      // Different probe manifest sharing same adapterVerifyDigest preserves stages.boot
+      const dsRep = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeB.mp,
+        smokeMode: 'direct_scene',
+        sceneJumpOverlay: '.papercup/tmp/scene-jump',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(dsRep.report.stages?.boot?.ok, true);
+      assert.equal(dsRep.report.stages?.boot?.patchManifestSha256, probeA.sha);
+      assert.equal(dsRep.report.stages?.direct_scene?.ok, true);
+      assert.equal(dsRep.report.stages?.direct_scene?.patchManifestSha256, probeB.sha);
+
+      // Changing adapterVerifyDigest clears prior probe stages for a new probe manifest
+      const probeC = writeProbeManifest('.papercup/tmp/probe-c', 'probeC\n');
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, digest: 'verify-digest-v2' }),
+        'utf8'
+      );
+      const dsAfterVerifyChange = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: probeC.mp,
+        smokeMode: 'direct_scene',
+        sceneJumpOverlay: '.papercup/tmp/scene-jump',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(dsAfterVerifyChange.report.stages?.boot, undefined);
+      assert.equal(dsAfterVerifyChange.report.stages?.direct_scene?.ok, true);
+
+      // Running formal patch clears prior probe stages
+      const formalAfterProbe = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: formalP.mp,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver: passDriver,
+      });
+      assert.equal(formalAfterProbe.report.stages?.direct_scene, undefined);
+      assert.equal(formalAfterProbe.report.stages?.boot?.ok, true);
+      assert.equal(formalAfterProbe.report.stages?.boot?.patchManifestSha256, formalP.sha);
+
+      // Direct unit check on mergeSmokeStages helper
+      const merged = mergeSmokeStages({
+        workspace: ws,
+        prevReport: {
+          ...(dsRep.report as any),
+          patchManifestPath: probeB.mp,
+          patchManifestSha256: probeB.sha,
+        },
+        currentManifestSha256: formalP.sha,
+        currentIsProbeManifest: false,
+        currentAdapterVerifyDigest: 'verify-digest-v1',
+        smokeMode: 'boot',
+        stageEntry: {
+          ok: true,
+          errorCount: 0,
+          warningCount: 0,
+          stepsAdvanced: 4,
+          durationMs: 1000,
+          visionStatus: 'skipped',
+          createdAt: '2026-11-28T00:00:00Z',
+        },
+      });
+      assert.ok(merged?.boot && !merged?.direct_scene);
+    });
+
+    // (A3) direct_scene bottom-35% dialogueRegionHash & dialogue.not_advanced (+ win32 ComputeBottomRegionHash)
+    await withTempWorkspace(async ({ root, ws }) => {
+      assert.equal(
+        countDialogueRegionTransitions([{ dialogueRegionHash: 'h1' }, { dialogueRegionHash: 'h1' }]),
+        0
+      );
+      assert.equal(
+        countDialogueRegionTransitions([{ dialogueRegionHash: 'h1' }, { dialogueRegionHash: 'h2' }]),
+        1
+      );
+
+      const frameA = path.join(ws, 'ds_a.png');
+      const frameB = path.join(ws, 'ds_b.png');
+      fs.writeFileSync(
+        frameA,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [10, 20, 30]))
+      );
+      fs.writeFileSync(
+        frameB,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [180, 180, 180] : [10, 20, 30]))
+      );
+
+      // Full-frame hash changed ('full-1' -> 'full-2'), but bottom 35% dialogueRegionHash identical -> emits warning dialogue.not_advanced
+      const notAdv = evaluateSmokeFindings({
+        driverResult: makeBaseDriverResult({
+          stepsAdvanced: 5,
+          dialogueTransitions: 0,
+          frames: [
+            { label: 'dialogue_start', step: 0, path: frameA, relPath: 'ds_a.png', hash: 'full-1', dialogueRegionHash: 'bot-same', width: 32, height: 32 },
+            { label: 'dialogue_end', step: 5, path: frameB, relPath: 'ds_b.png', hash: 'full-2', dialogueRegionHash: 'bot-same', width: 32, height: 32 },
+          ],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+        smokeMode: 'direct_scene',
+      });
+      assert.equal(
+        notAdv.findings.some((f) => f.ruleId === 'dialogue.not_advanced' && f.severity === 'warning'),
+        true,
+        `Expected dialogue.not_advanced warning, got: ${JSON.stringify(notAdv.findings)}`
+      );
+      assert.equal(notAdv.findings.every((f) => f.severity !== 'error'), true);
+
+      // Contrast: dialogueTransitions > 0 suppresses dialogue.not_advanced
+      const adv = evaluateSmokeFindings({
+        driverResult: makeBaseDriverResult({
+          stepsAdvanced: 5,
+          dialogueTransitions: 1,
+          frames: [
+            { label: 'dialogue_start', step: 0, path: frameA, relPath: 'ds_a.png', hash: 'full-1', dialogueRegionHash: 'bot-1', width: 32, height: 32 },
+            { label: 'dialogue_end', step: 5, path: frameB, relPath: 'ds_b.png', hash: 'full-2', dialogueRegionHash: 'bot-2', width: 32, height: 32 },
+          ],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+        smokeMode: 'direct_scene',
+      });
+      assert.equal(adv.findings.some((f) => f.ruleId === 'dialogue.not_advanced'), false);
+
+      if (process.platform === 'win32') {
+        const topOnly1 = path.join(root, 'top1.png');
+        const topOnly2 = path.join(root, 'top2.png');
+        const botDiff = path.join(root, 'botdiff.png');
+        fs.writeFileSync(topOnly1, buildTestPng(40, 40, 2, (x, y) => (y < 20 ? [255, 0, 0] : [10, 20, 30])));
+        fs.writeFileSync(topOnly2, buildTestPng(40, 40, 2, (x, y) => (y < 20 ? [0, 255, 0] : [10, 20, 30])));
+        fs.writeFileSync(botDiff, buildTestPng(40, 40, 2, (x, y) => (y < 20 ? [0, 255, 0] : [200, 200, 200])));
+
+        const ps1Path = path.join(root, '_papercup_smoke_driver_a3.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_bottom_hash.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath, [string]$P1, [string]$P2, [string]$P3)',
+          '$ErrorActionPreference = "Stop"',
+          '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
+          "$m = [regex]::Match($raw, '(?s)\\$cs\\s*=\\s*@''\\r?\\n(.*?)\\r?\\n''@')",
+          'if (-not $m.Success) { throw "Failed to locate embedded C# block" }',
+          'Add-Type -AssemblyName System.Drawing',
+          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing',
+          '$h1 = [PaperCupSmoke.Native]::ComputeBottomRegionHash($P1)',
+          '$h2 = [PaperCupSmoke.Native]::ComputeBottomRegionHash($P2)',
+          '$h3 = [PaperCupSmoke.Native]::ComputeBottomRegionHash($P3)',
+          'Write-Output ("OK:" + ($h1.Length -eq 64) + ":" + ($h1 -eq $h2) + ":" + ($h1 -ne $h3))',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path, '-P1', topOnly1, '-P2', topOnly2, '-P3', botDiff],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        assert.equal(out, 'OK:True:True:True', `Expected ComputeBottomRegionHash to ignore top-50% blink and detect bottom-35% change, got: ${out}`);
+      }
+    });
+
+    // (B1 + B2a + B3) Multi-weight font warning, non-weighted exemption & prompt/skill/contract rules
+    await withTempWorkspace(async ({ ws }) => {
+      const cleanDir = path.join(ws, 'clean');
+      const patchDir = path.join(ws, 'patch');
+      fs.mkdirSync(cleanDir, { recursive: true });
+      fs.mkdirSync(path.join(patchDir, 'files', 'font'), { recursive: true });
+
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 1024,
+      }));
+      const fullScTtf = buildMinimalTrueTypeFont({
+        familyName: 'TestSC',
+        hasGb2312CodePage: true,
+        codepoints: [{ cp: 0x0041, advance: 512 }, ...scCodepoints],
+      });
+
+      fs.writeFileSync(path.join(patchDir, 'files', 'font', 'TestFont-Bold.ttf'), fullScTtf);
+      fs.writeFileSync(path.join(patchDir, 'files', 'font', 'TestFont-Regular.ttf'), fullScTtf);
+      fs.writeFileSync(path.join(patchDir, 'files', 'font', 'gamefont.ttf'), fullScTtf);
+
+      // Single weighted font -> emits sibling-weight reminder
+      const singleWeightedWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        patchDir,
+        [{ kind: 'replace_file', patch_rel: 'files/font/TestFont-Bold.ttf', install_rel: 'font/TestFont-Bold.ttf', action: 'replace' }],
+        'zh-CN'
+      );
+      assert.equal(singleWeightedWarnings.length, 1);
+      assert.ok(singleWeightedWarnings[0].includes('多字重字体完整性提示'));
+      assert.ok(singleWeightedWarnings[0].includes('TestFont-Bold.ttf'));
+
+      // 2 weights shipped -> cleared
+      const twoWeightedWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        patchDir,
+        [
+          { kind: 'replace_file', patch_rel: 'files/font/TestFont-Bold.ttf', install_rel: 'font/TestFont-Bold.ttf', action: 'replace' },
+          { kind: 'replace_file', patch_rel: 'files/font/TestFont-Regular.ttf', install_rel: 'font/TestFont-Regular.ttf', action: 'replace' },
+        ],
+        'zh-CN'
+      );
+      assert.deepEqual(twoWeightedWarnings, []);
+
+      // Single non-weighted font -> NOT emitted
+      const singlePlainWarnings = auditAdapterFontCoverage(
+        cleanDir,
+        patchDir,
+        [{ kind: 'replace_file', patch_rel: 'files/font/gamefont.ttf', install_rel: 'font/gamefont.ttf', action: 'replace' }],
+        'zh-CN'
+      );
+      assert.deepEqual(singlePlainWarnings, []);
+
+      // B1/B2a/B3 rules present in vn-tools.ts, prompt.ts, SKILL.md, adapter-contract.md
+      const smokeTool = createVnTools(() => ws).find((t) => t.name === 'vn_smoke_test')!;
+      const smokeToolProps = JSON.stringify((smokeTool.parameters as any)?.properties ?? {});
+      assert.ok(smokeToolProps.includes('可见背景') && smokeToolProps.includes('带说话人'));
+      assert.ok(PAPERCUP_SYSTEM_PROMPT.includes('字重'));
+      assert.ok(PAPERCUP_SYSTEM_PROMPT.includes('direct_scene') && PAPERCUP_SYSTEM_PROMPT.includes('可见背景'));
+
+      const skillDir = resolveBuiltinReverserSkillDir();
+      const skillMd = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
+      const adapterContractMd = fs.readFileSync(path.join(skillDir, 'references', 'adapter-contract.md'), 'utf8');
+      assert.ok(
+        skillMd.includes('internal lookup keys') &&
+          skillMd.includes('weights/variants') &&
+          skillMd.includes('direct_scene') &&
+          skillMd.includes('visible background')
+      );
+      assert.ok(adapterContractMd.includes('Multi-weight completeness rule') && adapterContractMd.includes('weights/variants'));
+    });
+  });
+});
+
+describe('28. XP3/archive inner_profile, additive overlay alignment, unconfirmed early-exit & bitmap font audit', () => {
+  it('28.1 re_inspect.py archive emits inner_profile and vn_re_inspect formats inner_profile on synthetic ZIP and XP3 containers', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const psbPayload = Buffer.concat([Buffer.from('PSB\0', 'ascii'), Buffer.from([1, 2, 3, 4])]);
+      const tjsPayload = Buffer.concat([Buffer.from('TJS2100\0', 'ascii'), Buffer.from('var x = 1;')]);
+      const fefePayload = Buffer.concat([Buffer.from([0xfe, 0xfe, 0x01, 0xff, 0xfe]), Buffer.from('*start\r\n', 'utf16le')]);
+
+      const zipBuf = buildTestZip([
+        { name: 'scn/main.psb', data: psbPayload, method: 8 },
+        { name: 'system/init.tjs', data: tjsPayload, method: 0 },
+        { name: 'scenario/ch01.ks', data: fefePayload, method: 8 },
+      ]);
+      const zipPath = path.join(ws, 'bundle.zip');
+      fs.writeFileSync(zipPath, zipBuf);
+
+      const xp3Buf = buildXp3Custom(
+        [
+          { name: '*video/decoy?.mpg', data: Buffer.from('decoy') },
+          { name: 'scn/main.psb', data: psbPayload },
+          { name: 'system/init.tjs', data: tjsPayload },
+          { name: 'scenario/ch01.ks', data: fefePayload },
+        ],
+        { extraHeader: true }
+      );
+      const xp3Path = path.join(ws, 'data.xp3');
+      fs.writeFileSync(xp3Path, xp3Buf);
+
+      const skillDir = resolveBuiltinReverserSkillDir();
+      const reInspectPath = path.join(skillDir, 'scripts', 're_inspect.py');
+
+      for (const [label, filePath, expectedContainer, expectedSkipped] of [
+        ['zip', zipPath, 'zip', 0],
+        ['xp3', xp3Path, 'xp3', 1],
+      ] as const) {
+        const rawJson = execFileSync(config.pythonPath, [reInspectPath, 'archive', filePath], {
+          encoding: 'utf8',
+          timeout: 30000,
+          windowsHide: true,
+        });
+        const parsed = JSON.parse(rawJson) as any;
+        assert.equal(parsed.ok, true, `${label} re_inspect archive failed: ${rawJson}`);
+        assert.ok(parsed.inner_profile && typeof parsed.inner_profile === 'object', `${label} missing inner_profile`);
+        assert.equal(parsed.inner_profile.container, expectedContainer);
+        assert.equal(parsed.inner_profile.entry_count, 3);
+        assert.equal(parsed.inner_profile.skipped_invalid_entries, expectedSkipped);
+        assert.equal(parsed.inner_profile.sampled_entries, 3);
+
+        const extMap = new Map<string, number>(
+          (parsed.inner_profile.top_extensions as Array<{ ext: string; count: number }>).map((e) => [e.ext, e.count])
+        );
+        assert.equal(extMap.get('.psb'), 1);
+        assert.equal(extMap.get('.tjs'), 1);
+        assert.equal(extMap.get('.ks'), 1);
+
+        const sigNames = new Set(
+          (parsed.inner_profile.inner_signatures as Array<{ signature: string; count: number }>).map((s) => s.signature)
+        );
+        assert.equal(sigNames.has('PSB\\0'), true, `${label} missing PSB\\0 in ${JSON.stringify(parsed.inner_profile)}`);
+        assert.equal(sigNames.has('TJS2100\\0'), true, `${label} missing TJS2100\\0 in ${JSON.stringify(parsed.inner_profile)}`);
+        assert.equal(
+          sigNames.has('KiriKiri_FEFE(0x01)'),
+          true,
+          `${label} missing KiriKiri_FEFE(0x01) in ${JSON.stringify(parsed.inner_profile)}`
+        );
+      }
+
+      const tools = createReverserTools(() => ws);
+      const inspectTool = tools.find((t) => t.name === 'vn_re_inspect')!;
+      const getText = (res: any): string =>
+        Array.isArray(res?.content)
+          ? res.content
+              .filter((p: any) => p?.type === 'text' && typeof p.text === 'string')
+              .map((p: any) => p.text)
+              .join('\n')
+          : '';
+
+      const res: any = await inspectTool.execute(
+        'inspect-xp3-inner',
+        { action: 'archive', path: 'data.xp3' },
+        undefined,
+        undefined,
+        {} as any
+      );
+      const text = getText(res);
+      assert.notEqual(res?.isError, true, text);
+      assert.ok(text.includes('inner_profile: container=xp3 entries=3 skipped_invalid=1 sampled=3'), text);
+      assert.ok(text.includes('inner_top_ext:'), text);
+      assert.ok(
+        text.includes('inner_signatures:') &&
+          text.includes('PSB\\0x1') &&
+          text.includes('TJS2100\\0x1') &&
+          text.includes('KiriKiri_FEFE(0x01)x1'),
+        text
+      );
+    });
+  });
+
+  it('28.2 prepareSmokeSandboxFromOverlay auto-aligns additive flat directory overlay beside nested targetExe while preserving double-nesting, root & ghost guards', async () => {
+    await withTempWorkspace(async ({ root, ws }) => {
+      fs.mkdirSync(path.join(ws, 'trial'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'trial', 'game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'trial', 'Script.pac'), Buffer.from('ORIG_PAC', 'utf8'));
+      fs.writeFileSync(path.join(ws, 'root.cfg'), Buffer.from('ORIG_ROOT_CFG', 'utf8'));
+
+      // 1) Purely additive flat overlay dir (patch.xp3 + override.ini) -> auto-aligns into exeSubdir ("trial")
+      const additiveDir = path.join(root, 'ov-additive');
+      fs.mkdirSync(additiveDir, { recursive: true });
+      const patchXp3Bytes = Buffer.from('ADDITIVE_XP3_PATCH', 'utf8');
+      const iniBytes = Buffer.from('[font]\nface=Test\n', 'utf8');
+      fs.writeFileSync(path.join(additiveDir, 'patch.xp3'), patchXp3Bytes);
+      fs.writeFileSync(path.join(additiveDir, 'override.ini'), iniBytes);
+
+      const sb = prepareSmokeSandboxFromOverlay(ws, additiveDir);
+      try {
+        assert.equal(sb.mode, 'overlay');
+        assert.equal(sb.overlayTarget, 'trial');
+        assert.deepEqual(
+          sb.overlayFiles.map((f) => ({ rel: f.rel, existedBefore: f.existedBefore })),
+          [
+            { rel: 'trial/override.ini', existedBefore: false },
+            { rel: 'trial/patch.xp3', existedBefore: false },
+          ]
+        );
+        assert.ok(fs.readFileSync(path.join(sb.sandboxDir, 'trial', 'patch.xp3')).equals(patchXp3Bytes));
+        assert.ok(fs.readFileSync(path.join(sb.sandboxDir, 'trial', 'override.ini')).equals(iniBytes));
+        assert.equal(fs.existsSync(path.join(sb.sandboxDir, 'patch.xp3')), false);
+      } finally {
+        sb.cleanup();
+      }
+
+      // 2) Double-nesting guard still rejects trial/patch.xp3 when overlayTarget="trial" is also passed
+      const doubleNestedDir = path.join(root, 'ov-double-additive');
+      fs.mkdirSync(path.join(doubleNestedDir, 'trial'), { recursive: true });
+      fs.writeFileSync(path.join(doubleNestedDir, 'trial', 'patch.xp3'), patchXp3Bytes);
+      assert.throws(
+        () => prepareSmokeSandboxFromOverlay(ws, doubleNestedDir, { overlayTarget: 'trial' }),
+        (err: unknown) => err instanceof SmokeError && err.message.includes('overlayTarget')
+      );
+
+      // 3) Ghost-overlay guard still rejects flat misplaced Script.pac when basename exists under trial/
+      const misplacedDir = path.join(root, 'ov-ghost');
+      fs.mkdirSync(misplacedDir, { recursive: true });
+      fs.writeFileSync(path.join(misplacedDir, 'Script.pac'), Buffer.from('NEW_PAC', 'utf8'));
+      assert.throws(
+        () => prepareSmokeSandboxFromOverlay(ws, misplacedDir),
+        (err: unknown) => err instanceof SmokeError && err.message.includes('Script.pac') && err.message.includes('trial/Script.pac')
+      );
+
+      // 4) Root-existing file is NOT auto-aligned into exeSubdir
+      const rootOvDir = path.join(root, 'ov-root-existing');
+      fs.mkdirSync(rootOvDir, { recursive: true });
+      const newRootCfg = Buffer.from('NEW_ROOT_CFG', 'utf8');
+      fs.writeFileSync(path.join(rootOvDir, 'root.cfg'), newRootCfg);
+      const sbRoot = prepareSmokeSandboxFromOverlay(ws, rootOvDir);
+      try {
+        assert.equal(sbRoot.overlayTarget, undefined);
+        assert.equal(sbRoot.overlayFiles.length, 1);
+        assert.equal(sbRoot.overlayFiles[0].rel, 'root.cfg');
+        assert.equal(sbRoot.overlayFiles[0].existedBefore, true);
+        assert.ok(fs.readFileSync(path.join(sbRoot.sandboxDir, 'root.cfg')).equals(newRootCfg));
+      } finally {
+        sbRoot.cleanup();
+      }
+    });
+  });
+
+  it('28.3 evaluateSmokeRules & runSmokeTest distinguish unconfirmed null-exit early-exit diagnostics from confirmed crash', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const nonUniformPng = path.join(ws, 'non_uniform.png');
+      fs.writeFileSync(
+        nonUniformPng,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [240, 240, 240] : [25, 45, 70]))
+      );
+      const frame = { label: 'title', step: 0, path: nonUniformPng, relPath: 'non_uniform.png', hash: 'h-nonunif', width: 32, height: 32 };
+
+      // 1) windowFound=true, exitCode=null, no crashEvent/errorDialog at boot_or_splash (stepsAdvanced=0)
+      const bootExit = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          launched: true,
+          windowFound: true,
+          processExitedEarly: true,
+          exitCode: null,
+          stepsAdvanced: 0,
+          frames: [frame],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+        smokeMode: 'boot',
+      });
+      assert.equal(bootExit.crash, undefined);
+      const bootFinding = bootExit.findings.find((f) => f.ruleId === 'runtime.unexpected_exit' && f.severity === 'error');
+      assert.ok(bootFinding, `Expected runtime.unexpected_exit, got: ${JSON.stringify(bootExit.findings)}`);
+      assert.equal(bootFinding.evidence?.unconfirmedCrash, true);
+      assert.equal(bootFinding.evidence?.stageAtExit, 'boot_or_splash');
+      assert.equal(bootFinding.evidence?.nonUniformFramesCaptured, 1);
+      assert.ok(bootFinding.message.includes('unconfirmedCrash=true'));
+
+      // 2) windowFound=true, exitCode=null at post_title_or_advance (stepsAdvanced=4)
+      const advExit = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          launched: true,
+          windowFound: true,
+          processExitedEarly: true,
+          exitCode: null,
+          stepsAdvanced: 4,
+          frames: [frame],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+      });
+      assert.equal(advExit.crash, undefined);
+      const advFinding = advExit.findings.find((f) => f.ruleId === 'runtime.unexpected_exit' && f.severity === 'error');
+      assert.ok(advFinding);
+      assert.equal(advFinding.evidence?.unconfirmedCrash, true);
+      assert.equal(advFinding.evidence?.stageAtExit, 'post_title_or_advance');
+      assert.equal(advFinding.evidence?.nonUniformFramesCaptured, 1);
+
+      // 3) windowFound=false, launched=true, processExitedEarly=true, exitCode=null -> runtime.launch_failed with unconfirmedCrash
+      const launchExit = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          launched: true,
+          windowFound: false,
+          processExitedEarly: true,
+          exitCode: null,
+          stepsAdvanced: 0,
+          frames: [],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+      });
+      assert.equal(launchExit.crash, undefined);
+      const launchFinding = launchExit.findings.find((f) => f.ruleId === 'runtime.launch_failed' && f.severity === 'error');
+      assert.ok(launchFinding);
+      assert.equal(launchFinding.evidence?.unconfirmedCrash, true);
+      assert.equal(launchFinding.evidence?.stageAtExit, 'boot_or_splash');
+      assert.equal(launchFinding.evidence?.nonUniformFramesCaptured, 0);
+
+      // 4) Contrast with confirmed crash (crashEvent present) -> runtime.crash, crash populated, no runtime.unexpected_exit
+      const confirmed = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          launched: true,
+          windowFound: true,
+          processExitedEarly: true,
+          exitCode: 0xc0000005,
+          stepsAdvanced: 2,
+          frames: [frame],
+          crashEvent: { exceptionCode: '0xc0000005', faultingModule: 'game.exe', faultOffset: '0x1234' },
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: false,
+      });
+      assert.ok(confirmed.crash, 'Expected crash object on confirmed crash');
+      assert.equal(confirmed.findings.some((f) => f.ruleId === 'runtime.crash' && f.severity === 'error'), true);
+      assert.equal(confirmed.findings.some((f) => f.ruleId === 'runtime.unexpected_exit'), false);
+
+      // 5) Full runSmokeTest preserves failureKind: 'patch', ok: false, crash: undefined on unconfirmed null-exit
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data.pac'), Buffer.from('ORIG_PAC', 'utf8'));
+      const patchDir = path.join(ws, 'patch_unconfirmed');
+      fs.mkdirSync(path.join(patchDir, 'files'), { recursive: true });
+      const patchedBytes = Buffer.from('PATCHED_PAC_DATA', 'utf8');
+      fs.writeFileSync(path.join(patchDir, 'files', 'data.pac'), patchedBytes);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          schema: 1,
+          format: 'papercup-delta-patch',
+          artifacts: [
+            {
+              kind: 'replace_file',
+              patch_rel: 'files/data.pac',
+              install_rel: 'data.pac',
+              action: 'replace',
+              sha256: sha256Hex(patchedBytes),
+              bytes: patchedBytes.length,
+            },
+          ],
+        }),
+        'utf8'
+      );
+
+      const smokeRes = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: {
+          run: async (input) => {
+            const fp = path.join(input.framesDir, '01_title.png');
+            fs.mkdirSync(path.dirname(fp), { recursive: true });
+            fs.copyFileSync(nonUniformPng, fp);
+            return makeBaseDriverResult({
+              launched: true,
+              windowFound: true,
+              processExitedEarly: true,
+              exitCode: null,
+              stepsAdvanced: 0,
+              frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+            });
+          },
+        },
+      });
+      assert.equal(smokeRes.report.ok, false);
+      assert.equal(smokeRes.report.failureKind, 'patch');
+      assert.equal(smokeRes.report.crash, undefined);
+      const repFinding = smokeRes.report.findings.find((f) => f.ruleId === 'runtime.unexpected_exit');
+      assert.ok(repFinding && repFinding.severity === 'error');
+      assert.equal(repFinding.evidence?.unconfirmedCrash, true);
+    });
+  });
+
+  it('28.4 auditAdapterFontCoverage detects pre-rendered .tft and *font_atlas* assets in cleanViewDir and .papercup/tmp for Chinese targets', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const cleanDir = path.join(ws, 'clean_tft');
+      const patchDir = path.join(ws, 'patch');
+      fs.mkdirSync(path.join(cleanDir, 'font'), { recursive: true });
+      fs.mkdirSync(path.join(patchDir, 'files', 'font'), { recursive: true });
+      fs.writeFileSync(path.join(cleanDir, 'font', 'main.tft'), Buffer.from('TFT0'));
+
+      const scCodepoints = Array.from(new Set([...ZH_SC_ONLY_PROBE_CHARS].map((c) => c.codePointAt(0)!))).map((cp) => ({
+        cp,
+        advance: 1024,
+      }));
+      const fullScTtf = buildMinimalTrueTypeFont({
+        familyName: 'TestSC',
+        hasGb2312CodePage: true,
+        codepoints: [{ cp: 0x0041, advance: 512 }, ...scCodepoints],
+      });
+      fs.writeFileSync(path.join(patchDir, 'files', 'font', 'override.ttf'), fullScTtf);
+      const looseTtfArt = [
+        { kind: 'replace_file', patch_rel: 'files/font/override.ttf', install_rel: 'font/override.ttf', action: 'replace' },
+      ];
+
+      // 1) .tft in cleanViewDir -> emits pre-rendered bitmap/atlas warning for zh-CN
+      const tftWarnings = auditAdapterFontCoverage(cleanDir, patchDir, looseTtfArt, 'zh-CN');
+      assert.equal(tftWarnings.length, 1);
+      assert.ok(tftWarnings[0].includes('预渲染点阵/图集字体警告'), tftWarnings[0]);
+      assert.ok(tftWarnings[0].includes('font/main.tft'), tftWarnings[0]);
+
+      // Non-Chinese target returns []
+      assert.deepEqual(auditAdapterFontCoverage(cleanDir, patchDir, looseTtfArt, 'en-US'), []);
+
+      // 2) *font_atlas* in .papercup/tmp -> emits warning when cleanViewDir has no bitmap assets
+      const cleanEmpty = path.join(ws, 'clean_empty');
+      fs.mkdirSync(cleanEmpty, { recursive: true });
+      const wsTmpAtlas = path.join(ws, 'ws_tmp_atlas');
+      fs.mkdirSync(path.join(wsTmpAtlas, '.papercup', 'tmp', 'unpacked', 'ui'), { recursive: true });
+      fs.writeFileSync(path.join(wsTmpAtlas, '.papercup', 'tmp', 'unpacked', 'ui', 'jp_font_atlas.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+
+      const tmpAtlasWarnings = auditAdapterFontCoverage(cleanEmpty, patchDir, looseTtfArt, 'zh-CN', {
+        workspaceDir: wsTmpAtlas,
+      });
+      assert.equal(tmpAtlasWarnings.length, 1);
+      assert.ok(tmpAtlasWarnings[0].includes('预渲染点阵/图集字体警告'), tmpAtlasWarnings[0]);
+      assert.ok(tmpAtlasWarnings[0].includes('.papercup/tmp/unpacked/ui/jp_font_atlas.png'), tmpAtlasWarnings[0]);
+
+      // 3) Suppressed when patch ships a rebuilt bitmap/atlas asset, fontlist override config, or archive patch
+      assert.deepEqual(
+        auditAdapterFontCoverage(
+          cleanDir,
+          patchDir,
+          [{ kind: 'replace_file', patch_rel: 'files/font/main.tft', install_rel: 'font/main.tft', action: 'replace' }],
+          'zh-CN'
+        ),
+        []
+      );
+      assert.deepEqual(
+        auditAdapterFontCoverage(
+          cleanDir,
+          patchDir,
+          [
+            ...looseTtfArt,
+            { kind: 'replace_file', patch_rel: 'files/fontlist.tbl', install_rel: 'fontlist.tbl', action: 'replace' },
+          ],
+          'zh-CN'
+        ),
+        []
+      );
+      assert.deepEqual(
+        auditAdapterFontCoverage(
+          cleanDir,
+          patchDir,
+          [{ kind: 'overlay_archive', patch_rel: 'files/patch.xp3', install_rel: 'patch.xp3', action: 'add' }],
+          'zh-CN'
+        ),
+        []
+      );
+    });
+  });
+
+  it('28.5 auditExtractedWorkspaceReadiness & vn_adapter_run(extract) emit non-blocking encoding/font/SC-probe/Oracle-1 readiness audits', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const gameDir = path.join(ws, 'game');
+      fs.mkdirSync(path.join(gameDir, 'font'), { recursive: true });
+      fs.writeFileSync(path.join(gameDir, 'font', 'ui_bitmap.tft'), Buffer.from('TFT0_DUMMY'));
+      fs.writeFileSync(
+        path.join(gameDir, 'data.xp3'),
+        Buffer.concat([Buffer.from('XP3\r\n \n\x1a\x8b\x67\x01', 'latin1'), Buffer.alloc(16)])
+      );
+
+      // (a) + (b) Corrupt scenario.jsonl (U+FFFD) + .tft asset + missing adapterVerifyFile -> encodingWarnings, fontWarnings, both reminders, oracle1Verified=false
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        [
+          JSON.stringify({ id: 'sc#1', file: 'prologue.ks', line: 1, scene: 's1', speaker: 'アリス', kind: 'say', source: '文字化け\uFFFDテスト' }),
+          JSON.stringify({ id: 'sc#2', file: 'prologue.ks', line: 2, scene: 's1', speaker: 'アリス', kind: 'say', source: 'おはようございます' }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      const initialAudit: ExtractReadinessAuditResult = auditExtractedWorkspaceReadiness(ws, {
+        gameDir: 'game',
+        adapterName: 'xp3-readiness-demo',
+        homeDir,
+      });
+      assert.equal(initialAudit.oracle1Verified, false);
+      assert.ok(
+        initialAudit.encodingWarnings.some((w) => w.includes('U+FFFD')),
+        `Expected U+FFFD encoding warning, got: ${JSON.stringify(initialAudit.encodingWarnings)}`
+      );
+      assert.ok(
+        initialAudit.fontWarnings.some((w) => w.includes('预渲染点阵/图集字体警告') && w.includes('font/ui_bitmap.tft')),
+        `Expected .tft font warning, got: ${JSON.stringify(initialAudit.fontWarnings)}`
+      );
+      assert.ok(
+        initialAudit.reminders.some((r) => r.includes('这/为/们/说/么/个')),
+        `Expected SC-only probe reminder, got: ${JSON.stringify(initialAudit.reminders)}`
+      );
+      assert.ok(
+        initialAudit.reminders.some((r) => r.includes('非阻塞') && r.includes('vn_adapter_verify')),
+        `Expected non-blocking Oracle 1 / Hook-or-Delta reminder, got: ${JSON.stringify(initialAudit.reminders)}`
+      );
+
+      // (c) adapterVerifyFile matching adapterName & ok=true -> oracle1Verified=true; mismatch or ok!=true -> oracle1Verified=false
+      fs.mkdirSync(path.dirname(wsPaths.adapterVerifyFile), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, ok: true, adapterName: 'xp3-readiness-demo' }),
+        'utf8'
+      );
+      const verifiedAudit = auditExtractedWorkspaceReadiness(ws, {
+        gameDir: 'game',
+        adapterName: 'xp3-readiness-demo',
+        homeDir,
+      });
+      assert.equal(verifiedAudit.oracle1Verified, true);
+      assert.ok(verifiedAudit.reminders.some((r) => r.includes('这/为/们/说/么/个')));
+      assert.equal(
+        verifiedAudit.reminders.some((r) => r.includes('vn_adapter_verify')),
+        false
+      );
+
+      const mismatchedAudit = auditExtractedWorkspaceReadiness(ws, {
+        gameDir: 'game',
+        adapterName: 'other-adapter',
+        homeDir,
+      });
+      assert.equal(mismatchedAudit.oracle1Verified, false);
+      assert.ok(mismatchedAudit.reminders.some((r) => r.includes('vn_adapter_verify')));
+
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, ok: false, adapterName: 'xp3-readiness-demo' }),
+        'utf8'
+      );
+      const failedVerifyAudit = auditExtractedWorkspaceReadiness(ws, {
+        gameDir: 'game',
+        adapterName: 'xp3-readiness-demo',
+        homeDir,
+      });
+      assert.equal(failedVerifyAudit.oracle1Verified, false);
+
+      // Remove verify report before running vn_adapter_run(action='extract') on clean extracted rows
+      fs.rmSync(wsPaths.adapterVerifyFile, { force: true });
+
+      const adapterDir = wsPaths.adapterDir('xp3-readiness-demo');
+      fs.mkdirSync(adapterDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(adapterDir, 'extract.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          'const [gameDirArg, outCorpusArg] = process.argv.slice(2);',
+          "if (!fs.existsSync(path.join(gameDirArg, 'data.xp3'))) throw new Error('missing data.xp3');",
+          'const rows = [',
+          "  { id: 'sc#1', file: 'prologue.ks', line: 1, kind: 'say', speaker: 'アリス', source: '「こんにちは、世界。」' },",
+          "  { id: 'ui#1', file: 'ui.ks', line: 1, kind: 'menu', speaker: '', source: 'ニューゲーム' },",
+          '];',
+          'fs.mkdirSync(path.dirname(outCorpusArg), { recursive: true });',
+          "fs.writeFileSync(outCorpusArg, rows.map((r) => JSON.stringify(r)).join('\\n') + '\\n', 'utf8');",
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.mjs'),
+        "import fs from 'node:fs';\nfs.mkdirSync(process.argv[4], { recursive: true });\n",
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(adapterDir, 'adapter.json'),
+        JSON.stringify(
+          {
+            schema: ADAPTER_SCHEMA_VERSION,
+            name: 'xp3-readiness-demo',
+            engine: 'kirikiri',
+            description: 'Synthetic XP3 + TFT readiness audit adapter fixture',
+            match: { extensions: ['.xp3'] },
+            extract: { command: ['node', '{adapter_dir}/extract.mjs', '{game_dir}', '{out_corpus}'] },
+            build_patch: { command: ['node', '{adapter_dir}/build_patch.mjs', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const runTool = tools.find((t) => t.name === 'vn_adapter_run')!;
+      const extractRes = (await runTool.execute(
+        'va-readiness-ext',
+        { action: 'extract', adapterName: 'xp3-readiness-demo', gameDir: 'game' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+
+      assert.notEqual(extractRes.isError, true, extractRes.content?.[0]?.text);
+      const payload = JSON.parse(extractRes.content[0].text) as {
+        ok: boolean;
+        scenarioCount: number;
+        uiCount: number;
+        readinessAudit?: ExtractReadinessAuditResult;
+      };
+      assert.equal(payload.ok, true);
+      assert.equal(payload.scenarioCount, 1);
+      assert.equal(payload.uiCount, 1);
+      assert.ok(payload.readinessAudit, 'Expected readinessAudit on vn_adapter_run extract payload');
+      assert.equal(payload.readinessAudit.oracle1Verified, false);
+      assert.deepEqual(payload.readinessAudit.encodingWarnings, []);
+      assert.ok(
+        payload.readinessAudit.fontWarnings.some((w) => w.includes('预渲染点阵/图集字体警告') && w.includes('font/ui_bitmap.tft')),
+        `Expected .tft fontWarnings from vn_adapter_run(extract), got: ${JSON.stringify(payload.readinessAudit.fontWarnings)}`
+      );
+      assert.ok(
+        payload.readinessAudit.reminders.some((r) => r.includes('这/为/们/说/么/个')),
+        `Expected SC-only probe reminder from vn_adapter_run(extract), got: ${JSON.stringify(payload.readinessAudit.reminders)}`
+      );
+      assert.ok(
+        payload.readinessAudit.reminders.some((r) => r.includes('非阻塞') && r.includes('vn_adapter_verify')),
+        `Expected non-blocking Oracle 1 / Hook-or-Delta reminder from vn_adapter_run(extract), got: ${JSON.stringify(payload.readinessAudit.reminders)}`
+      );
+    });
+  });
+});
+
+/* ========================= Suite 29: Integrated VN Localization Workbench ========================= */
+
+describe('29. Integrated VN Localization Workbench (workbench.ts & curated tools)', () => {
+  it('29.1 CURATED_VN_TOOLS includes freemote and unrpyc with downloadable GitHub specs', () => {
+    const freemote = CURATED_VN_TOOLS.find((t) => t.id === 'freemote');
+    assert.ok(freemote, 'Expected CURATED_VN_TOOLS to contain freemote');
+    assert.equal(freemote.kind, 'downloadable');
+    assert.equal(freemote.repo, 'UlyssesWu/FreeMote');
+
+    const unrpyc = CURATED_VN_TOOLS.find((t) => t.id === 'unrpyc');
+    assert.ok(unrpyc, 'Expected CURATED_VN_TOOLS to contain unrpyc');
+    assert.equal(unrpyc.kind, 'downloadable');
+    assert.equal(unrpyc.repo, 'CensoredUsername/unrpyc');
+    assert.equal(unrpyc.sourceOnly, true);
+  });
+
+  it('29.2 detectWorkbenchPipeline performs two-stage detection for Stage 1 containers and Stage 2 .ks / PSB (.scn & 50534200 magic) / .rpyc payloads', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      // Stage 1: XP3 container + x86 EXE
+      const xp3Bytes = buildXp3Custom([{ name: 'scenario/first.ks', data: Buffer.from('*start\nおはよう[p]\n', 'utf8') }]);
+      fs.writeFileSync(path.join(ws, 'data.xp3'), xp3Bytes);
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+
+      const initial = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(initial.container.engineId, 'kirikiri');
+      assert.equal(initial.container.engineKnown, true);
+      assert.equal(initial.container.confidence, 'high');
+      assert.ok(initial.container.archiveHits.some((h) => h.path === 'data.xp3' && h.kind === 'xp3'));
+      assert.equal(initial.container.primaryExe.name, 'Game.exe');
+      assert.equal(initial.container.primaryExe.arch, 'x86');
+      assert.equal(initial.payload.hasUnpackedFiles, false);
+      assert.equal(initial.payload.needsSecondaryDecode, null);
+
+      // Stage 2a: KAG .ks unpacked payload
+      const unpackedDir = resolveWorkspacePaths(ws).unpackedDir;
+      fs.mkdirSync(path.join(unpackedDir, 'scenario'), { recursive: true });
+      fs.writeFileSync(path.join(unpackedDir, 'scenario', 'first.ks'), '*start\n#アリス\nおはよう[p]\n', 'utf8');
+
+      const ksDetect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(ksDetect.container.unpackedSummary.exists, true);
+      assert.equal(ksDetect.payload.hasUnpackedFiles, true);
+      assert.equal(ksDetect.payload.counts.kag_ks, 1);
+      assert.equal(ksDetect.payload.dominantFormat, 'kag_ks');
+      assert.equal(ksDetect.payload.needsSecondaryDecode, null);
+      assert.equal(ksDetect.payload.readyForBuiltinClassify, true);
+
+      // Stage 2b: PSB magic (50534200) .scn & .bin -> needsSecondaryDecode: 'freemote-psb'
+      fs.rmSync(unpackedDir, { recursive: true, force: true });
+      fs.mkdirSync(path.join(unpackedDir, 'scn'), { recursive: true });
+      const psbMagic = Buffer.from([0x50, 0x53, 0x42, 0x00, 0x03, 0x00, 0x00, 0x00]);
+      fs.writeFileSync(path.join(unpackedDir, 'scn', 'prologue.scn'), psbMagic);
+      fs.writeFileSync(path.join(unpackedDir, 'scn', 'extra.bin'), psbMagic);
+
+      const psbDetect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(psbDetect.payload.counts.psb_scn, 2);
+      assert.equal(psbDetect.payload.dominantFormat, 'psb_scn');
+      assert.equal(psbDetect.payload.needsSecondaryDecode, 'freemote-psb');
+      assert.equal(psbDetect.payload.readyForBuiltinClassify, false);
+
+      // Stage 2c: Ren'Py .rpyc without .rpy -> needsSecondaryDecode: 'unrpyc'
+      fs.rmSync(unpackedDir, { recursive: true, force: true });
+      fs.mkdirSync(path.join(unpackedDir, 'game'), { recursive: true });
+      fs.writeFileSync(path.join(unpackedDir, 'game', 'script.rpyc'), Buffer.from('RENPY RPC2', 'ascii'));
+
+      const rpycDetect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(rpycDetect.payload.counts.renpy_rpyc, 1);
+      assert.equal(rpycDetect.payload.counts.renpy_rpy, 0);
+      assert.equal(rpycDetect.payload.dominantFormat, 'renpy_rpyc');
+      assert.equal(rpycDetect.payload.needsSecondaryDecode, 'unrpyc');
+      assert.equal(rpycDetect.payload.readyForBuiltinClassify, false);
+    });
+  });
+
+  it('29.3 listWorkbenchToolProviders exposes all 3 execution modes, sorts by stage/recommendation/priority, and recommends freemote-psb for PSB payloads', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      // Seed XP3 container + PSB .scn payload so both builtin-node-unpack and freemote-psb are recommended
+      fs.writeFileSync(
+        path.join(ws, 'data.xp3'),
+        buildXp3Custom([{ name: 'scn/prologue.scn', data: Buffer.from([0x50, 0x53, 0x42, 0x00]) }])
+      );
+      const unpackedDir = resolveWorkspacePaths(ws).unpackedDir;
+      fs.mkdirSync(unpackedDir, { recursive: true });
+      fs.writeFileSync(path.join(unpackedDir, 'prologue.scn'), Buffer.from([0x50, 0x53, 0x42, 0x00, 0x03, 0x00]));
+
+      const providers = listWorkbenchToolProviders(ws, { homeDir });
+
+      // All 3 execution modes must exist
+      const modes = new Set(providers.map((p) => p.executionMode));
+      assert.equal(modes.has('headless'), true);
+      assert.equal(modes.has('assisted_gui'), true);
+      assert.equal(modes.has('manual_import'), true);
+
+      // Stage ordering: all unpack_archive precede decode_script
+      const firstDecodeIdx = providers.findIndex((p) => p.stage === 'decode_script');
+      const lastUnpackIdx = providers.reduce((acc, p, idx) => (p.stage === 'unpack_archive' ? idx : acc), -1);
+      assert.ok(firstDecodeIdx > lastUnpackIdx && lastUnpackIdx >= 0, 'unpack_archive providers must precede decode_script');
+
+      // Recommendation + priority sorting within each stage
+      for (const stage of ['unpack_archive', 'decode_script'] as const) {
+        const group = providers.filter((p) => p.stage === stage);
+        for (let i = 1; i < group.length; i++) {
+          const prev = group[i - 1];
+          const curr = group[i];
+          if (prev.recommended === curr.recommended) {
+            assert.ok(prev.priority >= curr.priority, `Expected priority desc in ${stage}: ${prev.id}(${prev.priority}) vs ${curr.id}(${curr.priority})`);
+          } else {
+            assert.equal(prev.recommended, true, `Recommended provider must sort before non-recommended in ${stage}`);
+          }
+        }
+      }
+
+      // builtin-node-unpack recommended first in unpack_archive
+      assert.equal(providers[0].id, 'builtin-node-unpack');
+      assert.equal(providers[0].recommended, true);
+
+      // freemote-psb recommended first in decode_script when PSB files exist
+      const decodeProviders = providers.filter((p) => p.stage === 'decode_script');
+      assert.equal(decodeProviders[0].id, 'freemote-psb');
+      assert.equal(decodeProviders[0].recommended, true);
+      assert.ok(decodeProviders[0].recommendedReason?.includes('PSB/.scn'));
+    });
+  });
+
+  it('29.4 importExternalUnpackedDir copies safely into .papercup/tmp/unpacked/imported/ without touching source and rejects self-overlap or .papercup containment', async () => {
+    await withTempWorkspace(async ({ root, ws }) => {
+      const externalDir = path.join(root, 'external-unpacked');
+      fs.mkdirSync(path.join(externalDir, 'scenario'), { recursive: true });
+      const origContent = '*start\n#ミサキ\nテスト台詞です。[p]\n';
+      const srcFile = path.join(externalDir, 'scenario', 'ch01.ks');
+      fs.writeFileSync(srcFile, origContent, 'utf8');
+
+      const res = importExternalUnpackedDir(ws, externalDir);
+      assert.equal(res.ok, true);
+      assert.equal(res.fileCount, 1);
+      assert.equal(res.payload.counts.kag_ks, 1);
+      assert.equal(res.payload.readyForBuiltinClassify, true);
+
+      const importedFile = path.join(resolveWorkspacePaths(ws).unpackedDir, 'imported', 'scenario', 'ch01.ks');
+      assert.equal(fs.existsSync(importedFile), true);
+      assert.equal(fs.readFileSync(importedFile, 'utf8'), origContent);
+      assert.equal(fs.existsSync(path.join(res.destDir, '_papercup_import.json')), true);
+
+      // Source folder must remain completely untouched
+      assert.equal(fs.readFileSync(srcFile, 'utf8'), origContent);
+      assert.equal(fs.existsSync(path.join(externalDir, '_papercup_import.json')), false);
+
+      // Reject workspace self-overlap (srcReal === wsReal)
+      assert.throws(
+        () => importExternalUnpackedDir(ws, ws),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      // Reject .papercup containment (both .papercup itself and nested .papercup/data)
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      assert.throws(
+        () => importExternalUnpackedDir(ws, wsPaths.papercupDir),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+      assert.throws(
+        () => importExternalUnpackedDir(ws, wsPaths.buildDir),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+    });
+  });
+
+  it('29.5 prepareWorkbenchRosterForm creates pending character_roster form and returns same formId idempotently', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      writeClassification(ws, '.papercup/data/build', {
+        engine: 'kirikiri',
+        profile: 'kag',
+        warnings: [],
+        files: ['scenario/ch01.ks'],
+        lines: [
+          { id: 's#1', file: 'scenario/ch01.ks', line: 1, scene: 'ch01', speaker: 'アリス', kind: 'say', source: 'おはよう！' },
+          { id: 's#2', file: 'scenario/ch01.ks', line: 2, scene: 'ch01', speaker: 'ボブ', kind: 'say', source: 'こんにちは。' },
+        ],
+        scenario: [
+          { id: 's#1', file: 'scenario/ch01.ks', line: 1, scene: 'ch01', speaker: 'アリス', kind: 'say', source: 'おはよう！' },
+          { id: 's#2', file: 'scenario/ch01.ks', line: 2, scene: 'ch01', speaker: 'ボブ', kind: 'say', source: 'こんにちは。' },
+        ],
+        ui: [],
+      });
+
+      const first = prepareWorkbenchRosterForm(ws);
+      assert.ok(first.form, 'Expected pending character_roster form to be created');
+      assert.equal(first.form.kind, 'character_roster');
+      assert.equal(first.form.status, 'pending');
+      assert.ok(first.form.items.some((it) => it.sourceName === 'アリス'));
+      assert.ok(first.form.items.some((it) => it.sourceName === 'ボブ'));
+
+      const second = prepareWorkbenchRosterForm(ws);
+      assert.ok(second.form, 'Expected idempotent pending character_roster form on second call');
+      assert.equal(second.form.formId, first.form.formId);
+      assert.equal(second.form.status, 'pending');
+    });
+  });
+
+  it('29.6 queryWorkbenchCorpus & updateWorkbenchCorpusRow support filter/search/pagination, results precedence over work/out, atomic persistence & QA refresh', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nresidue_check = true\n',
+        'utf8'
+      );
+
+      writeClassification(ws, '.papercup/data/build', {
+        engine: 'kirikiri',
+        profile: 'kag',
+        warnings: [],
+        files: ['scenario/ch01.ks', 'ui/menu.ks'],
+        lines: [
+          { id: 's#1', file: 'scenario/ch01.ks', line: 1, scene: 'ch01', speaker: 'アリス', kind: 'say', source: 'おはよう[p]' },
+          { id: 's#2', file: 'scenario/ch01.ks', line: 2, scene: 'ch01', speaker: 'ボブ', kind: 'say', source: '元気？' },
+          { id: 's#3', file: 'scenario/ch01.ks', line: 3, scene: 'ch01', speaker: 'アリス', kind: 'say', source: '行くよ！' },
+          { id: 'u#1', file: 'ui/menu.ks', line: 1, scene: '', speaker: '', kind: 'menu', source: 'セーブ' },
+        ],
+        scenario: [
+          { id: 's#1', file: 'scenario/ch01.ks', line: 1, scene: 'ch01', speaker: 'アリス', kind: 'say', source: 'おはよう[p]' },
+          { id: 's#2', file: 'scenario/ch01.ks', line: 2, scene: 'ch01', speaker: 'ボブ', kind: 'say', source: '元気？' },
+          { id: 's#3', file: 'scenario/ch01.ks', line: 3, scene: 'ch01', speaker: 'アリス', kind: 'say', source: '行くよ！' },
+        ],
+        ui: [{ id: 'u#1', file: 'ui/menu.ks', line: 1, scene: '', speaker: '', kind: 'menu', source: 'セーブ' }],
+      });
+
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.workOutDir, { recursive: true });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+
+      // work/out provides s#1 and s#2, while results/scenario.jsonl overrides s#1
+      fs.writeFileSync(
+        path.join(wsPaths.workOutDir, 'batch_000.jsonl'),
+        [
+          JSON.stringify({ id: 's#1', target: '来自work_out的旧译文[p]' }),
+          JSON.stringify({ id: 's#2', target: '还好吗？' }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({ id: 's#1', file: 'scenario/ch01.ks', line: 1, source: 'おはよう[p]', target: '早安[p]' }) + '\n',
+        'utf8'
+      );
+
+      // Verify results overlay precedence & pagination
+      const page1 = queryWorkbenchCorpus(ws, { track: 'all', filter: 'all', page: 1, pageSize: 2, homeDir });
+      assert.equal(page1.total, 4);
+      assert.equal(page1.filteredTotal, 4);
+      assert.equal(page1.rows.length, 2);
+      assert.equal(page1.rows[0].id, 's#1');
+      assert.equal(page1.rows[0].target, '早安[p]', 'results/scenario.jsonl must take precedence over work/out');
+      assert.equal(page1.rows[1].id, 's#2');
+      assert.equal(page1.rows[1].target, '还好吗？');
+      assert.deepEqual(page1.stats, { total: 4, translated: 2, untranslated: 2, qaIssues: 0 });
+
+      const page2 = queryWorkbenchCorpus(ws, { track: 'all', filter: 'all', page: 2, pageSize: 2, homeDir });
+      assert.equal(page2.rows.length, 2);
+      assert.equal(page2.rows[0].id, 's#3');
+      assert.equal(page2.rows[1].id, 'u#1');
+
+      // Track filter + search
+      const uiRes = queryWorkbenchCorpus(ws, { track: 'ui', filter: 'untranslated', search: 'セーブ', homeDir });
+      assert.equal(uiRes.filteredTotal, 1);
+      assert.equal(uiRes.rows[0].id, 'u#1');
+      assert.equal(uiRes.rows[0].translated, false);
+
+      // Inline update with kana residue + unclosed bracket -> refreshed qaIssues
+      const badKanaRes = updateWorkbenchCorpusRow(ws, { id: 's#3', track: 'scenario', target: '走吧あ', homeDir });
+      assert.equal(badKanaRes.ok, true);
+      assert.equal(badKanaRes.row.translated, true);
+      assert.ok(badKanaRes.row.qaIssues.some((f) => f.rule === 'source.residue'));
+
+      const unclosedRes = updateWorkbenchCorpusRow(ws, { id: 's#1', track: 'scenario', target: '早安[p', homeDir });
+      assert.ok(unclosedRes.row.qaIssues.some((f) => f.rule === 'control.unclosed'));
+
+      const qaFiltered = queryWorkbenchCorpus(ws, { track: 'scenario', filter: 'qa_issue', homeDir });
+      assert.equal(qaFiltered.filteredTotal, 2);
+
+      // Inline update to empty target clears translation and qaIssues
+      const clearedRes = updateWorkbenchCorpusRow(ws, { id: 's#3', track: 'scenario', target: '', homeDir });
+      assert.equal(clearedRes.row.translated, false);
+      assert.deepEqual(clearedRes.row.qaIssues, []);
+
+      // Fix s#1 cleanly and verify persistence in results/scenario.jsonl
+      const fixedRes = updateWorkbenchCorpusRow(ws, { id: 's#1', track: 'scenario', target: '早安[p]', homeDir });
+      assert.equal(fixedRes.row.translated, true);
+      assert.deepEqual(fixedRes.row.qaIssues, []);
+      const persistedText = fs.readFileSync(wsPaths.resultsTrackFile('scenario'), 'utf8');
+      assert.ok(persistedText.includes('"早安[p]"'));
+    });
+  });
+
+  it('29.7 buildReleaseZip produces a valid PK\\x03\\x04..PK\\x05\\x06 ZIP containing patch/ files and 补丁说明.md', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      // Missing patch/ rejects cleanly with 400
+      assert.throws(
+        () => buildReleaseZip(ws),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.patchDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.patchManifestFile,
+        JSON.stringify({ schema: 1, format: 'papercup-delta-patch', artifacts: [{ target: 'patch/data.txt', kind: 'file', bytes: 5 }] }),
+        'utf8'
+      );
+      fs.writeFileSync(path.join(wsPaths.patchDir, 'data.txt'), 'hello', 'utf8');
+      fs.writeFileSync(wsPaths.patchGuideFile, '# 补丁说明\n测试安装指南\n', 'utf8');
+
+      const zipRes = buildReleaseZip(ws);
+      assert.equal(zipRes.fileCount, 3);
+      assert.equal(fs.existsSync(zipRes.zipPath), true);
+
+      const zipBuf = fs.readFileSync(zipRes.zipPath);
+      assert.equal(zipBuf.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04])), true, 'ZIP must start with PK\\x03\\x04');
+      assert.ok(zipBuf.includes(Buffer.from([0x50, 0x4b, 0x05, 0x06])), 'ZIP must contain EOCD signature PK\\x05\\x06');
+      assert.ok(zipBuf.includes(Buffer.from('patch/patch_manifest.json', 'utf8')));
+      assert.ok(zipBuf.includes(Buffer.from('patch/data.txt', 'utf8')));
+      assert.ok(zipBuf.includes(Buffer.from('补丁说明.md', 'utf8')));
+    });
+  });
+
+  it('29.8 resolveSafeSmokeFramePath & resolveSafeWorkbenchFolder validate safe targets and reject traversal/bad extensions/unallowlisted inputs', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.smokeFramesDir, { recursive: true });
+      fs.mkdirSync(wsPaths.smokeFailuresDir, { recursive: true });
+      const frameFile = path.join(wsPaths.smokeFramesDir, 'shot_01.png');
+      const failFile = path.join(wsPaths.smokeFailuresDir, 'err_01.webp');
+      fs.writeFileSync(frameFile, buildTestPng(8, 8, 2, () => [10, 20, 30]));
+      fs.writeFileSync(failFile, Buffer.from('RIFF0000WEBP', 'ascii'));
+
+      assert.equal(resolveSafeSmokeFramePath(ws, 'frames', 'shot_01.png'), fs.realpathSync(frameFile));
+      assert.equal(resolveSafeSmokeFramePath(ws, 'failures', 'err_01.webp'), fs.realpathSync(failFile));
+
+      for (const [kind, filename] of [
+        ['frames', '../secret.png'],
+        ['frames', '..\\secret.png'],
+        ['frames', 'shot_01.txt'],
+        ['frames', 'shot_01.exe'],
+        ['other', 'shot_01.png'],
+      ] as const) {
+        assert.throws(
+          () => resolveSafeSmokeFramePath(ws, kind, filename),
+          (err: unknown) => err instanceof WorkbenchError && (err.statusCode === 400 || err.statusCode === 403),
+          `Expected WorkbenchError(400/403) for (${kind}, ${filename})`
+        );
+      }
+
+      const wsReal = fs.realpathSync(ws);
+      for (const target of ['workspace', 'unpacked', 'patch', 'release'] as const) {
+        const resolved = resolveSafeWorkbenchFolder(ws, target);
+        assert.equal(fs.existsSync(resolved), true);
+        const rel = path.relative(wsReal, resolved);
+        assert.equal(rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel)), true);
+      }
+
+      for (const badTarget of ['etc', '../outside', '']) {
+        assert.throws(
+          () => resolveSafeWorkbenchFolder(ws, badTarget),
+          (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400,
+          `Expected WorkbenchError(400) for folder target ${JSON.stringify(badTarget)}`
+        );
+      }
+    });
+  });
+
+  it('29.9 detects CatSystem2 (4b494600 .int + cs2conf.dll) & Artemis (.pfs), verifies garbro-mod tool spec, and recommends garbro-cli for non-builtin engines', async () => {
+    const garbroMod = CURATED_VN_TOOLS.find((t) => t.id === 'garbro-mod');
+    assert.ok(garbroMod, 'Expected CURATED_VN_TOOLS to contain garbro-mod');
+    assert.equal(garbroMod.kind, 'downloadable');
+    assert.equal(garbroMod.repo, 'crskycode/GARbro');
+    assert.equal(garbroMod.releaseAssetPattern, 'GARbro.*\\.zip$');
+
+    // CatSystem2: 4b494600 .int + cs2conf.dll
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'cs2conf.dll'), Buffer.from('MZ', 'ascii'));
+      fs.writeFileSync(path.join(ws, 'scene.int'), Buffer.concat([Buffer.from([0x4b, 0x49, 0x46, 0x00]), Buffer.alloc(32, 0)]));
+
+      const cs2Detect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(cs2Detect.container.engineId, 'catsystem2');
+      assert.equal(cs2Detect.container.engineName, 'CatSystem2');
+      assert.equal(cs2Detect.container.engineKnown, true);
+      assert.equal(cs2Detect.container.confidence, 'high');
+      assert.ok(cs2Detect.container.archiveHits.some((h) => h.engine === 'catsystem2' && h.kind === 'kif'));
+
+      // Direct fingerprint hint contract for CatSystem2 (cs2conf.dll & 4b494600 .int when not already in scan.hits)
+      const cs2Hints = detectEngineFingerprintHints({
+        hits: [],
+        unknown: [
+          { path: 'cs2conf.dll', size: 1024, suffix: '.dll', head: '4d5a', reason: 'dll' },
+          { path: 'data.int', size: 1024, suffix: '.int', head: '4b49460001000000', reason: 'unknown' },
+        ],
+        unknownTotal: 2,
+        engines: [],
+      });
+      assert.ok(cs2Hints.some((f) => f.engine === 'catsystem2' && f.displayName === 'CatSystem2' && f.confidence === 'high'));
+
+      const cs2Providers = listWorkbenchToolProviders(ws, { homeDir, detection: cs2Detect });
+      const garbroCli = cs2Providers.find((p) => p.id === 'garbro-cli');
+      const garbroGui = cs2Providers.find((p) => p.id === 'garbro-gui');
+      const freemote = cs2Providers.find((p) => p.id === 'freemote-psb');
+      const unrpyc = cs2Providers.find((p) => p.id === 'unrpyc');
+
+      assert.ok(garbroCli && garbroGui && freemote && unrpyc);
+      assert.equal(garbroCli.recommended, true);
+      assert.equal(garbroCli.curatedToolId, 'garbro-mod');
+      assert.equal(garbroCli.bindable, true);
+      assert.equal(garbroGui.curatedToolId, 'garbro-mod');
+      assert.equal(garbroGui.bindable, true);
+      assert.equal(freemote.bindable, true);
+      assert.equal(unrpyc.bindable, true);
+      assert.equal(cs2Providers[0].id, 'garbro-cli');
+    });
+
+    // Artemis .pfs (no .xp3 / .rpa)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'root.pfs'), Buffer.concat([Buffer.from('pf8', 'ascii'), Buffer.alloc(32, 0)]));
+
+      const artDetect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(artDetect.container.engineId, 'artemis');
+      assert.equal(artDetect.container.engineKnown, true);
+
+      const artProviders = listWorkbenchToolProviders(ws, { homeDir, detection: artDetect });
+      const garbroCli = artProviders.find((p) => p.id === 'garbro-cli');
+      assert.ok(garbroCli);
+      assert.equal(garbroCli.recommended, true);
+      assert.equal(garbroCli.curatedToolId, 'garbro-mod');
+      assert.equal(garbroCli.bindable, true);
+      assert.equal(artProviders[0].id, 'garbro-cli');
+    });
+  });
+
+  it('29.10 rejects setup.exe release assets & installer-only zips (422) in installWorkbenchCuratedTool and surfaces installWarning when cache only holds setup.exe', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      // 1) Release asset resolving directly to *setup.exe -> rejected with WorkbenchError(422)
+      const setupExeFetch = (async (input: any) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (url.includes('/releases/latest')) {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v1.5.44',
+              assets: [
+                {
+                  name: 'GARbro-v1.5.44-setup.exe',
+                  browser_download_url: 'https://github.com/morkt/GARbro/releases/download/v1.5.44/GARbro-v1.5.44-setup.exe',
+                  size: 1024,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected download fetch for setup.exe asset: ${url}`);
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => installWorkbenchCuratedTool('garbro-cli', { homeDir, fetchImpl: setupExeFetch }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 422 && err.message.includes('安装向导')
+      );
+
+      // 2) Release .zip containing ONLY setup.exe -> extracted, detected, cleaned up, and rejected with 422
+      const installerZip = buildPeZip([['GARbro-setup.exe', Buffer.from('MZ-installer-stub', 'ascii')]]).subarray(64);
+      const installerZipFetch = (async (input: any) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (url.includes('/releases/latest')) {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v1.5.44',
+              assets: [
+                {
+                  name: 'GARbro-v1.5.44.zip',
+                  browser_download_url: 'https://github.com/crskycode/GARbro/releases/download/v1.5.44/GARbro-v1.5.44.zip',
+                  size: installerZip.length,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        if (url.endsWith('.zip')) {
+          return new Response(new Uint8Array(installerZip), {
+            status: 200,
+            headers: { 'Content-Type': 'application/zip' },
+          });
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => installWorkbenchCuratedTool('garbro-mod', { homeDir, fetchImpl: installerZipFetch }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 422 && err.message.includes('安装向导')
+      );
+      assert.equal(
+        fs.existsSync(path.join(resolveToolsCacheDir(homeDir), 'garbro-mod')),
+        false,
+        'Installer-only archive extract directory must be cleaned up on 422 rejection'
+      );
+
+      // 3) Legacy cache containing only GARbro-v1.5.44-setup.exe -> installed: false + installWarning
+      const legacyCliDir = path.join(resolveToolsCacheDir(homeDir), 'garbro-cli');
+      fs.mkdirSync(legacyCliDir, { recursive: true });
+      fs.writeFileSync(path.join(legacyCliDir, 'GARbro-v1.5.44-setup.exe'), Buffer.from('MZ-setup', 'ascii'));
+
+      const providers = listWorkbenchToolProviders(ws, { homeDir });
+      const garbroCli = providers.find((p) => p.id === 'garbro-cli');
+      const garbroGui = providers.find((p) => p.id === 'garbro-gui');
+      assert.ok(garbroCli && garbroGui);
+      assert.equal(garbroCli.installed, false);
+      assert.equal(garbroGui.installed, false);
+      assert.ok(garbroCli.installWarning && garbroCli.installWarning.includes('setup.exe'));
+      assert.ok(garbroGui.installWarning && garbroGui.installWarning.includes('绑定本机目录'));
+    });
+  });
+
+  it('29.11 bindWorkbenchLocalToolDir & unbindWorkbenchLocalToolDir manage custom-bindings.json, share garbro group, and enforce security/validation bounds', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const localGarbroDir = path.join(root, 'local-garbro-portable');
+      fs.mkdirSync(localGarbroDir, { recursive: true });
+      fs.writeFileSync(path.join(localGarbroDir, 'GARbro.Console.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(localGarbroDir, 'GARbro.GUI.exe'), makeDummyPeExe('x86'));
+      const localReal = fs.realpathSync(localGarbroDir);
+
+      // Bind garbro-cli -> both garbro-cli and garbro-gui reflect source: 'custom_dir' and customBoundDir
+      const bindRes = bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: localGarbroDir, homeDir });
+      assert.equal(bindRes.ok, true);
+      assert.equal(bindRes.bindingGroup, 'garbro');
+      assert.equal(bindRes.boundDir, localReal);
+      assert.ok(bindRes.detectedExecutables.includes('GARbro.Console.exe'));
+      assert.ok(bindRes.detectedExecutables.includes('GARbro.GUI.exe'));
+
+      const bindings = readWorkbenchCustomBindings(homeDir);
+      assert.equal(bindings.garbro?.dir, localReal);
+
+      const boundProviders = listWorkbenchToolProviders(ws, { homeDir });
+      const cliBound = boundProviders.find((p) => p.id === 'garbro-cli');
+      const guiBound = boundProviders.find((p) => p.id === 'garbro-gui');
+      assert.ok(cliBound && guiBound);
+      assert.equal(cliBound.installed, true);
+      assert.equal(cliBound.source, 'custom_dir');
+      assert.equal(cliBound.customBoundDir, localReal);
+      assert.equal(guiBound.installed, true);
+      assert.equal(guiBound.source, 'custom_dir');
+      assert.equal(guiBound.customBoundDir, localReal);
+
+      // Unbind -> restores uninstalled state and clears garbro binding
+      const unbindRes = unbindWorkbenchLocalToolDir({ toolId: 'garbro-cli', homeDir });
+      assert.equal(unbindRes.ok, true);
+      assert.equal(unbindRes.bindingGroup, 'garbro');
+      assert.equal(readWorkbenchCustomBindings(homeDir).garbro, undefined);
+
+      const unboundProviders = listWorkbenchToolProviders(ws, { homeDir });
+      const cliUnbound = unboundProviders.find((p) => p.id === 'garbro-cli');
+      const guiUnbound = unboundProviders.find((p) => p.id === 'garbro-gui');
+      assert.equal(cliUnbound?.installed, false);
+      assert.equal(cliUnbound?.source, undefined);
+      assert.equal(cliUnbound?.customBoundDir, undefined);
+      assert.equal(guiUnbound?.installed, false);
+      assert.equal(guiUnbound?.customBoundDir, undefined);
+
+      // Negative cases
+      // 1) Missing executables
+      const emptyDir = path.join(root, 'empty-tool-dir');
+      fs.mkdirSync(emptyDir, { recursive: true });
+      fs.writeFileSync(path.join(emptyDir, 'readme.txt'), 'not an exe', 'utf8');
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: emptyDir, homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      // 2) Only setup.exe present
+      const setupOnlyDir = path.join(root, 'setup-only-dir');
+      fs.mkdirSync(setupOnlyDir, { recursive: true });
+      fs.writeFileSync(path.join(setupOnlyDir, 'GARbro-v1.5.44-setup.exe'), makeDummyPeExe('x86'));
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: setupOnlyDir, homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400 && err.message.includes('安装向导')
+      );
+
+      // 3) File instead of directory
+      const fileNotDir = path.join(root, 'not-a-dir.exe');
+      fs.writeFileSync(fileNotDir, makeDummyPeExe('x86'));
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: fileNotDir, homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      // 4) Non-existent directory
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: path.join(root, 'does-not-exist'), homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 404
+      );
+
+      // 5) Unsupported toolId
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'builtin-node-unpack', dirPath: localGarbroDir, homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      // 6) Symlink / junction directory rejected (403)
+      const symlinkDir = path.join(root, 'symlink-garbro-dir');
+      let symlinkCreated = false;
+      try {
+        fs.symlinkSync(localGarbroDir, symlinkDir, process.platform === 'win32' ? 'junction' : 'dir');
+        symlinkCreated = true;
+      } catch {
+        symlinkCreated = false;
+      }
+      if (symlinkCreated) {
+        assert.throws(
+          () => bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: symlinkDir, homeDir }),
+          (err: unknown) => err instanceof WorkbenchError && err.statusCode === 403
+        );
+      }
+    });
+  });
+
+  it('29.12 detects .cst as vntextpatch_scripts (needsSecondaryDecode: vntextpatch), recommends vntextpatch first in decode_script, and enforces VNTextPatch.exe local binding', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const unpackedDir = resolveWorkspacePaths(ws).unpackedDir;
+      fs.mkdirSync(path.join(unpackedDir, 'scene'), { recursive: true });
+      fs.writeFileSync(path.join(unpackedDir, 'scene', 'ep01.cst'), Buffer.from('CatScene\x00\x00', 'ascii'));
+
+      const detect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(detect.payload.counts.vntextpatch_scripts, 1);
+      assert.equal(detect.payload.dominantFormat, 'vntextpatch_scripts');
+      assert.equal(detect.payload.needsSecondaryDecode, 'vntextpatch');
+      assert.equal(detect.payload.readyForBuiltinClassify, false);
+
+      const providers = listWorkbenchToolProviders(ws, { homeDir, detection: detect });
+      const decodeProviders = providers.filter((p) => p.stage === 'decode_script');
+      assert.equal(decodeProviders[0].id, 'vntextpatch');
+      assert.equal(decodeProviders[0].recommended, true);
+      assert.equal(decodeProviders[0].curatedToolId, 'vntextpatch');
+      assert.equal(decodeProviders[0].bindable, true);
+
+      // Local directory binding for vntextpatch (VNTextPatch.exe)
+      const localVntDir = path.join(root, 'local-vntextpatch');
+      fs.mkdirSync(localVntDir, { recursive: true });
+      fs.writeFileSync(path.join(localVntDir, 'VNTextPatch.exe'), makeDummyPeExe('x86'));
+      const localReal = fs.realpathSync(localVntDir);
+
+      const bindRes = bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: localVntDir, homeDir });
+      assert.equal(bindRes.ok, true);
+      assert.equal(bindRes.bindingGroup, 'vntextpatch');
+      assert.equal(bindRes.boundDir, localReal);
+      assert.deepEqual(bindRes.detectedExecutables, ['VNTextPatch.exe']);
+
+      const boundProviders = listWorkbenchToolProviders(ws, { homeDir, detection: detect });
+      const vntBound = boundProviders.find((p) => p.id === 'vntextpatch');
+      assert.equal(vntBound?.installed, true);
+      assert.equal(vntBound?.source, 'custom_dir');
+      assert.equal(vntBound?.customBoundDir, localReal);
+
+      // Negative checks: wrong executable / setup-only / symlink
+      const wrongExeDir = path.join(root, 'wrong-vnt-dir');
+      fs.mkdirSync(wrongExeDir, { recursive: true });
+      fs.writeFileSync(path.join(wrongExeDir, 'OtherTool.exe'), makeDummyPeExe('x86'));
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: wrongExeDir, homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      const setupDir = path.join(root, 'vnt-setup-only');
+      fs.mkdirSync(setupDir, { recursive: true });
+      fs.writeFileSync(path.join(setupDir, 'VNTextPatch-setup.exe'), makeDummyPeExe('x86'));
+      assert.throws(
+        () => bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: setupDir, homeDir }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      const linkDir = path.join(root, 'vnt-symlink');
+      let linkOk = false;
+      try {
+        fs.symlinkSync(localVntDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+        linkOk = true;
+      } catch {
+        linkOk = false;
+      }
+      if (linkOk) {
+        assert.throws(
+          () => bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: linkDir, homeDir }),
+          (err: unknown) => err instanceof WorkbenchError && err.statusCode === 403
+        );
+      }
+
+      const unbindRes = unbindWorkbenchLocalToolDir({ toolId: 'vntextpatch', homeDir });
+      assert.equal(unbindRes.ok, true);
+      assert.equal(readWorkbenchCustomBindings(homeDir).vntextpatch, undefined);
+    });
+  });
+
+  it('29.13 extracts VNTextPatch JSON, FreeMote PSB JSON (skipping *.resx.json), and Artemis .ast via extractStructuredUnpackedCorpus & runWorkbenchStructuredOrBuiltinExtract', async () => {
+    // Direct unit checks on pure parsers
+    assert.equal(parseVnTextPatchJson('a.json', '[{"name":"アリス","message":"こんにちは"}]').length, 1);
+    assert.equal(parsePsbDecompileJson('psb_json/a.resx.json', '{"scenes":[{"texts":[["x","X",[["ja","無視"]]]]}]}').length, 0);
+    assert.equal(parseArtemisAst('ep01.ast', 'ast = { block_00000 = { text = { ja = { "テスト" } } } }').length, 1);
+
+    // 1) VNTextPatch JSON -> writeClassification -> prepareWorkbenchRosterForm
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(wsPaths.unpackedDir, 'vntextpatch_json'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'vntextpatch_json', 'ch01.json'),
+        JSON.stringify([
+          { name: 'アリス', message: 'おはよう！' },
+          { names: ['アリス', 'ボブ'], message: '一緒に行こう。' },
+          { kind: 'choice', message: '図書室へ向かう' },
+        ]),
+        'utf8'
+      );
+
+      const structured = extractStructuredUnpackedCorpus(ws);
+      assert.ok(structured);
+      assert.equal(structured.sourceKind, 'vntextpatch_json');
+      assert.equal(structured.classification.scenario.length, 2);
+      assert.equal(structured.classification.scenario[0].speaker, 'アリス');
+      assert.equal(structured.classification.scenario[1].speaker, 'アリス・ボブ');
+      assert.equal(structured.classification.ui.length, 1);
+      assert.equal(structured.classification.ui[0].kind, 'choice');
+
+      const summary = await runWorkbenchStructuredOrBuiltinExtract(ws, { homeDir });
+      assert.ok(summary.includes('VNTextPatch 结构化 JSON'), `Unexpected extract summary: ${summary}`);
+      assert.equal(fs.existsSync(wsPaths.buildTrackFile('scenario')), true);
+      assert.equal(fs.existsSync(wsPaths.buildTrackFile('ui')), true);
+      assert.equal(fs.existsSync(wsPaths.textManifestFile), true);
+
+      const rosterRes = prepareWorkbenchRosterForm(ws);
+      assert.ok(rosterRes.form, 'Expected pending character_roster form from VNTextPatch JSON speakers');
+      assert.equal(rosterRes.form.status, 'pending');
+      assert.ok(rosterRes.form.items.some((it) => it.sourceName === 'アリス'));
+    });
+
+    // 2) FreeMote PSB JSON (mixed tuple + object texts, selects -> ui, *.resx.json skipped)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(wsPaths.unpackedDir, 'psb_json'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'psb_json', 'prologue.resx.json'),
+        JSON.stringify({ scenes: [{ texts: [['dummy', 'ダミー', [['ja', 'これは無視される']]]] }] }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'psb_json', 'prologue.json'),
+        JSON.stringify({
+          scenes: [
+            {
+              name: 'Prologue',
+              texts: [
+                ['akari_id', '朱里', [['ja', 'おはよう！']]],
+                { speaker: 'ヒロシ', text: '今日も頑張ろう。' },
+              ],
+              selects: ['中庭へ行く', { text: '図書室へ行く' }],
+            },
+          ],
+        }),
+        'utf8'
+      );
+
+      const structured = extractStructuredUnpackedCorpus(ws);
+      assert.ok(structured);
+      assert.equal(structured.sourceKind, 'psb_json');
+      assert.equal(structured.fileCount, 1, '*.resx.json must be skipped');
+      assert.equal(structured.classification.scenario.length, 2);
+      assert.equal(structured.classification.scenario[0].speaker, '朱里');
+      assert.equal(structured.classification.scenario[1].speaker, 'ヒロシ');
+      assert.equal(structured.classification.ui.length, 2);
+      assert.deepEqual(
+        structured.classification.ui.map((u) => u.source),
+        ['中庭へ行く', '図書室へ行く']
+      );
+
+      const summary = await runWorkbenchStructuredOrBuiltinExtract(ws, { homeDir });
+      assert.ok(summary.includes('FreeMote PSB 反编译 JSON'), `Unexpected PSB extract summary: ${summary}`);
+    });
+
+    // 3) Artemis .ast (nested ast = { block_00000 }, rt2 newline, ja speaker, select -> ui, readyForBuiltinClassify)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(wsPaths.unpackedDir, 'script'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'script', 'ep01.ast'),
+        [
+          'ast = {',
+          '  block_00000 = {',
+          '    name = { ja = { "akari", "あかり" } },',
+          '    text = { ja = { { "一行目", {"rt2"}, "二行目" } } },',
+          '    select = { ja = { { "選択肢A" } } },',
+          '  },',
+          '}',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const detect = detectWorkbenchPipeline(ws, { homeDir });
+      assert.equal(detect.payload.counts.artemis_ast, 1);
+      assert.equal(detect.payload.readyForBuiltinClassify, true);
+      assert.equal(detect.payload.needsSecondaryDecode, null);
+
+      const structured = extractStructuredUnpackedCorpus(ws);
+      assert.ok(structured);
+      assert.equal(structured.sourceKind, 'artemis_ast');
+      assert.equal(structured.classification.scenario.length, 1);
+      assert.equal(structured.classification.scenario[0].speaker, 'あかり');
+      assert.equal(structured.classification.scenario[0].source, '一行目\n二行目');
+      assert.equal(structured.classification.ui.length, 1);
+      assert.equal(structured.classification.ui[0].kind, 'choice');
+      assert.equal(structured.classification.ui[0].source, '選択肢A');
+
+      const summary = await runWorkbenchStructuredOrBuiltinExtract(ws, { homeDir });
+      assert.ok(summary.includes('Artemis (.ast) 脚本 AST'), `Unexpected Artemis extract summary: ${summary}`);
+    });
+  });
+});
+
+/* ========================= Suite 30: OSS Toolbox, VNTextPatch Insert, Stage-2 Classify & Agent Tools ========================= */
+
+describe('30. OSS Toolbox, GARbro Priority, VNTextPatch Insert, Structured Classify & Agent Tool Contracts', () => {
+  const findStaticGcc = (): { bin: string; env: NodeJS.ProcessEnv } | null => {
+    if (process.platform !== 'win32') return null;
+    const candidates = ['C:\\msys64\\ucrt64\\bin\\gcc.exe', 'C:\\msys64\\mingw64\\bin\\gcc.exe', 'gcc'];
+    for (const cand of candidates) {
+      if (path.isAbsolute(cand) && !fs.existsSync(cand)) continue;
+      let env: NodeJS.ProcessEnv = process.env;
+      if (path.isAbsolute(cand)) {
+        const dir = path.dirname(cand);
+        const curPath = process.env.PATH || process.env.Path || '';
+        const nextPath = `${dir}${path.delimiter}${curPath}`;
+        env = { ...process.env, PATH: nextPath, Path: nextPath };
+      }
+      const probe = spawnSync(cand, ['-dumpmachine'], { encoding: 'utf8', env, windowsHide: true });
+      if (probe.status === 0) return { bin: cand, env };
+    }
+    return null;
+  };
+
+  const staticGcc = findStaticGcc();
+  const canRunMockExe = process.platform !== 'win32' || staticGcc !== null;
+
+  const buildMockBinary = (destPath: string, cSource: string, posixNodeScript: string): void => {
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    if (process.platform === 'win32') {
+      const cPath = `${destPath}.c`;
+      fs.writeFileSync(cPath, cSource, 'utf8');
+      const compile = spawnSync(staticGcc!.bin, ['-O0', '-static', cPath, '-o', destPath], {
+        cwd: path.dirname(destPath),
+        env: staticGcc!.env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      fs.rmSync(cPath, { force: true });
+      assert.equal(compile.status, 0, `Mock tool gcc compile failed:\n${compile.stdout}\n${compile.stderr}`);
+    } else {
+      fs.writeFileSync(destPath, posixNodeScript, 'utf8');
+      fs.chmodSync(destPath, 0o755);
+    }
+  };
+
+  const MOCK_GARBRO_C = [
+    '#include <stdio.h>',
+    '#include <string.h>',
+    'int main(int argc, char **argv) {',
+    '  const char *out_dir = NULL;',
+    '  const char *arc = argc > 1 ? argv[argc - 1] : "";',
+    '  for (int i = 1; i + 1 < argc; i++) {',
+    '    if (strcmp(argv[i], "-o") == 0) { out_dir = argv[i + 1]; break; }',
+    '  }',
+    '  if (!out_dir) return 2;',
+    '  const char *base = arc;',
+    '  for (const char *p = arc; *p; p++) {',
+    '    if (*p == \'/\' || *p == \'\\\\\') base = p + 1;',
+    '  }',
+    '  char out_file[1024];',
+    '  snprintf(out_file, sizeof(out_file), "%s/%s.cst", out_dir, base);',
+    '  FILE *f = fopen(out_file, "wb");',
+    '  if (!f) return 3;',
+    '  fprintf(f, "MOCK_GARBRO=%s\\n", base);',
+    '  fclose(f);',
+    '  printf("Extracted %s\\n", base);',
+    '  return 0;',
+    '}',
+  ].join('\n') + '\n';
+
+  const MOCK_GARBRO_NODE = [
+    '#!/usr/bin/env node',
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const args = process.argv.slice(2);',
+    'const oIdx = args.indexOf("-o");',
+    'if (oIdx < 0 || !args[oIdx + 1]) process.exit(2);',
+    'const outDir = args[oIdx + 1];',
+    'const arc = args[args.length - 1] || "";',
+    'const base = path.basename(arc);',
+    'fs.mkdirSync(outDir, { recursive: true });',
+    'fs.writeFileSync(path.join(outDir, `${base}.cst`), `MOCK_GARBRO=${base}\\n`, "utf8");',
+    'console.log(`Extracted ${base}`);',
+  ].join('\n') + '\n';
+
+  const MOCK_VNTEXTPATCH_C = [
+    '#include <stdio.h>',
+    '#include <string.h>',
+    '#include <sys/stat.h>',
+    'int main(int argc, char **argv) {',
+    '  if (argc < 4) return 2;',
+    '  const char *cmd = argv[1];',
+    '  if (strcmp(cmd, "extractlocal") == 0) {',
+    '    const char *dst = argv[3];',
+    '    size_t dlen = strlen(dst);',
+    '    char out_file[1024];',
+    '    if (dlen >= 5 && strcmp(dst + dlen - 5, ".json") == 0) {',
+    '      snprintf(out_file, sizeof(out_file), "%s", dst);',
+    '    } else {',
+    '      snprintf(out_file, sizeof(out_file), "%s/ep01.json", dst);',
+    '    }',
+    '    FILE *f = fopen(out_file, "wb");',
+    '    if (!f) return 3;',
+    '    fprintf(f, "[{\\"name\\":\\"アリス\\",\\"message\\":\\"こんにちは\\"},{\\"kind\\":\\"choice\\",\\"message\\":\\"進む\\"}]\\n");',
+    '    fclose(f);',
+    '    printf("Extracted JSON -> %s\\n", out_file);',
+    '    return 0;',
+    '  }',
+    '  if (strcmp(cmd, "insertlocal") == 0 && argc >= 5) {',
+    '    const char *src = argv[2];',
+    '    const char *out_arg = argv[4];',
+    '    struct stat st;',
+    '    char out_file[1024];',
+    '    if (stat(out_arg, &st) == 0 && S_ISDIR(st.st_mode)) {',
+    '      snprintf(out_file, sizeof(out_file), "%s/ep01.cst", out_arg);',
+    '    } else {',
+    '      snprintf(out_file, sizeof(out_file), "%s", out_arg);',
+    '    }',
+    '    FILE *f = fopen(out_file, "wb");',
+    '    if (!f) return 4;',
+    '    fprintf(f, "REBUILT_FROM=%s\\n", src);',
+    '    fclose(f);',
+    '    printf("Inserted -> %s\\n", out_file);',
+    '    return 0;',
+    '  }',
+    '  return 5;',
+    '}',
+  ].join('\n') + '\n';
+
+  const MOCK_VNTEXTPATCH_NODE = [
+    '#!/usr/bin/env node',
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const [cmd, src, arg3, arg4] = process.argv.slice(2);',
+    'if (cmd === "extractlocal") {',
+    '  const outFile = arg3.endsWith(".json") ? arg3 : path.join(arg3, "ep01.json");',
+    '  fs.mkdirSync(path.dirname(outFile), { recursive: true });',
+    '  fs.writeFileSync(outFile, JSON.stringify([{ name: "アリス", message: "こんにちは" }, { kind: "choice", message: "進む" }]), "utf8");',
+    '  console.log(`Extracted JSON -> ${outFile}`);',
+    '  process.exit(0);',
+    '}',
+    'if (cmd === "insertlocal" && arg4) {',
+    '  const isDir = fs.existsSync(arg4) && fs.statSync(arg4).isDirectory();',
+    '  const outFile = isDir ? path.join(arg4, "ep01.cst") : arg4;',
+    '  fs.mkdirSync(path.dirname(outFile), { recursive: true });',
+    '  fs.writeFileSync(outFile, `REBUILT_FROM=${src}\\n`, "utf8");',
+    '  console.log(`Inserted -> ${outFile}`);',
+    '  process.exit(0);',
+    '}',
+    'process.exit(5);',
+  ].join('\n') + '\n';
+
+  it('30.1 listCandidateArchivesForGarbro prioritizes script archives, skips media by default, supports includeMedia, and falls back when only media exists', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'voice.pfs'), Buffer.alloc(4096, 1));
+      fs.writeFileSync(path.join(ws, 'bgm.pfs'), Buffer.alloc(2048, 1));
+      fs.writeFileSync(path.join(ws, 'extra.pfs'), Buffer.alloc(512, 1));
+      fs.writeFileSync(path.join(ws, 'script_small.pfs'), Buffer.alloc(256, 1));
+      fs.writeFileSync(path.join(ws, 'scene_main.pfs'), Buffer.alloc(1024, 1));
+
+      // Default (includeMedia omitted / false): skips voice.pfs & bgm.pfs, orders script_priority (size asc) -> general
+      const defaultList = listCandidateArchivesForGarbro(ws, { homeDir });
+      assert.deepEqual(
+        defaultList.map((c) => ({ rel: c.rel, category: c.category })),
+        [
+          { rel: 'script_small.pfs', category: 'script_priority' },
+          { rel: 'scene_main.pfs', category: 'script_priority' },
+          { rel: 'extra.pfs', category: 'general' },
+        ]
+      );
+
+      // includeMedia: true includes media archives after script_priority and general
+      const fullList = listCandidateArchivesForGarbro(ws, { homeDir, includeMedia: true });
+      assert.deepEqual(
+        fullList.map((c) => ({ rel: c.rel, category: c.category })),
+        [
+          { rel: 'script_small.pfs', category: 'script_priority' },
+          { rel: 'scene_main.pfs', category: 'script_priority' },
+          { rel: 'extra.pfs', category: 'general' },
+          { rel: 'bgm.pfs', category: 'media' },
+          { rel: 'voice.pfs', category: 'media' },
+        ]
+      );
+    });
+
+    // Fallback when ONLY media-named archives exist: default call must still return them rather than []
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'voice.pfs'), Buffer.alloc(2048, 1));
+      fs.writeFileSync(path.join(ws, 'cg.pfs'), Buffer.alloc(1024, 1));
+
+      const onlyMedia = listCandidateArchivesForGarbro(ws, { homeDir });
+      assert.equal(onlyMedia.length, 2);
+      assert.ok(onlyMedia.every((c) => c.category === 'media'));
+      assert.deepEqual(
+        onlyMedia.map((c) => c.rel),
+        ['cg.pfs', 'voice.pfs']
+      );
+    });
+  });
+
+  it('30.2 runWorkbenchHeadlessTool(garbro-cli) supports targeted archives extraction, skips media by default, and rejects unmatched archives with 400 listing candidates', { skip: !canRunMockExe }, async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const boundGarbroDir = path.join(root, 'bound-garbro');
+      buildMockBinary(path.join(boundGarbroDir, 'GARbro.Console.exe'), MOCK_GARBRO_C, MOCK_GARBRO_NODE);
+      bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: boundGarbroDir, homeDir });
+
+      fs.writeFileSync(path.join(ws, 'script.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(256)]));
+      fs.writeFileSync(path.join(ws, 'extra.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(256)]));
+      fs.writeFileSync(path.join(ws, 'voice.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(256)]));
+
+      // 1) Targeted archive extraction extracts ONLY script.pfs
+      const targeted = await runWorkbenchHeadlessTool({
+        workspace: ws,
+        toolId: 'garbro-cli',
+        archives: ['script.pfs'],
+        homeDir,
+      });
+      assert.equal(targeted.ok, true);
+      assert.deepEqual(targeted.extractedArchives, ['script.pfs']);
+      assert.equal(targeted.skippedMediaCount, 0);
+      assert.equal(
+        fs.existsSync(path.join(targeted.outputDir, 'script', 'script.pfs.cst')),
+        true
+      );
+      assert.equal(fs.existsSync(path.join(targeted.outputDir, 'extra')), false);
+      assert.equal(fs.existsSync(path.join(targeted.outputDir, 'voice')), false);
+      assert.equal(targeted.payload.counts.vntextpatch_scripts, 1);
+
+      // 2) Unmatched archives throws WorkbenchError(400) listing candidates
+      await assert.rejects(
+        () =>
+          runWorkbenchHeadlessTool({
+            workspace: ws,
+            toolId: 'garbro-cli',
+            archives: ['nonexistent.pfs'],
+            homeDir,
+          }),
+        (err: unknown) =>
+          err instanceof WorkbenchError &&
+          err.statusCode === 400 &&
+          err.message.includes('script.pfs') &&
+          err.message.includes('voice.pfs')
+      );
+
+      // 3) Default extraction (no archives arg) extracts non-media and skips voice.pfs
+      const defaultRun = await runWorkbenchHeadlessTool({
+        workspace: ws,
+        toolId: 'garbro-cli',
+        homeDir,
+      });
+      assert.equal(defaultRun.ok, true);
+      assert.deepEqual(defaultRun.extractedArchives, ['script.pfs', 'extra.pfs']);
+      assert.equal(defaultRun.skippedMediaCount, 1);
+      assert.equal(fs.existsSync(path.join(defaultRun.outputDir, 'voice')), false);
+    });
+  });
+
+  it('30.3 runVnTextPatchInsert writes isolated output into .papercup/tmp/vntextpatch_rebuilt/ and enforces outDir, symlink & missing-dir guards', { skip: !canRunMockExe }, async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const boundVntDir = path.join(root, 'bound-vntextpatch');
+      buildMockBinary(path.join(boundVntDir, 'VNTextPatch.exe'), MOCK_VNTEXTPATCH_C, MOCK_VNTEXTPATCH_NODE);
+      bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: boundVntDir, homeDir });
+
+      const srcDir = path.join(ws, '.papercup', 'tmp', 'unpacked', 'raw_cst');
+      const jsonDir = path.join(ws, '.papercup', 'tmp', 'unpacked', 'vntextpatch_json');
+      fs.mkdirSync(srcDir, { recursive: true });
+      fs.mkdirSync(jsonDir, { recursive: true });
+      const origCstBytes = Buffer.from('ORIGINAL_CST_DATA', 'ascii');
+      fs.writeFileSync(path.join(srcDir, 'ep01.cst'), origCstBytes);
+      fs.writeFileSync(path.join(jsonDir, 'ep01.json'), JSON.stringify([{ name: 'アリス', message: '你好' }]), 'utf8');
+
+      // 1) Default isolated writeback -> .papercup/tmp/vntextpatch_rebuilt/
+      const res = await runVnTextPatchInsert({
+        workspace: ws,
+        sourceDir: '.papercup/tmp/unpacked/raw_cst',
+        jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+        homeDir,
+      });
+      assert.equal(res.ok, true);
+      assert.equal(res.outputRel, '.papercup/tmp/vntextpatch_rebuilt');
+      assert.equal(res.insertedFiles, 1);
+      assert.equal(fs.existsSync(path.join(ws, '.papercup', 'tmp', 'vntextpatch_rebuilt', 'ep01.cst')), true);
+      assert.deepEqual(fs.readFileSync(path.join(srcDir, 'ep01.cst')), origCstBytes, 'sourceDir must remain untouched');
+
+      // 2) Rejection of outDir outside .papercup/tmp/
+      for (const badOutDir of ['game_scripts', '.papercup/data/results', '.papercup/tmp', '../outside_rebuilt']) {
+        await assert.rejects(
+          () =>
+            runVnTextPatchInsert({
+              workspace: ws,
+              sourceDir: '.papercup/tmp/unpacked/raw_cst',
+              jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+              outDir: badOutDir,
+              homeDir,
+            }),
+          (err: unknown) => err instanceof WorkbenchError && err.statusCode === 403,
+          `Expected WorkbenchError(403) for outDir="${badOutDir}"`
+        );
+      }
+
+      // 3) Missing sourceDir / jsonDir rejected with 400
+      await assert.rejects(
+        () =>
+          runVnTextPatchInsert({
+            workspace: ws,
+            sourceDir: '.papercup/tmp/unpacked/missing_src',
+            jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+            homeDir,
+          }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+      await assert.rejects(
+        () =>
+          runVnTextPatchInsert({
+            workspace: ws,
+            sourceDir: '.papercup/tmp/unpacked/raw_cst',
+            jsonDir: '.papercup/tmp/unpacked/missing_json',
+            homeDir,
+          }),
+        (err: unknown) => err instanceof WorkbenchError && err.statusCode === 400
+      );
+
+      // 4) Symlink rejection on sourceDir / jsonDir / outDir
+      const symTarget = path.join(root, 'sym-target');
+      fs.mkdirSync(symTarget, { recursive: true });
+      const symOut = path.join(ws, '.papercup', 'tmp', 'sym_out');
+      let symCreated = false;
+      try {
+        fs.symlinkSync(symTarget, symOut, process.platform === 'win32' ? 'junction' : 'dir');
+        symCreated = true;
+      } catch {
+        symCreated = false;
+      }
+      if (symCreated) {
+        await assert.rejects(
+          () =>
+            runVnTextPatchInsert({
+              workspace: ws,
+              sourceDir: '.papercup/tmp/unpacked/raw_cst',
+              jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+              outDir: '.papercup/tmp/sym_out',
+              homeDir,
+            }),
+          (err: unknown) => err instanceof WorkbenchError && err.statusCode === 403
+        );
+      }
+    });
+  });
+
+  it('30.4 detectVnEngineSummary preserves existing lines and appends Stage 2 payload, candidate commercial archives, and OSS readiness status', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      // Seed builtin xp3 + commercial .pfs archives + Stage 2 .cst payload + bound vntextpatch
+      packDeltaXp3([['init.ks', encodeText('*start\nテスト\n', 'utf8')]], path.join(ws, 'data.xp3'));
+      fs.writeFileSync(path.join(ws, 'script.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(128)]));
+      fs.writeFileSync(path.join(ws, 'voice.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(128)]));
+
+      const unpackedDir = resolveWorkspacePaths(ws).unpackedDir;
+      fs.mkdirSync(path.join(unpackedDir, 'scene'), { recursive: true });
+      fs.writeFileSync(path.join(unpackedDir, 'scene', 'ep01.cst'), Buffer.from('CatScene', 'ascii'));
+
+      const localVnt = path.join(root, 'local-vnt');
+      fs.mkdirSync(localVnt, { recursive: true });
+      fs.writeFileSync(path.join(localVnt, 'VNTextPatch.exe'), makeDummyPeExe('x86'));
+      bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: localVnt, homeDir });
+
+      const summary = detectVnEngineSummary(ws);
+      assert.equal(summary.engineId, 'kirikiri');
+      assert.ok(summary.text.includes('kirikiri  xp3'), `Existing XP3 line missing:\n${summary.text}`);
+      assert.ok(
+        summary.text.includes('阶段 2 已解包载荷（.papercup/tmp/unpacked/）：files=1  dominant=vntextpatch_scripts  needsSecondaryDecode=vntextpatch  readyForBuiltinClassify=false'),
+        `Stage 2 payload summary missing:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('候选商业封包（共 2 个，按脚本优先序展示前 12 个）：') &&
+          summary.text.includes('- script.pfs') &&
+          summary.text.includes('[script_priority]') &&
+          summary.text.includes('- voice.pfs') &&
+          summary.text.includes('[media]'),
+        `Candidate commercial archives summary missing:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('OSS 工具就绪状态（可通过 vn_oss_tool 调用）：') &&
+          summary.text.includes('- garbro-cli: not_installed') &&
+          summary.text.includes('- vntextpatch: ready(custom_dir)'),
+        `OSS readiness status missing:\n${summary.text}`
+      );
+    });
+  });
+
+  it('30.5 classifyVnScripts automatically ingests vntextpatch_json/, psb_json/, and .ast when .ks/.rpy yield 0 lines', async () => {
+    // 1) vntextpatch_json/
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(wsPaths.unpackedDir, 'vntextpatch_json'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'vntextpatch_json', 'ch01.json'),
+        JSON.stringify([
+          { name: 'ミサキ', message: '放課後に話があるの。' },
+          { kind: 'choice', message: '屋上へ行く' },
+        ]),
+        'utf8'
+      );
+
+      const text = await classifyVnScripts(ws, { homeDir });
+      assert.ok(text.includes('剧情'), text);
+      const scenarioRows = fs
+        .readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      const uiRows = fs
+        .readFileSync(wsPaths.buildTrackFile('ui'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      assert.equal(scenarioRows.length, 1);
+      assert.equal(scenarioRows[0].speaker, 'ミサキ');
+      assert.equal(scenarioRows[0].source, '放課後に話があるの。');
+      assert.equal(uiRows.length, 1);
+      assert.equal(uiRows[0].kind, 'choice');
+      assert.equal(uiRows[0].source, '屋上へ行く');
+    });
+
+    // 2) psb_json/ (skipping *.resx.json)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(wsPaths.unpackedDir, 'psb_json'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'psb_json', 'skip.resx.json'),
+        JSON.stringify({ scenes: [{ texts: [['x', 'X', [['ja', '無視']]]] }] }),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'psb_json', 'ep01.json'),
+        JSON.stringify({
+          scenes: [
+            {
+              name: 'EP01',
+              texts: [['s_id', '朱里', [['ja', 'おはよう！']]]],
+              selects: ['中庭へ行く'],
+            },
+          ],
+        }),
+        'utf8'
+      );
+
+      await classifyVnScripts(ws, { homeDir });
+      const scenarioRows = fs.readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8').trim().split(/\r?\n/);
+      const uiRows = fs.readFileSync(wsPaths.buildTrackFile('ui'), 'utf8').trim().split(/\r?\n/);
+      assert.equal(scenarioRows.length, 1);
+      assert.ok(scenarioRows[0].includes('朱里'));
+      assert.equal(uiRows.length, 1);
+      assert.ok(uiRows[0].includes('中庭へ行く'));
+    });
+
+    // 3) Artemis .ast
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.join(wsPaths.unpackedDir, 'script'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wsPaths.unpackedDir, 'script', 'ep01.ast'),
+        'ast = {\n  block_00000 = {\n    name = { ja = { "akari", "あかり" } },\n    text = { ja = { "テスト台詞" } },\n    select = { ja = { { "選択肢" } } },\n  },\n}\n',
+        'utf8'
+      );
+
+      await classifyVnScripts(ws, { homeDir });
+      const scenarioRows = fs.readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8').trim().split(/\r?\n/);
+      const uiRows = fs.readFileSync(wsPaths.buildTrackFile('ui'), 'utf8').trim().split(/\r?\n/);
+      assert.equal(scenarioRows.length, 1);
+      assert.ok(scenarioRows[0].includes('テスト台詞'));
+      assert.equal(uiRows.length, 1);
+      assert.ok(uiRows[0].includes('選択肢'));
+    });
+  });
+
+  it('30.6 vn_oss_tool supports list, install (blocking setup.exe), unpack, decode, insert, import_dir and excludes garbro-gui', { skip: !canRunMockExe }, async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'script.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(128)]));
+      fs.writeFileSync(path.join(ws, 'voice.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(128)]));
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const ossTool = tools.find((t) => t.name === 'vn_oss_tool');
+      assert.ok(ossTool, 'Expected createVnTools to expose vn_oss_tool');
+
+      // 0) Schema must NOT include a launch action or garbro-gui tool
+      const schemaJson = JSON.stringify(ossTool.parameters);
+      assert.equal(schemaJson.includes('garbro-gui'), false, 'vn_oss_tool schema must exclude garbro-gui');
+      assert.equal(schemaJson.includes('"launch"'), false, 'vn_oss_tool schema must not include GUI launch action');
+
+      const guiErrRes = (await ossTool.execute(
+        'oss-gui-block',
+        { action: 'unpack', tool: 'garbro-gui' as any },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(guiErrRes.isError, true);
+      assert.ok(guiErrRes.content[0].text.includes('garbro-gui is excluded'));
+
+      // 1) list
+      const listRes = (await ossTool.execute('oss-list', { action: 'list' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(listRes.isError, true);
+      const listPayload = JSON.parse(listRes.content[0].text);
+      assert.equal(listPayload.ok, true);
+      assert.equal(listPayload.providers.some((p: any) => p.id === 'garbro-gui'), false);
+      assert.deepEqual(
+        listPayload.providers.map((p: any) => p.id).sort(),
+        ['freemote-psb', 'garbro-cli', 'unrpyc', 'vntextpatch']
+      );
+      assert.ok(listPayload.candidateArchives.some((c: any) => c.rel === 'script.pfs' && c.category === 'script_priority'));
+
+      // 2) unpack before install -> actionable error hint
+      const unpackNotInstalled = (await ossTool.execute(
+        'oss-unpack-missing',
+        { action: 'unpack', tool: 'garbro-cli' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(unpackNotInstalled.isError, true);
+      const unpackMissingJson = JSON.parse(unpackNotInstalled.content[0].text);
+      assert.equal(unpackMissingJson.installed, false);
+      assert.ok(unpackMissingJson.error.includes('vn_oss_tool(action="install"'));
+
+      // 3) install blocking setup.exe (422)
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: any) => {
+        const url = typeof input === 'string' ? input : input?.url ?? '';
+        if (url.includes('/releases/latest')) {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v1.5.44',
+              assets: [
+                {
+                  name: 'GARbro-v1.5.44-setup.exe',
+                  browser_download_url: 'https://github.com/crskycode/GARbro/releases/download/v1.5.44/GARbro-v1.5.44-setup.exe',
+                  size: 1024,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        throw new Error(`Unexpected fetch URL: ${url}`);
+      }) as typeof fetch;
+      try {
+        const installSetupRes = (await ossTool.execute(
+          'oss-install-setup',
+          { action: 'install', tool: 'garbro-mod' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(installSetupRes.isError, true);
+        const installJson = JSON.parse(installSetupRes.content[0].text);
+        assert.equal(installJson.ok, false);
+        assert.equal(installJson.statusCode, 422);
+        assert.ok(installJson.guidance.includes('setup/installer'));
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      // 4) Bind mock GARbro & VNTextPatch, then test targeted unpack -> decode -> insert -> import_dir
+      const mockGarbroDir = path.join(root, 'mock-garbro');
+      buildMockBinary(path.join(mockGarbroDir, 'GARbro.Console.exe'), MOCK_GARBRO_C, MOCK_GARBRO_NODE);
+      bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: mockGarbroDir, homeDir });
+
+      const mockVntDir = path.join(root, 'mock-vnt');
+      buildMockBinary(path.join(mockVntDir, 'VNTextPatch.exe'), MOCK_VNTEXTPATCH_C, MOCK_VNTEXTPATCH_NODE);
+      bindWorkbenchLocalToolDir({ toolId: 'vntextpatch', dirPath: mockVntDir, homeDir });
+
+      const unpackRes = (await ossTool.execute(
+        'oss-unpack-ok',
+        { action: 'unpack', tool: 'garbro-cli', archives: ['script.pfs'] },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(unpackRes.isError, true, unpackRes.content?.[0]?.text);
+      const unpackPayload = JSON.parse(unpackRes.content[0].text);
+      assert.equal(unpackPayload.ok, true);
+      assert.deepEqual(unpackPayload.extractedArchives, ['script.pfs']);
+      assert.equal(unpackPayload.payload.needsSecondaryDecode, 'vntextpatch');
+
+      // decode (omitting `tool` -> auto-picks needsSecondaryDecode === 'vntextpatch')
+      const decodeRes = (await ossTool.execute(
+        'oss-decode-auto',
+        { action: 'decode' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(decodeRes.isError, true, decodeRes.content?.[0]?.text);
+      const decodePayload = JSON.parse(decodeRes.content[0].text);
+      assert.equal(decodePayload.ok, true);
+      assert.equal(decodePayload.toolId, 'vntextpatch');
+      assert.equal(decodePayload.canClassifyDirectly, true);
+      assert.ok(decodePayload.nextStepHint.includes('vn_classify'));
+
+      // insert
+      const insertRes = (await ossTool.execute(
+        'oss-insert-ok',
+        {
+          action: 'insert',
+          tool: 'vntextpatch',
+          sourceDir: '.papercup/tmp/unpacked/garbro/script',
+          jsonDir: '.papercup/tmp/unpacked/vntextpatch_json',
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(insertRes.isError, true, insertRes.content?.[0]?.text);
+      const insertPayload = JSON.parse(insertRes.content[0].text);
+      assert.equal(insertPayload.ok, true);
+      assert.equal(insertPayload.outputRel, '.papercup/tmp/vntextpatch_rebuilt');
+      assert.equal(insertPayload.insertedFiles, 1);
+
+      // import_dir
+      const extDir = path.join(root, 'external-scripts');
+      fs.mkdirSync(extDir, { recursive: true });
+      fs.writeFileSync(path.join(extDir, 'extra.ks'), '*start\nテスト[p]\n', 'utf8');
+      const importRes = (await ossTool.execute(
+        'oss-import-ok',
+        { action: 'import_dir', sourceDir: extDir },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(importRes.isError, true, importRes.content?.[0]?.text);
+      const importPayload = JSON.parse(importRes.content[0].text);
+      assert.equal(importPayload.ok, true);
+      assert.equal(importPayload.fileCount, 1);
+      assert.equal(importPayload.payload.counts.kag_ks, 1);
+    });
+  });
+
+  it('30.7 vn_unpack(provider="garbro") routes explicitly to GARbro CLI while preserving default builtin unpack and actionable hints', { skip: !canRunMockExe }, async () => {
+    // 1) Explicit provider="garbro" on commercial .pfs
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const mockGarbroDir = path.join(root, 'mock-garbro-307');
+      buildMockBinary(path.join(mockGarbroDir, 'GARbro.Console.exe'), MOCK_GARBRO_C, MOCK_GARBRO_NODE);
+      bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: mockGarbroDir, homeDir });
+
+      fs.writeFileSync(path.join(ws, 'script.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(128)]));
+      fs.writeFileSync(path.join(ws, 'voice.pfs'), Buffer.concat([Buffer.from('pf8'), Buffer.alloc(128)]));
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const unpackTool = tools.find((t) => t.name === 'vn_unpack')!;
+
+      // Default vn_unpack (no builtin hits) fails with actionable hint pointing to vn_oss_tool & vn_unpack(provider="garbro")
+      const errRes = (await unpackTool.execute('u-hint', {}, undefined, undefined, {} as any)) as any;
+      assert.equal(errRes.isError, true);
+      assert.ok(errRes.content[0].text.includes('vn_oss_tool(action="unpack", tool="garbro-cli")'));
+      assert.ok(errRes.content[0].text.includes('vn_unpack(provider="garbro")'));
+
+      // Explicit provider="garbro" extracts script.pfs and skips voice.pfs
+      const okRes = (await unpackTool.execute(
+        'u-garbro',
+        { provider: 'garbro', archive: 'script.pfs' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(okRes.isError, true, okRes.content?.[0]?.text);
+      assert.ok(okRes.content[0].text.includes('GARbro CLI'));
+      assert.equal(
+        fs.existsSync(path.join(ws, '.papercup', 'tmp', 'unpacked', 'garbro', 'script', 'script.pfs.cst')),
+        true
+      );
+    });
+
+    // 2) Backward compatibility: default vn_unpack still unpacks builtin XP3
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      packDeltaXp3([['scenario/first.ks', encodeText('*start\nおはよう[p]\n', 'utf8')]], path.join(ws, 'data.xp3'));
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const unpackTool = tools.find((t) => t.name === 'vn_unpack')!;
+      const res = (await unpackTool.execute('u-xp3', {}, undefined, undefined, {} as any)) as any;
+      assert.notEqual(res.isError, true, res.content?.[0]?.text);
+      assert.equal(fs.existsSync(path.join(ws, '.papercup', 'tmp', 'unpacked', 'data', 'scenario', 'first.ks')), true);
+    });
+  });
+
+  it('30.8 tool_cache(list | locate) detects custom-bound local directories from custom-bindings.json with [bound_local]', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const boundGarbro = path.join(root, 'local-garbro-cache-test');
+      fs.mkdirSync(boundGarbro, { recursive: true });
+      fs.writeFileSync(path.join(boundGarbro, 'GARbro.Console.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(boundGarbro, 'GARbro.GUI.exe'), makeDummyPeExe('x86'));
+      bindWorkbenchLocalToolDir({ toolId: 'garbro-cli', dirPath: boundGarbro, homeDir });
+
+      assert.equal(Object.keys(readCustomToolBindingDirs(homeDir)).includes('garbro'), true);
+      const resolved = resolveBoundToolDirectory('garbro-cli', homeDir);
+      assert.ok(resolved && resolved.groupKey === 'garbro');
+      const boundExecs = resolveBoundToolExecutables(homeDir);
+      assert.ok(boundExecs.garbro && boundExecs.garbro.executables.length >= 2);
+
+      const wtTools = createWebAndToolboxToolDefinitions(ws, { homeDir });
+      const toolCache = wtTools.find((t) => t.name === 'tool_cache')!;
+
+      const listRes = (await toolCache.execute('tc-list', { action: 'list' }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(listRes.isError, true);
+      assert.ok(listRes.content[0].text.includes('[bound_local]'), listRes.content[0].text);
+      assert.ok(listRes.content[0].text.includes('bound_local=1'), listRes.content[0].text);
+      assert.equal(listRes.details.boundTools[0].groupKey, 'garbro');
+      assert.equal(listRes.details.boundTools[0].valid, true);
+
+      const locateRes = (await toolCache.execute(
+        'tc-locate',
+        { action: 'locate', toolId: 'garbro-cli' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(locateRes.isError, true);
+      assert.ok(locateRes.content[0].text.includes('[bound_local]'), locateRes.content[0].text);
+      assert.equal(locateRes.details.found, true);
+      assert.equal(locateRes.details.boundLocal, true);
+    });
+  });
+
+  it('30.9 resolveBuiltinOssToolboxSkillDir() & BUILTIN_SUBAGENTS.reverser expose vn_oss_tool and vn-oss-toolbox skill', () => {
+    const ossSkillDir = resolveBuiltinOssToolboxSkillDir();
+    assert.ok(ossSkillDir, 'resolveBuiltinOssToolboxSkillDir() must return a valid skill directory');
+    assert.equal(fs.existsSync(path.join(ossSkillDir, 'SKILL.md')), true);
+
+    const reverser = BUILTIN_SUBAGENTS.reverser;
+    assert.ok(reverser, 'BUILTIN_SUBAGENTS.reverser must exist');
+    assert.ok(
+      Array.isArray(reverser.allowedTools) && reverser.allowedTools.includes('vn_oss_tool'),
+      'BUILTIN_SUBAGENTS.reverser.allowedTools must include vn_oss_tool'
+    );
+    assert.ok(
+      Array.isArray(reverser.skillPaths) &&
+        reverser.skillPaths.some((p) => path.resolve(p) === path.resolve(ossSkillDir)),
+      'BUILTIN_SUBAGENTS.reverser.skillPaths must include vn-oss-toolbox skill directory'
+    );
+    const reverserSkillDir = resolveBuiltinReverserSkillDir();
+    assert.ok(reverserSkillDir && reverser.skillPaths?.some((p) => path.resolve(p) === path.resolve(reverserSkillDir)));
+  });
+});
+
+/* ========================= Suite 31: vn_re_trace va_snapshot & re_trace Pure Helpers ========================= */
+
+describe('31. vn_re_trace va_snapshot & re_trace pure helpers', () => {
+  it('31.1 re_trace.py pure helpers: parse_va_spec, resolve_va_spec, eval_mem_expr, decode_mem_preview', () => {
+    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+    const pyTest = [
+      'import importlib.util, sys',
+      'spec = importlib.util.spec_from_file_location("re_trace", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      '',
+      '# 1) parse_va_spec',
+      'assert mod.parse_va_spec("0x140012340") == ("va", 0x140012340)',
+      'assert mod.parse_va_spec("401234") == ("va", 0x401234)',
+      'assert mod.parse_va_spec("rva:0x1234") == ("rva", 0x1234)',
+      'assert mod.parse_va_spec("+0x1234") == ("rva", 0x1234)',
+      'for bad in ["", "   ", "not_hex", "-0x10"]:',
+      '    raised = False',
+      '    try:',
+      '        mod.parse_va_spec(bad)',
+      '    except ValueError:',
+      '        raised = True',
+      '    assert raised, f"Expected ValueError for {bad!r}"',
+      '',
+      '# 2) resolve_va_spec (ASLR rebase, direct runtime VA, RVA, out-of-bounds)',
+      'main_base = 0x7FF712340000',
+      'main_end = 0x7FF712440000',
+      'pref_base = 0x140000000',
+      'assert mod.resolve_va_spec(("va", 0x140012340), main_base, main_end, pref_base) == 0x7FF712352340',
+      'assert mod.resolve_va_spec(("va", 0x7FF712350000), main_base, main_end, pref_base) == 0x7FF712350000',
+      'assert mod.resolve_va_spec(("rva", 0x1234), main_base, main_end, pref_base) == 0x7FF712341234',
+      'assert mod.resolve_va_spec(("va", 0x140500000), main_base, main_end, pref_base) is None',
+      'assert mod.resolve_va_spec(("va", main_end), main_base, main_end, pref_base) is None',
+      'assert mod.resolve_va_spec(("rva", 0x100000), main_base, main_end, pref_base) is None',
+      'assert mod.resolve_va_spec(("rva", 0x10), main_base, main_base, pref_base) is None',
+      '',
+      '# 3) eval_mem_expr (registers, arithmetic, bracket dereferences, invalid/injection rejection)',
+      'regs = {"rcx": 0x100000, "ecx": 0x200000, "rdx": 0x300000, "esp": 0x400010, "rsp": 0x500000}',
+      'mem_ptrs = {0x400014: 0x600000, 0x500020: 0x700000}',
+      'read_ptr = lambda a: mem_ptrs.get(a)',
+      'assert mod.eval_mem_expr("rcx", regs, read_ptr) == 0x100000',
+      'assert mod.eval_mem_expr("ECX", regs, read_ptr) == 0x200000',
+      'assert mod.eval_mem_expr("rdx+0x10", regs, read_ptr) == 0x300010',
+      'assert mod.eval_mem_expr("esp-4", regs, read_ptr) == 0x40000C',
+      'assert mod.eval_mem_expr("[esp+4]", regs, read_ptr) == 0x600000',
+      'assert mod.eval_mem_expr("[rsp+0x20]+0x10", regs, read_ptr) == 0x700010',
+      'assert mod.eval_mem_expr("[esp+4]", regs, None) is None',
+      'for bad_expr in ["", "xmm0", "r16", "rax", "__import__(\'os\')", "rcx; import os", "rdx+0x20000000"]:',
+      '    assert mod.eval_mem_expr(bad_expr, regs, read_ptr) is None, f"Expected None for {bad_expr!r}"',
+      '',
+      '# 4) decode_mem_preview (UTF-8, cp932, UTF-16LE Japanese/ASCII + hex/ascii)',
+      'u8_raw = "こんにちは世界".encode("utf-8") + b"\\x00\\xaa"',
+      'u8_prev = mod.decode_mem_preview(u8_raw)',
+      'assert u8_prev["hex"] == u8_raw.hex()',
+      'assert "ascii" in u8_prev and len(u8_prev["ascii"]) == len(u8_raw)',
+      'assert u8_prev.get("utf8") == "こんにちは世界"',
+      '',
+      'sjis_raw = "おはよう世界".encode("cp932") + b"\\x00\\x00"',
+      'sjis_prev = mod.decode_mem_preview(sjis_raw)',
+      'assert sjis_prev["hex"] == sjis_raw.hex()',
+      'assert "ascii" in sjis_prev',
+      'assert sjis_prev.get("cp932") == "おはよう世界"',
+      '',
+      'u16_ja_raw = "日本語テスト".encode("utf-16le") + b"\\x00\\x00"',
+      'u16_ja_prev = mod.decode_mem_preview(u16_ja_raw)',
+      'assert u16_ja_prev["hex"] == u16_ja_raw.hex()',
+      'assert "ascii" in u16_ja_prev',
+      'assert u16_ja_prev.get("utf16le") == "日本語テスト"',
+      '',
+      'u16_ascii_raw = "HelloTrace".encode("utf-16le") + b"\\x00\\x00"',
+      'u16_ascii_prev = mod.decode_mem_preview(u16_ascii_raw)',
+      'assert u16_ascii_prev["hex"] == u16_ascii_raw.hex()',
+      'assert "H.e.l.l.o.T.r.a.c.e" in u16_ascii_prev["ascii"]',
+      'assert u16_ascii_prev.get("utf16le") == "HelloTrace"',
+      '',
+      'ascii_raw = b"ID=01234\\x00\\x01"',
+      'ascii_prev = mod.decode_mem_preview(ascii_raw)',
+      'assert ascii_prev["hex"] == ascii_raw.hex()',
+      'assert ascii_prev["ascii"] == "ID=01234.."',
+      'assert ascii_prev.get("utf8") == "ID=01234"',
+      'assert "cp932" not in ascii_prev',
+      'assert "utf16le" not in ascii_prev',
+      'print("RE_TRACE_VA_SNAPSHOT_HELPERS_OK")',
+    ].join('\n');
+
+    const pyOut = execFileSync(config.pythonPath, ['-c', pyTest, reTraceScript], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.ok(pyOut.includes('RE_TRACE_VA_SNAPSHOT_HELPERS_OK'), `Unexpected python helper output: ${pyOut}`);
+  });
+
+  it('31.2 formatTraceOutput formats va_snapshot armed_vas, unresolved_vas, regs, stack_top, callers_static_va & mem_dumps', () => {
+    const payload = {
+      ok: true,
+      supported: true,
+      mode: 'va_snapshot',
+      arch: 'x64',
+      stop_reason: 'va_snapshots_collected',
+      main_image_base: '0x7ff712340000',
+      preferred_image_base: '0x140000000',
+      hooked_apis: [],
+      va_snapshot: {
+        armed_vas: [{ input: '0x140012340', va: '0x7ff712352340', static_va: '0x140012340' }],
+        unresolved_vas: [{ input: 'rva:0xdeadbeef', reason: 'VA/RVA out of main image bounds' }],
+        hits: [
+          {
+            hit_index: 1,
+            va: '0x7ff712352340',
+            static_va: '0x140012340',
+            tid: 4242,
+            callers_va: ['0x7ff712341000'],
+            callers_static_va: ['0x140001000'],
+            regs: { rax: '0x1', rcx: '0x2000000' },
+            stack_top: [
+              { offset: '0x0', value: '0x7ff712341000', static_va: '0x140001000' },
+              { offset: '0x8', value: '0x1234' },
+            ],
+            mem_dumps: [
+              {
+                expr: 'rcx',
+                addr: '0x2000000',
+                hex: 'e38193',
+                ascii: '...',
+                utf8: 'こんにちは',
+                cp932: 'おはよう',
+                utf16le: '日本語',
+              },
+              {
+                expr: 'rdx',
+                addr: '0x2000100',
+                hex: '41424344',
+                ascii: 'ABCD',
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const formatted = formatTraceOutput(JSON.stringify(payload));
+    assert.equal(formatted.isError, false);
+    assert.equal(formatted.text.includes('loose_file_probes('), false);
+    assert.equal(formatted.text.includes('io_events('), false);
+
+    for (const expected of [
+      '[vn_re_trace] mode=va_snapshot arch=x64 stop=va_snapshots_collected imageBase=0x7ff712340000 preferredBase=0x140000000',
+      'va_snapshot: armed=1 unresolved=1 hits=1',
+      'armed_vas: 0x140012340->0x140012340',
+      'unresolved_vas: rva:0xdeadbeef(VA/RVA out of main image bounds)',
+      'hit #1 staticVA=0x140012340 VA=0x7ff712352340 tid=4242 callers=[0x140001000]',
+      'regs: rax=0x1 rcx=0x2000000',
+      'stack_top: 0x0:0x7ff712341000(0x140001000) 0x8:0x1234',
+      'mem[rcx @ 0x2000000]: hex=e38193 utf8="こんにちは" cp932="おはよう" utf16le="日本語"',
+      'mem[rdx @ 0x2000100]: hex=41424344 ascii="ABCD"',
+    ]) {
+      assert.ok(
+        formatted.text.includes(expected),
+        `formatTraceOutput missing ${JSON.stringify(expected)} in:\n${formatted.text}`
+      );
+    }
+  });
+
+  it('31.3 vn_re_trace rejects va_snapshot when vas is missing/empty/>16/invalid or memExprs is invalid/unsafe', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const tools = createReverserTools(() => ws);
+      const traceTool = tools.find((t) => t.name === 'vn_re_trace')!;
+      assert.ok(traceTool, 'Expected createReverserTools to expose vn_re_trace');
+
+      const missingVas = (await traceTool.execute(
+        '31-3-missing-vas',
+        { exe: 'Game.exe', mode: 'va_snapshot' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(missingVas.isError, true);
+      assert.ok(missingVas.content[0].text.includes('requires 1..16'));
+
+      for (const emptyVas of [[], ['', '   ']]) {
+        const emptyRes = (await traceTool.execute(
+          '31-3-empty-vas',
+          { exe: 'Game.exe', mode: 'va_snapshot', vas: emptyVas },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(emptyRes.isError, true);
+        assert.ok(emptyRes.content[0].text.includes('requires 1..16'));
+      }
+
+      const tooManyVas = Array.from({ length: 17 }, (_, i) => `0x14000${(0x1000 + i).toString(16)}`);
+      const overVasRes = (await traceTool.execute(
+        '31-3-over-vas',
+        { exe: 'Game.exe', mode: 'va_snapshot', vas: tooManyVas },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(overVasRes.isError, true);
+      assert.ok(overVasRes.content[0].text.includes('at most 16'));
+
+      for (const badVa of ['not_hex', '-0x10', '0x1234;calc', 'rva:xyz']) {
+        const badVaRes = (await traceTool.execute(
+          '31-3-bad-va',
+          { exe: 'Game.exe', mode: 'va_snapshot', vas: [badVa] },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(badVaRes.isError, true, `Expected isError=true for bad VA ${JSON.stringify(badVa)}`);
+        assert.ok(badVaRes.content[0].text.includes('invalid VA/RVA syntax'));
+      }
+
+      const tooManyExprs = Array.from({ length: 9 }, () => 'rcx');
+      const overExprRes = (await traceTool.execute(
+        '31-3-over-exprs',
+        { exe: 'Game.exe', mode: 'va_snapshot', vas: ['0x140012340'], memExprs: tooManyExprs },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(overExprRes.isError, true);
+      assert.ok(overExprRes.content[0].text.includes('at most 8'));
+
+      for (const badExpr of ["__import__('os')", '[xmm0+4]', 'rcx;whoami', 'rax+0x10;ls']) {
+        const badExprRes = (await traceTool.execute(
+          '31-3-bad-expr',
+          { exe: 'Game.exe', mode: 'va_snapshot', vas: ['0x140012340'], memExprs: [badExpr] },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.equal(badExprRes.isError, true, `Expected isError=true for unsafe memExpr ${JSON.stringify(badExpr)}`);
+        assert.ok(badExprRes.content[0].text.includes('invalid memExpr syntax'));
+      }
+    });
+  });
+});
+
+/* ========================= Suite 32: Overlay Smoke Fuse, vn_re_trace Overlay & Probe Un-truncation ========================= */
+
+describe('32. Overlay smoke fuse, vn_re_trace overlayPath/unlock & probe un-truncation contracts', () => {
+  it('32.1 Workspace-scoped overlay smoke fuse, harness infra exemption, strict trace unlock & formal pass reset', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      createSyntheticGdatFixture(ws, { lineCount: 16 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: false, maxRepairRounds: 2 }, homeDir);
+
+      fs.mkdirSync(path.dirname(wsPaths.resultsTrackFile('scenario')), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          id: 'sc#2',
+          file: 'data/script.gdat',
+          line: 2,
+          track: 'scenario',
+          source: '「こんにちは、第2幕のテスト台詞です。」',
+          target: '「你好，第2幕。」',
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      const patchDir = path.join(ws, 'patch_formal');
+      fs.mkdirSync(path.join(patchDir, 'files', 'data'), { recursive: true });
+      const patchedGdat = Buffer.from('GDAT1\nsay|アリス|「你好，第2幕。」\n', 'utf8');
+      fs.writeFileSync(path.join(patchDir, 'files', 'data', 'script.gdat'), patchedGdat);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify({
+          schema: 1,
+          format: 'papercup-delta-patch',
+          artifacts: [
+            {
+              kind: 'replace_file',
+              patch_rel: 'files/data/script.gdat',
+              install_rel: 'data/script.gdat',
+              action: 'replace',
+              sha256: sha256Hex(patchedGdat),
+              bytes: patchedGdat.length,
+            },
+          ],
+        }),
+        'utf8'
+      );
+
+      const makeOverlay = (name: string, body: string) => {
+        const dir = path.join(ws, '.papercup', 'tmp', name);
+        fs.mkdirSync(path.join(dir, 'data'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'data', 'script.gdat'), Buffer.from(body, 'utf8'));
+        return dir;
+      };
+      const overlay1 = makeOverlay('ov1', 'GDAT1\nsay|アリス|「覆盖版本一的测试台词内容。」\n');
+      const overlay2 = makeOverlay('ov2', 'GDAT1\nsay|アリス|「覆盖版本二的测试台词内容。」\n');
+      const overlay3 = makeOverlay('ov3', 'GDAT1\nsay|アリス|「覆盖版本三的测试台词内容。」\n');
+
+      let driverCalls = 0;
+      const failingDriver = {
+        run: async (input: { framesDir: string }) => {
+          driverCalls += 1;
+          const fp = path.join(input.framesDir, '01_title.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x) => (x < 16 ? [255, 255, 255] : [10, 20, 30])));
+          return makeBaseDriverResult({
+            processExitedEarly: true,
+            exitCode: 0xc0000005,
+            stepsAdvanced: 2,
+            frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+      const infraDriver = {
+        run: async () => {
+          driverCalls += 1;
+          return makeBaseDriverResult({
+            harnessFailed: true,
+            harnessError: 'mock driver launch failure',
+            launched: false,
+            windowFound: false,
+            stepsAdvanced: 0,
+          });
+        },
+      };
+      const passingDriver = {
+        run: async (input: { framesDir: string }) => {
+          driverCalls += 1;
+          const fp = path.join(input.framesDir, '01_title.png');
+          fs.mkdirSync(path.dirname(fp), { recursive: true });
+          fs.writeFileSync(fp, buildTestPng(32, 32, 2, (x) => (x < 16 ? [255, 255, 255] : [10, 20, 30])));
+          return makeBaseDriverResult({
+            stepsAdvanced: 8,
+            frames: [{ label: 'title', step: 0, path: fp, hash: 'h1', width: 32, height: 32 }],
+          });
+        },
+      };
+
+      // 1) Infra failure on fresh workspace must NOT increment or persist overlayFailedRounds
+      const infraBefore = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay1,
+        skipVision: true,
+        driver: infraDriver,
+      });
+      assert.equal(driverCalls, 1);
+      assert.equal(infraBefore.report.ok, false);
+      assert.equal(infraBefore.report.failureKind, 'harness');
+      assert.equal(infraBefore.report.repairRound, 0);
+      assert.equal(infraBefore.report.repairLimitReached, false);
+      assert.equal(readSmokeRepairState(ws), null);
+
+      // 2) Establish formal failedRounds=1 and probeFailedRounds=1 to verify isolation across budgets
+      const formalFail1 = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(formalFail1.report.repairRound, 1);
+      const probeFail1 = (await runVnSmokeTest(ws, {
+        preTranslateProbe: true,
+        skipVision: true,
+        driver: failingDriver,
+      })) as { ok: boolean; repairRound: number };
+      assert.equal(probeFail1.ok, false);
+      assert.equal(probeFail1.repairRound, 1);
+
+      // 3) Consecutive patch failures across DIFFERENT overlayPath dirs increment workspace overlayFailedRounds (1 -> 2)
+      const ov1Fail = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay1,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(ov1Fail.report.ok, false);
+      assert.equal(ov1Fail.report.repairRound, 1);
+      assert.equal(ov1Fail.report.repairLimitReached, false);
+      assert.equal(readSmokeRepairState(ws)?.overlayFailedRounds, 1);
+      assert.equal(readSmokeRepairState(ws)?.failedRounds, 1);
+      assert.equal(readSmokeRepairState(ws)?.probeFailedRounds, 1);
+
+      // Interleaved infra failure must NOT increment overlayFailedRounds
+      const infraMid = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay1,
+        skipVision: true,
+        driver: infraDriver,
+      });
+      assert.equal(infraMid.report.ok, false);
+      assert.equal(infraMid.report.failureKind, 'harness');
+      assert.equal(infraMid.report.repairRound, 1);
+      assert.equal(infraMid.report.repairLimitReached, false);
+      assert.equal(readSmokeRepairState(ws)?.overlayFailedRounds, 1);
+
+      const ov2Fail = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay2,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(ov2Fail.report.ok, false);
+      assert.equal(ov2Fail.report.repairRound, 2);
+      assert.equal(ov2Fail.report.repairLimitReached, true);
+      assert.equal(readSmokeRepairState(ws)?.overlayFailedRounds, 2);
+      assert.equal(readSmokeRepairState(ws)?.failedRounds, 1);
+      assert.equal(readSmokeRepairState(ws)?.probeFailedRounds, 1);
+
+      // 4) 3rd attempt with DIFFERENT overlay3 is hard-blocked BEFORE invoking SmokeExecutionDriver
+      const callsBeforeBlock = driverCalls;
+      const ov3Blocked = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay3,
+        skipVision: true,
+        driver: passingDriver,
+      });
+      assert.equal(driverCalls, callsBeforeBlock, 'Hard-blocked overlay3 smoke must NOT invoke driver');
+      assert.equal(ov3Blocked.report.ok, false);
+      assert.equal(ov3Blocked.report.repairLimitReached, true);
+      assert.equal(ov3Blocked.report.repairRound, 2);
+      assert.equal(ov3Blocked.report.durationMs, 0);
+      assert.ok(
+        ov3Blocked.report.findings.some((f) => f.message.includes('vn_re_trace')),
+        `Expected blocked finding to guide to vn_re_trace, got: ${JSON.stringify(ov3Blocked.report.findings)}`
+      );
+
+      // 5) Empty openedFiles unlock returns unlocked:false and keeps overlay3 blocked
+      const deniedUnlock = recordOverlayTraceUnlock(ws, {
+        overlayDigest: ov3Blocked.report.overlayDigest || 'digest-ov3',
+        openedFiles: [],
+      });
+      assert.equal(deniedUnlock.unlocked, false);
+      assert.equal(deniedUnlock.state?.overlayFailedRounds, 2);
+
+      const stillBlocked = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay3,
+        skipVision: true,
+        driver: passingDriver,
+      });
+      assert.equal(driverCalls, callsBeforeBlock, 'Empty-evidence unlock must keep overlay3 hard-blocked');
+      assert.equal(stillBlocked.report.ok, false);
+      assert.equal(stillBlocked.report.repairLimitReached, true);
+
+      // 6) Valid openedFiles unlock resets overlayFailedRounds=0 while preserving formal failedRounds & probeFailedRounds
+      const grantedUnlock = recordOverlayTraceUnlock(ws, {
+        overlayDigest: ov3Blocked.report.overlayDigest || 'digest-ov3',
+        openedFiles: ['game/patch.xp3'],
+      });
+      assert.equal(grantedUnlock.unlocked, true);
+      assert.equal(grantedUnlock.state?.overlayFailedRounds, 0);
+      assert.equal(grantedUnlock.state?.failedRounds, 1);
+      assert.equal(grantedUnlock.state?.probeFailedRounds, 1);
+      assert.deepEqual(grantedUnlock.state?.overlayUnlockedFiles, ['game/patch.xp3']);
+
+      const ov3UnlockedPass = (await runVnSmokeTest(ws, {
+        overlayPath: overlay3,
+        skipVision: true,
+        driver: passingDriver,
+      })) as { ok: boolean; repairRound: number; repairLimitReached: boolean };
+      assert.equal(driverCalls, callsBeforeBlock + 1, 'Unlocked overlay3 must invoke driver');
+      assert.equal(ov3UnlockedPass.ok, true);
+      assert.equal(ov3UnlockedPass.repairRound, 0);
+      assert.equal(ov3UnlockedPass.repairLimitReached, false);
+
+      // 7) Passing formal manifest run clears overlayFailedRounds=0 while keeping probeFailedRounds isolated
+      const ovReFail = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        overlayPath: overlay1,
+        skipVision: true,
+        driver: failingDriver,
+      });
+      assert.equal(ovReFail.report.repairRound, 1);
+      assert.equal(readSmokeRepairState(ws)?.overlayFailedRounds, 1);
+
+      const formalPass = await runSmokeTest(ws, makeProfile({ targetLang: 'zh-CN' }), {
+        homeDir,
+        patchManifestPath: manifestPath,
+        skipVision: true,
+        driver: passingDriver,
+      });
+      assert.equal(formalPass.report.ok, true);
+      assert.equal(formalPass.report.repairRound, 0);
+      const stateAfterFormalPass = readSmokeRepairState(ws);
+      assert.equal(stateAfterFormalPass?.failedRounds, 0);
+      assert.equal(stateAfterFormalPass?.overlayFailedRounds, 0);
+      assert.equal(stateAfterFormalPass?.probeFailedRounds, 1);
+    });
+  });
+
+  it('32.2 prepareReadOnlyTraceSandbox stages directory/single-file overlays cleanly & rejects traversal/symlink/double-nesting', async () => {
+    // 1) Nested exe additive auto-alignment, explicit overlayTarget dir replacement, single-file overlayTarget & rejections
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'bin', 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'bin', 'Game.exe'), makeDummyPeExe('x86'));
+      const originalBytes = Buffer.from('original-script-content', 'utf8');
+      fs.writeFileSync(path.join(ws, 'bin', 'data', 'script.txt'), originalBytes);
+
+      // Additive flat overlay dir (patch.xp3) auto-aligns beside nested bin/Game.exe
+      const additiveOvDir = path.join(root, 'additive_ov_dir');
+      fs.mkdirSync(additiveOvDir, { recursive: true });
+      const additivePatchBytes = Buffer.from('ADDITIVE_XP3_OVERLAY', 'utf8');
+      fs.writeFileSync(path.join(additiveOvDir, 'patch.xp3'), additivePatchBytes);
+
+      const sbAdditive = prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', {
+        homeDir,
+        overlayPath: additiveOvDir,
+      });
+      try {
+        assert.equal(sbAdditive.exeRel, 'bin/Game.exe');
+        assert.equal(sbAdditive.overlayTarget, 'bin');
+        assert.match(sbAdditive.overlayDigest || '', /^[0-9a-f]{64}$/);
+        assert.equal(sbAdditive.overlayFiles?.length, 1);
+        assert.equal(sbAdditive.overlayFiles?.[0].rel, 'bin/patch.xp3');
+        assert.equal(sbAdditive.overlayFiles?.[0].existedBefore, false);
+        assert.equal(sbAdditive.overlayAbsFiles?.length, 1);
+        const absAdditive = sbAdditive.overlayAbsFiles![0].absPath;
+        assert.equal(path.resolve(absAdditive), path.resolve(sbAdditive.sandboxDir, 'bin', 'patch.xp3'));
+        assert.deepEqual(fs.readFileSync(absAdditive), additivePatchBytes);
+        assert.equal(fs.existsSync(path.join(ws, 'bin', 'patch.xp3')), false);
+      } finally {
+        sbAdditive.cleanup();
+      }
+      assert.equal(fs.existsSync(sbAdditive.sandboxDir), false);
+
+      // Replacement directory overlay with explicit overlayTarget='bin' (while omitting overlayTarget hits ghost guard)
+      const ovDir = path.join(root, 'external_ov_dir');
+      fs.mkdirSync(path.join(ovDir, 'data'), { recursive: true });
+      const stagedDirBytes = Buffer.from('staged-dir-overlay-content', 'utf8');
+      fs.writeFileSync(path.join(ovDir, 'data', 'script.txt'), stagedDirBytes);
+
+      assert.throws(
+        () => prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', { homeDir, overlayPath: ovDir }),
+        (err: unknown) => err instanceof SmokeError && err.message.includes('bin/data/script.txt')
+      );
+
+      const sbNested = prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', {
+        homeDir,
+        overlayPath: ovDir,
+        overlayTarget: 'bin',
+      });
+      try {
+        assert.equal(sbNested.exeRel, 'bin/Game.exe');
+        assert.equal(sbNested.overlayTarget, 'bin');
+        assert.match(sbNested.overlayDigest || '', /^[0-9a-f]{64}$/);
+        assert.equal(sbNested.overlayFiles?.length, 1);
+        assert.equal(sbNested.overlayFiles?.[0].rel, 'bin/data/script.txt');
+        assert.equal(sbNested.overlayFiles?.[0].existedBefore, true);
+        assert.equal(sbNested.overlayAbsFiles?.length, 1);
+        const absInsideSandbox = sbNested.overlayAbsFiles![0].absPath;
+        assert.equal(path.resolve(absInsideSandbox), path.resolve(sbNested.sandboxDir, 'bin', 'data', 'script.txt'));
+        assert.deepEqual(fs.readFileSync(absInsideSandbox), stagedDirBytes);
+        assert.deepEqual(fs.readFileSync(path.join(ws, 'bin', 'data', 'script.txt')), originalBytes);
+      } finally {
+        sbNested.cleanup();
+      }
+      assert.equal(fs.existsSync(sbNested.sandboxDir), false);
+
+      // Single-file overlay staging with explicit overlayTarget
+      const singleFile = path.join(root, 'custom_patch_blob.bin');
+      const singleBytes = Buffer.from('single-file-overlay-bytes', 'utf8');
+      fs.writeFileSync(singleFile, singleBytes);
+
+      const sbSingle = prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', {
+        homeDir,
+        overlayPath: singleFile,
+        overlayTarget: 'bin/data/script.txt',
+      });
+      try {
+        assert.equal(sbSingle.overlayTarget, 'bin/data/script.txt');
+        assert.equal(sbSingle.overlayFiles?.length, 1);
+        assert.equal(sbSingle.overlayFiles?.[0].rel, 'bin/data/script.txt');
+        assert.equal(sbSingle.overlayFiles?.[0].existedBefore, true);
+        const absSingle = sbSingle.overlayAbsFiles![0].absPath;
+        assert.equal(path.resolve(absSingle), path.resolve(sbSingle.sandboxDir, 'bin', 'data', 'script.txt'));
+        assert.deepEqual(fs.readFileSync(absSingle), singleBytes);
+        assert.deepEqual(fs.readFileSync(path.join(ws, 'bin', 'data', 'script.txt')), originalBytes);
+      } finally {
+        sbSingle.cleanup();
+      }
+
+      // Reject exe traversal
+      assert.throws(
+        () => prepareReadOnlyTraceSandbox(ws, '../outside.exe', { homeDir }),
+        (err: unknown) => err instanceof SmokeError
+      );
+
+      // Reject single-file overlayTarget traversal
+      assert.throws(
+        () =>
+          prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', {
+            homeDir,
+            overlayPath: singleFile,
+            overlayTarget: '../escape.txt',
+          }),
+        (err: unknown) => err instanceof SmokeError || err instanceof ArchiveError
+      );
+
+      // Reject symlink/junction overlayPath
+      const linkOv = path.join(root, 'symlink_ov_dir');
+      fs.symlinkSync(ovDir, linkOv, process.platform === 'win32' ? 'junction' : 'dir');
+      assert.throws(
+        () => prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', { homeDir, overlayPath: linkOv }),
+        (err: unknown) => err instanceof SmokeError
+      );
+
+      // Reject double-nesting when overlayPath already includes overlayTarget prefix
+      const doubleNestOv = path.join(root, 'double_nest_ov');
+      fs.mkdirSync(path.join(doubleNestOv, 'bin', 'data'), { recursive: true });
+      fs.writeFileSync(path.join(doubleNestOv, 'bin', 'data', 'script.txt'), stagedDirBytes);
+      assert.throws(
+        () =>
+          prepareReadOnlyTraceSandbox(ws, 'bin/Game.exe', {
+            homeDir,
+            overlayPath: doubleNestOv,
+            overlayTarget: 'bin',
+          }),
+        (err: unknown) => err instanceof SmokeError
+      );
+    });
+
+    // 2) Root exe directory overlay staging
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      const originalRootBytes = Buffer.from('root-original', 'utf8');
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), originalRootBytes);
+
+      const ovRootDir = path.join(root, 'root_ov');
+      fs.mkdirSync(path.join(ovRootDir, 'data'), { recursive: true });
+      const stagedRootBytes = Buffer.from('root-staged-overlay', 'utf8');
+      fs.writeFileSync(path.join(ovRootDir, 'data', 'script.txt'), stagedRootBytes);
+
+      const sbRoot = prepareReadOnlyTraceSandbox(ws, 'Game.exe', {
+        homeDir,
+        overlayPath: ovRootDir,
+      });
+      try {
+        assert.equal(sbRoot.exeRel, 'Game.exe');
+        assert.equal(sbRoot.overlayTarget, undefined);
+        assert.equal(sbRoot.overlayFiles?.length, 1);
+        assert.equal(sbRoot.overlayFiles?.[0].rel, 'data/script.txt');
+        assert.deepEqual(fs.readFileSync(sbRoot.overlayAbsFiles![0].absPath), stagedRootBytes);
+        assert.deepEqual(fs.readFileSync(path.join(ws, 'data', 'script.txt')), originalRootBytes);
+      } finally {
+        sbRoot.cleanup();
+      }
+    });
+  });
+
+  it('32.3 re_trace.py pure helpers: normalize_win_path, resolve_against_cwd, build_overlay_watch_map, record_loose_probe_bucket', () => {
+    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+    const pyTest = [
+      'import argparse, importlib.util, sys',
+      'spec = importlib.util.spec_from_file_location("re_trace", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      '',
+      '# 1) normalize_win_path',
+      'assert mod.normalize_win_path(r"\\\\?\\C:\\Game\\Data/Patch.xp3") == r"c:\\game\\data\\patch.xp3"',
+      'assert mod.normalize_win_path(r"\\\\?\\UNC\\Server\\Share\\Game\\Data.pac") == r"\\\\server\\share\\game\\data.pac"',
+      'assert mod.normalize_win_path(r"\\??\\D:/Work/../Game/Script.txt") == r"d:\\game\\script.txt"',
+      'assert mod.normalize_win_path("") == ""',
+      '',
+      '# 2) resolve_against_cwd',
+      'cwd = r"C:\\Sandbox\\GameDir"',
+      'assert mod.resolve_against_cwd("data/patch.xp3", cwd) == r"c:\\sandbox\\gamedir\\data\\patch.xp3"',
+      'assert mod.resolve_against_cwd(r"\\\\?\\C:\\Sandbox\\GameDir\\..\\Other\\a.xp3", cwd) == r"c:\\sandbox\\other\\a.xp3"',
+      '',
+      '# 3) build_overlay_watch_map',
+      'wmap = mod.build_overlay_watch_map([r"C:\\Sandbox\\bin\\data\\Patch.xp3", r"C:\\Sandbox\\Hook.dll"], r"C:\\Sandbox")',
+      'assert len(wmap) == 2',
+      'e1 = wmap[r"c:\\sandbox\\bin\\data\\patch.xp3"]',
+      'assert e1["rel"] == "bin/data/Patch.xp3"',
+      'for k in ("probed", "create_attempts", "opened", "read_calls", "read_bytes"):',
+      '    assert e1[k] == 0',
+      'assert e1["dll_loaded"] is False',
+      'assert wmap[r"c:\\sandbox\\hook.dll"]["rel"] == "Hook.dll"',
+      '',
+      '# 4) record_loose_probe_bucket with target_filter priority & 20-unmatched cap',
+      'args_filtered = argparse.Namespace(exe="__nonexistent__.exe", cwd=cwd, target_filter="patch", watch_overlay_file=[], overlay_root="", va=[], max_hits=12)',
+      'tracer_f = mod.Win32Tracer(args_filtered)',
+      'for i in range(25):',
+      '    tracer_f.record_loose_probe_bucket("GetFileAttributesW", f"noise_{i}.dat", False, True, False, [], [])',
+      'for i in range(5):',
+      '    tracer_f.record_loose_probe_bucket("GetFileAttributesW", f"data/patch_{i}.xp3", True, True, False, ["0x401000"], ["0x401000"])',
+      'tracer_f.record_loose_probe_bucket("FindFirstFileW", "overlay_only.bin", False, True, True, ["0x402000"], ["0x402000"])',
+      'assert tracer_f.total_loose_probes == 31',
+      'assert len(tracer_f.loose_probes_unmatched) == 20',
+      'assert len(tracer_f.loose_probes_matched) == 6',
+      'assert len(tracer_f.loose_probes) == 26',
+      'paths_kept = {item["path"] for item in tracer_f.loose_probes}',
+      'for i in range(5):',
+      '    assert f"data/patch_{i}.xp3" in paths_kept',
+      'assert "overlay_only.bin" in paths_kept',
+      '',
+      '# 5) record_loose_probe_bucket 80-cap when 90 unfiltered/matching probes arrive',
+      'args_unfiltered = argparse.Namespace(exe="__nonexistent__.exe", cwd=cwd, target_filter="", watch_overlay_file=[], overlay_root="", va=[], max_hits=12)',
+      'tracer_u = mod.Win32Tracer(args_unfiltered)',
+      'for i in range(90):',
+      '    tracer_u.record_loose_probe_bucket("GetFileAttributesW", f"probe_{i}.dat", True, False, False, [], [])',
+      'assert tracer_u.total_loose_probes == 90',
+      'assert len(tracer_u.loose_probes) == 80',
+      'assert tracer_u.loose_probes[0]["path"] == "probe_0.dat"',
+      'assert tracer_u.loose_probes[-1]["path"] == "probe_79.dat"',
+      'print("RE_TRACE_OVERLAY_PROBE_HELPERS_OK")',
+    ].join('\n');
+
+    const pyOut = execFileSync(config.pythonPath, ['-c', pyTest, reTraceScript], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.ok(pyOut.includes('RE_TRACE_OVERLAY_PROBE_HELPERS_OK'), `Unexpected python helper output: ${pyOut}`);
+  });
+
+  it('32.4 formatTraceOutput formats overlay_access, overlay_fuse_status, CreateFile opened, 80-cap io_events & preserves va_snapshot', () => {
+    const looseProbes = Array.from({ length: 80 }, (_, i) => ({
+      api: 'GetFileAttributesW',
+      path: `probe_${String(i).padStart(2, '0')}.dat`,
+      callers_static_va: [`0x40${(0x1000 + i).toString(16)}`],
+    }));
+    const ioEvents = Array.from({ length: 95 }, (_, i) => ({
+      api: 'CreateFileW',
+      path: `game/ev_${String(i).padStart(2, '0')}.xp3`,
+      opened: i % 2 === 0,
+      callers_static_va: [`0x40${(0x2000 + i).toString(16)}`],
+    }));
+
+    const unlockedPayload = {
+      ok: true,
+      supported: true,
+      mode: 'io_trace',
+      arch: 'x86',
+      stop_reason: 'timeout',
+      main_image_base: '0x400000',
+      preferred_image_base: '0x400000',
+      hooked_apis: ['CreateFileW', 'GetFileAttributesW'],
+      overlay_access: [
+        {
+          rel: 'data/patch.xp3',
+          probed: 2,
+          create_attempts: 1,
+          opened: 1,
+          read_bytes: 512,
+          dll_loaded: false,
+          callers_static_va: ['0x401234'],
+        },
+        {
+          rel: 'unused.xp3',
+          probed: 1,
+          create_attempts: 0,
+          opened: 0,
+          read_bytes: 0,
+          dll_loaded: false,
+          callers_static_va: [],
+        },
+      ],
+      loose_file_probes: looseProbes,
+      total_loose_probes: 92,
+      io_events: ioEvents,
+      total_io_events: 95,
+    };
+
+    const fmtUnlocked = formatTraceOutput(JSON.stringify(unlockedPayload), {
+      attempted: true,
+      unlocked: true,
+      openedCount: 1,
+      totalCount: 2,
+    });
+    assert.equal(fmtUnlocked.isError, false);
+    for (const expected of [
+      'overlay_access(opened=1/2):',
+      '"data/patch.xp3" probed=2 create=1 opened=1 read_bytes=512 dll_loaded=false callers=[0x401234]',
+      '"unused.xp3" probed=1 create=0 opened=0 read_bytes=0 dll_loaded=false',
+      'overlay_fuse_status: unlocked (overlay files were opened/loaded by the target process)',
+      'loose_file_probes(80/92):',
+      'io_events(80/95):',
+      'CreateFileW "game/ev_00.xp3" opened=true callers=[0x402000]',
+      'CreateFileW "game/ev_01.xp3" opened=false callers=[0x402001]',
+      'CreateFileW "game/ev_79.xp3" opened=false',
+    ]) {
+      assert.ok(fmtUnlocked.text.includes(expected), `Missing ${JSON.stringify(expected)} in:\n${fmtUnlocked.text}`);
+    }
+    assert.equal(fmtUnlocked.text.includes('game/ev_80.xp3'), false, 'io_events must cap at 80 lines');
+
+    // Locked / 0-opened case
+    const lockedPayload = {
+      ...unlockedPayload,
+      overlay_access: [
+        {
+          rel: 'data/patch.xp3',
+          probed: 1,
+          create_attempts: 0,
+          opened: 0,
+          read_bytes: 0,
+          dll_loaded: false,
+          callers_static_va: [],
+        },
+      ],
+    };
+    const fmtLocked = formatTraceOutput(JSON.stringify(lockedPayload), {
+      attempted: true,
+      unlocked: false,
+      openedCount: 0,
+      totalCount: 1,
+    });
+    assert.ok(fmtLocked.text.includes('overlay_access(opened=0/1):'));
+    assert.ok(fmtLocked.text.includes('overlay_fuse_status: NOT unlocked (0/1 overlay files opened by process'));
+
+    // va_snapshot without overlay_access remains completely untouched
+    const vaPayload = {
+      ok: true,
+      supported: true,
+      mode: 'va_snapshot',
+      arch: 'x64',
+      stop_reason: 'va_snapshots_collected',
+      main_image_base: '0x7ff712340000',
+      preferred_image_base: '0x140000000',
+      hooked_apis: [],
+      va_snapshot: {
+        armed_vas: [{ input: '0x140012340', va: '0x7ff712352340', static_va: '0x140012340' }],
+        unresolved_vas: [],
+        hits: [
+          {
+            hit_index: 1,
+            va: '0x7ff712352340',
+            static_va: '0x140012340',
+            tid: 99,
+            callers_va: ['0x7ff712341000'],
+            callers_static_va: ['0x140001000'],
+            regs: { rax: '0x1' },
+            stack_top: [],
+            mem_dumps: [],
+          },
+        ],
+      },
+    };
+    const fmtVa = formatTraceOutput(JSON.stringify(vaPayload));
+    assert.equal(fmtVa.isError, false);
+    assert.equal(fmtVa.text.includes('overlay_access('), false);
+    assert.equal(fmtVa.text.includes('overlay_fuse_status:'), false);
+    assert.equal(fmtVa.text.includes('loose_file_probes('), false);
+    assert.equal(fmtVa.text.includes('io_events('), false);
+    assert.ok(fmtVa.text.includes('va_snapshot: armed=1 unresolved=0 hits=1'));
+    assert.ok(fmtVa.text.includes('hit #1 staticVA=0x140012340 VA=0x7ff712352340 tid=99 callers=[0x140001000]'));
+  });
+});
+
+/* ========================= Suite 33: Artemis AST Inline Tag Merging & re_inspect STL Noise Hints ========================= */
+
+describe('33. Artemis AST inline tag merging & re_inspect STL noise hints', () => {
+  it('33.1 parseArtemisAst merges inline ruby/attributed tags without tag-name leaks and handles flat mixed segments', () => {
+    // 1) Nested paragraph containing attributed inline tags
+    const nestedAst = [
+      'ast = {',
+      '  block_00000 = {',
+      '    name = { ja = { "テスト話者" } },',
+      '    text = {',
+      '      ja = {',
+      '        {',
+      '          {"ruby", text="おおとり"},',
+      '          "鴻",',
+      '          {"/ruby"},',
+      '          {"font", size="24"},',
+      '          "の羽",',
+      '          {"wait", time=500},',
+      '          {"rt2", mode="1"},',
+      '          "次の行",',
+      '        },',
+      '      },',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n');
+    const nestedRows = parseArtemisAst('ep01.ast', nestedAst);
+    assert.equal(nestedRows.length, 1);
+    assert.equal(nestedRows[0].kind, 'say');
+    assert.equal(nestedRows[0].speaker, 'テスト話者');
+    assert.equal(nestedRows[0].source, '鴻の羽\n次の行');
+    for (const leaked of ['ruby', 'font', 'wait', 'rt2']) {
+      assert.equal(nestedRows[0].source.includes(leaked), false, `Unexpected leaked tag ${leaked}`);
+    }
+
+    // 2) Flat mixed segment array
+    const flatAst = [
+      'ast = {',
+      '  block_00001 = {',
+      '    text = {',
+      '      ja = { "前半", {"ruby", text="かんじ"}, "漢字", {"/ruby"}, "後半" },',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n');
+    const flatRows = parseArtemisAst('ep02.ast', flatAst);
+    assert.equal(flatRows.length, 1);
+    assert.equal(flatRows[0].kind, 'say');
+    assert.equal(flatRows[0].source, '前半漢字後半');
+
+    // 3) Capitalized single-string table is preserved (not stripped as a bare tag)
+    const capAst = [
+      'ast = {',
+      '  block_00002 = {',
+      '    text = {',
+      '      ja = { { "Hello" } },',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n');
+    const capRows = parseArtemisAst('ep03.ast', capAst);
+    assert.equal(capRows.length, 1);
+    assert.equal(capRows[0].kind, 'say');
+    assert.equal(capRows[0].source, 'Hello');
+
+    // 4) Backwards compatibility: multi-paragraph & plain multi-string
+    const multiParaAst = [
+      'ast = {',
+      '  block_00003 = {',
+      '    text = {',
+      '      ja = { { "段落1" }, { "段落2" } },',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n');
+    const multiParaRows = parseArtemisAst('ep04.ast', multiParaAst);
+    assert.equal(multiParaRows.length, 1);
+    assert.equal(multiParaRows[0].source, '段落1\n段落2');
+
+    const multiStrAst = [
+      'ast = {',
+      '  block_00004 = {',
+      '    text = {',
+      '      ja = { "行1", "行2" },',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n');
+    const multiStrRows = parseArtemisAst('ep05.ast', multiStrAst);
+    assert.equal(multiStrRows.length, 1);
+    assert.equal(multiStrRows[0].source, '行1\n行2');
+  });
+
+  it('33.2 re_inspect.py detect_stl_noise_hint identifies MSVC x64/x86 SSO and _Tree _Isnil patterns without false positives', () => {
+    const scriptsDir = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts');
+    const pyTest = [
+      'import sys',
+      'sys.path.insert(0, sys.argv[1])',
+      'import re_inspect',
+      '',
+      'assert "std::string SSO" in re_inspect.detect_stl_noise_hint("cmp", "qword ptr [rdx + 0x18], 0xf", True)',
+      'assert "std::string SSO" in re_inspect.detect_stl_noise_hint("cmp", "dword ptr [ecx + 0x14], 0xf", False)',
+      'assert "_Tree/_Map _Isnil" in re_inspect.detect_stl_noise_hint("cmp", "byte ptr [rdx + 0x19], 0", True)',
+      'assert "_Tree/_Map _Isnil" in re_inspect.detect_stl_noise_hint("cmp", "byte ptr [edx + 0xd], 0", False)',
+      '',
+      '# Negative cases must all return ""',
+      'assert re_inspect.detect_stl_noise_hint("mov", "qword ptr [rdx + 0x18], 0xf", True) == ""',
+      'assert re_inspect.detect_stl_noise_hint("cmp", "qword ptr [rdx + 0x10], 0xf", True) == ""',
+      'assert re_inspect.detect_stl_noise_hint("cmp", "byte ptr [rdx + 0x19], 1", True) == ""',
+      'assert re_inspect.detect_stl_noise_hint("cmp", "dword ptr [ecx + 0x14], 0xf", True) == ""',
+      'assert re_inspect.detect_stl_noise_hint("cmp", "qword ptr [rdx + 0x18], 0xf", False) == ""',
+      'print("RE_INSPECT_STL_NOISE_HINT_OK")',
+    ].join('\n');
+
+    const pyOut = execFileSync(config.pythonPath, ['-c', pyTest, scriptsDir], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.ok(pyOut.includes('RE_INSPECT_STL_NOISE_HINT_OK'), `Unexpected python helper output: ${pyOut}`);
+  });
+});
+
+/* ========================= Suite 34: Oracle 1 Corpus Structure Gate, Pre-Roster Gate & Direct-Scene Settle/Multi-Screenshot ========================= */
+
+describe('34. Oracle 1 corpus structure gate, pre-roster Oracle 1 gate & direct_scene settle/multi-screenshot contracts', () => {
+  it('34.1 auditCorpusStructureQuality & verifyAdapterStatic enforce unbalanced quote and duplicate name gates with confirmCorpusStructure bypass', async () => {
+    const makeRow = (
+      idx: number,
+      overrides: Partial<{
+        id: string;
+        file: string;
+        line: number;
+        kind: string;
+        track: 'scenario' | 'ui';
+        speaker: string;
+        source: string;
+      }> = {}
+    ) => {
+      const kind = overrides.kind ?? 'say';
+      return {
+        id: overrides.id ?? `r#${idx}`,
+        file: overrides.file ?? 'data/script.gdat',
+        line: overrides.line ?? idx,
+        kind,
+        track: overrides.track ?? (kind === 'say' ? 'scenario' : 'ui'),
+        speaker: overrides.speaker ?? 'アリス',
+        source: overrides.source ?? `「第${idx}幕の正常なテスト台詞です。」`,
+      };
+    };
+
+    // 1) Unmerged dialogue fragmentation (「/」 and 『/』 unbalanced quotes >= 10 & >= 5% across >= 50 say rows)
+    const fragmentedRows = Array.from({ length: 50 }, (_, i) => {
+      const idx = i + 1;
+      if (idx <= 3) return makeRow(idx, { source: `「行内タグで分断された前段${idx}` });
+      if (idx <= 6) return makeRow(idx, { source: `分断された後段${idx}」` });
+      if (idx <= 8) return makeRow(idx, { source: `『二重括弧の前段${idx}` });
+      if (idx <= 10) return makeRow(idx, { source: `二重括弧の後段${idx}』` });
+      return makeRow(idx);
+    });
+    const fragAudit = auditCorpusStructureQuality(fragmentedRows);
+    assert.equal(fragAudit.ok, false);
+    assert.equal(fragAudit.sayRows, 50);
+    assert.equal(fragAudit.unbalancedQuoteRows, 10);
+    assert.ok(fragAudit.unbalancedQuoteRatio >= 0.05);
+    assert.ok(fragAudit.samples.some((s) => s.category === 'unbalanced_dialogue_quotes'));
+
+    // 2) Duplicate name explosion (>= 100 kind="name" rows with uniqueNameSources / nameRows <= 0.15)
+    const speakers = ['アリス', 'ボブ', 'キャロル'];
+    const dupNameRows = [
+      ...Array.from({ length: 100 }, (_, i) =>
+        makeRow(i + 1, {
+          id: `nm#${i + 1}`,
+          kind: 'name',
+          track: 'ui',
+          speaker: '',
+          source: speakers[i % speakers.length],
+        })
+      ),
+      ...Array.from({ length: 20 }, (_, i) => makeRow(101 + i)),
+    ];
+    const dupAudit = auditCorpusStructureQuality(dupNameRows);
+    assert.equal(dupAudit.ok, false);
+    assert.equal(dupAudit.nameRows, 100);
+    assert.equal(dupAudit.uniqueNameSources, 3);
+    assert.ok(dupAudit.uniqueNameRatio <= 0.15);
+    assert.ok(dupAudit.samples.some((s) => s.category === 'duplicate_name_explosion'));
+
+    // 3) Clean & below-threshold synthetic corpora pass with ok: true, warnings: []
+    const cleanPairedRows = Array.from({ length: 60 }, (_, i) =>
+      makeRow(i + 1, {
+        source: i % 2 === 0 ? `「ペア括弧の台詞${i + 1}です。」` : `『二重ペア括弧の台詞${i + 1}です。』`,
+      })
+    );
+    const cleanPairedAudit = auditCorpusStructureQuality(cleanPairedRows);
+    assert.equal(cleanPairedAudit.ok, true);
+    assert.deepEqual(cleanPairedAudit.warnings, []);
+
+    const moderateNameRows = [
+      ...Array.from({ length: 100 }, (_, i) =>
+        makeRow(i + 1, {
+          id: `mnm#${i + 1}`,
+          kind: 'name',
+          track: 'ui',
+          speaker: '',
+          source: `話者${(i % 20) + 1}`,
+        })
+      ),
+      ...Array.from({ length: 20 }, (_, i) => makeRow(101 + i)),
+    ];
+    const moderateNameAudit = auditCorpusStructureQuality(moderateNameRows);
+    assert.equal(moderateNameAudit.ok, true);
+    assert.deepEqual(moderateNameAudit.warnings, []);
+
+    const belowSayThreshold = Array.from({ length: 49 }, (_, i) =>
+      makeRow(i + 1, { source: `「しきい値未満の未闭合${i + 1}` })
+    );
+    assert.equal(auditCorpusStructureQuality(belowSayThreshold).ok, true);
+    assert.deepEqual(auditCorpusStructureQuality(belowSayThreshold).warnings, []);
+
+    const belowNameThreshold = [
+      ...Array.from({ length: 99 }, (_, i) =>
+        makeRow(i + 1, { id: `snm#${i + 1}`, kind: 'name', track: 'ui', speaker: '', source: 'アリス' })
+      ),
+      ...Array.from({ length: 10 }, (_, i) => makeRow(100 + i)),
+    ];
+    assert.equal(auditCorpusStructureQuality(belowNameThreshold).ok, true);
+    assert.deepEqual(auditCorpusStructureQuality(belowNameThreshold).warnings, []);
+
+    // 4) verifyAdapterStatic rejects fragmented dialogue unless confirmCorpusStructure: true
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const { gdatRel } = createSyntheticGdatFixture(ws, { lineCount: 60 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      const gdatLines = ['GDAT1'];
+      for (let i = 1; i <= 60; i++) {
+        if (i <= 5) gdatLines.push(`say|アリス|「断片化された台詞の前半${i}`);
+        else if (i <= 10) gdatLines.push(`say|アリス|断片化された台詞の後半${i}」`);
+        else if (i <= 12) gdatLines.push(`say|アリス|『二重括弧の前半${i}`);
+        else gdatLines.push(`say|アリス|「正常な第${i}幕のテスト台詞です。」`);
+      }
+      fs.writeFileSync(path.join(ws, gdatRel), gdatLines.join('\n') + '\n', 'utf8');
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) => err instanceof OracleError && err.message.includes('confirmCorpusStructure')
+      );
+
+      const confirmed = await verifyAdapterStatic(ws, resolved, {
+        homeDir,
+        confirmCorpusStructure: true,
+      });
+      assert.equal(confirmed.ok, true);
+      assert.ok(Array.isArray(confirmed.structureWarnings) && confirmed.structureWarnings.length > 0);
+      const verifyJson = JSON.parse(fs.readFileSync(wsPaths.adapterVerifyFile, 'utf8')) as {
+        ok?: boolean;
+        structureWarnings?: string[];
+      };
+      assert.equal(verifyJson.ok, true);
+      assert.ok(Array.isArray(verifyJson.structureWarnings) && verifyJson.structureWarnings.length > 0);
+    });
+
+    // 5) verifyAdapterStatic rejects duplicate name explosion unless confirmCorpusStructure: true
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const { gdatRel, adapterDir } = createSyntheticGdatFixture(ws, { lineCount: 120 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+
+      const origExtract = fs.readFileSync(path.join(adapterDir, 'extract.py'), 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'extract.py'),
+        origExtract.replace(
+          '    elif tag == "ui":\n        out_rows.append({"id": f"ui#{idx}", "file": "data/script.gdat", "line": idx, "kind": "system", "speaker": "", "source": text})',
+          '    elif tag == "ui":\n        out_rows.append({"id": f"ui#{idx}", "file": "data/script.gdat", "line": idx, "kind": "system", "speaker": "", "source": text})\n    elif tag == "name":\n        out_rows.append({"id": f"nm#{idx}", "file": "data/script.gdat", "line": idx, "kind": "name", "speaker": "", "source": text})'
+        ),
+        'utf8'
+      );
+
+      const gdatLines = ['GDAT1'];
+      for (let i = 1; i <= 100; i++) {
+        gdatLines.push(`name|sys|${speakers[i % speakers.length]}`);
+      }
+      for (let i = 1; i <= 20; i++) {
+        gdatLines.push(`say|アリス|「重複話者検証用の第${i}幕台詞です。」`);
+      }
+      fs.writeFileSync(path.join(ws, gdatRel), gdatLines.join('\n') + '\n', 'utf8');
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      await assert.rejects(
+        () => verifyAdapterStatic(ws, resolved, { homeDir }),
+        (err: unknown) => err instanceof OracleError && err.message.includes('confirmCorpusStructure')
+      );
+
+      const confirmed = await verifyAdapterStatic(ws, resolved, {
+        homeDir,
+        confirmCorpusStructure: true,
+      });
+      assert.equal(confirmed.ok, true);
+      assert.ok(
+        Array.isArray(confirmed.structureWarnings) &&
+          confirmed.structureWarnings.some((w) => w.includes('重复膨胀') || w.includes('name=100'))
+      );
+      const verifyJson = JSON.parse(fs.readFileSync(wsPaths.adapterVerifyFile, 'utf8')) as {
+        ok?: boolean;
+        structureWarnings?: string[];
+      };
+      assert.equal(verifyJson.ok, true);
+      assert.ok(Array.isArray(verifyJson.structureWarnings) && verifyJson.structureWarnings.length > 0);
+    });
+  });
+
+  it('34.2 requestVnCharacterConfirmation enforces Pre-Roster Oracle 1 Gate for workspace v2 adapters', async () => {
+    const proposal = {
+      characters: [{ sourceName: 'アリス', defaultTarget: '爱丽丝' }],
+    };
+
+    // 1) Workspace with v2 adapter and no adapter-verify.json -> throws VnDispatchError mentioning Oracle 1
+    await withTempWorkspace(({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      createSyntheticGdatFixture(ws, { lineCount: 16 });
+
+      assert.throws(
+        () => requestVnCharacterConfirmation(ws, proposal, { homeDir }),
+        (err: unknown) =>
+          err instanceof Error && err.constructor.name === 'VnDispatchError' && err.message.includes('Oracle 1')
+      );
+
+      // 2) Same workspace with skipOracle1Reason succeeds and persists chat form
+      const skippedForm = requestVnCharacterConfirmation(
+        ws,
+        { ...proposal, skipOracle1Reason: 'Hook DLL dynamic runtime patch' },
+        { homeDir }
+      );
+      assert.equal(skippedForm.kind, 'character_roster');
+      assert.equal(skippedForm.status, 'pending');
+      assert.ok(readChatForm(ws, skippedForm.formId));
+
+      // 3) adapter-verify.json with ok: false -> throws VnDispatchError
+      fs.mkdirSync(path.dirname(wsPaths.adapterVerifyFile), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, ok: false, kind: 'v2', adapterName: 'gdat-demo' }),
+        'utf8'
+      );
+      assert.throws(
+        () => requestVnCharacterConfirmation(ws, proposal, { homeDir }),
+        (err: unknown) =>
+          err instanceof Error && err.constructor.name === 'VnDispatchError' && err.message.includes('Oracle 1')
+      );
+
+      // 4) adapter-verify.json with mismatched adapterName -> throws VnDispatchError
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, ok: true, kind: 'v2', adapterName: 'different-adapter' }),
+        'utf8'
+      );
+      assert.throws(
+        () => requestVnCharacterConfirmation(ws, proposal, { homeDir }),
+        (err: unknown) =>
+          err instanceof Error && err.constructor.name === 'VnDispatchError' && err.message.includes('Oracle 1')
+      );
+
+      // 5) Valid adapter-verify.json -> succeeds without skipOracle1Reason
+      fs.writeFileSync(
+        wsPaths.adapterVerifyFile,
+        JSON.stringify({ schema: 1, ok: true, kind: 'v2', adapterName: 'gdat-demo' }),
+        'utf8'
+      );
+      const verifiedForm = requestVnCharacterConfirmation(ws, proposal, { homeDir });
+      assert.equal(verifiedForm.kind, 'character_roster');
+      assert.equal(verifiedForm.status, 'pending');
+      assert.ok(readChatForm(ws, verifiedForm.formId));
+    });
+
+    // 6) Workspace with NO workspace v2 adapter (builtin workflow) succeeds with no adapter-verify.json
+    await withTempWorkspace(({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      assert.equal(fs.existsSync(wsPaths.adapterVerifyFile), false);
+      const builtinForm = requestVnCharacterConfirmation(ws, proposal, { homeDir });
+      assert.equal(builtinForm.kind, 'character_roster');
+      assert.equal(builtinForm.status, 'pending');
+      assert.ok(readChatForm(ws, builtinForm.formId));
+    });
+  });
+
+  it('34.3 maxScreenshots 1..12 clamp, selectVisionSampleFrames, vision bridge cap, runVnSmokeTest nextStepHint & direct_scene PS1 settle contracts', async () => {
+    // 1) normalizeSmokeConfig & loadWorkspaceSmokeOverride maxScreenshots clamp (default 4, range 1..12)
+    assert.equal(DEFAULT_SMOKE_CONFIG.maxScreenshots, 4);
+    assert.equal(normalizeSmokeConfig({}).maxScreenshots, 4);
+    assert.equal(normalizeSmokeConfig({ maxScreenshots: 12 }).maxScreenshots, 12);
+    assert.equal(normalizeSmokeConfig({ maxScreenshots: 20 }).maxScreenshots, 12);
+    assert.equal(normalizeSmokeConfig({ maxScreenshots: 0 }).maxScreenshots, 1);
+
+    await withTempWorkspace(({ ws }) => {
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nmax_screenshots = 12\n', 'utf8');
+      assert.equal(loadWorkspaceSmokeOverride(ws)?.maxScreenshots, 12);
+
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nmax_screenshots = 20\n', 'utf8');
+      assert.equal(loadWorkspaceSmokeOverride(ws)?.maxScreenshots, 12);
+
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nmax_screenshots = 0\n', 'utf8');
+      assert.equal(loadWorkspaceSmokeOverride(ws)?.maxScreenshots, 1);
+
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nenabled = true\n', 'utf8');
+      const wsOvr = loadWorkspaceSmokeOverride(ws);
+      assert.equal(wsOvr?.maxScreenshots, undefined);
+      assert.equal(mergeSmokeConfig(DEFAULT_SMOKE_CONFIG, wsOvr).maxScreenshots, 4);
+    });
+
+    // 2) selectVisionSampleFrames contracts (MAX_VISION_SAMPLE_FRAMES === 6)
+    assert.equal(MAX_VISION_SAMPLE_FRAMES, 6);
+    assert.deepEqual(selectVisionSampleFrames([]), []);
+    assert.deepEqual(selectVisionSampleFrames(['f0']), ['f0']);
+    const frames6 = ['f0', 'f1', 'f2', 'f3', 'f4', 'f5'];
+    assert.deepEqual(selectVisionSampleFrames(frames6), frames6);
+
+    const frames7 = Array.from({ length: 7 }, (_, i) => `f${i}`);
+    const sampled7 = selectVisionSampleFrames(frames7);
+    assert.equal(sampled7.length, 6);
+    assert.equal(new Set(sampled7).size, 6);
+    assert.equal(sampled7[0], frames7[0]);
+    assert.equal(sampled7[sampled7.length - 1], frames7[frames7.length - 1]);
+
+    const frames12 = Array.from({ length: 12 }, (_, i) => `f${i}`);
+    const sampled12 = selectVisionSampleFrames(frames12);
+    assert.equal(sampled12.length, 6);
+    assert.equal(new Set(sampled12).size, 6);
+    assert.equal(sampled12[0], frames12[0]);
+    assert.equal(sampled12[sampled12.length - 1], frames12[frames12.length - 1]);
+    assert.deepEqual(selectVisionSampleFrames(frames12, 1), [frames12[0]]);
+
+    // 3) createSmokeVisionBridge inspectFrames caps image parts to <= 6 and emits sampling note
+    await withTempWorkspace(async ({ ws }) => {
+      const png1x1 = buildTestPng(1, 1, 2, () => [20, 40, 60]);
+      const frameEntries = Array.from({ length: 10 }, (_, i) => {
+        const p = path.join(ws, `frame_${String(i + 1).padStart(2, '0')}.png`);
+        fs.writeFileSync(p, png1x1);
+        return {
+          label: (i === 0 ? 'dialogue_start' : i === 9 ? 'dialogue_end' : 'dialogue_mid') as
+            | 'dialogue_start'
+            | 'dialogue_mid'
+            | 'dialogue_end',
+          step: i,
+          path: p,
+          relPath: path.basename(p),
+          hash: `h${i}`,
+          width: 1,
+          height: 1,
+        };
+      });
+
+      let capturedContent: Array<{ type: string; text?: string; data?: string }> = [];
+      const visionModel: any = { id: 'mock-vision', provider: 'mock', input: ['text', 'image'] };
+      const mockRuntime: any = {
+        completeSimple: async (model: any, context: any) => {
+          capturedContent = context.messages[0].content;
+          return fauxAssistantMessage(JSON.stringify({ defects: [] }), {
+            provider: model.provider,
+            model: model.id,
+            usage: {
+              input: 10,
+              output: 5,
+              cacheRead: 0,
+              cacheWrite: 0,
+              totalTokens: 15,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+            },
+          });
+        },
+      };
+
+      const bridge = createSmokeVisionBridge({
+        getModel: () => visionModel,
+        getModelRuntime: () => mockRuntime,
+      });
+      const inspectRes = await bridge.inspectFrames(frameEntries, {
+        targetLang: 'zh-CN',
+        sampleTranslations: ['测试中文台词'],
+        probeMode: 'post_translate',
+        smokeMode: 'direct_scene',
+      });
+      assert.deepEqual(inspectRes, { status: 'checked', defects: [] });
+      const imageParts = capturedContent.filter((part) => part.type === 'image');
+      assert.ok(imageParts.length > 0 && imageParts.length <= 6);
+      assert.equal(imageParts.length, 6);
+      const headerText = capturedContent.find((part) => part.type === 'text')?.text ?? '';
+      assert.ok(
+        headerText.includes('Sampling note: showing 6 evenly sampled frames out of 10 captured frames'),
+        `Missing sampling note in vision prompt:\n${headerText}`
+      );
+    });
+
+    // 4) runVnSmokeTest with smokeMode: 'direct_scene' & maxScreenshots: 10 forwards config, preserves 10 frames & returns nextStepHint
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'data', 'script.txt'), 'テスト原文\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      saveGlobalSmokeConfig({ enabled: true, visionEnabled: true, maxRepairRounds: 2 }, homeDir);
+
+      const patchDir = path.join(ws, 'patch');
+      const patchedFile = path.join(patchDir, 'files', 'data', 'script.txt');
+      fs.mkdirSync(path.dirname(patchedFile), { recursive: true });
+      const patchedBytes = Buffer.from('测试中文译文\n', 'utf8');
+      fs.writeFileSync(patchedFile, patchedBytes);
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            format: 'papercup-delta-patch',
+            engine: 'test-engine',
+            artifacts: [
+              {
+                kind: 'replace_file',
+                patch_rel: 'files/data/script.txt',
+                install_rel: 'data/script.txt',
+                action: 'replace',
+                sha256: sha256Hex(patchedBytes),
+                bytes: patchedBytes.length,
+              },
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      let forwardedMaxScreenshots: number | undefined;
+      let forwardedSmokeMode: string | undefined;
+      const driver = {
+        run: async (input: { framesDir: string; config: { maxScreenshots: number }; smokeMode?: string }) => {
+          forwardedMaxScreenshots = input.config.maxScreenshots;
+          forwardedSmokeMode = input.smokeMode;
+          fs.mkdirSync(input.framesDir, { recursive: true });
+          const frames = Array.from({ length: 10 }, (_, idx) => {
+            const fname =
+              idx === 0
+                ? '01_dialogue_start.png'
+                : idx === 9
+                  ? '10_dialogue_end.png'
+                  : `${String(idx + 1).padStart(2, '0')}_dialogue_step_${String(idx).padStart(2, '0')}.png`;
+            const fp = path.join(input.framesDir, fname);
+            fs.writeFileSync(
+              fp,
+              buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [20, 40 + idx * 15, 80]))
+            );
+            return {
+              label: (idx === 0 ? 'dialogue_start' : idx === 9 ? 'dialogue_end' : 'dialogue_mid') as
+                | 'dialogue_start'
+                | 'dialogue_mid'
+                | 'dialogue_end',
+              step: idx,
+              path: fp,
+              hash: `ds-hash-${idx}`,
+              width: 32,
+              height: 32,
+            };
+          });
+          return makeBaseDriverResult({ stepsAdvanced: 9, frames });
+        },
+      };
+      const okVision = {
+        inspectFrames: async () => ({ status: 'checked' as const, defects: [] }),
+      };
+
+      const res = (await runVnSmokeTest(ws, {
+        patchManifest: manifestPath,
+        smokeMode: 'direct_scene',
+        maxScreenshots: 10,
+        driver,
+        vision: okVision,
+      })) as {
+        ok: boolean;
+        smokeMode?: string;
+        screenshots: unknown[];
+        nextStepHint?: string;
+      };
+
+      assert.equal(forwardedMaxScreenshots, 10);
+      assert.equal(forwardedSmokeMode, 'direct_scene');
+      assert.equal(res.ok, true);
+      assert.equal(res.smokeMode, 'direct_scene');
+      assert.equal(res.screenshots.length, 10);
+      assert.equal(typeof res.nextStepHint, 'string');
+      assert.ok(
+        res.nextStepHint!.includes('无需重复循环') && res.nextStepHint!.includes('vn_smoke_test'),
+        `Unexpected nextStepHint: ${res.nextStepHint}`
+      );
+    });
+
+    // 5) getWindowsSmokeDriverSource() direct_scene settle + multi-screenshot PS1 contracts & win32 Parser::ParseFile
+    const psSrc = getWindowsSmokeDriverSource();
+    assert.ok(psSrc.includes('Invoke-SettleBottomRegion'), 'Missing Invoke-SettleBottomRegion helper');
+    assert.ok(psSrc.includes('ComputeBottomRegionHash'), 'Missing ComputeBottomRegionHash C# helper');
+    assert.ok(psSrc.includes('Start-Sleep -Milliseconds 350'), 'Missing 350ms settle poll sleep');
+    assert.ok(psSrc.includes('$dsSteps = [Math]::Min($AdvanceSteps, 12)'), 'Missing direct_scene 12-step cap');
+    assert.ok(psSrc.includes('_dialogue_step_'), 'Missing dynamic _dialogue_step_ frame pattern');
+
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const ps1Path = path.join(root, '_papercup_smoke_driver_s34.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_s34_ps1.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath)',
+          '$ErrorActionPreference = "Stop"',
+          '$tokens = $null; $errors = $null',
+          '$ast = [System.Management.Automation.Language.Parser]::ParseFile($TargetPath, [ref]$tokens, [ref]$errors)',
+          'if ($errors -and $errors.Count -gt 0) { throw ("PS1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; ")) }',
+          'Write-Output "PARSE_OK"',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        assert.equal(out, 'PARSE_OK');
+      });
+    }
+  });
+});
+
+/* ========================= Suite 35: direct_scene Input Cascade, Bottom-Region Diff Ratio & Preemptive Confirm Guard ========================= */
+
+describe('35. direct_scene input cascade, CompareBottomRegionDiffRatio & vn_adapter_verify confirmCorpusStructure guard', () => {
+  it('35.1 direct_scene 3-tier input cascade & CompareBottomRegionDiffRatio contracts', async () => {
+    const psSrc = getWindowsSmokeDriverSource();
+    for (const token of [
+      'WM_ACTIVATE',
+      'WM_SETFOCUS',
+      'WA_ACTIVE',
+      'WM_MOUSEMOVE',
+      'GetCursorPos',
+      'MapVirtualKeyW',
+      'CompareBitmapRegionDiffRatio',
+      'CompareBottomRegionDiffRatio',
+      'PostClickWithCursorPos',
+      'SendForegroundClick',
+      'SendWindowToBackground',
+      '$dsInputTier',
+      '$dsLastSavedPath',
+      '0.50',
+      '0.45',
+      '-lt 0.005',
+      '-ge 0.005',
+      '-lt 0.015',
+      '-ge 0.015',
+    ]) {
+      assert.ok(psSrc.includes(token), `Missing expected smoke driver token: ${token}`);
+    }
+
+    const postClickMatch = psSrc.match(/public static void PostClickWithCursorPos\([\s\S]*?^\s{4}\}/m);
+    assert.ok(postClickMatch, 'Expected PostClickWithCursorPos method body in smoke driver C# source');
+    const postClickBody = postClickMatch[0];
+    assert.equal(
+      postClickBody.includes('SetForegroundWindow'),
+      false,
+      'PostClickWithCursorPos must not steal foreground focus via SetForegroundWindow'
+    );
+    for (const token of [
+      'SetCursorPos',
+      'WM_ACTIVATE',
+      'WM_SETFOCUS',
+      'WM_MOUSEMOVE',
+      'WM_LBUTTONDOWN',
+      'WM_LBUTTONUP',
+      'finally',
+      'prevPt',
+    ]) {
+      assert.ok(postClickBody.includes(token), `PostClickWithCursorPos missing expected token: ${token}`);
+    }
+    assert.match(
+      postClickBody,
+      /finally\s*\{[\s\S]*SetCursorPos\(prevPt\.X,\s*prevPt\.Y\)/,
+      'PostClickWithCursorPos must restore prevPt in finally block'
+    );
+
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const ps1Path = path.join(root, '_papercup_smoke_driver_s35.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const imgDir = path.join(root, 's35_imgs');
+        fs.mkdirSync(imgDir, { recursive: true });
+        const checkerPath = path.join(root, 'check_s35_ps1.ps1');
+        const checkerScript = [
+          'param([string]$TargetPath, [string]$ImgDir)',
+          '$ErrorActionPreference = "Stop"',
+          '$tokens = $null; $errors = $null',
+          '$ast = [System.Management.Automation.Language.Parser]::ParseFile($TargetPath, [ref]$tokens, [ref]$errors)',
+          'if ($errors -and $errors.Count -gt 0) { throw ("PS1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; ")) }',
+          '$raw = [System.IO.File]::ReadAllText($TargetPath, [System.Text.Encoding]::UTF8)',
+          '$m = [regex]::Match($raw, "(?s)\\$cs = @\'\\r?\\n(.*?)\\r?\\n\'@")',
+          'if (-not $m.Success) { throw "Failed to extract $cs C# block from PS1 driver" }',
+          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing | Out-Null',
+          'function New-TestPng([string]$OutPath, [scriptblock]$DrawExtra) {',
+          '  $bmp = New-Object System.Drawing.Bitmap(640, 360, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)',
+          '  $g = [System.Drawing.Graphics]::FromImage($bmp)',
+          '  try {',
+          '    $g.Clear([System.Drawing.Color]::FromArgb(20, 40, 80))',
+          '    if ($null -ne $DrawExtra) { & $DrawExtra $g }',
+          '  } finally {',
+          '    $g.Dispose()',
+          '  }',
+          '  $bmp.Save($OutPath, [System.Drawing.Imaging.ImageFormat]::Png)',
+          '  $bmp.Dispose()',
+          '}',
+          '$basePath = Join-Path $ImgDir "base.png"',
+          '$dotPath = Join-Path $ImgDir "dot.png"',
+          '$dlgPath = Join-Path $ImgDir "dlg.png"',
+          '$barPath = Join-Path $ImgDir "bar.png"',
+          'New-TestPng $basePath $null',
+          'New-TestPng $dotPath { param($g) $g.FillRectangle([System.Drawing.Brushes]::White, 620, 320, 8, 8) }',
+          'New-TestPng $dlgPath { param($g) $g.FillRectangle([System.Drawing.Brushes]::White, 80, 250, 480, 70) }',
+          'New-TestPng $barPath { param($g) $g.FillRectangle([System.Drawing.Brushes]::White, 0, 346, 640, 14) }',
+          '$same = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($basePath, $basePath)',
+          '$dot = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($basePath, $dotPath)',
+          '$dlg = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($basePath, $dlgPath)',
+          '$bar = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($basePath, $barPath)',
+          'Write-Output (@{ parseOk = $true; same = $same; dot = $dot; dlg = $dlg; bar = $bar } | ConvertTo-Json -Compress)',
+        ].join('\r\n');
+        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
+        const out = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            checkerPath,
+            '-TargetPath',
+            ps1Path,
+            '-ImgDir',
+            imgDir,
+          ],
+          { encoding: 'utf8', timeout: 30000, windowsHide: true }
+        ).trim();
+        const parsed = JSON.parse(out) as {
+          parseOk: boolean;
+          same: number;
+          dot: number;
+          dlg: number;
+          bar: number;
+        };
+        assert.equal(parsed.parseOk, true);
+        assert.equal(parsed.same, 0);
+        assert.ok(parsed.dot > 0 && parsed.dot < 0.005, `Expected 0 < dot < 0.005, got ${parsed.dot}`);
+        assert.ok(parsed.dlg >= 0.005, `Expected dlg >= 0.005, got ${parsed.dlg}`);
+        assert.equal(parsed.bar, 0);
+      });
+    }
+  });
+
+  it('35.2 vn_adapter_verify enforces session-scoped preemptive confirmCorpusStructure guard', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const { gdatRel } = createSyntheticGdatFixture(ws, { lineCount: 60 });
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+
+      const makeFragmentedGdat = () => {
+        const lines = ['GDAT1'];
+        for (let i = 1; i <= 60; i++) {
+          if (i <= 6) lines.push(`say|アリス|「断片化された台詞の前半${i}`);
+          else if (i <= 12) lines.push(`say|アリス|断片化された台詞の後半${i}」`);
+          else lines.push(`say|アリス|「正常な第${i}幕のテスト台詞です。」`);
+        }
+        return lines.join('\n') + '\n';
+      };
+
+      const makeCleanGdat = () => {
+        const lines = ['GDAT1'];
+        for (let i = 1; i <= 60; i++) {
+          lines.push(`say|アリス|「第${i}幕の正常なテスト台詞です。」`);
+        }
+        return lines.join('\n') + '\n';
+      };
+
+      fs.writeFileSync(path.join(ws, gdatRel), makeFragmentedGdat(), 'utf8');
+
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify');
+      assert.ok(verifyTool, 'Expected createVnTools to expose vn_adapter_verify');
+
+      const schemaProps =
+        (verifyTool.parameters as { properties?: Record<string, { description?: string }> }).properties ?? {};
+      for (const paramName of ['confirmLowScenarioCoverage', 'confirmEncodingAnomaly', 'confirmCorpusStructure']) {
+        const desc = schemaProps[paramName]?.description ?? '';
+        assert.ok(
+          desc.includes('MUST NOT set true on the first run'),
+          `Expected ${paramName} description to forbid true on first run, got: ${desc}`
+        );
+      }
+
+      // Step A: Preemptive confirmCorpusStructure=true before any structure failure is rejected
+      const res1 = (await verifyTool.execute(
+        'call-1',
+        { adapterName: 'gdat-demo', confirmCorpusStructure: true },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(res1.isError, true);
+      assert.ok(
+        res1.content?.[0]?.text?.includes('拒绝在首次验证前预填 confirmCorpusStructure=true'),
+        `Unexpected Step A error: ${res1.content?.[0]?.text}`
+      );
+
+      // Step B: First run without confirm triggers Oracle 1 structure failure & unlocks guard for this session key
+      const res2 = (await verifyTool.execute(
+        'call-2',
+        { adapterName: 'gdat-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(res2.isError, true);
+      assert.ok(
+        res2.content?.[0]?.text?.includes('抽取语料结构质量体检未通过'),
+        `Unexpected Step B error: ${res2.content?.[0]?.text}`
+      );
+
+      // Step C: Retry with confirmCorpusStructure=true succeeds and records structureWarnings
+      const res3 = (await verifyTool.execute(
+        'call-3',
+        { adapterName: 'gdat-demo', confirmCorpusStructure: true },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(res3.isError, true, res3.content?.[0]?.text);
+      const payload3 = JSON.parse(res3.content[0].text) as {
+        ok: boolean;
+        static: { ok: boolean; structureWarnings?: string[] };
+      };
+      assert.equal(payload3.ok, true);
+      assert.equal(payload3.static.ok, true);
+      assert.ok(
+        Array.isArray(payload3.static.structureWarnings) && payload3.static.structureWarnings.length > 0,
+        'Expected non-empty structureWarnings after confirmed fragmented verify'
+      );
+
+      // Step D: Clean corpus pass clears structureWarnings & resets the preemptive guard
+      fs.writeFileSync(path.join(ws, gdatRel), makeCleanGdat(), 'utf8');
+      const res4 = (await verifyTool.execute(
+        'call-4',
+        { adapterName: 'gdat-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(res4.isError, true, res4.content?.[0]?.text);
+      const payload4 = JSON.parse(res4.content[0].text) as {
+        ok: boolean;
+        static: { ok: boolean; structureWarnings?: string[] };
+      };
+      assert.equal(payload4.ok, true);
+      assert.equal(payload4.static.ok, true);
+      assert.ok(
+        !payload4.static.structureWarnings || payload4.static.structureWarnings.length === 0,
+        `Expected no structureWarnings on clean corpus, got: ${JSON.stringify(payload4.static.structureWarnings)}`
+      );
+
+      // Step E: Guard is re-armed after clean pass; fragmented corpus + preemptive confirm=true is rejected again
+      fs.writeFileSync(path.join(ws, gdatRel), makeFragmentedGdat(), 'utf8');
+      const res5 = (await verifyTool.execute(
+        'call-5',
+        { adapterName: 'gdat-demo', confirmCorpusStructure: true },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(res5.isError, true);
+      assert.ok(
+        res5.content?.[0]?.text?.includes('拒绝在首次验证前预填 confirmCorpusStructure=true'),
+        `Unexpected Step E error: ${res5.content?.[0]?.text}`
+      );
+    });
+  });
+});
+
+/* ========================= Suite 36: Story-Tree & Persona QA Enhancement Contracts ========================= */
+
+describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch isolation, runBuildPersona & runPostQaParallel autoApplyFixes', () => {
+  it('36.1 compareNaturalStrings, computeSpeakerStats, partitionScenarioForStoryMap, hierarchical fold helpers & qa-enhance-config', async () => {
+    // 1) Natural sort order (ch1 < ch2 < ch10)
+    const unsorted = ['ch10.ks', 'ch2.ks', 'ch1.ks', 'ch20.ks', 'ch3.ks'];
+    assert.deepEqual([...unsorted].sort(compareNaturalStrings), ['ch1.ks', 'ch2.ks', 'ch3.ks', 'ch10.ks', 'ch20.ks']);
+    assert.ok(compareNaturalStrings('ch1', 'ch2') < 0);
+    assert.ok(compareNaturalStrings('ch2', 'ch10') < 0);
+
+    // 2) computeSpeakerStats: descending by lineCount, natural-sorted files, max 3 opening samples, ignores blank speakers
+    const statRows = [
+      { id: 'r1', file: 'ch10.ks', line: 1, scene: 's1', speaker: 'アリス', source: '「台詞1」' },
+      { id: 'r2', file: 'ch2.ks', line: 1, scene: 's1', speaker: 'アリス', source: '「台詞2」' },
+      { id: 'r3', file: 'ch1.ks', line: 1, scene: 's1', speaker: 'アリス', source: '「台詞3」' },
+      { id: 'r4', file: 'ch1.ks', line: 2, scene: 's1', speaker: 'アリス', source: '「台詞4」' },
+      { id: 'r5', file: 'ch1.ks', line: 3, scene: 's1', speaker: 'ボブ', source: '「俺はボブだ」' },
+      { id: 'r6', file: 'ch1.ks', line: 4, scene: 's1', speaker: '', source: '地の文ナレーション' },
+    ];
+    const stats = computeSpeakerStats(statRows);
+    assert.equal(stats.length, 2);
+    assert.equal(stats[0].speaker, 'アリス');
+    assert.equal(stats[0].lineCount, 4);
+    assert.equal(stats[0].fileCount, 3);
+    assert.deepEqual(stats[0].files, ['ch1.ks', 'ch2.ks', 'ch10.ks']);
+    assert.equal(stats[0].sampleOpeningLines.length, 3);
+    assert.equal(stats[1].speaker, 'ボブ');
+    assert.equal(stats[1].lineCount, 1);
+
+    // 3) partitionScenarioForStoryMap: natural file order, scene merge, oversized split + 5-8 line prevOverlap, strict source-only projection
+    const mapInput = [
+      // ch10.ks: 2 small scenes (4 + 4 = 8 lines <= maxLines=10) -> should merge into 1 chunk
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `c10a#${i + 1}`,
+        file: 'ch10.ks',
+        line: i + 1,
+        scene: 'sc_a',
+        speaker: 'アリス',
+        source: `ch10 sc_a line ${i + 1}`,
+        target: `LEAKED_TARGET_C10A_${i + 1}`,
+      })),
+      ...Array.from({ length: 4 }, (_, i) => ({
+        id: `c10b#${i + 1}`,
+        file: 'ch10.ks',
+        line: 5 + i,
+        scene: 'sc_b',
+        speaker: 'ボブ',
+        source: `ch10 sc_b line ${i + 1}`,
+        target: `LEAKED_TARGET_C10B_${i + 1}`,
+      })),
+      // ch1.ks: oversized single scene (24 lines > maxLines=10) -> splits into 3 chunks (10, 10, 4) with 6-line prevOverlap
+      ...Array.from({ length: 24 }, (_, i) => ({
+        id: `c1#${i + 1}`,
+        file: 'ch1.ks',
+        line: i + 1,
+        scene: 'sc_long',
+        speaker: i % 2 === 0 ? 'アリス' : 'ボブ',
+        source: `ch1 long scene line ${i + 1}`,
+        target: `LEAKED_TARGET_C1_${i + 1}`,
+      })),
+      // ch2.ks: 2 lines -> must NOT merge with ch1.ks or ch10.ks; prevOverlap must be empty at file boundary
+      { id: 'c2#1', file: 'ch2.ks', line: 1, scene: 'sc_two', speaker: 'アリス', source: 'ch2 line 1', target: 'LEAKED_C2_1' },
+      { id: 'c2#2', file: 'ch2.ks', line: 2, scene: 'sc_two', speaker: 'ボブ', source: 'ch2 line 2', target: 'LEAKED_C2_2' },
+    ];
+    const chunks = partitionScenarioForStoryMap(mapInput, { maxLines: 10, overlapLines: 6 });
+    assert.equal(chunks.length, 5, 'Expected ch1 (3 chunks) + ch2 (1 chunk) + ch10 (1 merged chunk)');
+    assert.deepEqual(
+      chunks.map((c) => c.file),
+      ['ch1.ks', 'ch1.ks', 'ch1.ks', 'ch2.ks', 'ch10.ks']
+    );
+    assert.deepEqual(
+      chunks.map((c) => c.rows.length),
+      [10, 10, 4, 2, 8]
+    );
+    assert.deepEqual(chunks[0].prevOverlap, []);
+    assert.equal(chunks[1].prevOverlap.length, 6);
+    assert.deepEqual(
+      chunks[1].prevOverlap.map((r) => r.id),
+      ['c1#5', 'c1#6', 'c1#7', 'c1#8', 'c1#9', 'c1#10']
+    );
+    assert.equal(chunks[2].prevOverlap.length, 6);
+    assert.deepEqual(
+      chunks[2].prevOverlap.map((r) => r.id),
+      ['c1#15', 'c1#16', 'c1#17', 'c1#18', 'c1#19', 'c1#20']
+    );
+    assert.deepEqual(chunks[3].prevOverlap, [], 'File boundary must reset prevOverlap');
+    assert.deepEqual(chunks[4].prevOverlap, [], 'File boundary must reset prevOverlap');
+    assert.deepEqual(chunks[4].scenes, ['sc_a', 'sc_b'], 'Small consecutive scenes in same file should merge');
+
+    // Source-only projection invariant: zero `target` property anywhere in chunks
+    for (const ch of chunks) {
+      for (const r of [...ch.rows, ...ch.prevOverlap]) {
+        assert.equal(Object.prototype.hasOwnProperty.call(r, 'target'), false, 'Projected story-map row must NOT contain target');
+        assert.deepEqual(Object.keys(r).sort(), ['file', 'id', 'line', 'scene', 'source', 'speaker']);
+      }
+      assert.equal(JSON.stringify(ch).includes('LEAKED_TARGET'), false);
+    }
+
+    // 4) needsHierarchicalFold & bucketSummariesForFold
+    const makeSummary = (idx: number, file: string, text = '简短剧情摘要'): StoryMapChunkSummary => ({
+      chunkId: `chunk_${String(idx).padStart(4, '0')}`,
+      contentHash: `hash-${idx}`,
+      file,
+      scenes: [`sc_${idx}`],
+      summary: text,
+    });
+    const eightySummaries = Array.from({ length: 80 }, (_, i) => makeSummary(i + 1, `ch${i + 1}.ks`));
+    assert.equal(needsHierarchicalFold(eightySummaries), false, '80 compact summaries must use direct path');
+    const eightyOneSummaries = [...eightySummaries, makeSummary(81, 'ch81.ks')];
+    assert.equal(needsHierarchicalFold(eightyOneSummaries), true, '> 80 summaries must trigger hierarchical fold');
+    assert.equal(
+      needsHierarchicalFold([makeSummary(1, 'ch1.ks', 'あ'.repeat(500)), makeSummary(2, 'ch2.ks', 'あ'.repeat(500))], {
+        maxDirectChunks: 80,
+        maxSkeletonTokens: 100,
+      }),
+      true,
+      'Exceeding maxSkeletonTokens must trigger hierarchical fold even when chunk count <= 80'
+    );
+
+    const foldInput = [
+      makeSummary(1, 'route_a/ch01.ks'),
+      makeSummary(2, 'route_a/ch01.ks'),
+      makeSummary(3, 'route_a/ch02.ks'),
+      makeSummary(4, 'route_a/ch03.ks'),
+      makeSummary(5, 'route_b/ch01.ks'),
+      makeSummary(6, 'route_b/ch02.ks'),
+    ];
+    const buckets = bucketSummariesForFold(foldInput, { maxBucketItems: 3, maxBucketTokens: 6000 });
+    assert.ok(buckets.length >= 3, `Expected prefix-separated bounded buckets, got ${buckets.length}`);
+    assert.equal(
+      buckets.reduce((sum, b) => sum + b.summaries.length, 0),
+      foldInput.length,
+      'bucketSummariesForFold must preserve all summaries without loss'
+    );
+    for (const b of buckets) {
+      assert.ok(b.summaries.length <= 3, `Bucket ${b.bucketId} exceeded maxBucketItems=3`);
+    }
+    const routeABuckets = buckets.filter((b) => b.files.some((f) => f.startsWith('route_a/')));
+    const routeBBuckets = buckets.filter((b) => b.files.some((f) => f.startsWith('route_b/')));
+    assert.ok(routeABuckets.length >= 2 && routeBBuckets.length >= 1);
+    for (const b of routeABuckets) {
+      assert.ok(b.files.every((f) => f.startsWith('route_a/')), 'Different prefixes must not mix in same fold bucket');
+    }
+
+    // 5) qa-enhance-config.ts defaults, clamping, global persistence & workspace override
+    assert.deepEqual(DEFAULT_QA_ENHANCE_CONFIG, {
+      enabled: false,
+      model: '',
+      autoApplyFixes: true,
+      maxMapChunkLines: 260,
+    });
+    assert.equal(QA_ENHANCE_MIN_MAP_CHUNK_LINES, 80);
+    assert.equal(QA_ENHANCE_MAX_MAP_CHUNK_LINES, 500);
+    assert.equal(normalizeQaEnhanceConfig({ maxMapChunkLines: 10 }).maxMapChunkLines, 80);
+    assert.equal(normalizeQaEnhanceConfig({ maxMapChunkLines: 999 }).maxMapChunkLines, 500);
+    assert.equal(
+      normalizeQaEnhanceConfig({ enabled: true, model: '  openai/gpt-4o-mini  ', auto_apply_fixes: false, max_map_chunk_lines: 300 }).model,
+      'openai/gpt-4o-mini'
+    );
+    assert.equal(normalizeQaEnhanceConfig({ auto_apply_fixes: false }).autoApplyFixes, false);
+
+    await withTempWorkspace(({ ws, homeDir }) => {
+      assert.deepEqual(loadGlobalQaEnhanceConfig(homeDir), DEFAULT_QA_ENHANCE_CONFIG);
+      assert.equal(loadWorkspaceQaEnhanceOverride(ws), null);
+
+      const savedGlobal = saveGlobalQaEnhanceConfig(
+        { enabled: true, model: 'deepseek/deepseek-chat', autoApplyFixes: true, maxMapChunkLines: 320 },
+        homeDir
+      );
+      assert.equal(savedGlobal.enabled, true);
+      assert.equal(savedGlobal.model, 'deepseek/deepseek-chat');
+      assert.equal(savedGlobal.maxMapChunkLines, 320);
+
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        [
+          '[vn.qa_enhance]',
+          'enabled = false',
+          'auto_apply_fixes = false',
+          'max_map_chunk_lines = 999',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+      const wsOvr = loadWorkspaceQaEnhanceOverride(ws);
+      assert.deepEqual(wsOvr, { enabled: false, autoApplyFixes: false, maxMapChunkLines: 500 });
+
+      const merged = mergeQaEnhanceConfig(savedGlobal, wsOvr);
+      assert.deepEqual(merged, {
+        enabled: false,
+        model: 'deepseek/deepseek-chat',
+        autoApplyFixes: false,
+        maxMapChunkLines: 500,
+      });
+
+      const state = getQaEnhanceConfigState(ws, homeDir);
+      assert.deepEqual(state.global, savedGlobal);
+      assert.deepEqual(state.workspaceOverride, wsOvr);
+      assert.deepEqual(state.effective, merged);
+    });
+  });
+
+  it('36.2 parsePersonaMap & digestCard backward compatibility, loadProfileMemory precedence & formatPersonaForPrompt branch/speaker isolation', async () => {
+    // 1) Legacy string + legacy { base, stages, twists } digest stability
+    const legacyParsed = parsePersonaMap({
+      'アリス': '元气少女',
+      'ボブ': {
+        base: '沉稳骑士',
+        stages: [{ from: 'ch2', voice: '略显疲惫' }],
+        twists: [{ at: 'ch5', note: '真实身份曝光', reveals: '王室暗卫' }],
+      },
+    });
+    assert.deepEqual(legacyParsed.errors, []);
+    assert.equal(legacyParsed.cards['アリス'].base, '元气少女');
+    assert.deepEqual(legacyParsed.cards['アリス'].stages, []);
+    assert.deepEqual(legacyParsed.cards['ボブ'].stages, [{ fromScene: 'ch2', voice: '略显疲惫' }]);
+    assert.deepEqual(legacyParsed.cards['ボブ'].twists, [{ atScene: 'ch5', note: '真实身份曝光', reveals: '王室暗卫' }]);
+
+    // Verify exact legacy digest payload format matches unchanged cards
+    const expectedLegacyCanonical = JSON.stringify([
+      ['アリス', '元气少女', [], []],
+      ['ボブ', '沉稳骑士', [['ch2', '略显疲惫']], [['ch5', '真实身份曝光', '王室暗卫']]],
+    ]);
+    const expectedLegacyHash = crypto.createHash('sha256').update(expectedLegacyCanonical, 'utf8').digest('hex');
+    assert.equal(
+      personaDigest(legacyParsed.cards),
+      expectedLegacyHash,
+      'Legacy PersonaCard digest must remain 100% identical when no new optional fields are set'
+    );
+
+    // 2) Extended optional fields + validation errors
+    const extendedParsed = parsePersonaMap({
+      'アリス': {
+        base: '元气开朗的女主角',
+        roleTier: 'main',
+        firstPerson: '我（あたし）',
+        speechStyle: '轻快直率，句尾偶尔带“嘛”',
+        addressMap: { '主角': '前辈', 'ボブ': '鲍勃叔' },
+        sampleLines: ['「前辈，快走啦！」', '「包在我身上嘛！」'],
+        stages: [
+          { fromScene: 'ch1_common', voice: '日常开朗', branch: 'common' },
+          { fromScene: 'ra_02', voice: 'A线独白深情', branch: 'route_a' },
+          { fromScene: 'rb_02', voice: 'B线冷峻疏离', branch: 'route_b' },
+        ],
+        twists: [
+          { atScene: 'ra_05', note: 'A线黑化反转', reveals: '幕后主使', branch: 'route_a' },
+          { atScene: 'rb_05', note: 'B线失忆苏醒', reveals: '旧日约定', branch: 'route_b' },
+        ],
+      },
+      'ボブ': {
+        base: '可靠的咖啡馆老板',
+        roleTier: 'supporting',
+        firstPerson: '我（俺）',
+        stages: [],
+        twists: [],
+      },
+      '通行人A': {
+        base: '路过学生',
+        roleTier: 'minor',
+        stages: [],
+        twists: [],
+      },
+      '坏数据': {
+        base: '非法测试',
+        roleTier: 'legendary',
+        addressMap: ['not-an-object'],
+      },
+    });
+    assert.ok(extendedParsed.errors.some((e) => e.includes('roleTier')));
+    assert.ok(extendedParsed.errors.some((e) => e.includes('addressMap')));
+    assert.equal(extendedParsed.cards['アリス'].roleTier, 'main');
+    assert.equal(extendedParsed.cards['アリス'].firstPerson, '我（あたし）');
+    assert.equal(extendedParsed.cards['アリス'].stages[1].branch, 'route_a');
+    assert.equal(extendedParsed.cards['アリス'].twists[0].branch, 'route_a');
+    assert.notEqual(
+      personaDigest({ 'アリス': extendedParsed.cards['アリス'] }),
+      personaDigest({ 'アリス': legacyParsed.cards['アリス'] })
+    );
+
+    // 3) formatPersonaForPrompt: branch isolation, speaker/roster filtering & tier labels
+    const roster: CharacterRosterEntry[] = [
+      {
+        id: 'ch_alice',
+        sourceName: 'アリス',
+        targetName: '爱丽丝',
+        speakerIds: ['al'],
+        aliases: [{ source: 'アリスちゃん', target: '小爱丽丝' }],
+        gender: 'female',
+        occurrences: 100,
+        samples: [],
+      },
+      {
+        id: 'ch_bob',
+        sourceName: 'ボブ',
+        targetName: '鲍勃',
+        speakerIds: ['bb'],
+        aliases: [],
+        gender: 'male',
+        occurrences: 40,
+        samples: [],
+      },
+    ];
+    const cleanCards: Record<string, PersonaCard> = {
+      '通行人A': extendedParsed.cards['通行人A'],
+      'ボブ': extendedParsed.cards['ボブ'],
+      'アリス': extendedParsed.cards['アリス'],
+    };
+
+    // Route B formatting for speaker 'al' (matched via speakerIds)
+    const routeBText = formatPersonaForPrompt(cleanCards, {
+      activeSpeakers: ['al'],
+      characters: roster,
+      branch: 'route_b',
+    });
+    assert.ok(routeBText.includes('[主要角色] アリス'), routeBText);
+    assert.ok(routeBText.includes('日常开朗'), 'Common-branch stage must be included in route_b');
+    assert.ok(routeBText.includes('B线冷峻疏离') && routeBText.includes('B线失忆苏醒'), routeBText);
+    assert.equal(routeBText.includes('A线独白深情'), false, 'Route A stage MUST NOT leak into Route B');
+    assert.equal(routeBText.includes('A线黑化反转'), false, 'Route A twist MUST NOT leak into Route B');
+    assert.equal(routeBText.includes('幕后主使'), false, 'Route A twist reveal MUST NOT leak into Route B');
+    assert.ok(routeBText.includes('ボブ→鲍勃叔'), 'Active speaker addressMap referencing ボブ should remain intact');
+    assert.equal(routeBText.includes('[配角] ボブ'), false, 'Inactive speaker ボブ card must be filtered out when speaker filter matches');
+    assert.equal(routeBText.includes('可靠的咖啡馆老板'), false, 'Inactive speaker ボブ base description must be filtered out');
+    assert.equal(routeBText.includes('通行人A'), false, 'Inactive speaker 通行人A must be filtered out');
+
+    // Fallback to all cards when no active filter matches; verify tier order [主要角色] -> [配角] -> [路人]
+    const allCommonText = formatPersonaForPrompt(cleanCards, {
+      activeSpeakers: ['未知路人'],
+      characters: roster,
+      branch: 'common',
+    });
+    const idxMain = allCommonText.indexOf('[主要角色]');
+    const idxSup = allCommonText.indexOf('[配角]');
+    const idxMin = allCommonText.indexOf('[路人]');
+    assert.ok(idxMain >= 0 && idxSup > idxMain && idxMin > idxSup, `Expected main < supporting < minor order:\n${allCommonText}`);
+    assert.equal(allCommonText.includes('A线黑化反转'), false, 'Route A twist must not leak into common');
+    assert.equal(allCommonText.includes('B线失忆苏醒'), false, 'Route B twist must not leak into common');
+
+    // 4) loadProfileMemory precedence: global < workspace .papercup/data/vn/persona.json < explicit profile.personaFile
+    await withTempWorkspace(({ ws, homeDir }) => {
+      const expDir = projectExperienceDir(ws, homeDir);
+      fs.mkdirSync(expDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(expDir, 'persona.json'),
+        JSON.stringify({
+          '全局角色': '来自全局',
+          '覆写角色A': '来自全局A',
+          '覆写角色B': '来自全局B',
+        }),
+        'utf8'
+      );
+
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.dirname(wsPaths.personaFile), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.personaFile,
+        JSON.stringify({
+          '覆写角色A': { base: '来自工作区A', roleTier: 'main' },
+          '覆写角色B': { base: '来自工作区B', roleTier: 'supporting' },
+        }),
+        'utf8'
+      );
+
+      fs.writeFileSync(
+        path.join(ws, 'custom_persona.json'),
+        JSON.stringify({
+          '覆写角色B': { base: '来自显式文件B', roleTier: 'main' },
+        }),
+        'utf8'
+      );
+
+      const profile = makeProfile({ personaFile: 'custom_persona.json' });
+      const mem = loadProfileMemory(ws, homeDir, profile);
+      assert.deepEqual(mem.personaErrors, []);
+      assert.equal(mem.persona['全局角色']?.base, '来自全局');
+      assert.equal(mem.persona['覆写角色A']?.base, '来自工作区A');
+      assert.equal(mem.persona['覆写角色A']?.roleTier, 'main');
+      assert.equal(mem.persona['覆写角色B']?.base, '来自显式文件B');
+      assert.equal(mem.persona['覆写角色B']?.roleTier, 'main');
+    });
+  });
+
+  it('36.3 runBuildPersona offline mock E2E: source-only isolation, Stage 0 broadcast, Stage 1 resume, direct & forced fold paths, Stage 3 persona.json', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.mkdirSync(wsPaths.workOutDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      // Source-only build track: 3 distinct files -> 3 chunks (common, route_a, route_b)
+      const buildRows = [
+        { id: 's#1', file: 'ch1_common.ks', line: 1, scene: 'prologue', speaker: 'アリス', kind: 'say', source: '「おはよう、先輩！」' },
+        { id: 's#2', file: 'ch1_common.ks', line: 2, scene: 'prologue', speaker: 'ボブ', kind: 'say', source: '「よう、今日も元気だな。」' },
+        { id: 's#3', file: 'ch1_common.ks', line: 3, scene: 'prologue', speaker: '通行人', kind: 'say', source: '「いい天気だね。」' },
+        { id: 's#4', file: 'ch2_route_a.ks', line: 1, scene: 'ra_start', speaker: 'アリス', kind: 'say', source: '「実は私、秘密を抱えているの。」' },
+        { id: 's#5', file: 'ch2_route_a.ks', line: 2, scene: 'ra_reveal', speaker: 'アリス', kind: 'say', source: '「私が真犯人だったんだよ。」' },
+        { id: 's#6', file: 'ch3_route_b.ks', line: 1, scene: 'rb_start', speaker: 'ボブ', kind: 'say', source: '「こっちの道を行こう。」' },
+        { id: 's#7', file: 'ch3_route_b.ks', line: 2, scene: 'rb_end', speaker: 'アリス', kind: 'say', source: '「ずっと一緒だよ、先輩。」' },
+      ];
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        buildRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+
+      // Poisoned translated outputs in results/ and work/out/ MUST NEVER be read by runBuildPersona
+      const POISON = 'POISONED_DRAFT_TARGET_DO_NOT_LEAK';
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        buildRows.map((r) => JSON.stringify({ ...r, target: `${POISON}_${r.id}`, ok: true })).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.batchOutFile('batch_001'),
+        buildRows.map((r) => JSON.stringify({ id: r.id, target: `${POISON}_OUT_${r.id}` })).join('\n') + '\n',
+        'utf8'
+      );
+
+      const WORLD_PRIMER = '现代学园推理悬疑世界观，主角与青梅竹马爱丽丝及学长鲍勃卷入连环事件。';
+      const capturedPrompts: Array<{ role: string; prompt: string }> = [];
+      let taskSeq = 0;
+
+      const makeUsage = () => ({ input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30 });
+
+      // --- Pass 1: Stage 0 succeeds, Stage 1 processes chunk_0001 then fails chunk_0002 with fatal quota error ---
+      const stage1SeenRun1: string[] = [];
+      const mockMgrRun1 = {
+        runSubagentWithMetrics: async (role: string, prompt: string) => {
+          capturedPrompts.push({ role, prompt });
+          assert.equal(prompt.includes(POISON), false, `Source-only violation: poisoned draft target leaked into ${role} prompt`);
+          if (role === 'story-analyst' && prompt.includes('TASK: STAGE_0_WORLD_PRIMER')) {
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                worldPrimer: WORLD_PRIMER,
+                initialTiers: { 'アリス': 'main', 'ボブ': 'supporting', '通行人': 'minor' },
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (role === 'scene-summarizer') {
+            const m = /<source_chunk id="([^"]+)"/.exec(prompt);
+            const cid = m ? m[1] : 'unknown';
+            stage1SeenRun1.push(cid);
+            assert.ok(prompt.startsWith(`<world_primer>\n${WORLD_PRIMER}\n</world_primer>`), 'Stage 1 prompt must start with fixed Stage 0 world_primer prefix');
+            if (cid === 'chunk_0002') {
+              const err: any = new Error('429 rate limit exceeded: insufficient_quota');
+              err.taskId = `bp-${++taskSeq}`;
+              throw err;
+            }
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                events: [`${cid} 的关键剧情事件`],
+                entryState: `${cid} 进入状态`,
+                exitState: `${cid} 离开状态`,
+                activeCharacters: ['アリス', 'ボブ'],
+                characterMoments: [{ character: 'アリス', moment: '开朗热情' }],
+                addressingCues: [{ from: 'アリス', to: '主角', form: '先輩', note: '亲近称呼' }],
+                speechCues: [{ character: 'アリス', firstPerson: '私', style: '元气', sample: 'おはよう、先輩！' }],
+                branchOrTwistHints: cid === 'chunk_0002' ? ['route_a: 爱丽丝黑化真犯人'] : [],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          throw new Error(`Unexpected subagent call in Run 1: ${role}`);
+        },
+      } as unknown as SubagentManager;
+
+      const run1 = await runBuildPersona(
+        { cwd: ws, subagentManager: mockMgrRun1, homeDir },
+        { concurrency: 1 }
+      );
+      assert.equal(run1.ok, false);
+      assert.equal(run1.interrupted, true);
+      assert.equal(run1.resumable, true);
+      assert.equal(run1.stage0Cached, false);
+      assert.equal(run1.stage1ProcessedChunks, 1);
+      assert.equal(run1.stage1FailedChunks, 1);
+      assert.equal(run1.stage1PendingChunks, 2);
+      assert.deepEqual(stage1SeenRun1, ['chunk_0001', 'chunk_0002']);
+
+      // Verify story_tree.json persisted Stage 0 + chunk_0001 cleanly
+      const midTree = readStoryTreeFile(ws);
+      assert.ok(midTree, 'story_tree.json must be persisted after interrupted Stage 1');
+      assert.equal(midTree!.worldPrimer, WORLD_PRIMER);
+      assert.ok(midTree!.chunks['chunk_0001'], 'chunk_0001 must be cached in story_tree.json');
+      assert.equal(midTree!.chunks['chunk_0002'], undefined);
+
+      // --- Pass 2: Resume without force -> reuses Stage 0 & chunk_0001, direct Stage 2 tree build (<= 80 chunks) + Stage 3 persona.json ---
+      const stage1SeenRun2: string[] = [];
+      const mockMgrRun2 = {
+        runSubagentWithMetrics: async (role: string, prompt: string) => {
+          capturedPrompts.push({ role, prompt });
+          assert.equal(prompt.includes(POISON), false, `Source-only violation in Run 2 (${role})`);
+          if (role === 'scene-summarizer') {
+            const m = /<source_chunk id="([^"]+)"/.exec(prompt);
+            const cid = m ? m[1] : 'unknown';
+            stage1SeenRun2.push(cid);
+            assert.ok(prompt.startsWith(`<world_primer>\n${WORLD_PRIMER}\n</world_primer>`));
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                events: [cid === 'chunk_0002' ? 'A线爱丽丝自曝真犯人身份' : 'B线与鲍勃和爱丽丝共同前行'],
+                entryState: `${cid} 进入`,
+                exitState: `${cid} 结束`,
+                activeCharacters: ['アリス', 'ボブ'],
+                characterMoments: [{ character: 'アリス', moment: cid === 'chunk_0002' ? '冷酷反转' : '温柔信赖' }],
+                branchOrTwistHints: cid === 'chunk_0002' ? ['route_a 反转：爱丽丝是真犯人'] : ['route_b 路线'],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (role === 'story-analyst' && prompt.includes('TASK: STAGE_2_STORY_TREE')) {
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                rootBranch: 'common',
+                branches: [
+                  {
+                    branchId: 'common',
+                    name: '共通线',
+                    parentBranchId: null,
+                    forkAfterChunkId: null,
+                    summary: '学园日常序章',
+                    chunkIds: ['chunk_0001'],
+                    files: ['ch1_common.ks'],
+                  },
+                  {
+                    branchId: 'route_a',
+                    name: '爱丽丝线',
+                    parentBranchId: 'common',
+                    forkAfterChunkId: 'chunk_0001',
+                    summary: '爱丽丝黑化真相线',
+                    chunkIds: ['chunk_0002'],
+                    files: ['ch2_route_a.ks'],
+                  },
+                  {
+                    branchId: 'route_b',
+                    name: '鲍勃协力线',
+                    parentBranchId: 'common',
+                    forkAfterChunkId: 'chunk_0001',
+                    summary: 'B线共同前进',
+                    chunkIds: ['chunk_0003'],
+                    files: ['ch3_route_b.ks'],
+                  },
+                ],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (role === 'story-analyst' && prompt.includes('TASK: STAGE_3_HOLISTIC_PERSONA')) {
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                'アリス': {
+                  base: '开朗元气的青梅竹马女主角',
+                  roleTier: 'main',
+                  firstPerson: '我（私）',
+                  speechStyle: '亲切活泼',
+                  addressMap: { '主角': '前辈', 'ボブ': '鲍勃' },
+                  sampleLines: ['「おはよう、先輩！」'],
+                  stages: [
+                    { fromScene: 'prologue', voice: '元气日常', branch: 'common' },
+                    { fromScene: 'ra_reveal', voice: '冷酷真犯人', branch: 'route_a' },
+                  ],
+                  twists: [
+                    { atScene: 'ra_reveal', note: '自曝为真犯人', reveals: '幕后黑手', branch: 'route_a' },
+                  ],
+                },
+                'ボブ': {
+                  base: '爽朗可靠的学长',
+                  roleTier: 'supporting',
+                  firstPerson: '我（俺）',
+                  speechStyle: '豪爽随和',
+                  addressMap: { 'アリス': '爱丽丝' },
+                  stages: [],
+                  twists: [],
+                },
+                '通行人': {
+                  base: '普通路人',
+                  roleTier: 'minor',
+                  stages: [],
+                  twists: [],
+                },
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          throw new Error(`Unexpected call in Run 2: ${role} -> ${prompt.slice(0, 120)}`);
+        },
+      } as unknown as SubagentManager;
+
+      const run2 = await runBuildPersona(
+        { cwd: ws, subagentManager: mockMgrRun2, homeDir },
+        { concurrency: 2 }
+      );
+      assert.equal(run2.ok, true);
+      assert.equal(run2.storyTreePath, WORKSPACE_STORY_TREE_REL);
+      assert.equal(run2.personaPath, WORKSPACE_PERSONA_REL);
+      assert.equal(run2.stage0Cached, true, 'Stage 0 must be cached on resume');
+      assert.equal(run2.stage1ReusedChunks, 1, 'chunk_0001 must be reused without re-calling scene-summarizer');
+      assert.equal(run2.stage1ProcessedChunks, 2);
+      assert.deepEqual(stage1SeenRun2.slice().sort(), ['chunk_0002', 'chunk_0003']);
+      assert.equal(run2.stage2HierarchicalFold, false, '3 chunks <= 80 must use direct tree path');
+      assert.equal(run2.stage2FoldRounds, 0);
+      assert.equal(run2.stage2BranchCount, 3);
+      assert.equal(run2.stage3CharacterCount, 3);
+      assert.equal(run2.stage3MultiPass, false);
+
+      // Verify persisted persona.json has main / supporting / minor tiers
+      assert.ok(fs.existsSync(wsPaths.personaFile));
+      const personaJson = JSON.parse(fs.readFileSync(wsPaths.personaFile, 'utf8')) as Record<string, PersonaCard>;
+      assert.equal(personaJson['アリス']?.roleTier, 'main');
+      assert.equal(personaJson['ボブ']?.roleTier, 'supporting');
+      assert.equal(personaJson['通行人']?.roleTier, 'minor');
+      assert.equal(personaJson['アリス']?.twists?.[0]?.branch, 'route_a');
+
+      // --- Pass 3: Forced hierarchical fold path (maxDirectChunks: 2, maxBucketItems: 2) ---
+      let arcMergeCalls = 0;
+      const mockMgrFold = {
+        runSubagentWithMetrics: async (role: string, prompt: string) => {
+          assert.equal(prompt.includes(POISON), false);
+          if (role === 'story-analyst' && prompt.includes('TASK: STAGE_2_ARC_MERGE')) {
+            arcMergeCalls += 1;
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                title: `折叠章节_${arcMergeCalls}`,
+                summary: `折叠后的宏观摘要_${arcMergeCalls}`,
+                events: [`宏观事件_${arcMergeCalls}`],
+                entryState: '进入状态',
+                exitState: '结束状态',
+                activeCharacters: ['アリス', 'ボブ'],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (role === 'story-analyst' && prompt.includes('TASK: STAGE_2_STORY_TREE')) {
+            assert.ok(prompt.includes('arc_r1_'), 'Stage 2 Story Tree after fold must consume folded arc nodes');
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                rootBranch: 'common',
+                branches: [
+                  {
+                    branchId: 'common',
+                    name: '共通线',
+                    parentBranchId: null,
+                    forkAfterChunkId: null,
+                    summary: '折叠后的主线树',
+                    chunkIds: ['arc_r1_0001', 'arc_r1_0002'],
+                  },
+                ],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (role === 'story-analyst' && prompt.includes('TASK: STAGE_3_HOLISTIC_PERSONA')) {
+            return {
+              taskId: `bp-${++taskSeq}`,
+              text: JSON.stringify({
+                'アリス': { base: '元气女主', roleTier: 'main', stages: [], twists: [] },
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          throw new Error(`Unexpected call in Fold Run: ${role} -> ${prompt.slice(0, 120)}`);
+        },
+      } as unknown as SubagentManager;
+
+      const runFold = await runBuildPersona(
+        { cwd: ws, subagentManager: mockMgrFold, homeDir },
+        { maxDirectChunks: 2, maxBucketItems: 2, maxBucketTokens: 6000, concurrency: 2 }
+      );
+      assert.equal(runFold.ok, true);
+      assert.equal(runFold.stage0Cached, true);
+      assert.equal(runFold.stage1ReusedChunks, 3);
+      assert.equal(runFold.stage2HierarchicalFold, true, '3 chunks > maxDirectChunks=2 must run hierarchical fold');
+      assert.ok(runFold.stage2FoldRounds >= 1);
+      assert.ok(arcMergeCalls >= 2, `Expected >= 2 STAGE_2_ARC_MERGE calls, got ${arcMergeCalls}`);
+      const foldedTree = readStoryTreeFile(ws);
+      assert.ok(Array.isArray(foldedTree?.arcs) && foldedTree!.arcs!.length >= 2, 'Folded arcs must be persisted in story_tree.json');
+    });
+  });
+
+  it('36.4 runPostQaParallel: scene-boundary chunking, branch-scoped context/persona, JSON+legacy fallback, and autoApplyFixes anti-degradation guard', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.mkdirSync(wsPaths.vnDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nresidue_check = true\n',
+        'utf8'
+      );
+
+      // Lock character roster so breaking locked name triggers cross-row & glossary QA rejection
+      writeCharacterRoster(ws, {
+        schema: 1,
+        status: 'locked',
+        classifyDigest: 'digest-s36',
+        updatedAt: '2026-12-01T00:00:00Z',
+        confirmedAt: '2026-12-01T00:00:00Z',
+        characters: [
+          {
+            id: 'ch_alice',
+            sourceName: 'アリス',
+            targetName: '爱丽丝',
+            speakerIds: ['al'],
+            aliases: [],
+            gender: 'female',
+            occurrences: 10,
+            samples: [],
+          },
+        ],
+      });
+
+      // Write story_tree.json with common + route_a + route_b
+      const storyTreeDoc: StoryTreeFile = {
+        schema: 1,
+        worldPrimer: '学园推理世界观。',
+        initialTiers: { 'アリス': 'main' },
+        chunks: {
+          chunk_0001: {
+            chunkId: 'chunk_0001',
+            contentHash: 'h1',
+            file: 'common.ks',
+            scenes: ['sc_common'],
+            summary: '共通线摘要：主角与爱丽丝在教室重逢。',
+          },
+          chunk_0002: {
+            chunkId: 'chunk_0002',
+            contentHash: 'h2',
+            file: 'route_a.ks',
+            scenes: ['sc_ra'],
+            summary: 'A线独有剧透：爱丽丝在钟楼揭露黑手身份。',
+          },
+          chunk_0003: {
+            chunkId: 'chunk_0003',
+            contentHash: 'h3',
+            file: 'route_b.ks',
+            scenes: ['sc_rb_1', 'sc_rb_2'],
+            summary: 'B线摘要：两人前往海岸寻找旧日信件。',
+          },
+        },
+        tree: {
+          rootBranch: 'common',
+          branches: [
+            {
+              branchId: 'common',
+              name: '共通线',
+              parentBranchId: null,
+              forkAfterChunkId: null,
+              chunkIds: ['chunk_0001'],
+              files: ['common.ks'],
+            },
+            {
+              branchId: 'route_a',
+              name: 'A线',
+              parentBranchId: 'common',
+              forkAfterChunkId: 'chunk_0001',
+              chunkIds: ['chunk_0002'],
+              files: ['route_a.ks'],
+            },
+            {
+              branchId: 'route_b',
+              name: 'B线',
+              parentBranchId: 'common',
+              forkAfterChunkId: 'chunk_0001',
+              chunkIds: ['chunk_0003'],
+              files: ['route_b.ks'],
+            },
+          ],
+        },
+        updatedAt: '2026-12-01T00:00:00Z',
+      };
+      writeStoryTreeFile(ws, storyTreeDoc);
+
+      // Verify deterministic resolveStoryContextForQaRows isolates route_b from route_a
+      const ctxRouteB = resolveStoryContextForQaRows(storyTreeDoc, [{ file: 'route_b.ks', scene: 'sc_rb_1' }]);
+      assert.equal(ctxRouteB.branchId, 'route_b');
+      assert.ok(ctxRouteB.precedingSummaries.some((s) => s.includes('共通线摘要')));
+      assert.equal(ctxRouteB.precedingSummaries.some((s) => s.includes('A线独有剧透')), false);
+
+      // Write workspace persona.json with route_a & route_b branch-specific twists
+      fs.writeFileSync(
+        wsPaths.personaFile,
+        JSON.stringify({
+          'アリス': {
+            base: '元气女主角',
+            roleTier: 'main',
+            firstPerson: '我（あたし）',
+            addressMap: { '主角': '前辈' },
+            stages: [
+              { fromScene: 'sc_ra', voice: 'A线黑化冷酷语气', branch: 'route_a' },
+              { fromScene: 'sc_rb_1', voice: 'B线温柔坦诚语气', branch: 'route_b' },
+            ],
+            twists: [
+              { atScene: 'sc_ra', note: 'A线钟楼黑手反转', reveals: '真犯人', branch: 'route_a' },
+              { atScene: 'sc_rb_2', note: 'B线海边约定回忆', reveals: '儿时约定', branch: 'route_b' },
+            ],
+          },
+        }),
+        'utf8'
+      );
+
+      // 8 scenario rows across 2 scenes in route_b.ks (4 in sc_rb_1 + 4 in sc_rb_2)
+      // With batchMaxLines=6 (flushThreshold=3), sc_rb_1 (4 >= 3) MUST flush cleanly at scene boundary -> chunks [4, 4] instead of [6, 2]!
+      const scenarioRows = [
+        { id: 's#1', file: 'route_b.ks', line: 1, scene: 'sc_rb_1', speaker: 'アリス', kind: 'say', source: '「おはよう、先輩！」[p]' },
+        { id: 's#2', file: 'route_b.ks', line: 2, scene: 'sc_rb_1', speaker: 'アリス', kind: 'say', source: '「海へ行こう！」[p]' },
+        { id: 's#3', file: 'route_b.ks', line: 3, scene: 'sc_rb_1', speaker: 'アリス', kind: 'say', source: '「手紙を見つけたよ。」' },
+        { id: 's#4', file: 'route_b.ks', line: 4, scene: 'sc_rb_1', speaker: 'アリス', kind: 'name', source: 'アリス' },
+        { id: 's#5', file: 'route_b.ks', line: 5, scene: 'sc_rb_2', speaker: 'アリス', kind: 'say', source: '「ここは静かだね。」' },
+        { id: 's#6', file: 'route_b.ks', line: 6, scene: 'sc_rb_2', speaker: 'アリス', kind: 'say', source: '「昔のことを思い出したよ。」' },
+        { id: 's#7', file: 'route_b.ks', line: 7, scene: 'sc_rb_2', speaker: 'アリス', kind: 'say', source: '「約束、覚えてる？」' },
+        { id: 's#8', file: 'route_b.ks', line: 8, scene: 'sc_rb_2', speaker: 'アリス', kind: 'say', source: '「ありがとう、先輩。」' },
+      ];
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        scenarioRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(wsPaths.buildTrackFile('ui'), '', 'utf8');
+
+      const plan = savePlanConfig(ws, { model: 'deepseek-chat', batchMaxLines: 20 });
+      const gen = generateBatches(ws, plan.config);
+      assert.equal(gen.batches.length, 1);
+      const batchId = gen.batches[0].batch_id;
+
+      // Initial valid checked-in translations
+      const initialTargets: Record<string, string> = {
+        's#1': '「早上好，学长！」[p]', // valid high fix will update 学长 -> 前辈 preserving [p]
+        's#2': '「一起去海边吧！」[p]', // invalid high fix drops [p] -> MUST REJECT
+        's#3': '「我找到信件了。」', // invalid high fix leaves kana おはよう -> MUST REJECT
+        's#4': '爱丽丝', // invalid high fix changes locked name to 艾莉丝 -> MUST REJECT via cross-row name check
+        's#5': '「这里真安静啊。」', // medium fix -> MUST SKIP (not auto-applied)
+        's#6': '「我想起以前的事了。」',
+        's#7': '「你还记得那个约定吗？」',
+        's#8': '「谢谢你，前辈。」',
+      };
+      checkinBatch(ws, batchId, {
+        entries: Object.entries(initialTargets).map(([id, target]) => ({ id, target })),
+      });
+
+      const observedChunks: Array<{ chunkIndex: number; lineCount: number; prompt: string }> = [];
+      let qaTaskSeq = 0;
+      const mockQaMgr = {
+        runSubagentWithMetrics: async (_role: string, prompt: string) => {
+          const m = /Review track=scenario chunk=(\d+) \((\d+) lines\)/.exec(prompt);
+          assert.ok(m, `Unexpected role-checker header: ${prompt.slice(0, 200)}`);
+          const chunkIndex = Number(m![1]);
+          const lineCount = Number(m![2]);
+          observedChunks.push({ chunkIndex, lineCount, prompt });
+
+          // Chunk 0: returns strict JSON with 1 valid high fix, 3 invalid high fixes, and 1 medium fix
+          if (chunkIndex === 0) {
+            return {
+              taskId: `rc-${++qaTaskSeq}`,
+              text: JSON.stringify({
+                consistent: false,
+                issues: [
+                  {
+                    id: 's#1',
+                    category: 'addressing',
+                    severity: 'high',
+                    reason: '爱丽丝称呼主角应统一为「前辈」而非「学长」',
+                    suggestedTarget: '「早上好，前辈！」[p]',
+                  },
+                  {
+                    id: 's#2',
+                    category: 'register',
+                    severity: 'high',
+                    reason: '语气调整（故意遗漏控制符 [p]）',
+                    suggestedTarget: '「走吧，去海边！」',
+                  },
+                  {
+                    id: 's#3',
+                    category: 'register',
+                    severity: 'high',
+                    reason: '语气调整（故意残留日文假名）',
+                    suggestedTarget: '「我找到信件了おはよう。」',
+                  },
+                  {
+                    id: 's#4',
+                    category: 'character_name',
+                    severity: 'high',
+                    reason: '故意篡改已锁定角色名',
+                    suggestedTarget: '艾莉丝',
+                  },
+                  {
+                    id: 's#5',
+                    category: 'register',
+                    severity: 'medium',
+                    reason: '中等润色建议（不应自动回写）',
+                    suggestedTarget: '「这里好安静呢。」',
+                  },
+                ],
+              }),
+              metrics: { usage: { input: 20, output: 20, cacheRead: 0, cacheWrite: 0, totalTokens: 40 } },
+            };
+          }
+
+          // Chunk 1: returns legacy plain prose to verify backward-compatible fallback
+          return {
+            taskId: `rc-${++qaTaskSeq}`,
+            text: 'All lines in sc_rb_2 look consistent with B-route gentle tone.',
+            metrics: { usage: { input: 15, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 25 } },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const qaRes = await runPostQaParallel(
+        { cwd: ws, subagentManager: mockQaMgr, homeDir },
+        { batchMaxLines: 6, autoApplyFixes: true, concurrency: 1 }
+      );
+
+      // 1) Boundary-aware chunking: 4 + 4 instead of 6 + 2
+      assert.equal(qaRes.ok, true);
+      assert.equal(qaRes.roleCheckerChunksTotal, 2);
+      assert.deepEqual(
+        observedChunks.map((c) => c.lineCount),
+        [4, 4],
+        'Scene boundary (sc_rb_1 -> sc_rb_2) with >= half full must flush cleanly at [4, 4]'
+      );
+
+      // 2) <story_context> and branch-scoped <persona> injection with zero Route A leakage
+      for (const ch of observedChunks) {
+        assert.ok(ch.prompt.includes('<story_context>') && ch.prompt.includes('共通线摘要'), ch.prompt);
+        assert.ok(ch.prompt.includes('B线 (route_b)') || ch.prompt.includes('route_b'), ch.prompt);
+        assert.equal(ch.prompt.includes('A线独有剧透'), false, 'Route A summary must NOT leak into Route B <story_context>');
+        assert.ok(ch.prompt.includes('B线温柔坦诚语气') && ch.prompt.includes('B线海边约定回忆'), ch.prompt);
+        assert.equal(ch.prompt.includes('A线黑化冷酷语气'), false, 'Route A stage must NOT leak into Route B <persona>');
+        assert.equal(ch.prompt.includes('A线钟楼黑手反转'), false, 'Route A twist must NOT leak into Route B <persona>');
+      }
+
+      // 3) Structured JSON + legacy prose fallback in semanticFindings
+      const f0 = qaRes.semanticFindings.find((f) => f.chunkIndex === 0);
+      const f1 = qaRes.semanticFindings.find((f) => f.chunkIndex === 1);
+      assert.equal(f0?.consistent, false);
+      assert.equal(f0?.issues?.length, 5);
+      assert.equal(f0?.branchId, 'route_b');
+      assert.equal(f1?.consistent, undefined, 'Legacy prose response must fall back cleanly without setting boolean consistent');
+      assert.ok(f1?.summary.includes('sc_rb_2 look consistent'));
+
+      // 4) autoApplyFixes anti-degradation guard verification
+      assert.equal(qaRes.autoApplyFixes, true);
+      assert.equal(qaRes.appliedFixCount, 1);
+      assert.equal(qaRes.rejectedFixCount, 3);
+      assert.equal(qaRes.skippedIssueCount, 1, 'medium-severity issue must be skipped, not auto-applied');
+      assert.equal(qaRes.appliedFixes?.[0]?.rowId, 's#1');
+      assert.equal(qaRes.appliedFixes?.[0]?.suggestedTarget, '「早上好，前辈！」[p]');
+
+      const rejectedIds = (qaRes.rejectedFixes ?? []).map((r) => r.rowId).sort();
+      assert.deepEqual(rejectedIds, ['s#2', 's#3', 's#4']);
+      assert.ok(qaRes.rejectedFixes?.find((r) => r.rowId === 's#3')?.reasons.some((m) => m.includes('source.residue')));
+      assert.ok(
+        qaRes.rejectedFixes?.find((r) => r.rowId === 's#4')?.reasons.some((m) => m.includes('character.name_mismatch') || m.includes('glossary.missing'))
+      );
+
+      // 5) Verify batch_out AND re-merged results/scenario.jsonl atomically reflect ONLY s#1 fix
+      const batchOutRows = fs
+        .readFileSync(wsPaths.batchOutFile(batchId), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as { id: string; target: string });
+      const outMap = new Map(batchOutRows.map((r) => [r.id, r.target]));
+      assert.equal(outMap.get('s#1'), '「早上好，前辈！」[p]', 'Accepted high fix must update batch_out');
+      assert.equal(outMap.get('s#2'), initialTargets['s#2'], 'Rejected control-drop fix must leave batch_out untouched');
+      assert.equal(outMap.get('s#3'), initialTargets['s#3'], 'Rejected kana-residue fix must leave batch_out untouched');
+      assert.equal(outMap.get('s#4'), initialTargets['s#4'], 'Rejected locked-name fix must leave batch_out untouched');
+      assert.equal(outMap.get('s#5'), initialTargets['s#5'], 'Skipped medium fix must leave batch_out untouched');
+
+      const mergedRows = fs
+        .readFileSync(wsPaths.resultsTrackFile('scenario'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as { id: string; target: string; ok: boolean });
+      const mergedMap = new Map(mergedRows.map((r) => [r.id, r]));
+      assert.equal(mergedMap.get('s#1')?.target, '「早上好，前辈！」[p]', 'mergeVnBatches must refresh results/scenario.jsonl');
+      assert.equal(mergedMap.get('s#1')?.ok, true);
+      assert.equal(mergedMap.get('s#2')?.target, initialTargets['s#2']);
+      assert.equal(mergedMap.get('s#3')?.target, initialTargets['s#3']);
+      assert.equal(mergedMap.get('s#4')?.target, initialTargets['s#4']);
+      assert.equal(mergedMap.get('s#5')?.target, initialTargets['s#5']);
+      assert.equal(qaRes.deterministicFailed, 0);
+      assert.equal(qaRes.deterministicPassed, 8);
+
+      // Verify post_qa_report.json persisted appliedFixes / rejectedFixes
+      const savedReport = JSON.parse(fs.readFileSync(wsPaths.postQaReportFile, 'utf8')) as {
+        autoApplyFixes?: boolean;
+        appliedFixCount?: number;
+        rejectedFixCount?: number;
+        appliedFixes?: unknown[];
+        rejectedFixes?: unknown[];
+      };
+      assert.equal(savedReport.autoApplyFixes, true);
+      assert.equal(savedReport.appliedFixCount, 1);
+      assert.equal(savedReport.rejectedFixCount, 3);
+      assert.equal(savedReport.appliedFixes?.length, 1);
+      assert.equal(savedReport.rejectedFixes?.length, 3);
+
+      // Direct unit check on validateAndPartitionQaFixes for duplicate rowId & unknown rowId rejection
+      const dupCheck = validateAndPartitionQaFixes(
+        [
+          { id: 's#1', severity: 'high', reason: 'r1', suggestedTarget: '「早安，前辈！」[p]' },
+          { id: 's#1', severity: 'high', reason: 'r2', suggestedTarget: '「早上好啊，前辈！」[p]' },
+          { id: 's#999', severity: 'high', reason: 'missing', suggestedTarget: '不存在的行' },
+        ],
+        {
+          's#1': { id: 's#1', source: '「おはよう、先輩！」[p]', target: '「早上好，前辈！」[p]', kind: 'say' },
+        },
+        makeProfile({ residueCheck: true }),
+        { glossary: {}, persona: {}, lessons: [], personaErrors: [], characters: [] }
+      );
+      assert.equal(dupCheck.acceptedFixes.length, 1);
+      assert.equal(dupCheck.rejectedFixes.length, 2);
+    });
+  });
+
+  it('36.5 qa_enhance visibility in vn_status/vn_translate_batches/vn_post_qa_parallel pre-flight gate, literal \\n fix normalization & role-checker anti-hallucination prompts', async () => {
+    // 1) Literal \n normalization & deterministic QA gating (normalizeSuggestedTargetNewlines & validateAndPartitionQaFixes)
+    const litSource = '第一行\\n第二行';
+    const rawLfFix = '第一行修正\n第二行修正';
+    const normalizedFix = normalizeSuggestedTargetNewlines(litSource, rawLfFix);
+    assert.equal(normalizedFix, '第一行修正\\n第二行修正');
+    assert.equal(normalizedFix.includes('\\n'), true);
+    assert.equal(/[\r\n]/.test(normalizedFix), false);
+
+    const litResult = validateAndPartitionQaFixes(
+      [
+        {
+          id: 'nl#1',
+          severity: 'high',
+          category: 'register',
+          reason: '修正语气（JSON 解码后带有原始 LF）',
+          suggestedTarget: rawLfFix,
+        },
+      ],
+      {
+        'nl#1': { id: 'nl#1', source: litSource, target: '第一行原译\\n第二行原译', kind: 'say' },
+      },
+      makeProfile({ residueCheck: true }),
+      { glossary: {}, persona: {}, lessons: [], personaErrors: [], characters: [] }
+    );
+    assert.equal(litResult.acceptedFixes.length, 1);
+    assert.equal(litResult.acceptedFixes[0].suggestedTarget, '第一行修正\\n第二行修正');
+    assert.equal(litResult.acceptedFixes[0].suggestedTarget.includes('\\n'), true);
+    assert.equal(/[\r\n]/.test(litResult.acceptedFixes[0].suggestedTarget), false);
+    assert.equal(litResult.rejectedFixes.length, 0);
+
+    // Contrast 1: mismatched literal \n count (2 in source vs 1 raw LF in suggestedTarget) -> still rejected with control.mismatch
+    const mismatchResult = validateAndPartitionQaFixes(
+      [
+        {
+          id: 'nl#2',
+          severity: 'high',
+          category: 'register',
+          reason: '缺少一个换行控制符',
+          suggestedTarget: '行1修\n行2修',
+        },
+      ],
+      {
+        'nl#2': { id: 'nl#2', source: '行1\\n行2\\n行3', target: '行1原\\n行2原\\n行3原', kind: 'say' },
+      },
+      makeProfile({ residueCheck: true }),
+      { glossary: {}, persona: {}, lessons: [], personaErrors: [], characters: [] }
+    );
+    assert.equal(mismatchResult.acceptedFixes.length, 0);
+    assert.equal(mismatchResult.rejectedFixes.length, 1);
+    assert.ok(
+      mismatchResult.rejectedFixes[0].reasons.some((r) => r.includes('control.mismatch')),
+      `Expected control.mismatch rejection, got: ${JSON.stringify(mismatchResult.rejectedFixes[0].reasons)}`
+    );
+
+    // Contrast 2: genuinely raw LF source (no literal \n) -> normalizeSuggestedTargetNewlines leaves raw LF untouched
+    const rawSource = '行1\n行2';
+    const rawTarget = '行1修\n行2修';
+    const untouched = normalizeSuggestedTargetNewlines(rawSource, rawTarget);
+    assert.equal(untouched, '行1修\n行2修');
+    assert.equal(untouched.includes('\\n'), false);
+
+    // 2) role-checker anti-hallucination & JSON double-escape system prompt contracts
+    const roleCheckerPrompt = BUILTIN_SUBAGENTS['role-checker'].systemPrompt;
+    assert.ok(
+      roleCheckerPrompt.includes('"(empty)"') &&
+        roleCheckerPrompt.includes('addressMap') &&
+        /NEVER invent or claim an addressMap lock/i.test(roleCheckerPrompt),
+      'role-checker systemPrompt must forbid inventing/claiming addressMap locks when <persona> is "(empty)" or lacks an addressMap'
+    );
+    assert.ok(
+      roleCheckerPrompt.includes('double-escape') &&
+        roleCheckerPrompt.includes('\\\\n') &&
+        roleCheckerPrompt.includes('suggestedTarget'),
+      'role-checker systemPrompt must instruct double-escaping literal \\n as \\\\n inside JSON suggestedTarget strings'
+    );
+
+    // 3) qa_enhance visibility & pre-flight gate across getVnStatus, vn_status, vn_translate_batches, vn_post_qa_parallel
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nnarrative_pov = "first"\n',
+        'utf8'
+      );
+
+      const scenarioRows = [
+        { id: 'q#1', file: 'ch1.ks', line: 1, scene: 'sc1', speaker: 'アリス', kind: 'say', source: '「おはよう！」' },
+        { id: 'q#2', file: 'ch1.ks', line: 2, scene: 'sc1', speaker: 'アリス', kind: 'say', source: '「今日もよろしくね。」' },
+      ];
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        scenarioRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(wsPaths.buildTrackFile('ui'), '', 'utf8');
+
+      const plan = savePlanConfig(ws, { model: 'mock', batchMaxLines: 20 });
+      const gen = generateBatches(ws, plan.config);
+      assert.equal(gen.batches.length, 1);
+
+      saveGlobalQaEnhanceConfig({ enabled: true, autoApplyFixes: true }, homeDir);
+
+      // 3a) getVnStatus reports QA enhance enabled + vn_build_persona requirement
+      const statusBefore = getVnStatus(ws, { homeDir });
+      assert.ok(statusBefore.includes('QA 增强：已启用'), statusBefore);
+      assert.ok(statusBefore.includes('vn_build_persona'), statusBefore);
+
+      let translatorCalls = 0;
+      let roleCheckerCalls = 0;
+      const mockSubagentManager = {
+        createManagedSubagentSession: async () => ({
+          prompt: async (promptText: string) => {
+            translatorCalls += 1;
+            const m = /<batch[^>]*>\n([\s\S]*?)\n<\/batch>/.exec(promptText);
+            const rows = (m?.[1] || '')
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean)
+              .map((l) => JSON.parse(l) as { id: string });
+            const translatedMap: Record<string, string> = {
+              'q#1': '「早上好！」',
+              'q#2': '「今天也请多关照。」',
+            };
+            const text = rows
+              .map((r) => JSON.stringify({ id: r.id, target: translatedMap[r.id] ?? `译文_${r.id}` }))
+              .join('\n');
+            return {
+              taskId: `tr-s365-${translatorCalls}`,
+              text,
+              metrics: { usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20 } },
+            };
+          },
+          dispose: () => {},
+        }),
+        runSubagentWithMetrics: async (role: string) => {
+          roleCheckerCalls += 1;
+          assert.equal(role, 'role-checker');
+          return {
+            taskId: `rc-s365-${roleCheckerCalls}`,
+            text: JSON.stringify({ consistent: true, issues: [] }),
+            metrics: { usage: { input: 12, output: 8, cacheRead: 0, cacheWrite: 0, totalTokens: 20 } },
+          };
+        },
+        markTaskProgress: () => {},
+      } as unknown as SubagentManager;
+
+      const tools = createVnTools(() => ws, {
+        getHomeDir: () => homeDir,
+        subagentManager: mockSubagentManager,
+        getModel: () => ({ id: 'mock', provider: 'mock' }),
+      });
+      const vnStatusTool = tools.find((t) => t.name === 'vn_status')!;
+      const vnTranslateBatchesTool = tools.find((t) => t.name === 'vn_translate_batches')!;
+      const vnPostQaParallelTool = tools.find((t) => t.name === 'vn_post_qa_parallel')!;
+      assert.ok(vnStatusTool && vnTranslateBatchesTool && vnPostQaParallelTool);
+
+      // 3b) vn_status tool output reflects QA enhance enabled + vn_build_persona
+      const statusToolRes = (await vnStatusTool.execute('s365-status', {}, undefined, undefined, {} as any)) as any;
+      assert.notEqual(statusToolRes.isError, true);
+      const statusToolText = String(statusToolRes.content?.[0]?.text ?? '');
+      assert.ok(statusToolText.includes('QA 增强：已启用'), statusToolText);
+      assert.ok(statusToolText.includes('vn_build_persona'), statusToolText);
+
+      // 3c) vn_translate_batches succeeds and returns nextStepHint mentioning vn_build_persona
+      const translateRes = (await vnTranslateBatchesTool.execute(
+        's365-translate',
+        { checkpointInterval: 0, allowUnconfirmedCharacters: true, concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(translateRes.isError, true, translateRes.content?.[0]?.text);
+      const translatePayload = JSON.parse(String(translateRes.content?.[0]?.text ?? '{}')) as {
+        ok?: boolean;
+        nextStepHint?: string;
+      };
+      assert.equal(translatePayload.ok, true);
+      assert.ok(
+        typeof translatePayload.nextStepHint === 'string' && translatePayload.nextStepHint.includes('vn_build_persona'),
+        `Expected nextStepHint mentioning vn_build_persona, got: ${JSON.stringify(translatePayload)}`
+      );
+      assert.equal(translatorCalls, 1);
+
+      // 3d) vn_post_qa_parallel without allowSkipBuildPersona / skipRoleChecker is blocked with 0 subagent calls
+      const trBeforeBlock = translatorCalls;
+      const rcBeforeBlock = roleCheckerCalls;
+      const blockedQaRes = (await vnPostQaParallelTool.execute(
+        's365-qa-blocked',
+        { concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockedQaRes.isError, true);
+      const blockedQaText = String(blockedQaRes.content?.[0]?.text ?? '');
+      assert.ok(blockedQaText.includes('vn_build_persona'), blockedQaText);
+      assert.ok(blockedQaText.includes('allowSkipBuildPersona=true'), blockedQaText);
+      assert.equal(translatorCalls - trBeforeBlock, 0, 'Pre-flight gate must invoke 0 translator calls');
+      assert.equal(roleCheckerCalls - rcBeforeBlock, 0, 'Pre-flight gate must invoke 0 role-checker calls');
+
+      // 3e) vn_post_qa_parallel with allowSkipBuildPersona: true proceeds and invokes role-checker
+      const skipAllowedQaRes = (await vnPostQaParallelTool.execute(
+        's365-qa-skip-allowed',
+        { allowSkipBuildPersona: true, concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(skipAllowedQaRes.isError, true, skipAllowedQaRes.content?.[0]?.text);
+      const skipAllowedPayload = JSON.parse(String(skipAllowedQaRes.content?.[0]?.text ?? '{}')) as { ok?: boolean };
+      assert.equal(skipAllowedPayload.ok, true);
+      assert.equal(roleCheckerCalls, 1, 'Expected mocked role-checker to be invoked when allowSkipBuildPersona=true');
+
+      // 3f) Write valid .papercup/data/vn/persona.json -> getVnStatus reports ready & vn_post_qa_parallel proceeds WITHOUT allowSkipBuildPersona
+      fs.mkdirSync(path.dirname(wsPaths.personaFile), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.personaFile,
+        JSON.stringify({
+          'アリス': {
+            base: '元气开朗的女主角',
+            roleTier: 'main',
+            firstPerson: '我（あたし）',
+            speechStyle: '轻快直率',
+            stages: [],
+            twists: [],
+          },
+        }),
+        'utf8'
+      );
+      const statusWithPersona = getVnStatus(ws, { homeDir });
+      assert.ok(statusWithPersona.includes(`已就绪 ${WORKSPACE_PERSONA_REL}`), statusWithPersona);
+
+      const rcBeforePersonaQa = roleCheckerCalls;
+      const personaQaRes = (await vnPostQaParallelTool.execute(
+        's365-qa-with-persona',
+        { concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(personaQaRes.isError, true, personaQaRes.content?.[0]?.text);
+      const personaQaPayload = JSON.parse(String(personaQaRes.content?.[0]?.text ?? '{}')) as { ok?: boolean };
+      assert.equal(personaQaPayload.ok, true);
+      assert.equal(roleCheckerCalls - rcBeforePersonaQa, 1, 'Expected role-checker to run cleanly once persona.json is ready');
+
+      // 3g) When qa_enhance.enabled === false, removing persona.json must NOT block vn_post_qa_parallel
+      saveGlobalQaEnhanceConfig({ enabled: false, autoApplyFixes: true }, homeDir);
+      fs.rmSync(wsPaths.personaFile, { force: true });
+      assert.equal(fs.existsSync(wsPaths.personaFile), false);
+
+      const rcBeforeDisabledQa = roleCheckerCalls;
+      const disabledQaRes = (await vnPostQaParallelTool.execute(
+        's365-qa-enhance-disabled',
+        { concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(disabledQaRes.isError, true, disabledQaRes.content?.[0]?.text);
+      const disabledQaPayload = JSON.parse(String(disabledQaRes.content?.[0]?.text ?? '{}')) as { ok?: boolean };
+      assert.equal(disabledQaPayload.ok, true);
+      assert.equal(roleCheckerCalls - rcBeforeDisabledQa, 1, 'Expected role-checker to run when qa_enhance.enabled=false and persona.json is absent');
+    });
+  });
+
+  it('36.6 rescueTruncatedTopLevelJsonObject, hasPopulatedWorkspacePersonaFile empty-{} guard, runBuildPersona Stage 2 cache & Stage 3 retry/rescue/no-empty-write', async () => {
+    // 1) rescueTruncatedTopLevelJsonObject deterministic rescue invariants
+    const truncatedPlain = [
+      '```json',
+      '{',
+      '  "アリス": {',
+      '    "base": "爱说\\"你好{世界}\\"的元气少女",',
+      '    "roleTier": "main",',
+      '    "firstPerson": "我（あたし）",',
+      '    "addressMap": { "主角": "前辈", "ボブ": "大叔{笑}" },',
+      '    "sampleLines": ["「快走啦，\\"前辈\\"！」", "「{暗号}没问题！」"],',
+      '    "stages": [{ "fromScene": "ch1", "voice": "开朗直率", "branch": "common" }],',
+      '    "twists": []',
+      '  },',
+      '  "ボブ": {',
+      '    "base": "沉稳可靠的咖啡馆老板",',
+      '    "roleTier": "supporting",',
+      '    "stages": [],',
+      '    "twists": []',
+      '  },',
+      '  "キャロル": {',
+      '    "base": "神秘转学生，她说\\"其实我{还没写完',
+    ].join('\n');
+    const rescuedPlain = rescueTruncatedTopLevelJsonObject(truncatedPlain);
+    assert.deepEqual(Object.keys(rescuedPlain).sort(), ['アリス', 'ボブ']);
+    assert.equal((rescuedPlain['アリス'] as Record<string, unknown>).base, '爱说"你好{世界}"的元气少女');
+    assert.deepEqual((rescuedPlain['アリス'] as Record<string, unknown>).addressMap, { '主角': '前辈', 'ボブ': '大叔{笑}' });
+    assert.equal((rescuedPlain['ボブ'] as Record<string, unknown>).roleTier, 'supporting');
+    assert.equal(rescuedPlain['キャロル'], undefined, 'Truncated trailing 3rd card must be discarded safely');
+
+    // Truncated wrapper format {"personas": { ...
+    const truncatedWrapped = [
+      '{ "personas": {',
+      '  "アリス": { "base": "元气女主", "roleTier": "main", "stages": [], "twists": [] },',
+      '  "ボブ": { "base": "可靠学长", "roleTier": "supporting", "stages": [], "twists": [] },',
+      '  "モブA": { "base": "被截断的配角',
+    ].join('\n');
+    const rescuedWrapped = rescueTruncatedTopLevelJsonObject(truncatedWrapped);
+    assert.deepEqual(Object.keys(rescuedWrapped).sort(), ['アリス', 'ボブ']);
+    assert.equal((rescuedWrapped['アリス'] as Record<string, unknown>).roleTier, 'main');
+    assert.equal(rescuedWrapped['モブA'], undefined);
+
+    // Complete JSON & empty/garbage inputs
+    const completeJson = JSON.stringify({
+      'アリス': { base: '完整女主', roleTier: 'main' },
+    });
+    assert.deepEqual(rescueTruncatedTopLevelJsonObject(completeJson), {
+      'アリス': { base: '完整女主', roleTier: 'main' },
+    });
+    assert.deepEqual(rescueTruncatedTopLevelJsonObject(''), {});
+    assert.deepEqual(rescueTruncatedTopLevelJsonObject('   \n\t  '), {});
+    assert.deepEqual(rescueTruncatedTopLevelJsonObject('not json garbage at all !!!'), {});
+    assert.deepEqual(rescueTruncatedTopLevelJsonObject('{broken: [1,2'), {});
+
+    // 2) hasPopulatedWorkspacePersonaFile & empty-{} / invalid-JSON pre-flight gate
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.mkdirSync(wsPaths.vnDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nnarrative_pov = "first"\n',
+        'utf8'
+      );
+      const scenarioRows = [
+        { id: 'e#1', file: 'ch1.ks', line: 1, scene: 'sc1', speaker: 'アリス', kind: 'say', source: '「おはよう！」' },
+        { id: 'e#2', file: 'ch1.ks', line: 2, scene: 'sc1', speaker: 'ボブ', kind: 'say', source: '「よう！」' },
+      ];
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        scenarioRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(wsPaths.buildTrackFile('ui'), '', 'utf8');
+      const plan = savePlanConfig(ws, { model: 'mock', batchMaxLines: 20 });
+      const gen = generateBatches(ws, plan.config);
+      checkinBatch(ws, gen.batches[0].batch_id, {
+        entries: [
+          { id: 'e#1', target: '「早上好！」' },
+          { id: 'e#2', target: '「哟！」' },
+        ],
+      });
+      saveGlobalQaEnhanceConfig({ enabled: true, autoApplyFixes: true }, homeDir);
+
+      let subagentCalls = 0;
+      const mockMgr = {
+        runSubagentWithMetrics: async () => {
+          subagentCalls += 1;
+          return {
+            taskId: `rc-${subagentCalls}`,
+            text: JSON.stringify({ consistent: true, issues: [] }),
+            metrics: { usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20 } },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const tools = createVnTools(() => ws, {
+        getHomeDir: () => homeDir,
+        subagentManager: mockMgr,
+        getModel: () => ({ id: 'mock', provider: 'mock' }),
+      });
+      const vnPostQaParallelTool = tools.find((t) => t.name === 'vn_post_qa_parallel')!;
+      assert.ok(vnPostQaParallelTool);
+
+      // 2a) Empty "{}\n" (3-byte) persona.json MUST be treated as unpopulated & blocked
+      fs.writeFileSync(wsPaths.personaFile, '{}\n', 'utf8');
+      assert.equal(hasPopulatedWorkspacePersonaFile(ws), false, 'Empty "{}\\n" persona.json must return false');
+      const statusEmpty = getVnStatus(ws, { homeDir });
+      assert.ok(statusEmpty.includes('尚未生成') && statusEmpty.includes('vn_build_persona'), statusEmpty);
+
+      const blockedEmptyRes = (await vnPostQaParallelTool.execute(
+        's366-empty-block',
+        { concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockedEmptyRes.isError, true);
+      assert.ok(String(blockedEmptyRes.content?.[0]?.text ?? '').includes('vn_build_persona'));
+      assert.equal(subagentCalls, 0, 'Empty "{}\\n" persona.json must block vn_post_qa_parallel with 0 subagent calls');
+
+      // 2b) Invalid JSON persona.json MUST also be treated as unpopulated & blocked
+      fs.writeFileSync(wsPaths.personaFile, '{invalid-json', 'utf8');
+      assert.equal(hasPopulatedWorkspacePersonaFile(ws), false, 'Malformed JSON persona.json must return false');
+      const statusInvalid = getVnStatus(ws, { homeDir });
+      assert.ok(statusInvalid.includes('尚未生成') && statusInvalid.includes('vn_build_persona'), statusInvalid);
+
+      const blockedInvalidRes = (await vnPostQaParallelTool.execute(
+        's366-invalid-block',
+        { concurrency: 1 },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockedInvalidRes.isError, true);
+      assert.equal(subagentCalls, 0, 'Malformed persona.json must block vn_post_qa_parallel with 0 subagent calls');
+
+      // 2c) Writing >= 1 valid character card turns hasPopulatedWorkspacePersonaFile to true
+      fs.writeFileSync(
+        wsPaths.personaFile,
+        JSON.stringify({ 'アリス': { base: '元气女主', roleTier: 'main', stages: [], twists: [] } }),
+        'utf8'
+      );
+      assert.equal(hasPopulatedWorkspacePersonaFile(ws), true);
+    });
+
+    // 3) runBuildPersona Stage 2 cache (stage2Cached, stage2Digest, legacy compatibility & force: true)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nnarrative_pov = "first"\n',
+        'utf8'
+      );
+      const buildRows = [
+        { id: 'c#1', file: 'ch1.ks', line: 1, scene: 'prologue', speaker: 'アリス', kind: 'say', source: '「おはよう、先輩！」' },
+        { id: 'c#2', file: 'ch1.ks', line: 2, scene: 'prologue', speaker: 'ボブ', kind: 'say', source: '「今日もよろしくな。」' },
+        { id: 'c#3', file: 'ch2.ks', line: 1, scene: 'route_a', speaker: '通行人', kind: 'say', source: '「こんにちは。」' },
+      ];
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        buildRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+
+      let taskSeq = 0;
+      let stage2TreeCalls = 0;
+      const makeUsage = () => ({ input: 15, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 25 });
+
+      const makeBaseHandlers = (
+        stage3Handler: (prompt: string, opts?: Record<string, unknown>) => string
+      ): SubagentManager =>
+        ({
+          runSubagentWithMetrics: async (role: string, prompt: string, opts?: Record<string, unknown>) => {
+            if (role === 'story-analyst' && prompt.includes('TASK: STAGE_0_WORLD_PRIMER')) {
+              return {
+                taskId: `s366-${++taskSeq}`,
+                text: JSON.stringify({
+                  worldPrimer: '现代学园日常世界观。',
+                  initialTiers: { 'アリス': 'main', 'ボブ': 'supporting', '通行人': 'minor' },
+                }),
+                metrics: { usage: makeUsage() },
+              };
+            }
+            if (role === 'scene-summarizer') {
+              const m = /<source_chunk id="([^"]+)"/.exec(prompt);
+              const cid = m ? m[1] : 'chunk_0001';
+              return {
+                taskId: `s366-${++taskSeq}`,
+                text: JSON.stringify({
+                  events: [`${cid} 剧情概要`],
+                  entryState: '进入',
+                  exitState: '离开',
+                  activeCharacters: ['アリス', 'ボブ'],
+                  characterMoments: [{ character: 'アリス', moment: '元气热情' }],
+                }),
+                metrics: { usage: makeUsage() },
+              };
+            }
+            if (role === 'story-analyst' && prompt.includes('TASK: STAGE_2_STORY_TREE')) {
+              stage2TreeCalls += 1;
+              return {
+                taskId: `s366-${++taskSeq}`,
+                text: JSON.stringify({
+                  rootBranch: 'common',
+                  branches: [
+                    {
+                      branchId: 'common',
+                      name: '共通线',
+                      parentBranchId: null,
+                      forkAfterChunkId: null,
+                      chunkIds: ['chunk_0001', 'chunk_0002'],
+                      files: ['ch1.ks', 'ch2.ks'],
+                    },
+                  ],
+                }),
+                metrics: { usage: makeUsage() },
+              };
+            }
+            if (role === 'story-analyst' && prompt.includes('TASK: STAGE_3_HOLISTIC_PERSONA')) {
+              return {
+                taskId: `s366-${++taskSeq}`,
+                text: stage3Handler(prompt, opts),
+                metrics: { usage: makeUsage() },
+              };
+            }
+            throw new Error(`Unexpected subagent call: ${role} -> ${prompt.slice(0, 120)}`);
+          },
+        }) as unknown as SubagentManager;
+
+      const validStage3Json = JSON.stringify({
+        'アリス': { base: '元气开朗女主', roleTier: 'main', firstPerson: '我', speechStyle: '轻快', stages: [], twists: [] },
+        'ボブ': { base: '可靠学长', roleTier: 'supporting', firstPerson: '我', speechStyle: '随和', stages: [], twists: [] },
+        '通行人': { base: '普通路人', roleTier: 'minor' },
+      });
+
+      // 3a) First run: stage2Cached === false, story_tree.json persists stage2Digest
+      const firstRun = await runBuildPersona(
+        { cwd: ws, subagentManager: makeBaseHandlers(() => validStage3Json), homeDir },
+        { concurrency: 1 }
+      );
+      assert.equal(firstRun.ok, true);
+      assert.equal(firstRun.stage2Cached, false);
+      assert.equal(stage2TreeCalls, 1);
+      const treeAfterFirst = readStoryTreeFile(ws);
+      assert.ok(treeAfterFirst?.stage2Digest && treeAfterFirst.stage2Digest.length > 0, 'story_tree.json must persist stage2Digest');
+
+      // 3b) Second run (force: false): stage2Cached === true, zero STAGE_2_STORY_TREE calls
+      const secondRun = await runBuildPersona(
+        { cwd: ws, subagentManager: makeBaseHandlers(() => validStage3Json), homeDir },
+        { concurrency: 1, force: false }
+      );
+      assert.equal(secondRun.ok, true);
+      assert.equal(secondRun.stage2Cached, true);
+      assert.equal(stage2TreeCalls, 1, 'Second run with matching stage2Digest must NOT re-call STAGE_2_STORY_TREE');
+
+      // 3c) Backward compatibility: strip stage2Digest from story_tree.json while keeping full chunk coverage -> still reuses Stage 2
+      const legacyTree = readStoryTreeFile(ws)!;
+      delete legacyTree.stage2Digest;
+      writeStoryTreeFile(ws, legacyTree);
+      assert.equal(readStoryTreeFile(ws)?.stage2Digest, undefined);
+
+      const compatRun = await runBuildPersona(
+        { cwd: ws, subagentManager: makeBaseHandlers(() => validStage3Json), homeDir },
+        { concurrency: 1, force: false }
+      );
+      assert.equal(compatRun.ok, true);
+      assert.equal(compatRun.stage2Cached, true, 'Legacy story_tree.json covering all chunks must reuse Stage 2 without stage2Digest');
+      assert.equal(stage2TreeCalls, 1, 'Legacy Stage 2 reuse must NOT re-call STAGE_2_STORY_TREE');
+      assert.ok(readStoryTreeFile(ws)?.stage2Digest, 'Legacy Stage 2 reuse should backfill stage2Digest');
+
+      // 3d) force: true rebuilds Stage 2 (stage2Cached === false)
+      const forceRun = await runBuildPersona(
+        { cwd: ws, subagentManager: makeBaseHandlers(() => validStage3Json), homeDir },
+        { concurrency: 1, force: true }
+      );
+      assert.equal(forceRun.ok, true);
+      assert.equal(forceRun.stage2Cached, false, 'force=true must rebuild Stage 2');
+      assert.equal(stage2TreeCalls, 2);
+
+      // 4) Stage 3 thinkingLevel budget, retry, truncation rescue & no-empty-{} persistence
+      // --- Scenario A: first Stage 3 truncated -> auto retry with thinkingLevel='low' + <retry_notice> succeeds ---
+      fs.rmSync(wsPaths.personaFile, { force: true });
+      const scenarioACalls: Array<{ prompt: string; thinkingLevel: unknown }> = [];
+      const resA = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: makeBaseHandlers((prompt, opts) => {
+            scenarioACalls.push({ prompt, thinkingLevel: opts?.thinkingLevel });
+            if (scenarioACalls.length === 1) {
+              return '{ "アリス": { "base": "被截断的输出...';
+            }
+            return validStage3Json;
+          }),
+          homeDir,
+        },
+        { concurrency: 1 }
+      );
+      assert.equal(resA.ok, true);
+      assert.equal(resA.stage2Cached, true);
+      assert.equal(resA.stage3CharacterCount, 3);
+      assert.equal(scenarioACalls.length, 2, 'Truncated Stage 3 must trigger exactly 1 automatic retry');
+      assert.equal(scenarioACalls[0].thinkingLevel, 'medium', 'First Stage 3 holistic call must use thinkingLevel="medium"');
+      assert.ok(
+        scenarioACalls[0].prompt.includes('exact original source speaker name'),
+        'Stage 3 prompt must guide using original source speaker name as JSON key'
+      );
+      assert.ok(
+        scenarioACalls[0].prompt.includes('ONLY TWO FIELDS') && scenarioACalls[0].prompt.includes('"roleTier": "minor"'),
+        'Stage 3 prompt must enforce 2-field compact schema for minor characters'
+      );
+      assert.equal(scenarioACalls[1].thinkingLevel, 'low', 'Stage 3 retry call must downgrade to thinkingLevel="low"');
+      assert.ok(scenarioACalls[1].prompt.includes('<retry_notice>'), 'Stage 3 retry prompt must include <retry_notice>');
+      assert.equal(hasPopulatedWorkspacePersonaFile(ws), true);
+
+      // --- Scenario B: both first and retry truncated (2 complete cards before truncation) -> rescue succeeds ---
+      fs.rmSync(wsPaths.personaFile, { force: true });
+      const scenarioBCalls: Array<{ prompt: string; thinkingLevel: unknown }> = [];
+      const resB = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: makeBaseHandlers((prompt, opts) => {
+            scenarioBCalls.push({ prompt, thinkingLevel: opts?.thinkingLevel });
+            if (scenarioBCalls.length === 1) {
+              return '{ "アリス": { "base": "元气女主", "roleTier": "main" }, "ボブ": { "base": "第一轮截断...';
+            }
+            return [
+              '{',
+              '  "アリス": { "base": "元气女主", "roleTier": "main", "stages": [], "twists": [] },',
+              '  "ボブ": { "base": "可靠学长", "roleTier": "supporting", "stages": [], "twists": [] },',
+              '  "通行人": { "base": "在重试输出末尾再次被截断',
+            ].join('\n');
+          }),
+          homeDir,
+        },
+        { concurrency: 1 }
+      );
+      assert.equal(resB.ok, true);
+      assert.equal(resB.stage3CharacterCount, 2);
+      assert.equal(scenarioBCalls.length, 2);
+      assert.equal(scenarioBCalls[0].thinkingLevel, 'medium');
+      assert.equal(scenarioBCalls[1].thinkingLevel, 'low');
+      assert.ok(
+        Array.isArray(resB.personaErrors) && resB.personaErrors.some((e) => e.includes('截断') && e.includes('抢救')),
+        `Expected truncation rescue warning in personaErrors, got: ${JSON.stringify(resB.personaErrors)}`
+      );
+      const rescuedDiskPersona = JSON.parse(fs.readFileSync(wsPaths.personaFile, 'utf8')) as Record<string, unknown>;
+      assert.deepEqual(Object.keys(rescuedDiskPersona).sort(), ['アリス', 'ボブ']);
+
+      // --- Scenario C: both first and retry return garbage (0 valid cards) -> ok=false, resumable=true, NEVER write {} ---
+      fs.rmSync(wsPaths.personaFile, { force: true });
+      assert.equal(fs.existsSync(wsPaths.personaFile), false);
+      const scenarioCCalls: Array<{ thinkingLevel: unknown }> = [];
+      const resC = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: makeBaseHandlers((_prompt, opts) => {
+            scenarioCCalls.push({ thinkingLevel: opts?.thinkingLevel });
+            return 'Sorry, unable to format persona cards right now (non-JSON garbage).';
+          }),
+          homeDir,
+        },
+        { concurrency: 1 }
+      );
+      assert.equal(scenarioCCalls.length, 2);
+      assert.equal(resC.ok, false);
+      assert.equal(resC.stage3CharacterCount, 0);
+      assert.equal(resC.resumable, true);
+      assert.ok(typeof resC.interruptReason === 'string' && resC.interruptReason.length > 0, 'Expected non-empty interruptReason');
+      assert.equal(
+        fs.existsSync(wsPaths.personaFile),
+        false,
+        'When Stage 3 produces 0 valid character cards, empty {} persona.json MUST NOT be written to disk'
+      );
     });
   });
 });

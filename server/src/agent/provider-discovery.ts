@@ -49,11 +49,14 @@ export type ProviderProbeFetch = (
   init?: RequestInit
 ) => Promise<Response>;
 
+export type ModelInputModality = 'text' | 'image';
+
 export interface DiscoveredLiveModel {
   id: string;
   name: string;
   reasoning: boolean;
   contextWindow?: number;
+  input?: ModelInputModality[];
 }
 
 export type DetectionMethod =
@@ -381,6 +384,84 @@ function extractModelContextWindow(rawEntry: unknown, modelId?: string): number 
   return idFallback ? inferContextWindowFromModelId(idFallback) : undefined;
 }
 
+function normalizeInputModalityList(raw: unknown): ModelInputModality[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  let hasImage = false;
+  let hasText = false;
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const token = item.trim().toLowerCase();
+    if (!token) continue;
+    if (token === 'image' || token === 'vision' || token === 'image_url') {
+      hasImage = true;
+    } else if (token === 'text') {
+      hasText = true;
+    }
+  }
+  if (hasImage) return ['text', 'image'];
+  if (hasText) return ['text'];
+  return undefined;
+}
+
+/**
+ * Extract declared input modalities from upstream `/models` catalog metadata when available.
+ * Returns `undefined` when upstream metadata does not declare modality or vision flags so callers
+ * can cleanly fall back to model-ID heuristics.
+ */
+export function extractModelInputModalities(rawEntry: unknown): ModelInputModality[] | undefined {
+  if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+    return undefined;
+  }
+  const entry = rawEntry as Record<string, unknown>;
+  const modalitiesObj =
+    entry.modalities && typeof entry.modalities === 'object' && !Array.isArray(entry.modalities)
+      ? (entry.modalities as Record<string, unknown>)
+      : undefined;
+  const architectureObj =
+    entry.architecture && typeof entry.architecture === 'object' && !Array.isArray(entry.architecture)
+      ? (entry.architecture as Record<string, unknown>)
+      : undefined;
+  const capabilitiesObj =
+    entry.capabilities && typeof entry.capabilities === 'object' && !Array.isArray(entry.capabilities)
+      ? (entry.capabilities as Record<string, unknown>)
+      : undefined;
+
+  const listCandidates: unknown[] = [
+    modalitiesObj?.input,
+    architectureObj?.input_modalities,
+    entry.input_modalities,
+    entry.input,
+    Array.isArray(entry.modalities) ? entry.modalities : undefined,
+  ];
+  for (const candidate of listCandidates) {
+    const parsed = normalizeInputModalityList(candidate);
+    if (parsed !== undefined) return parsed;
+  }
+
+  if (typeof architectureObj?.modality === 'string' && architectureObj.modality.trim()) {
+    const inputSide = architectureObj.modality.split('->')[0]?.toLowerCase() ?? '';
+    if (/(?:image|vision)/.test(inputSide)) return ['text', 'image'];
+    if (/\btext\b/.test(inputSide)) return ['text'];
+  }
+
+  for (const flag of [
+    capabilitiesObj?.vision,
+    entry.supports_vision,
+    entry.supportsVision,
+    entry.vision,
+  ]) {
+    if (typeof flag === 'boolean') {
+      return flag ? ['text', 'image'] : ['text'];
+    }
+  }
+
+  if (entry.multimodal === true) {
+    return ['text', 'image'];
+  }
+
+  return undefined;
+}
+
 function parseOpenAIStyleCatalog(
   payload: any,
   providerId: string
@@ -411,12 +492,14 @@ function parseOpenAIStyleCatalog(
           ? entry.name.trim()
           : id;
     const contextWindow = extractModelContextWindow(entry, id);
+    const input = extractModelInputModalities(entry);
     models.push({
       id,
       name: displayName,
       reasoning:
         typeof entry?.reasoning === 'boolean' ? entry.reasoning : inferGenericReasoning(id),
       ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(input !== undefined ? { input } : {}),
     });
   }
   return { models, rawCount: seen.size };

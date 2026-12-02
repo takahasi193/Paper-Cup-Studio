@@ -19,13 +19,24 @@ import {
   detectBlockedSecretCommand,
   expandHomeVariables,
   extractBashWriteTargets,
+  getSystemReadAllowlistDirs,
   isPathInsideWorkspace,
   isRestrictedSecretPath,
   redactSecrets,
   redactUnknownValue,
-  visitShellCommandSegments,
+  resolveRealPathWithAncestors,
 } from './secrets.js';
-import { MAX_SCAN_DEPTH, scanWorkspace } from '../vn/archives.js';
+import {
+  APPLY_DIGEST,
+  EXTRACT_DIGEST,
+  MAX_SCAN_DEPTH,
+  REPACK_DIGEST,
+  SKILL_DIGEST,
+  SKILL_POINTER,
+  UNPACK_DIGEST,
+  loadProjectHarnessEngineJson,
+  scanWorkspace,
+} from '../vn/archives.js';
 import { isSymlinkPath, readWorkspaceTomlSection, realpathSafe, resolveHomeDir } from '../vn/profile.js';
 import {
   WORKSPACE_RESULTS_REL,
@@ -70,7 +81,11 @@ export interface GuardedBuiltinToolsOptions {
   homeDir?: string | null;
   skillReadRoots?: readonly string[];
   agentRole?: 'main' | 'subagent';
+  supportsImageInput?: () => boolean;
+  onPostWriteNotice?: (relPosix: string) => string | null;
 }
+
+const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|bmp|gif)$/i;
 
 export type ProtectedFileCategory = 'results' | 'game_archive' | 'game_binary' | 'game_font';
 
@@ -116,7 +131,6 @@ const MAX_SINGLE_RESULTS_BACKUP_BYTES = 64 * 1024 * 1024;
 const MAX_TOTAL_RESULTS_BACKUP_BYTES = 128 * 1024 * 1024;
 const MAX_SINGLE_FONT_BACKUP_BYTES = 32 * 1024 * 1024;
 const MAX_TOTAL_FONT_BACKUP_BYTES = 96 * 1024 * 1024;
-const MAX_MAIN_AGENT_SCRIPT_INSPECT_BYTES = 256 * 1024;
 
 function normRelKey(relPosix: string): string {
   const clean = relPosix.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
@@ -152,6 +166,14 @@ function isProtectedGameBinaryRel(relPosix: string): boolean {
 export function isProtectedGameFontRel(relPosix: string): boolean {
   const clean = relPosix.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
   return !isExcludedFromGameProtection(clean) && /\.(?:ttf|otf|ttc)$/i.test(clean);
+}
+
+const PROTECTED_GAME_ARCHIVE_EXT_RE =
+  /\.(?:xp3|rpa|nsa|pac|arc|pck|cpk|int|ypf|mpk|gar|sar|asar|pak|pfs)$/i;
+
+export function isProtectedGameArchiveRel(relPosix: string): boolean {
+  const clean = relPosix.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+  return !isExcludedFromGameProtection(clean) && PROTECTED_GAME_ARCHIVE_EXT_RE.test(clean);
 }
 
 function resolveWorkspaceRelPosix(rawPath: string, cwd: string): string | null {
@@ -412,9 +434,52 @@ export function diffProtectedWorkspaceSnapshots(
   return mutations;
 }
 
+const ADOPTED_SKILL_FILE_RE =
+  /^\.papercup\/skills\/(engine-([a-z0-9]+(?:-[a-z0-9]+)*))\/(SKILL\.md|unpack\.py|repack\.py|extract\.py|apply\.py)$/i;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const SKILL_FILE_DIGEST_KEY: Record<string, string> = {
+  'skill.md': SKILL_DIGEST,
+  'unpack.py': UNPACK_DIGEST,
+  'repack.py': REPACK_DIGEST,
+  'extract.py': EXTRACT_DIGEST,
+  'apply.py': APPLY_DIGEST,
+};
+
+function detectAdoptedSkillInPlaceMutation(
+  relPosix: string,
+  rawPath: string,
+  realCwd: string,
+  toolLabel: 'write' | 'edit',
+  resolvedHome: string | null
+): string | null {
+  const m = ADOPTED_SKILL_FILE_RE.exec(relPosix);
+  if (!m) return null;
+  const skillName = m[1].toLowerCase();
+  const engineName = m[2].toLowerCase();
+  const fileName = m[3];
+  const engineJson = loadProjectHarnessEngineJson(realCwd, resolvedHome);
+  if (!engineJson) return null;
+
+  const ejName = typeof engineJson.name === 'string' ? engineJson.name.trim().toLowerCase() : '';
+  const ejSkill =
+    typeof engineJson[SKILL_POINTER] === 'string' ? String(engineJson[SKILL_POINTER]).trim().toLowerCase() : '';
+  if (ejName !== engineName && ejSkill !== skillName) return null;
+
+  const digestKey = SKILL_FILE_DIGEST_KEY[fileName.toLowerCase()];
+  const hasAdoptedDigest =
+    (typeof engineJson[SKILL_DIGEST] === 'string' && SHA256_HEX_RE.test(engineJson[SKILL_DIGEST])) ||
+    (digestKey !== undefined &&
+      typeof engineJson[digestKey] === 'string' &&
+      SHA256_HEX_RE.test(String(engineJson[digestKey])));
+  if (!hasAdoptedDigest) return null;
+
+  return `Security guard: 禁止通过 ${toolLabel} 直接原位修改已签入的技能文件 "${rawPath}"（这会破坏 ${skillName} 与 harness engine.json 的 SHA-256 摘要校验）。请将草稿写入 .papercup/tmp/${engineName}/（如 .papercup/tmp/${engineName}/${fileName}）修改验证后，再通过 vn_learn_skill(..., overwrite=true) 原子重新验证并发布。`;
+}
+
 /**
- * Guard for `write` / `edit` tools against modifying `results/*.jsonl`, detected game archives,
- * game directory `*.exe` / `*.dll`, or original game fonts (`*.ttf` / `*.otf` / `*.ttc`).
+ * Guard for `write` / `edit` tools against modifying `results/*.jsonl`, detected or extension-matched
+ * game archives, game directory `*.exe` / `*.dll`, original game fonts (`*.ttf` / `*.otf` / `*.ttc`),
+ * or already-adopted `.papercup/skills/engine-<name>/` files.
  */
 export function detectBlockedProtectedFilePath(
   rawPath: string,
@@ -427,22 +492,24 @@ export function detectBlockedProtectedFilePath(
   if (isProtectedResultsJsonlRel(rel)) {
     return protectedResultsBlockMessage(rawPath, toolLabel);
   }
-  if (isProtectedGameBinaryRel(rel) || isProtectedGameFontRel(rel)) {
+  if (isProtectedGameBinaryRel(rel) || isProtectedGameFontRel(rel) || isProtectedGameArchiveRel(rel)) {
     return protectedGameFileBlockMessage(rawPath, toolLabel);
   }
-  if (!isExcludedFromGameProtection(rel)) {
-    try {
-      const realCwd = realpathSafe(cwd);
-      const resolvedHome = homeDir === undefined ? resolveHomeDir() : homeDir;
+  try {
+    const realCwd = realpathSafe(cwd);
+    const resolvedHome = homeDir === undefined ? resolveHomeDir() : homeDir;
+    const adoptedSkillReason = detectAdoptedSkillInPlaceMutation(rel, rawPath, realCwd, toolLabel, resolvedHome);
+    if (adoptedSkillReason) return adoptedSkillReason;
+    if (!isExcludedFromGameProtection(rel)) {
       const scan = scanWorkspace(realCwd, resolvedHome);
       const targetKey = normRelKey(rel);
       const hit = scan.hits.find((h) => normRelKey(h.path) === targetKey);
       if (hit) {
         return protectedGameFileBlockMessage(rawPath, toolLabel);
       }
-    } catch {
-      // ignore scan errors
     }
+  } catch {
+    // ignore scan errors
   }
   return null;
 }
@@ -466,7 +533,11 @@ export function detectBlockedProtectedBashCommand(
     if (isProtectedResultsJsonlRel(relPosix)) {
       return protectedResultsBlockMessage(rawDisplay, 'bash');
     }
-    if (isProtectedGameBinaryRel(relPosix) || isProtectedGameFontRel(relPosix)) {
+    if (
+      isProtectedGameBinaryRel(relPosix) ||
+      isProtectedGameFontRel(relPosix) ||
+      isProtectedGameArchiveRel(relPosix)
+    ) {
       return protectedGameFileBlockMessage(rawDisplay, 'bash');
     }
     const exact = snapshot.get(normRelKey(relPosix));
@@ -483,7 +554,10 @@ export function detectBlockedProtectedBashCommand(
       ) {
         return protectedResultsBlockMessage(rawDisplay, 'bash');
       }
-      if (!isExcludedFromGameProtection(relPosix) && /\.(?:exe|dll|ttf|otf|ttc)$/i.test(relPosix)) {
+      if (
+        !isExcludedFromGameProtection(relPosix) &&
+        /\.(?:exe|dll|ttf|otf|ttc|xp3|rpa|nsa|pac|arc|pck|cpk|int|ypf|mpk|gar|sar|asar|pak|pfs)$/i.test(relPosix)
+      ) {
         return protectedGameFileBlockMessage(rawDisplay, 'bash');
       }
       const re = globToRegExp(relPosix);
@@ -679,210 +753,17 @@ function formatProtectedMutationWarning(mutations: ProtectedFileMutation[]): str
   ].join('\n');
 }
 
-const MAIN_AGENT_SCRIPT_EXT_RE = /\.(?:py|js|mjs|cjs|ts|ps1)$/i;
-const MAIN_AGENT_RE_DISASM_CMDS = new Set([
-  'objdump',
-  'strings',
-  'dumpbin',
-  'readelf',
-  'nm',
-  'r2',
-  'radare2',
-  'rabin2',
-]);
-
-function mainAgentReverseBlockMessage(reason: string): string {
-  return `Security guard: 主 Agent 禁止直接编写或运行逆向工程 / PE 二进制分析 / 字库解析修补脚本（${reason}）。请立即改用 delegate_task(role="reverser", ...) 委派给 reverser 子代理执行。`;
-}
-
-function detectReverseOrFontScriptReason(content: string): string | null {
-  if (!content || typeof content !== 'string') return null;
-  const cleaned = content
-    .split(/\r?\n/)
-    .filter((line) => !/^\s*(?:#|\/\/|REM(?:\s|$))/i.test(line))
-    .join('\n');
-  if (!cleaned.trim()) return null;
-
-  if (/\b(?:fontTools|TTFont|TTCollection|pefile|capstone|keystone)\b/i.test(cleaned)) {
-    return '引用了 fontTools / TTFont / TTCollection / pefile / capstone / keystone';
-  }
-
-  if (/\b(?:xAvgCharWidth|ulCodePageRange1|ulCodePageRange2|unitsPerEm|SHIFTJIS_CHARSET|GB2312_CHARSET)\b/.test(cleaned)) {
-    return '操作 SFNT 字体度量或字符集常量';
-  }
-
-  if (
-    /['"](?:hmtx|OS\/2)['"]/.test(cleaned) ||
-    (/['"](?:cmap|glyf|loca|hhea|maxp|post)['"]/.test(cleaned) &&
-      /\b(?:struct|unpack|pack|read_bytes|write_bytes|readUInt|writeUInt|readInt|writeInt|Buffer|DataView|bytearray|font|glyph|sfnt|ttf|otf|ttc|table|offset)\b/i.test(
-        cleaned
-      ))
-  ) {
-    return '解析或修改字体 SFNT 表（hmtx/cmap/OS/2 等）';
-  }
-
-  if (
-    /\.(?:ttf|otf|ttc)\b/i.test(cleaned) &&
-    /(?:\bopen\s*\([^)]*['"][rwb+]*b|\b(?:read_bytes|write_bytes|readFileSync|writeFileSync|readFile|writeFile|struct\.|Buffer\.|DataView|bytearray|cmap|hmtx|OS\/2|glyph|patch|sfnt)\b)/i.test(
-      cleaned
-    )
-  ) {
-    return '直接二进制读写或修补字体文件 (.ttf/.otf/.ttc)';
-  }
-
-  if (/\b(?:IMAGE_DOS_HEADER|IMAGE_NT_HEADERS|IMAGE_SECTION_HEADER|IMAGE_IMPORT_DESCRIPTOR)\b/.test(cleaned)) {
-    return '解析 PE 二进制结构';
-  }
-
-  if (
-    /\.(?:exe|dll)\b/i.test(cleaned) &&
-    /(?:\bopen\s*\([^)]*['"][rwb+]*b|\b(?:read_bytes|write_bytes|readFileSync|writeFileSync|readFile|writeFile|struct\.|Buffer\.|DataView|bytearray|mmap|disasm|xref|rva|iat|SHIFTJIS|cp932|0x80)\b|b['"](?:MZ|PE\\x00))/i.test(
-      cleaned
-    )
-  ) {
-    return '直接解析或修改 .exe/.dll 二进制文件';
-  }
-
-  if (
-    /\bSHIFT_?JIS\b/i.test(cleaned) &&
-    /\b(?:0x80|charset|hmtx|cmap|OS\/2|exe|dll|ttf|otf|ttc|struct\.|xor|bytearray|patch)\b/i.test(cleaned)
-  ) {
-    return '在二进制/字库脚本中处理 SHIFTJIS 字符集或编码修补';
-  }
-
-  const hasBinaryIoOrCodec =
-    /(?:\bopen\s*\([^)]*['"][rwb+]*b|\b(?:read_bytes|write_bytes|bytearray|zlib\.decompress|zlib\.compress|lzma\.|zstd|lzss|xor|unpack|repack|magic|header|toc|entry|offset)\b|\^\s*0x[0-9a-fA-F]+)/i.test(
-      cleaned
-    );
-  if (
-    /(?:\bstruct\.(?:unpack|pack|unpack_from|pack_into)|\bint\.from_bytes\b|\bDataView\b|\b(?:read|write)U?Int(?:16|32)\b)/.test(
-      cleaned
-    ) &&
-    hasBinaryIoOrCodec
-  ) {
-    return '编写二进制结构体解析 / 解包 / 回封脚本';
-  }
-
-  if (
-    /(?:\^\s*0x[0-9a-fA-F]+|\bxor\b)/i.test(cleaned) &&
-    /(?:\bopen\s*\([^)]*['"][rwb+]*b|\b(?:read_bytes|write_bytes|bytearray|readFileSync|writeFileSync|Buffer\.from|unpack|repack|decrypt|encrypt)\b)/i.test(
-      cleaned
-    )
-  ) {
-    return '编写二进制 XOR 解密/解包脚本';
-  }
-
-  if (
-    /\b(?:zlib\.decompress|lzma\.decompress|zstandard|zstd|lzss|def\s+(?:unpack|repack)|function\s+(?:unpack|repack))\b/i.test(
-      cleaned
-    ) &&
-    /(?:\bopen\s*\([^)]*['"][rwb+]*b|\b(?:read_bytes|write_bytes|bytearray|struct\.|Buffer\.|seek\s*\(|offset|magic|toc|archive)\b)/i.test(
-      cleaned
-    )
-  ) {
-    return '编写二进制解压 / 解包 / 回封脚本';
-  }
-
-  return null;
-}
-
-function readExistingWorkspaceScriptForEditCheck(rawPath: string, cwd: string): string | null {
-  if (!rawPath || !cwd || !isPathInsideWorkspace(rawPath, cwd) || isRestrictedSecretPath(rawPath, cwd)) {
-    return null;
-  }
-  const expanded = expandHomeVariables(rawPath.trim());
-  const resolved = path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
-  try {
-    if (isSymlinkPath(resolved)) return null;
-    const st = fs.lstatSync(resolved);
-    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_MAIN_AGENT_SCRIPT_INSPECT_BYTES) {
-      return null;
-    }
-    return fs.readFileSync(resolved, 'utf8');
-  } catch {
-    return null;
-  }
-}
-
 /**
- * Main-agent role guardrail blocking direct authoring or execution of reverse-engineering,
- * PE binary parsing/disassembly, or font-patching scripts (must be delegated to `reverser`).
+ * @deprecated v2 compatibility stub. The main agent is now a full general coding agent and is
+ * allowed to write, edit, and run reverse-engineering, PE analysis, font, and adapter scripts
+ * inside the workspace. Original game `.exe`/`.dll`/archive/font files remain strictly protected
+ * by `detectBlockedProtectedFilePath` and `detectBlockedProtectedBashCommand`.
  */
 export function detectBlockedMainAgentReverseOrFontAction(
-  toolName: 'write' | 'edit' | 'bash',
-  params: { path?: string; content?: string; newText?: string; command?: string },
-  cwd: string
+  _toolName: 'write' | 'edit' | 'bash',
+  _params: { path?: string; content?: string; newText?: string; command?: string },
+  _cwd: string
 ): string | null {
-  if (toolName === 'write' || toolName === 'edit') {
-    const filePath = String(params?.path ?? '').trim();
-    if (!filePath || !MAIN_AGENT_SCRIPT_EXT_RE.test(filePath)) {
-      return null;
-    }
-    const text = toolName === 'write' ? String(params?.content ?? '') : String(params?.newText ?? '');
-    const hit = detectReverseOrFontScriptReason(text);
-    if (hit) {
-      return mainAgentReverseBlockMessage(hit);
-    }
-    if (toolName === 'edit') {
-      const existing = readExistingWorkspaceScriptForEditCheck(filePath, cwd);
-      if (existing) {
-        const existingHit = detectReverseOrFontScriptReason(existing);
-        if (existingHit) {
-          return mainAgentReverseBlockMessage(existingHit);
-        }
-      }
-    }
-    return null;
-  }
-
-  if (toolName === 'bash') {
-    const command = String(params?.command ?? '');
-    if (!command.trim()) return null;
-
-    return visitShellCommandSegments(command, cwd, ({ cmdName, args, expandedArgs, inlineCode, scriptContent }) => {
-      if (cmdName === 'fonttools' || cmdName === 'ttx') {
-        return mainAgentReverseBlockMessage(`调用字体工具 ${cmdName}`);
-      }
-
-      if (cmdName === 'python' || cmdName === 'python3' || cmdName === 'py') {
-        for (let i = 0; i < args.length; i++) {
-          const a = args[i];
-          if (a === '-c' || a.startsWith('-c')) break;
-          if (a === '-m' && i + 1 < args.length) {
-            const mod = args[i + 1].toLowerCase();
-            if (/^(?:fonttools|pefile|capstone|keystone)(?:\.|$)/.test(mod)) {
-              return mainAgentReverseBlockMessage(`通过 ${cmdName} -m ${args[i + 1]} 调用逆向/字库模块`);
-            }
-            break;
-          }
-          if (a.startsWith('-m')) {
-            const mod = a.slice(2).toLowerCase();
-            if (/^(?:fonttools|pefile|capstone|keystone)(?:\.|$)/.test(mod)) {
-              return mainAgentReverseBlockMessage(`通过 ${cmdName} ${a} 调用逆向/字库模块`);
-            }
-            break;
-          }
-        }
-      }
-
-      if (MAIN_AGENT_RE_DISASM_CMDS.has(cmdName) && expandedArgs.some((a) => /\.(?:exe|dll)$/i.test(a))) {
-        return mainAgentReverseBlockMessage(`对 .exe/.dll 执行 ${cmdName}`);
-      }
-
-      if (inlineCode) {
-        const inlineHit = detectReverseOrFontScriptReason(inlineCode);
-        if (inlineHit) return mainAgentReverseBlockMessage(inlineHit);
-      }
-
-      if (scriptContent) {
-        const fileHit = detectReverseOrFontScriptReason(scriptContent);
-        if (fileHit) return mainAgentReverseBlockMessage(fileHit);
-      }
-
-      return null;
-    });
-  }
-
   return null;
 }
 
@@ -1232,6 +1113,74 @@ function isResolvedPathInsideDir(targetAbs: string, dirAbs: string): boolean {
   return normTarget === normDir || normTarget.startsWith(`${normDir}${sep}`);
 }
 
+function expandSystemPathCandidate(rawPath: string): string {
+  let expanded = expandHomeVariables(rawPath.trim());
+  if (process.platform === 'win32') {
+    const winRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    expanded = expanded
+      .replace(/%SystemRoot%/gi, winRoot)
+      .replace(/\$\{?SystemRoot\}?/gi, winRoot)
+      .replace(/\$env:SystemRoot\b/gi, winRoot)
+      .replace(/%WINDIR%/gi, winRoot)
+      .replace(/\$\{?WINDIR\}?/gi, winRoot)
+      .replace(/\$env:WINDIR\b/gi, winRoot);
+    const msys = expanded.match(/^\/([a-zA-Z])(?:\/(.*))?$/);
+    if (msys) {
+      expanded = `${msys[1].toUpperCase()}:/${msys[2] ?? ''}`;
+    }
+  }
+  return expanded;
+}
+
+function resolveSystemReadCandidateAbs(rawPath: string, cwd: string): string {
+  const expanded = expandSystemPathCandidate(rawPath);
+  if (!expanded) return '';
+  return path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(cwd, expanded);
+}
+
+/**
+ * Check whether `targetAbs` resolves inside the read-only system allowlist:
+ * - OS system font dirs (`%SystemRoot%\Fonts`, `/System/Library/Fonts`, `/Library/Fonts`, `/usr/share/fonts`)
+ * - Paper Cup global tool cache (`<homeDir>/tools`)
+ * - Paper Cup global adapters (`<homeDir>/adapters`)
+ * Always runs `isRestrictedSecretPath` first and rejects symlinks escaping outside allowlisted dirs.
+ */
+export function isPathInsideSystemReadAllowlist(
+  targetAbs: string,
+  homeDir?: string | null
+): boolean {
+  if (!targetAbs || typeof targetAbs !== 'string') return false;
+  const expanded = expandSystemPathCandidate(targetAbs);
+  if (!expanded || !path.isAbsolute(expanded)) return false;
+
+  const resolved = path.resolve(expanded);
+  const secretBase = path.dirname(resolved) || resolved;
+  if (isRestrictedSecretPath(resolved, secretBase)) {
+    return false;
+  }
+
+  const realTarget = resolveRealPathWithAncestors(resolved);
+  const realSecretBase = path.dirname(realTarget) || realTarget;
+  if (realTarget !== resolved && isRestrictedSecretPath(realTarget, realSecretBase)) {
+    return false;
+  }
+
+  const resolvedHome = homeDir === undefined ? resolveHomeDir() : homeDir;
+  const allowDirs = getSystemReadAllowlistDirs(resolvedHome);
+  for (const dir of allowDirs) {
+    if (isSymlinkPath(dir)) continue;
+    const absDir = path.resolve(dir);
+    const realDir = resolveRealPathWithAncestors(absDir);
+    if (
+      (isResolvedPathInsideDir(resolved, absDir) || isResolvedPathInsideDir(resolved, realDir)) &&
+      isResolvedPathInsideDir(realTarget, realDir)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Resolve `rawPath` (including symlinks/junctions) and check whether it stays inside any
  * explicit `skillReadRoots` directory.
@@ -1300,17 +1249,18 @@ export function isPathInsideSkillReadRoots(
   return false;
 }
 
-export function resolveSkillReadFallbackPath(
+function resolveSkillFallbackEntry(
   rawPath: string,
   cwd: string,
-  skillReadRoots?: readonly string[]
+  skillReadRoots: readonly string[] | undefined,
+  kind: 'file' | 'dir'
 ): string | null {
   if (!skillReadRoots || skillReadRoots.length === 0) return null;
   const trimmed = String(rawPath ?? '').trim();
   if (!trimmed) return null;
 
   const directResolved = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(cwd, trimmed);
-  if (fs.existsSync(directResolved)) {
+  if (fs.existsSync(directResolved) || isSymlinkPath(directResolved)) {
     return null;
   }
 
@@ -1340,28 +1290,36 @@ export function resolveSkillReadFallbackPath(
     }
     if (lastMatchIdx >= 0 && lastMatchIdx < segments.length - 1) {
       suffixSegs = segments.slice(lastMatchIdx + 1);
+    } else if (kind === 'dir' && lastMatchIdx === segments.length - 1 && !segments.includes('..')) {
+      suffixSegs = [];
     } else if (!segments.includes('..')) {
       const firstLow = segments[0].toLowerCase();
-      if ((segments.length === 1 && firstLow === 'skill.md') || firstLow === 'references') {
+      if (kind === 'file' ? (segments.length === 1 && firstLow === 'skill.md') || firstLow === 'references' : firstLow === 'references') {
         suffixSegs = segments;
       }
     }
 
-    if (!suffixSegs || suffixSegs.length === 0) continue;
+    if (suffixSegs === null) continue;
+    if (kind === 'file' && suffixSegs.length === 0) continue;
     if (suffixSegs.some((seg) => seg === '..' || seg === '.' || seg.includes(':'))) continue;
 
-    const candidate = path.resolve(realRoot, ...suffixSegs);
+    const candidate = suffixSegs.length > 0 ? path.resolve(realRoot, ...suffixSegs) : realRoot;
     if (!fs.existsSync(candidate)) continue;
     let realCandidate: string;
     try {
       realCandidate = fs.realpathSync(candidate);
-      if (!fs.statSync(realCandidate).isFile()) continue;
+      const st = fs.statSync(realCandidate);
+      if (kind === 'file' ? !st.isFile() : !st.isDirectory()) continue;
     } catch {
       continue;
     }
 
-    const relFromRoot = path.relative(realRoot, realCandidate);
-    if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+    if (kind === 'file') {
+      const relFromRoot = path.relative(realRoot, realCandidate);
+      if (!relFromRoot || relFromRoot.startsWith('..') || path.isAbsolute(relFromRoot)) {
+        continue;
+      }
+    } else if (!isResolvedPathInsideDir(realCandidate, realRoot)) {
       continue;
     }
     if (isRestrictedSecretPath(realCandidate, cwd)) {
@@ -1371,6 +1329,91 @@ export function resolveSkillReadFallbackPath(
   }
 
   return null;
+}
+
+export function resolveSkillReadFallbackPath(
+  rawPath: string,
+  cwd: string,
+  skillReadRoots?: readonly string[]
+): string | null {
+  return resolveSkillFallbackEntry(rawPath, cwd, skillReadRoots, 'file');
+}
+
+function resolveNormalizedSkillReadPath(
+  rawPath: string,
+  cwd: string,
+  skillReadRoots?: readonly string[]
+): string | null {
+  if (!rawPath || !isPathInsideSkillReadRoots(rawPath, cwd, skillReadRoots)) {
+    return null;
+  }
+  let candidate = expandHomeVariables(rawPath.trim());
+  if (process.platform === 'win32') {
+    const msys = candidate.match(/^\/([a-zA-Z])(?:\/(.*))?$/);
+    if (msys) {
+      candidate = `${msys[1].toUpperCase()}:/${msys[2] ?? ''}`;
+    }
+  }
+  const resolved = path.isAbsolute(candidate) ? path.resolve(candidate) : path.resolve(cwd, candidate);
+  const realTarget = resolveRealPathWithAncestors(resolved);
+  if (isRestrictedSecretPath(realTarget, cwd)) {
+    return null;
+  }
+  return realTarget;
+}
+
+function checkDirectoryReadGuard(
+  rawPath: string,
+  cwd: string,
+  verb: 'listing' | 'searching',
+  homeDir: string | null | undefined,
+  skillReadRoots?: readonly string[]
+): string | null {
+  const p = String(rawPath ?? '').trim();
+  if (!p) return null;
+  if (isRestrictedSecretPath(p, cwd)) {
+    return `Security guard: ${verb} credential directory "${p}" is prohibited.`;
+  }
+  const systemCandidate = resolveSystemReadCandidateAbs(p, cwd);
+  if (
+    !isPathInsideWorkspace(p, cwd) &&
+    !isPathInsideSkillReadRoots(p, cwd, skillReadRoots) &&
+    !isPathInsideSystemReadAllowlist(systemCandidate, homeDir)
+  ) {
+    const fallbackDir = resolveSkillFallbackEntry(p, cwd, skillReadRoots, 'dir');
+    if (!fallbackDir) {
+      return `Security guard: ${verb} directory "${p}" outside active workspace is prohibited. Use workspace-relative paths or active skill directories.`;
+    }
+  }
+  return null;
+}
+
+function resolveDirectoryReadParams<T extends Record<string, any>>(
+  params: T,
+  cwd: string,
+  homeDir: string | null | undefined,
+  skillReadRoots?: readonly string[]
+): T {
+  const p = String(params?.path ?? '').trim();
+  if (!p) {
+    return params;
+  }
+  const fallbackDir = resolveSkillFallbackEntry(p, cwd, skillReadRoots, 'dir');
+  if (fallbackDir) {
+    return { ...params, path: fallbackDir };
+  }
+  if (isPathInsideWorkspace(p, cwd)) {
+    return params;
+  }
+  const skillResolved = resolveNormalizedSkillReadPath(p, cwd, skillReadRoots);
+  if (skillResolved) {
+    return { ...params, path: skillResolved };
+  }
+  const systemCandidate = resolveSystemReadCandidateAbs(p, cwd);
+  if (systemCandidate && isPathInsideSystemReadAllowlist(systemCandidate, homeDir)) {
+    return { ...params, path: systemCandidate };
+  }
+  return params;
 }
 
 export function createGuardedBuiltinToolDefinitions(
@@ -1390,7 +1433,7 @@ export function createGuardedBuiltinToolDefinitions(
       : maxBashTimeoutSec;
   const homeDir = options?.homeDir;
   const skillReadRoots = options?.skillReadRoots;
-  const agentRole = options?.agentRole ?? 'subagent';
+  const supportsImageInput = options?.supportsImageInput;
   const defs: ToolDefinition<any, any>[] = [];
 
   for (const name of toolNames) {
@@ -1405,11 +1448,22 @@ export function createGuardedBuiltinToolDefinitions(
             if (isRestrictedSecretPath(p, cwd)) {
               return `Security guard: reading credential/secret file "${params?.path}" is prohibited.`;
             }
-            if (!isPathInsideWorkspace(p, cwd) && !isPathInsideSkillReadRoots(p, cwd, skillReadRoots)) {
+            const systemCandidate = p ? resolveSystemReadCandidateAbs(p, cwd) : '';
+            if (
+              !isPathInsideWorkspace(p, cwd) &&
+              !isPathInsideSkillReadRoots(p, cwd, skillReadRoots) &&
+              !isPathInsideSystemReadAllowlist(systemCandidate, homeDir)
+            ) {
               const fallback = resolveSkillReadFallbackPath(p, cwd, skillReadRoots);
               if (!fallback) {
                 return `Security guard: reading path "${params?.path}" outside active workspace is prohibited. Use workspace-relative paths or active skill directories.`;
               }
+            }
+            if (supportsImageInput && RASTER_IMAGE_EXT_RE.test(p.trim()) && !supportsImageInput()) {
+              return (
+                `Model capability guard: reading raster image "${params?.path}" is blocked because the current active model does not support image input (supportsImage=false). ` +
+                `Do not read binary image files directly; inspect structured diagnostics in smoke/report.json and driver.stdout.log, or rely on vision_model via vn_smoke_test.`
+              );
             }
             return null;
           },
@@ -1418,7 +1472,22 @@ export function createGuardedBuiltinToolDefinitions(
           (params) => {
             const rawPath = String(params?.path ?? '');
             const fallback = resolveSkillReadFallbackPath(rawPath, cwd, skillReadRoots);
-            return fallback ? { ...params, path: fallback } : params;
+            if (fallback) {
+              return { ...params, path: fallback };
+            }
+            if (rawPath && !isPathInsideWorkspace(rawPath, cwd)) {
+              const skillResolved = resolveNormalizedSkillReadPath(rawPath, cwd, skillReadRoots);
+              if (skillResolved) {
+                return { ...params, path: skillResolved };
+              }
+              if (!isPathInsideSkillReadRoots(rawPath, cwd, skillReadRoots)) {
+                const systemCandidate = resolveSystemReadCandidateAbs(rawPath, cwd);
+                if (systemCandidate && isPathInsideSystemReadAllowlist(systemCandidate, homeDir)) {
+                  return { ...params, path: systemCandidate };
+                }
+              }
+            }
+            return params;
           }
         )
       );
@@ -1438,21 +1507,6 @@ export function createGuardedBuiltinToolDefinitions(
             }
             const protectedReason = detectBlockedProtectedFilePath(p, cwd, 'edit', homeDir);
             if (protectedReason) return protectedReason;
-            if (agentRole === 'main') {
-              const editFragments: string[] = [];
-              if (typeof params?.newText === 'string') editFragments.push(params.newText);
-              if (Array.isArray(params?.edits)) {
-                for (const item of params.edits) {
-                  if (typeof item?.newText === 'string') editFragments.push(item.newText);
-                }
-              }
-              const roleReason = detectBlockedMainAgentReverseOrFontAction(
-                'edit',
-                { path: p, newText: editFragments.join('\n') },
-                cwd
-              );
-              if (roleReason) return roleReason;
-            }
             return null;
           },
           getKnownSecrets,
@@ -1461,6 +1515,7 @@ export function createGuardedBuiltinToolDefinitions(
       );
     } else if (name === 'write') {
       const def = createWriteToolDefinition(cwd);
+      const onPostWriteNotice = options?.onPostWriteNotice;
       defs.push(
         wrapToolWithGuard(
           cwd,
@@ -1475,18 +1530,56 @@ export function createGuardedBuiltinToolDefinitions(
             }
             const protectedReason = detectBlockedProtectedFilePath(p, cwd, 'write', homeDir);
             if (protectedReason) return protectedReason;
-            if (agentRole === 'main') {
-              const roleReason = detectBlockedMainAgentReverseOrFontAction(
-                'write',
-                { path: p, content: typeof params?.content === 'string' ? params.content : undefined },
-                cwd
-              );
-              if (roleReason) return roleReason;
-            }
             return null;
           },
           getKnownSecrets,
-          maxInline
+          maxInline,
+          undefined,
+          onPostWriteNotice
+            ? {
+                beforeRun: (params) => ({
+                  state: resolveWorkspaceRelPosix(String(params?.path ?? ''), cwd),
+                }),
+                afterRun: (res, state) => {
+                  const relPosix = typeof state === 'string' ? state : '';
+                  if (!relPosix || !res || typeof res !== 'object' || res.isError) {
+                    return res;
+                  }
+                  const notice = onPostWriteNotice(relPosix);
+                  if (!notice || typeof notice !== 'string' || !notice.trim()) {
+                    return res;
+                  }
+                  const content: any[] = Array.isArray(res.content) ? res.content : [];
+                  let lastTextIdx = -1;
+                  for (let i = content.length - 1; i >= 0; i--) {
+                    if (content[i]?.type === 'text' && typeof content[i].text === 'string') {
+                      lastTextIdx = i;
+                      break;
+                    }
+                  }
+                  const nextContent =
+                    lastTextIdx >= 0
+                      ? content.map((part, idx) =>
+                          idx === lastTextIdx ? { ...part, text: `${part.text}\n\n${notice}` } : part
+                        )
+                      : [...content, { type: 'text' as const, text: notice }];
+                  return {
+                    ...res,
+                    content: nextContent,
+                    ...(res.structuredContent &&
+                    typeof res.structuredContent === 'object' &&
+                    typeof res.structuredContent.output === 'string'
+                      ? {
+                          structuredContent: {
+                            ...res.structuredContent,
+                            output: `${res.structuredContent.output}\n\n${notice}`,
+                          },
+                        }
+                      : {}),
+                  };
+                },
+              }
+            : undefined
         )
       );
     } else if (name === 'bash') {
@@ -1533,10 +1626,6 @@ export function createGuardedBuiltinToolDefinitions(
             if (procReason) return `Security guard: ${procReason}`;
             const extWriteReason = detectBlockedExternalWriteCommand(cmd, cwd);
             if (extWriteReason) return `Security guard: ${extWriteReason}`;
-            if (agentRole === 'main') {
-              const roleReason = detectBlockedMainAgentReverseOrFontAction('bash', { command: cmd }, cwd);
-              if (roleReason) return roleReason;
-            }
             return null;
           },
           getKnownSecrets,
@@ -1628,18 +1717,10 @@ export function createGuardedBuiltinToolDefinitions(
         wrapToolWithGuard(
           cwd,
           def,
-          (params) => {
-            const p = String(params?.path ?? '').trim();
-            if (p && isRestrictedSecretPath(p, cwd)) {
-              return `Security guard: listing credential directory "${p}" is prohibited.`;
-            }
-            if (p && !isPathInsideWorkspace(p, cwd)) {
-              return `Security guard: listing directory "${p}" outside active workspace is prohibited. Use workspace-relative paths.`;
-            }
-            return null;
-          },
+          (params) => checkDirectoryReadGuard(params?.path, cwd, 'listing', homeDir, skillReadRoots),
           getKnownSecrets,
-          maxInline
+          maxInline,
+          (params) => resolveDirectoryReadParams(params, cwd, homeDir, skillReadRoots)
         )
       );
     } else if (name === 'find') {
@@ -1648,18 +1729,10 @@ export function createGuardedBuiltinToolDefinitions(
         wrapToolWithGuard(
           cwd,
           def,
-          (params) => {
-            const p = String(params?.path ?? '').trim();
-            if (p && isRestrictedSecretPath(p, cwd)) {
-              return `Security guard: searching credential directory "${p}" is prohibited.`;
-            }
-            if (p && !isPathInsideWorkspace(p, cwd)) {
-              return `Security guard: searching directory "${p}" outside active workspace is prohibited. Use workspace-relative paths.`;
-            }
-            return null;
-          },
+          (params) => checkDirectoryReadGuard(params?.path, cwd, 'searching', homeDir, skillReadRoots),
           getKnownSecrets,
-          maxInline
+          maxInline,
+          (params) => resolveDirectoryReadParams(params, cwd, homeDir, skillReadRoots)
         )
       );
     }

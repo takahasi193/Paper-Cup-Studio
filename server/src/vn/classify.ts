@@ -311,12 +311,18 @@ function attrSource(line: string, tagName: string, rules: ClassifyRules): string
   return '';
 }
 
+const PLAIN_CONFIG_EXTS = new Set(['.xml', '.ini', '.cfg']);
+const CONFIG_FONT_DECL_RE =
+  /^(?:<(face|faceruby|f\d+)(?:\s[^>]*)?>[^<>]*<\/\1>|(?:font_name|face)\s*=.*)$/i;
+
 function classifyPlain(filePath: string, text: string): TextLine[] {
   const records: TextLine[] = [];
+  const isConfigFile = PLAIN_CONFIG_EXTS.has(path.extname(filePath).toLowerCase());
   const { lines } = splitLines(text);
   lines.forEach((line, idx) => {
     const stripped = line.trim();
     if (!stripped) return;
+    if (isConfigFile && CONFIG_FONT_DECL_RE.test(stripped)) return;
     const source = skeletonBody(lexInline(stripped, 'kag'), false);
     if (source) {
       records.push({ id: `${filePath}#${idx + 1}`, file: filePath, line: idx + 1, scene: '', speaker: '', kind: 'say', source });

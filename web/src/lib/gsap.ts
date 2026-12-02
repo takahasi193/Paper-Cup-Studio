@@ -17,6 +17,7 @@ export function prefersReducedMotion(): boolean {
 interface UseGsapDetailsOptions {
   controlledOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
+  lazy?: boolean;
 }
 
 /**
@@ -29,6 +30,15 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
   const chevronRef = React.useRef<SVGSVGElement>(null);
   const isClosingRef = React.useRef(false);
   const prevControlledRef = React.useRef(options?.controlledOpen);
+  const onOpenChangeRef = React.useRef(options?.onOpenChange);
+  onOpenChangeRef.current = options?.onOpenChange;
+
+  const lazy = Boolean(options?.lazy);
+  const [isContentMounted, setIsContentMounted] = React.useState(
+    () => !lazy || Boolean(options?.controlledOpen)
+  );
+  const pendingOpenAnimRef = React.useRef(false);
+  const wasOpenRef = React.useRef(Boolean(options?.controlledOpen));
 
   const animateOpen = React.useCallback(() => {
     const body = bodyRef.current;
@@ -46,6 +56,7 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
 
     if (!body) return;
     gsap.killTweensOf(body);
+    gsap.set(body, { clearProps: 'height,opacity,overflow' });
     const targetHeight = body.scrollHeight;
     if (reduced) {
       gsap.fromTo(
@@ -90,7 +101,11 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
     if (!body) {
       isClosingRef.current = false;
       details.open = false;
-      options?.onOpenChange?.(false);
+      wasOpenRef.current = false;
+      if (lazy) {
+        setIsContentMounted(false);
+      }
+      onOpenChangeRef.current?.(false);
       return;
     }
 
@@ -108,12 +123,29 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
         onComplete: () => {
           isClosingRef.current = false;
           details.open = false;
+          wasOpenRef.current = false;
           gsap.set(body, { clearProps: 'height,opacity,overflow' });
-          options?.onOpenChange?.(false);
+          if (lazy) {
+            setIsContentMounted(false);
+          }
+          onOpenChangeRef.current?.(false);
         },
       }
     );
-  }, [options]);
+  }, [lazy]);
+
+  React.useLayoutEffect(() => {
+    if (!isContentMounted || !pendingOpenAnimRef.current) return;
+    pendingOpenAnimRef.current = false;
+    animateOpen();
+  }, [isContentMounted, animateOpen]);
+
+  React.useEffect(() => {
+    return () => {
+      if (bodyRef.current) gsap.killTweensOf(bodyRef.current);
+      if (chevronRef.current) gsap.killTweensOf(chevronRef.current);
+    };
+  }, []);
 
   // Sync controlled `open` changes (e.g. ThinkingBlock auto-open/collapse on stream)
   React.useEffect(() => {
@@ -127,11 +159,17 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
 
     if (options.controlledOpen && !details.open) {
       details.open = true;
-      animateOpen();
+      wasOpenRef.current = true;
+      if (lazy && !isContentMounted) {
+        pendingOpenAnimRef.current = true;
+        setIsContentMounted(true);
+      } else {
+        animateOpen();
+      }
     } else if (!options.controlledOpen && details.open) {
       animateClose();
     }
-  }, [animateClose, animateOpen, options?.controlledOpen]);
+  }, [animateClose, animateOpen, isContentMounted, lazy, options?.controlledOpen]);
 
   // Sync initial chevron angle if initially open
   React.useLayoutEffect(() => {
@@ -153,8 +191,14 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
         isClosingRef.current = false;
         gsap.killTweensOf(bodyRef.current);
         details.open = true;
-        animateOpen();
-        options?.onOpenChange?.(true);
+        wasOpenRef.current = true;
+        if (lazy && !isContentMounted) {
+          pendingOpenAnimRef.current = true;
+          setIsContentMounted(true);
+        } else {
+          animateOpen();
+        }
+        onOpenChangeRef.current?.(true);
         return;
       }
 
@@ -163,17 +207,40 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
         animateClose();
       }
     },
-    [animateClose, animateOpen, options]
+    [animateClose, animateOpen, isContentMounted, lazy]
   );
 
   const handleToggle = React.useCallback(() => {
     const details = detailsRef.current;
     if (!details || isClosingRef.current) return;
     if (details.open) {
-      animateOpen();
-      options?.onOpenChange?.(true);
+      if (wasOpenRef.current) return;
+      wasOpenRef.current = true;
+      if (lazy && !isContentMounted) {
+        pendingOpenAnimRef.current = true;
+        setIsContentMounted(true);
+      } else {
+        animateOpen();
+      }
+      onOpenChangeRef.current?.(true);
+    } else {
+      if (!wasOpenRef.current) return;
+      wasOpenRef.current = false;
+      if (bodyRef.current) {
+        gsap.killTweensOf(bodyRef.current);
+        gsap.set(bodyRef.current, { clearProps: 'height,opacity,overflow' });
+      }
+      if (chevronRef.current) {
+        gsap.killTweensOf(chevronRef.current);
+        gsap.set(chevronRef.current, { rotate: 0 });
+      }
+      if (lazy) {
+        pendingOpenAnimRef.current = false;
+        setIsContentMounted(false);
+      }
+      onOpenChangeRef.current?.(false);
     }
-  }, [animateOpen, options]);
+  }, [animateOpen, isContentMounted, lazy]);
 
   return {
     detailsRef,
@@ -181,5 +248,6 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
     chevronRef,
     handleSummaryClick,
     handleToggle,
+    isContentMounted,
   };
 }

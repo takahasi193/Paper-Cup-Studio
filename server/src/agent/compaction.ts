@@ -682,7 +682,7 @@ export function buildDomainCompactionInstructions(
     base = [
       'Paper Cup Visual Novel Localization Session — preserve these exact structured details:',
       '1. Goal & User Constraints: narrative POV, target style, patch mode, and any explicit user rules or overrides.',
-      '2. Current VN Pipeline Stage: exact stage reached (detect / unpack / classify / roster / plan / translate / post-QA / merge / writeback / smoke / accept / release) and what remains.',
+      '2. Current VN Pipeline Stage: exact stage reached (detect / unpack / classify / adapter_verify (or SC-probe smoke for Hook/Delta) / roster / plan / translate / post-QA / merge / writeback / smoke / accept / release) and what remains.',
       '3. Engine & Skill Status: detected VN engine, builtin vs learned/direct skill name, encoding, and control-tag pattern.',
       '4. Locked Character Roster & Glossary Decisions: exact locked character names, aliases, gender/pronouns, honorific rules, and key terminology decisions.',
       '5. Latest QA / Smoke Failure Root Causes & Blockers: exact ruleIds, failing batch IDs, file paths, and error messages.',

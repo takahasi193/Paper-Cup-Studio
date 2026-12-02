@@ -18,6 +18,11 @@ Following classic Galgame reverse-engineering practice:
    - Compiler-emitted helper/member functions of the same subsystem (e.g. loader, XOR decoder, decompressor) are usually placed consecutively in `.text`.
    - When a function contains heavy MSVC C++ template boilerplate (`std::wstring`/`std::vector`), verify its input/output buffers and caller arguments first instead of getting stuck reversing every internal utility instruction.
    - **Two-Step Algorithm Transcription**: First translate disassembly loops **1:1 instruction-by-instruction into literal Python** (matching shifts, masks, sign extension, and loop bounds) and pass the byte oracle; only refactor into high-level code afterward.
+   - **MSVC STL Boilerplate & Tail-Call Prologue Fingerprints**: Skip standard library copy wrappers rather than reversing their internals:
+     - `std::string` SSO capacity check: `cmp qword ptr [reg+0x18], 0xf` (x64) / `cmp dword ptr [reg+0x14], 0xf` (x86).
+     - `std::_Tree` / `std::map` `_Isnil` sentinel check: `cmp byte ptr [reg+0x19], 0` (x64) / `cmp byte ptr [reg+0xd], 0` (x86).
+     - `memcpy` / allocator copy wrappers: trace back to the caller in the main module (`callers_static_va`) to find the actual business consumer.
+     - Function entry after `int3` (`0xCC`) padding: a valid prologue right below `0xCC` padding may be preceded by a tail-call `jmp [rax+...]` without a `ret` instruction.
 
 ## 2. PE VA / RVA / File-Offset Invariant
 

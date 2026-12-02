@@ -161,6 +161,7 @@ export interface SmokeReport {
   screenshots: SmokeCapturedFrame[];
   diagnosticsDir?: string;
   diagnosticsFiles?: string[];
+  unverifiedRender?: boolean;
   vision?: {
     status: 'checked' | 'skipped';
     reason?: string;
@@ -196,6 +197,7 @@ export function readPreTranslateSmokeRecord(workspace: string): PreTranslateSmok
 export interface SmokeTestConfig {
   enabled: boolean;
   visionEnabled: boolean;
+  visionModel: string;
   textractorPath: string;
   localeEmulatorPath: string;
   timeoutSec: number;
@@ -234,6 +236,7 @@ export interface SmokeConfigState {
 export const DEFAULT_SMOKE_CONFIG: SmokeTestConfig = {
   enabled: false,
   visionEnabled: true,
+  visionModel: '',
   textractorPath: '',
   localeEmulatorPath: '',
   timeoutSec: 90,
@@ -261,6 +264,12 @@ export function normalizeSmokeConfig(
   return {
     enabled: typeof src.enabled === 'boolean' ? src.enabled : base.enabled,
     visionEnabled: typeof src.visionEnabled === 'boolean' ? src.visionEnabled : base.visionEnabled,
+    visionModel:
+      typeof src.visionModel === 'string'
+        ? src.visionModel.trim()
+        : src.visionModel === null
+          ? ''
+          : base.visionModel,
     textractorPath:
       src.textractorPath !== undefined ? normalizePathInput(src.textractorPath) : base.textractorPath,
     localeEmulatorPath:
@@ -269,7 +278,7 @@ export function normalizeSmokeConfig(
         : base.localeEmulatorPath,
     timeoutSec: clampInt(src.timeoutSec, base.timeoutSec, 15, 300),
     advanceSteps: clampInt(src.advanceSteps, base.advanceSteps, 3, 100),
-    maxScreenshots: clampInt(src.maxScreenshots, base.maxScreenshots, 1, 6),
+    maxScreenshots: clampInt(src.maxScreenshots, base.maxScreenshots, 1, 12),
     maxRepairRounds: clampInt(src.maxRepairRounds, base.maxRepairRounds, 0, 5),
   };
 }
@@ -319,6 +328,8 @@ export function loadWorkspaceSmokeOverride(workspace: string): SmokeOverrideConf
   if (enabled !== undefined) out.enabled = enabled;
   const visionEnabled = pickTomlBool(tbl, 'vision_enabled', 'visionEnabled');
   if (visionEnabled !== undefined) out.visionEnabled = visionEnabled;
+  const visionModel = pickTomlString(tbl, 'vision_model', 'visionModel');
+  if (visionModel !== undefined) out.visionModel = visionModel;
   const textractorPath = pickTomlString(tbl, 'textractor_path', 'textractorPath');
   if (textractorPath !== undefined) out.textractorPath = textractorPath;
   const localeEmulatorPath = pickTomlString(tbl, 'locale_emulator_path', 'localeEmulatorPath');
@@ -327,7 +338,7 @@ export function loadWorkspaceSmokeOverride(workspace: string): SmokeOverrideConf
   if (timeoutSec !== undefined) out.timeoutSec = timeoutSec;
   const advanceSteps = pickTomlInt(tbl, 3, 100, 'advance_steps', 'advanceSteps');
   if (advanceSteps !== undefined) out.advanceSteps = advanceSteps;
-  const maxScreenshots = pickTomlInt(tbl, 1, 6, 'max_screenshots', 'maxScreenshots');
+  const maxScreenshots = pickTomlInt(tbl, 1, 12, 'max_screenshots', 'maxScreenshots');
   if (maxScreenshots !== undefined) out.maxScreenshots = maxScreenshots;
   const maxRepairRounds = pickTomlInt(tbl, 0, 5, 'max_repair_rounds', 'maxRepairRounds');
   if (maxRepairRounds !== undefined) out.maxRepairRounds = maxRepairRounds;

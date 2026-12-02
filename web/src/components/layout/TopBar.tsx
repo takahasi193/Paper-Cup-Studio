@@ -213,8 +213,8 @@ export function TopBar({
           aria-pressed={isDesktopEngineering ? isEngineeringOpen : undefined}
           aria-expanded={!isDesktopEngineering ? isEngineeringOpen : undefined}
           aria-controls={!isDesktopEngineering ? engineeringDrawerId : undefined}
-          aria-label="工程画像面板"
-          title="工程画像"
+          aria-label="工程状态面板"
+          title="工程状态"
           className={cn(
             'relative inline-flex size-8 items-center justify-center rounded-lg border transition-colors cursor-pointer',
             isEngineeringOpen

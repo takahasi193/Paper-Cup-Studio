@@ -162,37 +162,49 @@ def is_excluded_slot_char(ch: str) -> bool:
 
 def build_sjis_fullwidth_slot_pool(target_set: Set[int]) -> List[int]:
     """
-    Build a deterministic pool of valid 2-byte JIS X 0208 Level-2 CP932 Kanji slots
-    ordered from the rarest tail (0xEAA4) downwards toward 0x989F.
+    Build a deterministic 2-tier pool of valid 2-byte CP932 Kanji slots:
+    - Tier 1: JIS X 0208 Level-2 (0xEAA4 down to 0x989F)
+    - Tier 2: unused JIS X 0208 Level-1 Kanji (0x9872 down to 0x889F),
+      skipping any codepoint present in target_set or excluded ranges.
     """
     slots: List[int] = []
     seen_slot_cps: Set[int] = set()
-    lead_bytes = list(range(0xEA, 0xDF, -1)) + list(range(0x9F, 0x97, -1))
-    for b1 in lead_bytes:
-        b2_hi = 0xA4 if b1 == 0xEA else 0xFC
-        b2_lo = 0x9F if b1 == 0x98 else 0x40
-        for b2 in range(b2_hi, b2_lo - 1, -1):
-            if b2 == 0x7F:
-                continue
-            raw = bytes([b1, b2])
-            try:
-                ch = raw.decode("cp932")
-            except UnicodeDecodeError:
-                continue
-            if len(ch) != 1:
-                continue
-            cp = ord(ch)
-            if cp > 0xFFFF or cp in target_set or cp in seen_slot_cps:
-                continue
-            if is_excluded_slot_char(ch):
-                continue
-            try:
-                if ch.encode("cp932") != raw:
+
+    def try_append_range(lead_bytes: List[int], hi_lead: int, hi_trail: int, lo_lead: int, lo_trail: int) -> None:
+        for b1 in lead_bytes:
+            b2_hi = hi_trail if b1 == hi_lead else 0xFC
+            b2_lo = lo_trail if b1 == lo_lead else 0x40
+            for b2 in range(b2_hi, b2_lo - 1, -1):
+                if b2 == 0x7F:
                     continue
-            except UnicodeEncodeError:
-                continue
-            seen_slot_cps.add(cp)
-            slots.append(cp)
+                raw = bytes([b1, b2])
+                try:
+                    ch = raw.decode("cp932")
+                except UnicodeDecodeError:
+                    continue
+                if len(ch) != 1:
+                    continue
+                cp = ord(ch)
+                if cp > 0xFFFF or cp in target_set or cp in seen_slot_cps:
+                    continue
+                if is_excluded_slot_char(ch):
+                    continue
+                try:
+                    if ch.encode("cp932") != raw:
+                        continue
+                except UnicodeEncodeError:
+                    continue
+                seen_slot_cps.add(cp)
+                slots.append(cp)
+
+    # Tier 1: JIS X 0208 Level-2 (0xEAA4 down to 0x989F)
+    tier1_leads = list(range(0xEA, 0xDF, -1)) + list(range(0x9F, 0x97, -1))
+    try_append_range(tier1_leads, 0xEA, 0xA4, 0x98, 0x9F)
+
+    # Tier 2: unused JIS X 0208 Level-1 Kanji (0x9872 down to 0x889F)
+    tier2_leads = list(range(0x98, 0x87, -1))
+    try_append_range(tier2_leads, 0x98, 0x72, 0x88, 0x9F)
+
     return slots
 
 
@@ -284,11 +296,48 @@ def draw_scaled_via_decomposing(
     rec.replay(tpen)
 
 
+def rewrite_private_family(base: TTFont, private_family: str) -> None:
+    if "name" not in base:
+        return
+    name_table = base["name"]
+    target_ids = (1, 4, 6, 16)
+    existing_keys = [
+        (rec.nameID, rec.platformID, rec.platEncID, rec.langID)
+        for rec in name_table.names
+        if rec.nameID in target_ids
+    ]
+    for nid, pid, eid, lid in existing_keys:
+        try:
+            name_table.setName(private_family, nid, pid, eid, lid)
+        except Exception:
+            name_table.removeNames(nameID=nid, platformID=pid, platEncID=eid, langID=lid)
+    for nid in target_ids:
+        for lang_id in (0x0409, 0x0411):
+            name_table.setName(private_family, nid, 3, 1, lang_id)
+
+
+def select_primary_cjk_ttc_face(ttc: TTCollection) -> TTFont:
+    if not ttc.fonts:
+        raise ValueError("Empty TTC collection.")
+    best_idx = 0
+    best_score = (-1, -1, -1)
+    for idx, face in enumerate(ttc.fonts):
+        cmap = face.getBestCmap() or {}
+        cjk_hits = sum(1 for cp in (0x4E2D, 0x6F22) if cp in cmap)
+        is_fixed = 1 if ("post" in face and int(getattr(face["post"], "isFixedPitch", 0) or 0) != 0) else 0
+        score = (cjk_hits, is_fixed, -idx)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+    return ttc.fonts[best_idx]
+
+
 def patch_single_ttfont(
     base: TTFont,
     fb: TTFont,
     target_codepoints: List[int],
     remap_mode: str = "none",
+    private_family: Optional[str] = None,
 ) -> Tuple[int, int, str, Dict[str, str], int]:
     base_upm = int(base["head"].unitsPerEm)
     fb_upm = int(fb["head"].unitsPerEm)
@@ -440,6 +489,8 @@ def patch_single_ttfont(
         base["CFF "].cff.topDictIndex[0].charset = glyph_order
     ensure_unicode_cmap_tables(base, added_map, slot_remap)
     update_os2_flags(base)
+    if private_family:
+        rewrite_private_family(base, private_family)
 
     base_family = extract_family_name(base)
     return len(added_map), still_missing_count, base_family, char_map, overflow_count
@@ -478,7 +529,13 @@ def main() -> int:
         help="Optional CP932 fullwidth slot remapping mode (default: none)",
     )
     parser.add_argument("--remap-out", default=None, help="Optional output path for char_remap.json")
+    parser.add_argument(
+        "--private-family",
+        default=None,
+        help="Optional private family name; rewrites nameID 1/4/6/16 and extracts primary CJK face from .ttc as standalone .ttf",
+    )
     args = parser.parse_args()
+    private_family = args.private_family.strip() if args.private_family and args.private_family.strip() else None
 
     target_codepoints = collect_target_codepoints(args.charset_file, args.include_gb2312)
     fb_font, fb_ttc = open_fallback_font(args.fallback_font)
@@ -490,7 +547,28 @@ def main() -> int:
     overflow_count = 0
     try:
         is_base_ttc = args.base_font.lower().endswith(".ttc")
-        if is_base_ttc:
+        if is_base_ttc and private_family:
+            base_ttc = TTCollection(args.base_font)
+            try:
+                chosen_face = select_primary_cjk_ttc_face(base_ttc)
+                total_added, total_missing, base_family, char_map, overflow_count = patch_single_ttfont(
+                    chosen_face,
+                    fb_font,
+                    target_codepoints,
+                    remap_mode=args.remap_mode,
+                    private_family=private_family,
+                )
+                chosen_face.save(tmp_out)
+            finally:
+                base_ttc.close()
+            os.replace(tmp_out, args.out_font)
+            verify_font = TTFont(args.out_font)
+            try:
+                if not (verify_font.getBestCmap() or {}):
+                    raise ValueError("Verification failed: patched private TTF has empty cmap.")
+            finally:
+                verify_font.close()
+        elif is_base_ttc:
             base_ttc = TTCollection(args.base_font)
             total_added = 0
             total_missing = 0
@@ -520,7 +598,11 @@ def main() -> int:
             base_font = TTFont(args.base_font)
             try:
                 total_added, total_missing, base_family, char_map, overflow_count = patch_single_ttfont(
-                    base_font, fb_font, target_codepoints, remap_mode=args.remap_mode
+                    base_font,
+                    fb_font,
+                    target_codepoints,
+                    remap_mode=args.remap_mode,
+                    private_family=private_family,
                 )
                 base_font.save(tmp_out)
             finally:

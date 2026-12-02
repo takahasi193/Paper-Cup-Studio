@@ -1289,6 +1289,7 @@
 
   /* Responsive GFM Table with Sticky Headers */
   .pc-md-table-wrap {
+    position: relative;
     margin-block: 0.75em;
     overflow: auto;
     max-inline-size: 100%;

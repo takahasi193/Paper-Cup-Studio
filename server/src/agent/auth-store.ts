@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
-import type { DiscoveredLiveModel } from './provider-discovery.js';
+import type { DiscoveredLiveModel, ModelInputModality } from './provider-discovery.js';
 
 export interface PersistedProviderAuth {
   apiKey?: string;
@@ -112,10 +112,26 @@ export function normalizePersistedAuthState(raw: unknown): PersistedApiAuthState
           if (!id || seenLive.has(id)) continue;
           if (typeof rec.name !== 'string' || typeof rec.reasoning !== 'boolean') continue;
           seenLive.add(id);
+          const contextWindow =
+            typeof rec.contextWindow === 'number' &&
+            Number.isFinite(rec.contextWindow) &&
+            Number.isInteger(rec.contextWindow) &&
+            rec.contextWindow >= 2048
+              ? rec.contextWindow
+              : undefined;
+          let input: ModelInputModality[] | undefined;
+          if (Array.isArray(rec.input)) {
+            const hasImage = rec.input.includes('image');
+            const hasText = rec.input.includes('text');
+            if (hasImage) input = ['text', 'image'];
+            else if (hasText) input = ['text'];
+          }
           liveModels.push({
             id,
             name: rec.name.trim() || id,
             reasoning: rec.reasoning,
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(input !== undefined ? { input } : {}),
           });
           if (liveModels.length >= MAX_LIVE_MODELS_PER_PROVIDER) break;
         }

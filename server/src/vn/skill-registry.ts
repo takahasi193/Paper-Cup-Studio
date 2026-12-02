@@ -968,6 +968,107 @@ function assertCleanExportContent(label: string, text: string): void {
   }
 }
 
+const MAX_AUDIT_FILES = 2048;
+const MAX_AUDIT_TEXT_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Audit a directory before exporting/promoting a skill or adapter package.
+ * Reuses `SECRET_RE` / `SECRET_PAIR_RE`, `MACHINE_PATH_PATTERNS`, and symlink checks
+ * to block symlinks, path escapes, credentials, machine-local paths, and draft markers.
+ */
+export function auditExportDirectorySafety(dirPath: string): { ok: boolean; errors: string[] } {
+  const errors: string[] = [];
+  if (!dirPath || !dirPath.trim()) {
+    return { ok: false, errors: ['导出目录路径为空'] };
+  }
+  if (isSymlinkSafe(dirPath)) {
+    return { ok: false, errors: [`导出目录不能是符号链接：${dirPath}`] };
+  }
+  if (!fs.existsSync(dirPath)) {
+    return { ok: false, errors: [`导出目录不存在：${dirPath}`] };
+  }
+  let rootSt: fs.Stats;
+  try {
+    rootSt = fs.statSync(dirPath);
+  } catch (err) {
+    return { ok: false, errors: [`无法读取导出目录：${(err as Error).message}`] };
+  }
+  if (!rootSt.isDirectory()) {
+    return { ok: false, errors: [`导出路径不是目录：${dirPath}`] };
+  }
+
+  const rootReal = realpathSafe(dirPath);
+  let fileCount = 0;
+
+  const walk = (curDir: string): void => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(curDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch (err) {
+      errors.push(`无法读取目录 ${curDir}：${(err as Error).message}`);
+      return;
+    }
+    for (const ent of entries) {
+      const full = path.join(curDir, ent.name);
+      const rel = path.relative(rootReal, full).replace(/\\/g, '/') || ent.name;
+      if (isSymlinkSafe(full)) {
+        errors.push(`发现符号链接，拒绝导出：${rel}`);
+        continue;
+      }
+      if (!isPathInsideDir(rootReal, full)) {
+        errors.push(`发现目录越界路径，拒绝导出：${rel}`);
+        continue;
+      }
+      if (ent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (!ent.isFile()) {
+        errors.push(`发现非普通文件条目，拒绝导出：${rel}`);
+        continue;
+      }
+      fileCount += 1;
+      if (fileCount > MAX_AUDIT_FILES) {
+        errors.push(`导出文件数量超过上限（${MAX_AUDIT_FILES}）`);
+        return;
+      }
+      let st: fs.Stats;
+      try {
+        st = fs.statSync(full);
+      } catch (err) {
+        errors.push(`无法读取文件 ${rel}：${(err as Error).message}`);
+        continue;
+      }
+      if (st.size <= 0 || st.size > MAX_AUDIT_TEXT_BYTES) continue;
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(full);
+      } catch (err) {
+        errors.push(`无法读取文件内容 ${rel}：${(err as Error).message}`);
+        continue;
+      }
+      if (buf.includes(0x00)) continue;
+      const text = buf.toString('utf8');
+      if (containsSecretMaterial(text)) {
+        errors.push(`${rel} 包含疑似凭据或密钥，拒绝导出`);
+      }
+      const localPath = findForbiddenLocalPath(text);
+      if (localPath) {
+        errors.push(`${rel} 包含本机绝对路径（${localPath.label}: ${localPath.match}），请先泛化为相对路径后再导出`);
+      }
+      if (text.includes('PAPERCUP_DRAFT')) {
+        errors.push(`${rel} 包含 PAPERCUP_DRAFT 草稿标记，不能导出`);
+      }
+    }
+  };
+
+  walk(rootReal);
+  if (fileCount === 0 && errors.length === 0) {
+    errors.push(`导出目录为空：${dirPath}`);
+  }
+  return { ok: errors.length === 0, errors };
+}
+
 export function sanitizeSkillMarkdownForExport(rawMd: string): {
   markdown: string;
   strippedFields: string[];

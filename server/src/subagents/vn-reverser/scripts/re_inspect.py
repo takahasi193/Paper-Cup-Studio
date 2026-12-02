@@ -15,6 +15,8 @@ import os
 import re
 import struct
 import sys
+import zipfile
+import zlib
 
 try:
     import pefile
@@ -33,6 +35,26 @@ else:
     CAPSTONE_ERR = None
 
 IMAGE_SCN_MEM_EXECUTE = 0x20000000
+XP3_MAGIC = b"XP3\r\n \n\x1a\x8b\x67\x01"
+MAX_CONTAINER_INDEX_BYTES = 64 * 1024 * 1024
+MAX_CONTAINER_ENTRIES = 65536
+MAX_SAMPLE_ENTRIES = 16
+MAX_SAMPLE_HEAD_BYTES = 4096
+
+ILLEGAL_WIN_CHARS_RE = re.compile(r'[\x00-\x1f*?"<>|:]')
+DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+
+INNER_FORMAT_SIGNATURES = [
+    ("PSB\\0", b"PSB\x00"),
+    ("MDF\\0", b"MDF\x00"),
+    ("TJS2100\\0", b"TJS2100\x00"),
+    ("\\x1bLua", b"\x1bLua"),
+    ("UnityFS", b"UnityFS"),
+    ("SQLite format 3\\0", b"SQLite format 3\x00"),
+    ("OggS", b"OggS"),
+    ("\\x89PNG", b"\x89PNG"),
+    ("RIFF", b"RIFF"),
+]
 
 MAGIC_SIGNATURES = [
     ("PNG", b"\x89PNG\r\n\x1a\n"),
@@ -144,6 +166,233 @@ def scan_magic_hits(buf: bytes, base_offset: int, max_per_sig: int = 4):
     return sorted(hits, key=lambda h: h["offset"])[:24]
 
 
+def is_valid_container_entry_name(name: str) -> bool:
+    if not name or ILLEGAL_WIN_CHARS_RE.search(name):
+        return False
+    norm = name.replace("\\", "/").strip()
+    if not norm or len(norm) > 260 or DRIVE_PREFIX_RE.match(norm) or norm.startswith("/"):
+        return False
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts:
+        return False
+    for part in parts:
+        if part == ".." or len(part) > 255 or len(part.encode("utf-8", "replace")) > 255:
+            return False
+    return True
+
+
+def detect_inner_signature(head: bytes):
+    if not head:
+        return None
+    if len(head) >= 3 and head[:2] == b"\xfe\xfe" and head[2] in (0, 1, 2):
+        return f"KiriKiri_FEFE(0x{head[2]:02x})"
+    for sig_name, magic in INNER_FORMAT_SIGNATURES:
+        if head.startswith(magic):
+            return sig_name
+    return None
+
+
+def select_diverse_sample_entries(non_empty_entries, limit: int = MAX_SAMPLE_ENTRIES):
+    buckets = collections.OrderedDict()
+    for item in non_empty_entries:
+        buckets.setdefault(item["ext"], []).append(item)
+    selected = []
+    idx = 0
+    while len(selected) < limit:
+        progressed = False
+        for bucket in buckets.values():
+            if idx < len(bucket):
+                selected.append(bucket[idx])
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+        idx += 1
+    return selected
+
+
+def iter_xp3_chunks(buf: bytes):
+    pos = 0
+    end = len(buf)
+    while pos + 12 <= end:
+        magic = buf[pos : pos + 4]
+        chunk_size = struct.unpack_from("<Q", buf, pos + 4)[0]
+        pos += 12
+        if pos + chunk_size > end:
+            raise ValueError("Invalid XP3 chunk bounds")
+        yield magic, buf[pos : pos + chunk_size]
+        pos += chunk_size
+
+
+def read_xp3_entry_head(f, segments, max_bytes: int = MAX_SAMPLE_HEAD_BYTES) -> bytes:
+    parts = []
+    remaining = max_bytes
+    for seg_flags, seg_off, seg_orig, seg_packed in segments:
+        if remaining <= 0:
+            break
+        if seg_orig <= 0 or seg_packed <= 0:
+            continue
+        if seg_flags & 1:
+            read_len = min(seg_packed, 65536)
+            f.seek(seg_off)
+            blob = f.read(read_len)
+            if not blob:
+                break
+            decomp = zlib.decompressobj()
+            out = decomp.decompress(blob, remaining)
+            if out:
+                parts.append(out[:remaining])
+                remaining -= len(out[:remaining])
+        else:
+            read_len = min(seg_orig, seg_packed, remaining)
+            f.seek(seg_off)
+            raw = f.read(read_len)
+            if raw:
+                parts.append(raw)
+                remaining -= len(raw)
+    return b"".join(parts)[:max_bytes]
+
+
+def build_inner_profile(container: str, valid_entries, skipped_invalid: int, sample_reader):
+    ext_counter = collections.Counter()
+    non_empty = []
+    for entry in valid_entries:
+        _, ext = os.path.splitext(entry["name"])
+        ext_key = ext.lower() if ext else "(none)"
+        ext_counter[ext_key] += 1
+        if entry["non_empty"]:
+            non_empty.append({**entry, "ext": ext_key})
+
+    sampled = select_diverse_sample_entries(non_empty, MAX_SAMPLE_ENTRIES)
+    sig_hits = {}
+    for entry in sampled:
+        try:
+            head = sample_reader(entry)
+        except Exception:
+            continue
+        sig_name = detect_inner_signature(head)
+        if sig_name:
+            rec = sig_hits.setdefault(sig_name, {"signature": sig_name, "count": 0, "samples": []})
+            rec["count"] += 1
+            if len(rec["samples"]) < 4:
+                rec["samples"].append(entry["name"])
+
+    top_extensions = [
+        {"ext": ext_key, "count": cnt}
+        for ext_key, cnt in sorted(ext_counter.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+    ]
+    inner_signatures = sorted(sig_hits.values(), key=lambda r: (-r["count"], r["signature"]))
+    return {
+        "container": container,
+        "entry_count": len(valid_entries),
+        "skipped_invalid_entries": skipped_invalid,
+        "sampled_entries": len(sampled),
+        "top_extensions": top_extensions,
+        "inner_signatures": inner_signatures,
+    }
+
+
+def inspect_xp3_inner_profile(path: str, size: int, head_buf: bytes):
+    if size < 19 or not head_buf.startswith(XP3_MAGIC):
+        return None
+    first = struct.unpack_from("<Q", head_buf, 11)[0]
+    if first == 0x17:
+        if len(head_buf) < 40 or struct.unpack_from("<I", head_buf, 23)[0] != 0x80:
+            return None
+        index_offset = struct.unpack_from("<Q", head_buf, 32)[0]
+        header_size = 40
+    else:
+        index_offset = first
+        header_size = 19
+    if index_offset < header_size or index_offset + 17 > size:
+        return None
+
+    with open(path, "rb") as f:
+        f.seek(index_offset)
+        meta = f.read(17)
+        if len(meta) != 17:
+            return None
+        method = meta[0]
+        packed_len, orig_len = struct.unpack_from("<QQ", meta, 1)
+        if method not in (0, 1) or packed_len <= 0 or packed_len > MAX_CONTAINER_INDEX_BYTES or orig_len > MAX_CONTAINER_INDEX_BYTES:
+            return None
+        blob = f.read(packed_len)
+        if len(blob) != packed_len:
+            return None
+        raw_index = blob if method == 0 else zlib.decompressobj().decompress(blob, MAX_CONTAINER_INDEX_BYTES + 1)
+        if len(raw_index) != orig_len:
+            return None
+
+        valid_entries = []
+        skipped_invalid = 0
+        total_files = 0
+        for magic, body in iter_xp3_chunks(raw_index):
+            if magic != b"File":
+                continue
+            total_files += 1
+            if total_files > MAX_CONTAINER_ENTRIES * 2:
+                break
+            entry_name = None
+            segments = []
+            for cmagic, chunk in iter_xp3_chunks(body):
+                if cmagic == b"info":
+                    if len(chunk) < 22:
+                        continue
+                    namelen = struct.unpack_from("<H", chunk, 20)[0]
+                    name_bytes = chunk[22 : 22 + namelen * 2]
+                    if len(name_bytes) != namelen * 2:
+                        continue
+                    entry_name = name_bytes.decode("utf-16-le", "replace").replace("\\", "/")
+                elif cmagic == b"segm":
+                    if len(chunk) < 28 or len(chunk) % 28 != 0:
+                        continue
+                    segments = [
+                        struct.unpack_from("<IQQQ", chunk, s)
+                        for s in range(0, len(chunk), 28)
+                    ]
+            if entry_name is None:
+                continue
+            if not is_valid_container_entry_name(entry_name):
+                skipped_invalid += 1
+                continue
+            if not segments:
+                continue
+            non_empty = any(seg[2] > 0 and seg[3] > 0 for seg in segments)
+            valid_entries.append({"name": entry_name, "segments": segments, "non_empty": non_empty})
+            if len(valid_entries) >= MAX_CONTAINER_ENTRIES:
+                break
+
+        return build_inner_profile(
+            "xp3",
+            valid_entries,
+            skipped_invalid,
+            lambda ent: read_xp3_entry_head(f, ent["segments"], MAX_SAMPLE_HEAD_BYTES),
+        )
+
+
+def inspect_zip_inner_profile(path: str):
+    with zipfile.ZipFile(path, "r") as zf:
+        valid_entries = []
+        skipped_invalid = 0
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            name = info.filename.replace("\\", "/")
+            if not is_valid_container_entry_name(name):
+                skipped_invalid += 1
+                continue
+            valid_entries.append({"name": name, "info": info, "non_empty": info.file_size > 0})
+            if len(valid_entries) >= MAX_CONTAINER_ENTRIES:
+                break
+
+        def _read_zip_head(ent):
+            with zf.open(ent["info"], "r") as zef:
+                return zef.read(MAX_SAMPLE_HEAD_BYTES)
+
+        return build_inner_profile("zip", valid_entries, skipped_invalid, _read_zip_head)
+
+
 def cmd_archive(path: str):
     size = os.path.getsize(path)
     with open(path, "rb") as f:
@@ -192,7 +441,16 @@ def cmd_archive(path: str):
     if tail_offset > len(head_buf):
         magics.extend(scan_magic_hits(tail_buf, tail_offset))
 
-    return {
+    inner_profile = None
+    try:
+        if head_buf.startswith(XP3_MAGIC):
+            inner_profile = inspect_xp3_inner_profile(path, size, head_buf)
+        elif head_buf.startswith(b"PK\x03\x04"):
+            inner_profile = inspect_zip_inner_profile(path)
+    except Exception:
+        inner_profile = None
+
+    out = {
         "ok": True,
         "action": "archive",
         "path": path.replace("\\", "/"),
@@ -204,6 +462,9 @@ def cmd_archive(path: str):
         "autocorrelation": autocorr,
         "magic_hits": magics[:24],
     }
+    if inner_profile is not None:
+        out["inner_profile"] = inner_profile
+    return out
 
 
 def load_pe(exe_path: str):
@@ -554,6 +815,30 @@ def scan_neighbor_prologues(sec_data: bytes, sec_va: int, center_va: int, is_64:
     return [hex(v) for v in ordered[:12]]
 
 
+_STL_SSO_X64_RE = re.compile(r"^qword ptr \[[^\[\]]*\+\s*0x18\]\s*,\s*(?:0xf|15)$", re.IGNORECASE)
+_STL_SSO_X86_RE = re.compile(r"^dword ptr \[[^\[\]]*\+\s*0x14\]\s*,\s*(?:0xf|15)$", re.IGNORECASE)
+_STL_TREE_X64_RE = re.compile(r"^byte ptr \[[^\[\]]*\+\s*0x19\]\s*,\s*(?:0x0|0)$", re.IGNORECASE)
+_STL_TREE_X86_RE = re.compile(r"^byte ptr \[[^\[\]]*\+\s*0x0?d\]\s*,\s*(?:0x0|0)$", re.IGNORECASE)
+
+
+def detect_stl_noise_hint(mnemonic: str, op_str: str, is_64: bool) -> str:
+    """Return a concise heuristic note for high-confidence MSVC STL boilerplate comparisons."""
+    if (mnemonic or "").strip().lower() != "cmp":
+        return ""
+    op = (op_str or "").strip()
+    if is_64:
+        if _STL_SSO_X64_RE.match(op):
+            return "hint: possible MSVC std::string SSO capacity check (<=15)"
+        if _STL_TREE_X64_RE.match(op):
+            return "hint: possible MSVC std::_Tree/_Map _Isnil check"
+    else:
+        if _STL_SSO_X86_RE.match(op):
+            return "hint: possible MSVC std::string SSO capacity check (<=15)"
+        if _STL_TREE_X86_RE.match(op):
+            return "hint: possible MSVC std::_Tree/_Map _Isnil check"
+    return ""
+
+
 def cmd_disasm(exe_path: str, va_str: str, max_insns: int = 90, neighbors: bool = False):
     pe = load_pe(exe_path)
     is_64 = pe.FILE_HEADER.Machine == 0x8664
@@ -604,6 +889,9 @@ def cmd_disasm(exe_path: str, va_str: str, max_insns: int = 90, neighbors: bool 
                         s_prev = preview_string_at_va(pe, image_base, cand)
                         if s_prev:
                             comment_parts.append(s_prev)
+        stl_hint = detect_stl_noise_hint(insn.mnemonic, insn.op_str, is_64)
+        if stl_hint:
+            comment_parts.append(stl_hint)
         rec = {
             "va": hex(insn.address),
             "bytes": insn.bytes.hex(),

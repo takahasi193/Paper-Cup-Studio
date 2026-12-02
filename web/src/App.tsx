@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { ArrowDown } from 'lucide-react';
 import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
-import { Composer, DraftInjectionRequest } from '@/components/chat/Composer.js';
+import { Composer, type DraftInjectionRequest } from '@/components/chat/Composer.js';
 import { EmptyState } from '@/components/chat/EmptyState.js';
 import { MessageItem } from '@/components/chat/MessageItem.js';
 import { PendingQueueTimingHint } from '@/components/chat/PendingQueueTray.js';
@@ -34,6 +34,7 @@ import {
   fetchModels,
   fetchSessionHistory,
   fetchTranslatorConfig,
+  fetchWorkbenchState,
   fetchWorkspaces,
   fetchWorkspaceSessions,
   ModelOption,
@@ -58,6 +59,8 @@ import {
   ThinkingLevel,
   TranslatorConfigState,
   updateThinkingLevel,
+  WorkbenchState,
+  WorkbenchTranslateJobState,
 } from '@/lib/api.js';
 import { getActiveSubagentRoles } from '@/lib/toolLabels.js';
 import { gsap, prefersReducedMotion } from '@/lib/gsap.js';
@@ -92,6 +95,7 @@ export function App() {
   const [activeWorkspace, setActiveWorkspace] = React.useState('');
   const [recentWorkspaces, setRecentWorkspaces] = React.useState<string[]>([]);
   const [engineeringStatus, setEngineeringStatus] = React.useState<EngineeringStatus | null>(null);
+  const [workbenchState, setWorkbenchState] = React.useState<WorkbenchState | null>(null);
   const [models, setModels] = React.useState<ModelOption[]>([]);
   const [providers, setProviders] = React.useState<ProviderStatusInfo[]>([]);
   const [sessions, setSessions] = React.useState<SessionSummary[]>([]);
@@ -140,6 +144,8 @@ export function App() {
 
   const isDesktopSidebar = useMediaQuery('(min-width: 64rem)');
   const isDesktopEngineering = useMediaQuery('(min-width: 80rem)');
+  const isSidebarVisible = isDesktopSidebar ? isSidebarPinned : isSidebarDrawerOpen;
+  const isEngineeringOpen = isDesktopEngineering ? isEngineeringPinned : isEngineeringDrawerOpen;
 
   const sidebarDrawerId = React.useId();
   const engineeringDrawerId = React.useId();
@@ -191,16 +197,27 @@ export function App() {
   const refreshEngineeringStatus = React.useCallback((forceRefresh = false) => {
     const epoch = workspaceFetchEpochRef.current;
     const reqSeq = ++engineeringReqSeqRef.current;
-    return fetchEngineeringStatus(forceRefresh)
-      .then((status) => {
+    return fetchWorkbenchState(forceRefresh)
+      .then((wb) => {
         if (workspaceFetchEpochRef.current !== epoch || engineeringReqSeqRef.current !== reqSeq) {
           return;
         }
-        setEngineeringStatus(status);
+        setWorkbenchState(wb);
+        if (wb.engineeringStatus) {
+          setEngineeringStatus(wb.engineeringStatus);
+        }
       })
       .catch((err) => {
         if (!isAbortError(err)) {
-          console.error('Failed to load engineering status:', err);
+          console.error('Failed to load workbench state:', err);
+          void fetchEngineeringStatus(forceRefresh)
+            .then((status) => {
+              if (workspaceFetchEpochRef.current !== epoch || engineeringReqSeqRef.current !== reqSeq) {
+                return;
+              }
+              setEngineeringStatus(status);
+            })
+            .catch(() => {});
         }
       });
   }, []);
@@ -213,6 +230,28 @@ export function App() {
   const handleBatchProgress = React.useCallback(() => {
     void refreshEngineeringStatus(false);
   }, [refreshEngineeringStatus]);
+  const handleWorkbenchTranslateState = React.useCallback(
+    (job: WorkbenchTranslateJobState) => {
+      setWorkbenchState((prev) => (prev ? { ...prev, translateJob: job } : prev));
+      if (job.status !== 'running') {
+        void refreshEngineeringStatus(true);
+        if (job.status === 'completed') {
+          pushToast({
+            tone: 'success',
+            title: 'LLM 批译完成',
+            message: `成功 ${job.summary?.succeeded ?? 0} 批，跳过 ${job.summary?.skipped ?? 0} 批`,
+          });
+        } else if (job.status === 'error') {
+          pushToast({
+            tone: 'warning',
+            title: '批译已暂停/部分失败',
+            message: job.error || '请检查翻译模型配置或查看错误提示',
+          });
+        }
+      }
+    },
+    [pushToast, refreshEngineeringStatus]
+  );
   const handleSkillsUpdated = React.useCallback(
     (skills: string[]) => {
       setEngineeringStatus((prev) => (prev ? { ...prev, skills } : prev));
@@ -293,6 +332,7 @@ export function App() {
     onWorkspaceChanged: handleExternalWorkspaceChanged,
     onSessionReady: handleSessionReady,
     onCompactionEnd: handleCompactionEnd,
+    onWorkbenchTranslateState: handleWorkbenchTranslateState,
   });
 
   const [mainQueueBusyItemId, setMainQueueBusyItemId] = React.useState<string | null>(null);
@@ -396,10 +436,11 @@ export function App() {
       .catch((err) => {
         if (!isAbortError(err)) console.error(err);
       });
-    fetchEngineeringStatus(false, signal)
-      .then((status) => {
+    fetchWorkbenchState(false, signal)
+      .then((wb) => {
         if (workspaceFetchEpochRef.current !== epoch) return;
-        setEngineeringStatus(status);
+        setWorkbenchState(wb);
+        if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
       })
       .catch((err) => {
         if (!isAbortError(err)) console.error(err);
@@ -450,13 +491,14 @@ export function App() {
           if (!isAbortError(err)) console.error('Failed to load translator config:', err);
         });
 
-      fetchEngineeringStatus(forceRefreshEngineering, signal)
-        .then((status) => {
+      fetchWorkbenchState(forceRefreshEngineering, signal)
+        .then((wb) => {
           if (workspaceFetchEpochRef.current !== epoch) return;
-          setEngineeringStatus(status);
+          setWorkbenchState(wb);
+          if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
         })
         .catch((err) => {
-          if (!isAbortError(err)) console.error('Failed to load engineering status:', err);
+          if (!isAbortError(err)) console.error('Failed to load workbench state:', err);
         });
     },
     [applyModelsState, applySessionState, beginWorkspaceFetchBatch]
@@ -598,10 +640,11 @@ export function App() {
     setRecentWorkspaces(recent);
     setActiveSubagentView(null);
     invalidateOtherWorkspaceCache(newActive);
-    fetchEngineeringStatus(false, signal)
-      .then((status) => {
+    fetchWorkbenchState(false, signal)
+      .then((wb) => {
         if (workspaceFetchEpochRef.current !== epoch) return;
-        setEngineeringStatus(status);
+        setWorkbenchState(wb);
+        if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
       })
       .catch((err) => {
         if (!isAbortError(err)) console.error(err);
@@ -684,10 +727,11 @@ export function App() {
       setActiveSubagentView(null);
       invalidateOtherWorkspaceCache(res.workspaces.active);
       applySessionState(res.session);
-      fetchEngineeringStatus(false, signal)
-        .then((status) => {
+      fetchWorkbenchState(false, signal)
+        .then((wb) => {
           if (workspaceFetchEpochRef.current !== epoch) return;
-          setEngineeringStatus(status);
+          setWorkbenchState(wb);
+          if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
         })
         .catch((err) => {
           if (!isAbortError(err)) console.error(err);
@@ -789,7 +833,7 @@ export function App() {
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [activeSubagentView]);
+  }, [activeSubagentView, isEngineeringOpen]);
 
   React.useEffect(() => {
     const el = scrollRef.current;
@@ -822,10 +866,15 @@ export function App() {
       return;
     }
     gsap.to(el, {
-      scrollTo: { y: 'max' },
+      scrollTo: { y: 'max', autoKill: true },
       duration: 0.45,
       ease: 'power3.out',
       overwrite: 'auto',
+      onComplete: () => {
+        if (scrollRef.current) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+      },
     });
   };
 
@@ -1166,9 +1215,6 @@ export function App() {
     timestamp: '',
   };
 
-  const isEmpty = messages.length === 0 && !isStreaming && !isCompacting;
-  const isSidebarVisible = isDesktopSidebar ? isSidebarPinned : isSidebarDrawerOpen;
-  const isEngineeringOpen = isDesktopEngineering ? isEngineeringPinned : isEngineeringDrawerOpen;
   const engineLabel = React.useMemo(
     () => resolveEngineDisplay(engineeringStatus).shortLabel,
     [engineeringStatus]
@@ -1194,7 +1240,12 @@ export function App() {
     return activeSubagentView.roleFilter ?? null;
   }, [activeSubagentView, subagentTasks]);
 
-  const isAnyTurnBusy = isStreaming || isCompacting || Boolean(activeDirectSubagentTaskId);
+  const isAnyTurnBusy =
+    isStreaming ||
+    isCompacting ||
+    Boolean(activeDirectSubagentTaskId) ||
+    workbenchState?.translateJob.status === 'running';
+
   const topStatusLabel = isCompacting
     ? '正在压缩上下文'
     : !isStreaming
@@ -1246,6 +1297,8 @@ export function App() {
     handleOpenSubagentTask(activeDirectSubagentTaskId, found?.role);
   }, [activeDirectSubagentTaskId, subagentTasks]);
 
+  const isChatEmpty = messages.length === 0 && !isStreaming && !isCompacting;
+
   const sidebarProps = {
     activeWorkspace,
     engineLabel,
@@ -1272,6 +1325,78 @@ export function App() {
     resolvedScheme,
     onOpenSettings: () => setIsSettingsOpen(true),
     onOpenApiKey: () => setIsApiKeyModalOpen(true),
+  };
+
+  const closePinnedEngineeringPanel = () => {
+    setIsEngineeringPinned(false);
+    try {
+      window.localStorage.setItem(ENGINEERING_PANEL_KEY, 'closed');
+    } catch {
+      // Ignore storage error
+    }
+  };
+
+  const subagentViewProps = activeSubagentView
+    ? {
+        taskId: activeSubagentView.taskId,
+        roleFilter: activeSubagentView.roleFilter,
+        tasks: subagentTasks,
+        currentSessionId: activeSessionId,
+        isMainTurnRunning: isStreaming,
+        motionAllowed,
+        activeDirectSubagentTaskId,
+        subscribeSubagentStream,
+        subscribeSubagentQueue,
+        subscribeSubagentQueueRestored,
+        onShowToast: pushToast,
+        onBackToChat: () => setActiveSubagentView(null),
+        onSelectTask: (nextId: string) => {
+          const matched = subagentTasks.find((t) => t.taskId === nextId);
+          setActiveSubagentView({
+            taskId: nextId,
+            roleFilter: matched?.role ?? activeSubagentView?.roleFilter,
+          });
+        },
+        onAbortTurn: () => void handleAbort(),
+        onAbortSubagentTask: handleAbortSubagentTask,
+      }
+    : null;
+
+  const composerSharedProps = {
+    onSend: handleSend,
+    onQueueSend: handleQueueSend,
+    onCompact: handleCompact,
+    onAbort: handleAbort,
+    busy: isAnyTurnBusy,
+    isMainStreaming: isStreaming,
+    isCompacting,
+    queuedCompaction,
+    isBlockedByDirectSubagent: Boolean(activeDirectSubagentTaskId) && !isStreaming,
+    onOpenActiveSubagent: handleOpenActiveDirectSubagent,
+    pendingQueue,
+    queueTimingHint: mainQueueTimingHint,
+    queueBusyItemId: mainQueueBusyItemId,
+    queueClearing: mainQueueClearing,
+    queueStatusAnnouncement: mainQueueAnnouncement,
+    onSwitchQueueMode: (item: QueuedMessageItem, mode: QueuedMessageMode) =>
+      void handleSwitchMainQueueMode(item, mode),
+    onRecallQueueItem: (item: QueuedMessageItem) => void handleRecallMainQueueItem(item),
+    onDeleteQueueItem: (item: QueuedMessageItem) => void handleDeleteMainQueueItem(item),
+    onClearQueue: () => void handleClearMainQueue(),
+    draftInjection: mainDraftInjection,
+    onDraftInjectionConsumed: (id: string) =>
+      setMainDraftInjection((prev) => (prev?.id === id ? null : prev)),
+    motionAllowed,
+    models,
+    selectedModel,
+    onModelChange: handleModelChange,
+    switchingModel: isSwitchingModel,
+    thinkingLevel,
+    availableThinkingLevels,
+    onThinkingChange: handleThinkingChange,
+    switchingThinking: isSwitchingThinking,
+    onOpenApiKeyModal: () => setIsApiKeyModalOpen(true),
+    tokenUsage,
   };
 
   return (
@@ -1338,54 +1463,31 @@ export function App() {
           engineeringDrawerId={engineeringDrawerId}
         />
 
-        {activeSubagentView ? (
-          <SubagentTaskView
-            taskId={activeSubagentView.taskId}
-            roleFilter={activeSubagentView.roleFilter}
-            tasks={subagentTasks}
-            currentSessionId={activeSessionId}
-            isMainTurnRunning={isStreaming}
-            motionAllowed={motionAllowed}
-            modelSupportsImage={models.find((m) => m.key === (selectedModel || models[0]?.key))?.supportsImage}
-            activeDirectSubagentTaskId={activeDirectSubagentTaskId}
-            subscribeSubagentStream={subscribeSubagentStream}
-            subscribeSubagentQueue={subscribeSubagentQueue}
-            subscribeSubagentQueueRestored={subscribeSubagentQueueRestored}
-            onShowToast={pushToast}
-            onBackToChat={() => setActiveSubagentView(null)}
-            onSelectTask={(nextId) => {
-              const matched = subagentTasks.find((t) => t.taskId === nextId);
-              setActiveSubagentView({
-                taskId: nextId,
-                roleFilter: matched?.role ?? activeSubagentView.roleFilter,
-              });
-            }}
-            onAbortTurn={() => void handleAbort()}
-            onAbortSubagentTask={handleAbortSubagentTask}
-          />
+        {subagentViewProps ? (
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <SubagentTaskView
+              {...subagentViewProps}
+              modelSupportsImage={models.find((m) => m.key === (selectedModel || models[0]?.key))?.supportsImage}
+            />
+          </div>
         ) : (
-          <div
-            ref={scrollRef}
-            data-scrolled-up={(!isAtBottom && !isEmpty) || undefined}
-            className="pc-stage-scroll pc-scroller relative flex-1"
-          >
+          <>
             <div
-              className={cn(
-                'w-full',
-                isEmpty ? 'pt-4 pb-6' : 'mx-auto max-w-[49rem] px-4 pt-6 pb-16 sm:px-6'
-              )}
+              ref={scrollRef}
+              data-scrolled-up={(!isAtBottom && !isChatEmpty) || undefined}
+              className="pc-stage-scroll pc-scroller relative flex-1 overflow-y-auto"
             >
-              {isEmpty ? (
+              {isChatEmpty ? (
                 <EmptyState
-                  onSelectPrompt={handleSend}
+                  onSelectPrompt={(prompt) => void handleSend(prompt)}
                   motionAllowed={motionAllowed}
                   activeWorkspace={activeWorkspace}
                   engineeringStatus={engineeringStatus}
                   onOpenWorkspaceSwitcher={() => setIsSwitcherOpen(true)}
                 />
               ) : (
-                <>
-                  <div role="log" aria-label="对话记录" className="space-y-8">
+                <div className="mx-auto w-full max-w-[52rem] px-4 pt-6 pb-16 sm:px-6">
+                  <div role="log" aria-label="对话记录" className="space-y-6">
                     {messages.map((m) => (
                       <MessageItem
                         key={m.id}
@@ -1402,7 +1504,7 @@ export function App() {
                   </div>
 
                   {isStreaming && (
-                    <div className="mt-8">
+                    <div className="mt-6">
                       <MessageItem
                         message={streamingMessage}
                         isStreaming
@@ -1423,105 +1525,55 @@ export function App() {
                     <div
                       role="status"
                       aria-live="polite"
-                      className="mt-6 flex items-center justify-center gap-2 rounded-xl border border-line bg-well/65 px-3.5 py-2 text-xs text-ink-2"
+                      className="mt-4 flex items-center justify-center gap-2 rounded-xl border border-line bg-well/65 px-3 py-2 text-xs text-ink-2"
                     >
                       <PixelCupLoader className="text-string" />
                       <span>正在压缩上下文…</span>
                     </div>
                   )}
-                </>
+                  <div ref={bottomRef} className="h-px" aria-hidden="true" />
+                </div>
               )}
-              <div ref={bottomRef} className="h-px" aria-hidden="true" />
+
+              {!isChatEmpty && (
+                <div className="pc-scroll-bottom-wrap">
+                  <button
+                    type="button"
+                    onClick={scrollToBottom}
+                    className="pc-scroll-bottom inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface-raised/95 px-3 py-1 text-[11px] font-medium text-ink shadow-[var(--shadow-card)] backdrop-blur-sm transition-colors hover:border-string hover:text-string-ink cursor-pointer"
+                  >
+                    <ArrowDown className="size-3" aria-hidden="true" />
+                    <span>{hasUnreadStreamUpdate ? '有新进展' : '回到底部'}</span>
+                  </button>
+                </div>
+              )}
             </div>
 
-            {!isEmpty && (
-              <div className="pc-scroll-bottom-wrap">
-                <button
-                  type="button"
-                  onClick={scrollToBottom}
-                  className="pc-scroll-bottom inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface-raised/95 px-3.5 py-1.5 text-xs font-medium text-ink shadow-[var(--shadow-card)] backdrop-blur-sm transition-colors hover:border-string hover:text-string-ink cursor-pointer"
-                >
-                  <ArrowDown className="size-3.5" aria-hidden="true" />
-                  <span>
-                    {hasUnreadStreamUpdate
-                      ? '有新进展 · 回到最新输出'
-                      : isStreaming
-                        ? '回到最新输出'
-                        : '回到底部'}
-                  </span>
-                </button>
+            <div
+              className="pc-composer-scrim relative z-20 shrink-0 border-t border-line bg-sheet/95 px-4 pt-3 sm:px-6"
+              style={{ paddingBottom: 'max(0.9rem, env(safe-area-inset-bottom, 0px))' }}
+            >
+              <div className="mx-auto w-full max-w-[52rem]">
+                <Composer {...composerSharedProps} />
               </div>
-            )}
-          </div>
+            </div>
+          </>
         )}
-
-        <div
-          className={cn(
-            'pc-composer-scrim pointer-events-none relative z-20 -mt-8 shrink-0 px-3 pt-6 sm:px-6',
-            activeSubagentView && 'hidden'
-          )}
-          aria-hidden={Boolean(activeSubagentView) || undefined}
-          style={{ paddingBottom: 'max(0.875rem, env(safe-area-inset-bottom, 0px))' }}
-        >
-          <div className="pointer-events-auto">
-            <Composer
-              onSend={handleSend}
-              onQueueSend={handleQueueSend}
-              onCompact={handleCompact}
-              onAbort={handleAbort}
-              busy={isAnyTurnBusy}
-              isMainStreaming={isStreaming}
-              isCompacting={isCompacting}
-              queuedCompaction={queuedCompaction}
-              isBlockedByDirectSubagent={Boolean(activeDirectSubagentTaskId) && !isStreaming}
-              onOpenActiveSubagent={handleOpenActiveDirectSubagent}
-              pendingQueue={pendingQueue}
-              queueTimingHint={mainQueueTimingHint}
-              queueBusyItemId={mainQueueBusyItemId}
-              queueClearing={mainQueueClearing}
-              queueStatusAnnouncement={mainQueueAnnouncement}
-              onSwitchQueueMode={(item, mode) => void handleSwitchMainQueueMode(item, mode)}
-              onRecallQueueItem={(item) => void handleRecallMainQueueItem(item)}
-              onDeleteQueueItem={(item) => void handleDeleteMainQueueItem(item)}
-              onClearQueue={() => void handleClearMainQueue()}
-              draftInjection={mainDraftInjection}
-              onDraftInjectionConsumed={(id) =>
-                setMainDraftInjection((prev) => (prev?.id === id ? null : prev))
-              }
-              motionAllowed={motionAllowed}
-              models={models}
-              selectedModel={selectedModel}
-              onModelChange={handleModelChange}
-              switchingModel={isSwitchingModel}
-              thinkingLevel={thinkingLevel}
-              availableThinkingLevels={availableThinkingLevels}
-              onThinkingChange={handleThinkingChange}
-              switchingThinking={isSwitchingThinking}
-              onOpenApiKeyModal={() => setIsApiKeyModalOpen(true)}
-              tokenUsage={tokenUsage}
-            />
-          </div>
-        </div>
       </main>
 
       {isDesktopEngineering ? (
         isEngineeringPinned && (
           <aside
-            className="pc-stage-frame relative z-10 w-[22rem] shrink-0 overflow-hidden xl:my-2.5 xl:mr-2.5 xl:ml-1 xl:rounded-[22px]"
-            aria-label="视觉小说工程画像"
+            className="pc-stage-frame relative z-10 w-[22.5rem] shrink-0 overflow-hidden xl:my-2.5 xl:mr-2.5 xl:ml-1 xl:rounded-[22px] 2xl:w-[24.5rem]"
+            aria-label="工程状态"
           >
             <EngineeringPanel
               status={engineeringStatus}
-              onRefresh={() => loadWorkspaceData(true)}
-              onClose={() => {
-                setIsEngineeringPinned(false);
-                try {
-                  window.localStorage.setItem(ENGINEERING_PANEL_KEY, 'closed');
-                } catch {
-                  // Ignore storage error
-                }
-              }}
-              onSendPrompt={handleSend}
+              workbenchState={workbenchState}
+              onRefresh={() => refreshEngineeringStatus(true)}
+              onClose={closePinnedEngineeringPanel}
+              onSendPrompt={(prompt) => void handleSend(prompt)}
+              onShowToast={pushToast}
               busy={isAnyTurnBusy}
             />
           </aside>
@@ -1532,17 +1584,16 @@ export function App() {
           side="end"
           isOpen={isEngineeringDrawerOpen}
           onClose={() => setIsEngineeringDrawerOpen(false)}
-          ariaLabel="视觉小说工程画像"
+          ariaLabel="工程状态"
         >
           <EngineeringPanel
             status={engineeringStatus}
-            onRefresh={() => loadWorkspaceData(true)}
+            workbenchState={workbenchState}
+            onRefresh={() => refreshEngineeringStatus(true)}
             onClose={() => setIsEngineeringDrawerOpen(false)}
             closeDataAutofocus
-            onSendPrompt={(prompt) => {
-              setIsEngineeringDrawerOpen(false);
-              void handleSend(prompt);
-            }}
+            onSendPrompt={(prompt) => void handleSend(prompt)}
+            onShowToast={pushToast}
             busy={isAnyTurnBusy}
             inDrawer
           />
@@ -1583,6 +1634,7 @@ export function App() {
           setTranslatorConfig(next);
           void refreshEngineeringStatus(true);
         }}
+        onToolsUpdated={() => void refreshEngineeringStatus(true)}
         onOllamaSyncSeq={markSyncSeqHandled}
         onShowToast={pushToast}
         busy={isAnyTurnBusy}

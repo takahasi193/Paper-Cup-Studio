@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -210,6 +211,186 @@ function killProcessTree(child) {
   }
 }
 
+export function probePortOccupied(host, port) {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    let settled = false;
+    const finish = (occupied) => {
+      if (settled) return;
+      settled = true;
+      resolve(occupied);
+    };
+    server.once('error', (err) => {
+      const code = err && typeof err === 'object' ? err.code : '';
+      finish(code === 'EADDRINUSE' || code === 'EACCES');
+    });
+    server.once('listening', () => {
+      server.close(() => finish(false));
+    });
+    try {
+      server.listen({ host, port, exclusive: true });
+    } catch {
+      finish(true);
+    }
+  });
+}
+
+export function isOwnPaperCupServerCommand(commandLine, rootDir = ROOT_DIR) {
+  const rawCmd = String(commandLine || '').trim();
+  if (!rawCmd) return false;
+  const normCmd = rawCmd.replace(/\\/g, '/');
+  const normRoot = path.resolve(rootDir).replace(/\\/g, '/').replace(/\/+$/, '');
+  const caseInsensitive = process.platform === 'win32' || /^[A-Za-z]:\//.test(normRoot);
+  const hay = caseInsensitive ? normCmd.toLowerCase() : normCmd;
+  const rootNeedle = caseInsensitive ? normRoot.toLowerCase() : normRoot;
+
+  const exactEntries = [
+    `${rootNeedle}/server/dist/index.js`,
+    `${rootNeedle}/server/src/index.ts`,
+  ];
+  for (const entry of exactEntries) {
+    let idx = hay.indexOf(entry);
+    while (idx !== -1) {
+      const before = idx === 0 ? '' : hay[idx - 1];
+      const after = idx + entry.length >= hay.length ? '' : hay[idx + entry.length];
+      const boundaryBefore = before === '' || /[\s"']/.test(before);
+      const boundaryAfter = after === '' || /[\s"']/.test(after);
+      if (boundaryBefore && boundaryAfter) return true;
+      idx = hay.indexOf(entry, idx + entry.length);
+    }
+  }
+
+  const serverRootPrefix = `${rootNeedle}/server/`;
+  if (
+    hay.includes(serverRootPrefix) &&
+    /(?:^|[\s"'/])(?:src\/index\.ts|dist\/index\.js)(?:$|[\s"'])/.test(hay)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function findListeningPidsOnPort(port) {
+  const pids = new Set();
+  const portStr = String(port);
+  if (process.platform === 'win32') {
+    const netstat = spawnSync('netstat', ['-ano', '-p', 'tcp'], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    if (netstat.status === 0 && netstat.stdout) {
+      for (const line of netstat.stdout.split(/\r?\n/)) {
+        const m = /^\s*TCP\s+\S+:(\d+)\s+\S+\s+LISTENING\s+(\d+)\s*$/i.exec(line);
+        if (m && m[1] === portStr) {
+          const pid = Number(m[2]);
+          if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+        }
+      }
+    }
+    if (pids.size === 0) {
+      const ps = spawnSync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`,
+        ],
+        { encoding: 'utf8', windowsHide: true }
+      );
+      if (ps.status === 0 && ps.stdout) {
+        for (const tok of ps.stdout.split(/\s+/)) {
+          const pid = Number(tok.trim());
+          if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+        }
+      }
+    }
+  } else {
+    const lsof = spawnSync('lsof', ['-nP', `-iTCP:${portStr}`, '-sTCP:LISTEN', '-t'], {
+      encoding: 'utf8',
+    });
+    if (lsof.status === 0 && lsof.stdout) {
+      for (const tok of lsof.stdout.split(/\s+/)) {
+        const pid = Number(tok.trim());
+        if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+      }
+    }
+  }
+  return Array.from(pids);
+}
+
+function readProcessCommandLine(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return '';
+  if (process.platform === 'win32') {
+    const res = spawnSync(
+      'powershell',
+      [
+        '-NoProfile',
+        '-Command',
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`,
+      ],
+      { encoding: 'utf8', windowsHide: true }
+    );
+    return res.status === 0 ? String(res.stdout || '').trim() : '';
+  }
+  const res = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
+  return res.status === 0 ? String(res.stdout || '').trim() : '';
+}
+
+function terminatePid(pid) {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    } else {
+      process.kill(pid, 'SIGTERM');
+    }
+  } catch {
+    // Ignore exit races
+  }
+}
+
+export async function ensurePortAvailableOrRestartOwnServer(host, port, deps = {}) {
+  const probe = deps.probePortOccupied ?? probePortOccupied;
+  const findPids = deps.findListeningPidsOnPort ?? findListeningPidsOnPort;
+  const readCmd = deps.readProcessCommandLine ?? readProcessCommandLine;
+  const stopPid = deps.terminatePid ?? terminatePid;
+  const rootDir = deps.rootDir ?? ROOT_DIR;
+  const waitMs = typeof deps.waitMs === 'number' ? deps.waitMs : 5000;
+
+  if (!(await probe(host, port))) return { restartedPids: [] };
+
+  const pids = findPids(port).filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+  const inspected = pids.map((pid) => ({ pid, cmd: readCmd(pid) }));
+  const allOwn =
+    inspected.length > 0 &&
+    inspected.every((entry) => isOwnPaperCupServerCommand(entry.cmd, rootDir));
+
+  if (!allOwn) {
+    const pidHint = pids.length > 0 ? ` (PID ${pids.join(', ')})` : '';
+    throw new Error(
+      `端口 ${port} 已被其他进程占用${pidHint}，无法启动 Paper Cup 服务端。请先关闭占用该端口的程序，或使用 --port=<端口> 指定其他端口。`
+    );
+  }
+
+  console.log(
+    `[Paper Cup] 检测到旧版 Paper Cup 服务端进程 (PID ${pids.join(', ')}) 占用端口 ${port}，正在自动关闭以加载最新构建...`
+  );
+  for (const pid of pids) {
+    stopPid(pid);
+  }
+
+  const deadline = Date.now() + waitMs;
+  while (Date.now() < deadline) {
+    if (!(await probe(host, port))) {
+      return { restartedPids: pids };
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  throw new Error(
+    `端口 ${port} 仍被旧进程 (PID ${pids.join(', ')}) 占用且未及时释放，请手动结束该进程或使用 --port=<端口> 指定其他端口。`
+  );
+}
+
 function openBrowser(url) {
   try {
     if (process.platform === 'win32') {
@@ -293,7 +474,9 @@ async function main() {
   });
 
   if (opts.dev) {
+    await ensurePortAvailableOrRestartOwnServer(sharedEnv.HOST, opts.port);
     console.log('[Paper Cup] 以开发模式启动服务端与前端...');
+    let serverExited = false;
     const serverProc = spawn(npmCmd(), ['run', 'dev'], {
       cwd: SERVER_DIR,
       env: sharedEnv,
@@ -309,12 +492,14 @@ async function main() {
     children.push(serverProc, webProc);
 
     serverProc.on('exit', (code) => {
+      serverExited = true;
       if (!shuttingDown) {
         cleanup();
         process.exit(code ?? 1);
       }
     });
     webProc.on('exit', (code) => {
+      serverExited = true;
       if (!shuttingDown) {
         cleanup();
         process.exit(code ?? 1);
@@ -324,8 +509,8 @@ async function main() {
     const healthUrl = `http://${sharedEnv.HOST}:${opts.port}/health`;
     const devUrl = 'http://localhost:5173/';
     const [okApi, okWeb] = await Promise.all([
-      waitForUrl(healthUrl, 45000, () => shuttingDown),
-      waitForUrl(devUrl, 45000, () => shuttingDown),
+      waitForUrl(healthUrl, 45000, () => shuttingDown || serverExited),
+      waitForUrl(devUrl, 45000, () => shuttingDown || serverExited),
     ]);
     if (!okApi || !okWeb) {
       const failed = [
@@ -349,7 +534,10 @@ async function main() {
     runSyncStep('构建前端静态资源 (web)', ['run', 'build'], WEB_DIR);
   }
 
+  await ensurePortAvailableOrRestartOwnServer(sharedEnv.HOST, opts.port);
+
   console.log(`[Paper Cup] 启动单端口整合服务 (http://${sharedEnv.HOST}:${opts.port}/)...`);
+  let serverExited = false;
   const serverProc = spawn(process.execPath, [serverEntry], {
     cwd: ROOT_DIR,
     env: sharedEnv,
@@ -358,6 +546,7 @@ async function main() {
   children.push(serverProc);
 
   serverProc.on('exit', (code) => {
+    serverExited = true;
     if (!shuttingDown) {
       process.exit(code ?? 0);
     }
@@ -365,7 +554,7 @@ async function main() {
 
   const targetUrl = `http://${sharedEnv.HOST}:${opts.port}/`;
   const healthUrl = `http://${sharedEnv.HOST}:${opts.port}/health`;
-  const ready = await waitForUrl(healthUrl, 45000, () => shuttingDown);
+  const ready = await waitForUrl(healthUrl, 45000, () => shuttingDown || serverExited);
   if (!ready) {
     cleanup();
     throw new Error(`等待服务端就绪超时 (45s)：${healthUrl} 未响应，已终止子进程。`);

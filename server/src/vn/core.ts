@@ -42,6 +42,7 @@ import {
   unpackXp3,
   type EngineFingerprintHint,
 } from './archives.js';
+import { inspectGameAdapters, resolveWorkspaceGameAdapter } from './adapter.js';
 import {
   APPLY_REL,
   PlanConfig,
@@ -80,7 +81,8 @@ import {
   type ProjectMemory,
   type TranslatorMode,
 } from './profile.js';
-import { buildPatchBundle, collectSkillCustomEncodings } from './patch.js';
+import { buildPatchBundle, collectSkillCustomEncodings, inspectPrimaryGameExe } from './patch.js';
+import { verifyAdapterStatic } from './oracles.js';
 import { qaReport } from './qa.js';
 import {
   cancelChatForm,
@@ -96,10 +98,13 @@ import {
   type ChatFormRecord,
 } from './roster.js';
 import { getSmokeConfigState, readPreTranslateSmokeRecord, readSmokeReport } from './smoke-config.js';
+import { getQaEnhanceConfigState } from './qa-enhance-config.js';
+import { hasPopulatedWorkspacePersonaFile, readStoryTreeFile } from './persona-builder.js';
 import {
   resolveActiveCustomSkillForPreTranslateSmoke,
   runSmokeTest,
   type SmokeExecutionDriver,
+  type SmokeMode,
   type SmokeVisionBridge,
 } from './smoke.js';
 import type { BatchRouteStats } from './translation-packet.js';
@@ -130,6 +135,13 @@ import {
   findSkillPackageByEngine,
   type DynamicWorkspaceBinding,
 } from './skill-registry.js';
+import { extractStructuredUnpackedCorpus } from './structured-extract.js';
+import {
+  detectStage2Payload,
+  formatHumanBytes,
+  listCandidateArchivesForGarbro,
+  listHeadlessOssToolReadiness,
+} from './toolbox.js';
 import {
   WORKSPACE_ACCEPTANCE_REL,
   WORKSPACE_BUILD_REL,
@@ -138,12 +150,16 @@ import {
   WORKSPACE_FONT_REMAP_REL,
   WORKSPACE_HANDOFF_LOG_REL,
   WORKSPACE_LOGS_REL,
+  WORKSPACE_PERSONA_REL,
   WORKSPACE_RESULTS_REL,
+  WORKSPACE_STORY_TREE_REL,
   WORKSPACE_UNPACKED_REL,
   resolveWorkspacePaths,
 } from './workspace-paths.js';
 import {
+  ZH_SC_ONLY_PROBE_CHARS,
   collectWorkspaceTargetChars,
+  findSystemBaseFont,
   findSystemFallbackCjkFont,
   loadPatchedFontManifest,
   resolveFontPatchScriptPath,
@@ -550,7 +566,7 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     const fontCoverage = scanWorkspaceBundledFonts(workspace, targetLang).filter((f) => f.needsPatch);
     if (fontCoverage.length > 0) {
       lines.push('');
-      lines.push(`字体缺字警告（检测到 ${fontCoverage.length} 个随附字体缺少目标语言字形，建议委派 reverser 调用 vn_patch_font 补全字库）：`);
+      lines.push(`字体缺字警告（检测到 ${fontCoverage.length} 个随附字体缺少目标语言字形，建议直接调用 vn_patch_font 补全字库，或按需委派 reverser 处理）：`);
       for (const fc of fontCoverage) {
         const samples = fc.missingSamples.slice(0, 8).join('');
         lines.push(
@@ -560,6 +576,62 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     }
   } catch {
     // ignore unreadable bundled font scan
+  }
+
+  const wsPaths = resolveWorkspacePaths(workspace);
+  try {
+    const unpackedExists =
+      !isSymlinkPath(wsPaths.unpackedDir) &&
+      fs.existsSync(wsPaths.unpackedDir) &&
+      fs.statSync(wsPaths.unpackedDir).isDirectory();
+    if (unpackedExists) {
+      const payload = detectStage2Payload(workspace);
+      lines.push('');
+      lines.push(
+        `阶段 2 已解包载荷（${WORKSPACE_UNPACKED_REL}/）：files=${payload.totalFiles}  dominant=${payload.dominantFormat}  needsSecondaryDecode=${payload.needsSecondaryDecode ?? 'none'}  readyForBuiltinClassify=${payload.readyForBuiltinClassify}`
+      );
+    }
+  } catch {
+    // ignore unreadable unpacked directory
+  }
+
+  try {
+    const builtinHitReals = new Set(
+      scan.hits
+        .filter((h) => BUILTIN_ARCHIVE_KINDS.has(h.kind))
+        .map((h) => realpathSafe(path.join(workspace, h.path)))
+    );
+    const allCandidates = listCandidateArchivesForGarbro(workspace, {
+      homeDir,
+      archiveHits: scan.hits,
+      includeMedia: true,
+    });
+    const nonBuiltinCandidates = allCandidates.filter((c) => !builtinHitReals.has(realpathSafe(c.abs)));
+    if (nonBuiltinCandidates.length > 0) {
+      lines.push('');
+      lines.push(`候选商业封包（共 ${nonBuiltinCandidates.length} 个，按脚本优先序展示前 12 个）：`);
+      for (const item of nonBuiltinCandidates.slice(0, 12)) {
+        lines.push(`- ${item.rel}  ${formatHumanBytes(item.size)}  [${item.category}]`);
+      }
+      if (nonBuiltinCandidates.length > 12) {
+        lines.push(`... 另有 ${nonBuiltinCandidates.length - 12} 个候选商业封包未列出`);
+      }
+    }
+  } catch {
+    // ignore unreadable archive scan
+  }
+
+  try {
+    const ossReadiness = listHeadlessOssToolReadiness(homeDir);
+    lines.push('');
+    lines.push('OSS 工具就绪状态（可通过 vn_oss_tool 调用）：');
+    for (const tool of ossReadiness) {
+      const stateLabel = tool.installed ? `ready(${tool.source ?? 'cache'})` : 'not_installed';
+      const warnSuffix = tool.installWarning ? `  warning=${tool.installWarning}` : '';
+      lines.push(`- ${tool.id}: ${stateLabel}${warnSuffix}`);
+    }
+  } catch {
+    // ignore unreadable OSS tool readiness
   }
 
   const primaryEngineRaw =
@@ -617,8 +689,10 @@ function summarizeWorkspaceProgressLogs(workspace: string): string | null {
   }
 }
 
-export function getVnStatus(cwd: string): string {
-  const { workspace, homeDir } = resolveContext(cwd);
+export function getVnStatus(cwd: string, options?: { homeDir?: string | null }): string {
+  const ctx = resolveContext(cwd);
+  const workspace = ctx.workspace;
+  const homeDir = options?.homeDir !== undefined ? options.homeDir : ctx.homeDir;
   const progressLogLine = summarizeWorkspaceProgressLogs(workspace);
   const loaded = loadProfile(workspace);
   const lines = [`本地化 profile：${loaded.path ? displayRel(loaded.path, workspace) : '未配置'}`];
@@ -695,6 +769,26 @@ export function getVnStatus(cwd: string): string {
             ? `已通过（引擎 ${preTranslateSmoke.engine}，${preTranslateSmoke.warningCount} warning）`
             : `未通过（${preTranslateSmoke.errorRules.join(', ') || 'error'}）`;
       lines.push(`批译前单条冒烟：${preTxt}`);
+    }
+  }
+
+  const qaEnhanceState = getQaEnhanceConfigState(workspace, homeDir);
+  const storyTreeDoc = readStoryTreeFile(workspace);
+  const hasStoryTree = Boolean(storyTreeDoc?.tree);
+  const hasWorkspacePersona = hasPopulatedWorkspacePersonaFile(workspace);
+  if (qaEnhanceState.effective.enabled || hasStoryTree || hasWorkspacePersona) {
+    const qaCfg = qaEnhanceState.effective;
+    const modelSuffix = qaCfg.model ? `，model=${qaCfg.model}` : '';
+    if (qaCfg.enabled) {
+      const readinessNote =
+        hasWorkspacePersona || Boolean(profile.personaFile)
+          ? `已就绪 ${hasWorkspacePersona ? WORKSPACE_PERSONA_REL : profile.personaFile}${hasStoryTree ? ` + ${WORKSPACE_STORY_TREE_REL}` : ''}`
+          : `尚未生成 ${WORKSPACE_STORY_TREE_REL} / ${WORKSPACE_PERSONA_REL}（批译完成后、调用 vn_post_qa_parallel 前必须先调用 vn_build_persona）`;
+      lines.push(`QA 增强：已启用（autoApplyFixes=${qaCfg.autoApplyFixes}${modelSuffix}）；${readinessNote}`);
+    } else {
+      lines.push(
+        `QA 增强：未启用（检测到已有 ${[hasWorkspacePersona ? WORKSPACE_PERSONA_REL : '', hasStoryTree ? WORKSPACE_STORY_TREE_REL : ''].filter(Boolean).join(' + ')}）`
+      );
     }
   }
 
@@ -782,10 +876,12 @@ export function getVnStatus(cwd: string): string {
 
 export async function unpackVnArchives(
   cwd: string,
-  options: { engine?: string; dest?: string; archive?: string } = {},
+  options: { engine?: string; dest?: string; archive?: string; homeDir?: string | null } = {},
   signal?: AbortSignal
 ): Promise<string> {
-  const { workspace, homeDir } = resolveContext(cwd);
+  const ctx = resolveContext(cwd);
+  const workspace = ctx.workspace;
+  const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
   const engineArg = (options.engine ?? '').trim().toLowerCase();
   const destArg = (options.dest ?? '').trim();
   const archiveArg = (options.archive ?? '').trim();
@@ -957,9 +1053,15 @@ export async function repackVnArchives(
 
 export async function classifyVnScripts(
   cwd: string,
-  options: { unpacked?: string; out?: string; engine?: string; report?: string }
+  options: { unpacked?: string; out?: string; engine?: string; report?: string; homeDir?: string | null; extraEnv?: Record<string, string> }
 ): Promise<string> {
-  const { workspace, homeDir } = resolveContext(cwd);
+  const ctx = resolveContext(cwd);
+  const workspace = ctx.workspace;
+  const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
+  const extractEnv: Record<string, string> = {
+    PAPERCUP_EXTRACT_MODE: 'source',
+    ...(options.extraEnv ?? {}),
+  };
   const wsPaths = resolveWorkspacePaths(workspace);
   const rawUnpacked = (options.unpacked ?? '').trim();
   const outArg = (options.out ?? '').trim() || WORKSPACE_BUILD_REL;
@@ -1029,6 +1131,7 @@ export async function classifyVnScripts(
     extractPyPath && !isSymlinkPath(extractPyPath) && fs.existsSync(extractPyPath) && fs.statSync(extractPyPath).isFile()
   );
 
+  let usedCustomExtractPy = false;
   let res;
   if (
     (resolvedPipeline === 'direct' || resolvedPipeline === 'skill') &&
@@ -1051,8 +1154,11 @@ export async function classifyVnScripts(
     const seenIds = new Set<string>();
     const extraRows: Awaited<ReturnType<typeof runSkillExtractRows>> = [];
     for (const dir of extractDirs) {
-      const rows = await runSkillExtractRows(dir, extractPyPath, seenIds);
+      const rows = await runSkillExtractRows(dir, extractPyPath, seenIds, undefined, extractEnv);
       extraRows.push(...rows);
+    }
+    if (extraRows.length > 0) {
+      usedCustomExtractPy = true;
     }
     const fileSet = new Set<string>();
     const scenario = [];
@@ -1083,8 +1189,9 @@ export async function classifyVnScripts(
         const extractPy = path.join(resBinding.directory, 'extract.py');
         if (!isSymlinkPath(extractPy) && fs.existsSync(extractPy) && fs.statSync(extractPy).isFile()) {
           const existingIds = new Set(res.lines.map((l) => l.id));
-          const extraRows = await runSkillExtractRows(unpacked, extractPy, existingIds);
+          const extraRows = await runSkillExtractRows(unpacked, extractPy, existingIds, undefined, extractEnv);
           if (extraRows.length) {
+            usedCustomExtractPy = true;
             res.lines.push(...extraRows);
             const fileSet = new Set(res.files);
             for (const row of extraRows) {
@@ -1096,6 +1203,18 @@ export async function classifyVnScripts(
           }
         }
       }
+    }
+  }
+
+  const isDefaultUnpacked =
+    realpathSafe(unpacked) === realpathSafe(wsPaths.unpackedDir) ||
+    (!rawUnpacked && unpackedArg === WORKSPACE_UNPACKED_REL);
+  if (isDefaultUnpacked && !usedCustomExtractPy && res.lines.length === 0) {
+    const structured = extractStructuredUnpackedCorpus(workspace, {
+      engine: resolvedEngine || options.engine,
+    });
+    if (structured && structured.classification.lines.length > 0) {
+      res = structured.classification;
     }
   }
   const sysText = profile?.system_text;
@@ -1786,10 +1905,12 @@ export function mergeVnBatches(
 
 export async function writebackVnCopy(
   cwd: string,
-  options: { dest?: string; unpacked?: string; encoding?: string; force?: boolean } = {},
+  options: { dest?: string; unpacked?: string; encoding?: string; force?: boolean; homeDir?: string | null } = {},
   signal?: AbortSignal
 ): Promise<Record<string, unknown>> {
-  const { workspace, homeDir } = resolveContext(cwd);
+  const ctx = resolveContext(cwd);
+  const workspace = ctx.workspace;
+  const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
   const { profile, memory } = requireReadyLocalization(workspace, homeDir);
   const outcome = await buildPatchBundle(workspace, profile, memory, {
     homeDir,
@@ -1810,10 +1931,13 @@ export async function runVnSmokeTest(
     patchManifest?: string;
     overlayPath?: string;
     overlayTarget?: string;
+    sceneJumpOverlay?: string;
+    smokeMode?: SmokeMode;
     preTranslateProbe?: boolean;
     exe?: string;
     advanceSteps?: number;
     timeoutSec?: number;
+    maxScreenshots?: number;
     useLocaleEmulator?: boolean;
     skipVision?: boolean;
     driver?: SmokeExecutionDriver;
@@ -1823,24 +1947,68 @@ export async function runVnSmokeTest(
 ): Promise<Record<string, unknown>> {
   const { workspace, homeDir } = resolveContext(cwd);
   const { profile } = requireReadyLocalization(workspace, homeDir);
+  let patchManifestPath = options.patchManifest || null;
+  let preTranslateProbe = Boolean(options.preTranslateProbe);
+  let probeModeOverride: 'pre_translate' | undefined;
+  const sceneJumpOverlay = options.sceneJumpOverlay?.trim() || undefined;
+  const effectiveSmokeMode: SmokeMode | undefined =
+    options.smokeMode ?? (sceneJumpOverlay ? 'direct_scene' : undefined);
+
+  if (preTranslateProbe && options.overlayPath && !patchManifestPath) {
+    preTranslateProbe = false;
+    probeModeOverride = 'pre_translate';
+  } else if (preTranslateProbe && sceneJumpOverlay && patchManifestPath) {
+    preTranslateProbe = false;
+    probeModeOverride = 'pre_translate';
+  } else if (preTranslateProbe && !patchManifestPath && !options.overlayPath) {
+    const activeSkill = resolveActiveCustomSkillForPreTranslateSmoke(workspace, homeDir);
+    if (!activeSkill) {
+      const v2Adapter = resolveWorkspaceGameAdapter(workspace, { homeDir });
+      if (v2Adapter && v2Adapter.kind === 'v2') {
+        const staticRes = await verifyAdapterStatic(workspace, v2Adapter, {
+          saveProbePatch: true,
+          homeDir,
+          signal,
+        });
+        if (!staticRes.savedProbePatchDir) {
+          throw new VnDispatchError('v2 适配器静态验证未产出探针补丁目录，无法执行前置冒烟。');
+        }
+        patchManifestPath = path.resolve(workspace, staticRes.savedProbePatchDir, 'patch_manifest.json');
+        preTranslateProbe = false;
+        probeModeOverride = 'pre_translate';
+      }
+    }
+  }
+
   const outcome = await runSmokeTest(workspace, profile, {
     homeDir,
-    patchManifestPath: options.patchManifest || null,
+    patchManifestPath,
     overlayPath: options.overlayPath || null,
     overlayTarget: options.overlayTarget || null,
-    preTranslateProbe: Boolean(options.preTranslateProbe),
+    ...(sceneJumpOverlay ? { sceneJumpOverlay } : {}),
+    ...(effectiveSmokeMode ? { smokeMode: effectiveSmokeMode } : {}),
+    preTranslateProbe,
+    ...(probeModeOverride ? { probeModeOverride } : {}),
     exeOverride: options.exe,
     advanceSteps: options.advanceSteps,
     timeoutSec: options.timeoutSec,
+    maxScreenshots: options.maxScreenshots,
     useLocaleEmulator: options.useLocaleEmulator,
     skipVision: options.skipVision,
     driver: options.driver,
     vision: options.vision,
     signal,
   });
+  const nextStepHint =
+    outcome.report.ok &&
+    outcome.report.vision?.status === 'checked' &&
+    (outcome.report.smokeMode === 'direct_scene' || outcome.report.phase === 'pre_translate')
+      ? '冒烟测试与视觉检查均已通过（0 error）：无需重复循环多次运行 vn_smoke_test 凑截图，可直接进入下一阶段（如发送角色确认表单或构建/验收最终补丁）；若后续单次冒烟需采集更多不同推进句截图，可在单次调用传入 maxScreenshots（最高 12）与 advanceSteps（direct_scene 模式最多 12 步）。'
+      : undefined;
   return {
     ...outcome.report,
     reportPath: displayRel(outcome.reportPath, workspace),
+    ...(nextStepHint ? { nextStepHint } : {}),
   };
 }
 
@@ -1858,6 +2026,59 @@ export function extractVnRoster(cwd: string): CharacterRosterExtractionResult {
   return extractCharacterCandidates(workspace, { extraGlossary });
 }
 
+function assertWorkspaceV2Oracle1VerifiedForRoster(
+  workspace: string,
+  homeDir: string | null | undefined,
+  skipOracle1Reason?: string
+): void {
+  if (skipOracle1Reason && skipOracle1Reason.trim()) return;
+  const workspaceV2Adapters = inspectGameAdapters(workspace, { homeDir }).adapters.filter(
+    (a) => a.tier === 'workspace' && a.kind === 'v2'
+  );
+  if (workspaceV2Adapters.length === 0) return;
+
+  const verifyFile = resolveWorkspacePaths(workspace).adapterVerifyFile;
+  const adapterNames = workspaceV2Adapters.map((a) => a.name);
+  let verified = false;
+  let failureDetail = '尚未运行 vn_adapter_verify（缺少 .papercup/data/vn/adapter-verify.json）';
+
+  if (isSymlinkPath(verifyFile)) {
+    failureDetail = '.papercup/data/vn/adapter-verify.json 不能为符号链接';
+  } else if (fs.existsSync(verifyFile)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(verifyFile, 'utf8').replace(/^\uFEFF/, '')) as {
+        schema?: unknown;
+        ok?: unknown;
+        kind?: unknown;
+        adapterName?: unknown;
+      };
+      if (
+        parsed?.schema === 1 &&
+        parsed?.ok === true &&
+        parsed?.kind === 'v2' &&
+        typeof parsed?.adapterName === 'string' &&
+        adapterNames.includes(parsed.adapterName)
+      ) {
+        verified = true;
+      } else {
+        failureDetail = `当前 adapter-verify.json 未满足 schema=1 / ok=true / kind="v2" 且匹配当前工作区适配器 (${adapterNames.join(', ')})`;
+      }
+    } catch {
+      failureDetail = '.papercup/data/vn/adapter-verify.json 解析失败';
+    }
+  }
+
+  if (!verified) {
+    throw new VnDispatchError(
+      `发送角色确认表单已拦截（Pre-Roster Oracle 1 门禁）：检测到工作区自定义 v2 适配器 [${adapterNames.join(
+        ', '
+      )}]，但 Oracle 1 静态闭环与语料结构体检尚未通过（${failureDetail}）。` +
+        `请先调用 vn_adapter_verify(adapterName="${adapterNames[0]}") 验证抽取语料质量与变长中文探针写回/回读后再向用户发送角色确认表；` +
+        `仅当目标采用 Hook DLL 等无法静态回读的动态补丁方案时，才可显式传入 skipOracle1Reason 说明原因放行。`
+    );
+  }
+}
+
 export function requestVnCharacterConfirmation(
   cwd: string,
   input: {
@@ -1865,11 +2086,17 @@ export function requestVnCharacterConfirmation(
     description?: string;
     characters: CharacterConfirmationProposalItem[];
     excludedNames?: Array<string | { sourceName: string; reason?: string }>;
+    skipOracle1Reason?: string;
   },
-  options?: { sessionId?: string | null }
+  options?: { sessionId?: string | null; homeDir?: string | null }
 ): ChatFormRecord {
-  const { workspace } = resolveContext(cwd);
-  return createCharacterConfirmationForm(workspace, input, options);
+  const { workspace, homeDir } = resolveContext(cwd);
+  assertWorkspaceV2Oracle1VerifiedForRoster(
+    workspace,
+    options?.homeDir !== undefined ? options.homeDir : homeDir,
+    input.skipOracle1Reason
+  );
+  return createCharacterConfirmationForm(workspace, input, { sessionId: options?.sessionId ?? null });
 }
 
 export function listVnChatForms(cwd: string): ChatFormRecord[] {
@@ -1892,6 +2119,65 @@ export function cancelVnChatForm(cwd: string, formId: string): ChatFormRecord {
 }
 
 const FONT_EXTS = new Set(['.ttf', '.otf', '.ttc']);
+
+export interface PatchFontOptions {
+  baseFont?: string;
+  fallbackFont?: string;
+  includeGb2312?: boolean;
+  remapMode?: FontRemapMode;
+  installRel?: string;
+  signal?: AbortSignal;
+}
+
+function normalizeAndValidateFontInstallRel(rawInstallRel: string): string {
+  const raw = rawInstallRel.trim();
+  if (!raw || raw.includes('\x00') || /^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
+    throw new VnDispatchError(
+      `installRel 必须是非空的相对 POSIX 路径（不能以 / 或盘符开头）：${rawInstallRel}`
+    );
+  }
+  const posix = raw.replace(/\\/g, '/');
+  if (posix.endsWith('/')) {
+    throw new VnDispatchError(`installRel 必须指向字体文件（不能以 / 结尾）：${rawInstallRel}`);
+  }
+  const rawParts = posix.split('/');
+  if (rawParts.some((p) => p === '..')) {
+    throw new VnDispatchError(`installRel 不能包含路径穿越（..）：${rawInstallRel}`);
+  }
+  const parts = rawParts.filter((p) => p.length > 0 && p !== '.');
+  if (parts.length === 0) {
+    throw new VnDispatchError(`installRel 不能为空：${rawInstallRel}`);
+  }
+  const normalized = parts.join('/');
+  const lower = normalized.toLowerCase();
+  if (
+    lower === '.papercup' ||
+    lower.startsWith('.papercup/') ||
+    lower === 'patch' ||
+    lower.startsWith('patch/')
+  ) {
+    throw new VnDispatchError(`installRel 不能指向内部产物目录（.papercup/ 或 patch/）：${normalized}`);
+  }
+  const ext = path.posix.extname(lower);
+  if (!FONT_EXTS.has(ext)) {
+    throw new VnDispatchError(
+      `installRel 必须以字体扩展名（.ttf / .otf / .ttc）结尾：${normalized}`
+    );
+  }
+  return normalized;
+}
+
+function hasSymlinkSegmentInside(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = rootDir;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    if (isSymlinkPath(cur)) return true;
+  }
+  return false;
+}
 
 function buildSanitizedFontEnv(): Record<string, string> {
   const allowKeys = [
@@ -1918,13 +2204,7 @@ function buildSanitizedFontEnv(): Record<string, string> {
 
 export async function patchWorkspaceFont(
   cwd: string,
-  options: {
-    baseFont?: string;
-    fallbackFont?: string;
-    includeGb2312?: boolean;
-    remapMode?: FontRemapMode;
-    signal?: AbortSignal;
-  } = {}
+  options: PatchFontOptions = {}
 ): Promise<string> {
   const { workspace } = resolveContext(cwd);
   const wsPaths = resolveWorkspacePaths(workspace);
@@ -1933,6 +2213,10 @@ export async function patchWorkspaceFont(
     throw new VnDispatchError(`不支持的字体重映射模式：${String(rawRemapMode)}（仅支持 none 或 sjis_fullwidth_slots）`);
   }
   const remapMode: FontRemapMode = rawRemapMode;
+  const explicitInstallRel =
+    options.installRel !== undefined && options.installRel.trim() !== ''
+      ? normalizeAndValidateFontInstallRel(options.installRel)
+      : undefined;
 
   const locLoaded = loadProfile(workspace);
   const locSection = readWorkspaceTomlSection(workspace, 'vn.localization');
@@ -1945,45 +2229,119 @@ export async function patchWorkspaceFont(
 
   let installRel = '';
   let resolvedBase = '';
+  let isSystemBase = false;
+  let privateFamily: string | undefined;
 
   const explicitBase = (options.baseFont ?? '').trim();
   if (explicitBase) {
-    const inside = insideWorkspace(workspace, explicitBase);
-    if (!inside || isSymlinkPath(inside) || !fs.existsSync(inside) || !fs.statSync(inside).isFile()) {
-      throw new VnDispatchError(`基础字体必须在工作区内且为普通文件：${explicitBase}`);
+    if (explicitBase.toLowerCase().startsWith('system:')) {
+      const sysHit = findSystemBaseFont(explicitBase);
+      if (!sysHit) {
+        throw new VnDispatchError(`未找到可用的系统基础字体（或被安全白名单拒绝）：${explicitBase}`);
+      }
+      isSystemBase = true;
+      resolvedBase = sysHit.path;
+    } else {
+      const rawCandidate = path.isAbsolute(explicitBase)
+        ? path.resolve(explicitBase)
+        : path.resolve(workspace, explicitBase);
+      const inside = insideWorkspace(workspace, explicitBase);
+      if (inside) {
+        if (
+          isSymlinkPath(rawCandidate) ||
+          hasSymlinkSegmentInside(workspace, rawCandidate) ||
+          isSymlinkPath(inside) ||
+          !fs.existsSync(inside) ||
+          !fs.statSync(inside).isFile()
+        ) {
+          throw new VnDispatchError(`基础字体必须在工作区内且为普通文件：${explicitBase}`);
+        }
+        const ext = path.extname(inside).toLowerCase();
+        if (!FONT_EXTS.has(ext)) {
+          throw new VnDispatchError(`不支持的字体格式（仅支持 .ttf / .otf / .ttc）：${explicitBase}`);
+        }
+        const relInWs = path.relative(workspace, inside).replace(/\\/g, '/');
+        const relLower = relInWs.toLowerCase();
+        const isInPapercupTmp = relLower.startsWith('.papercup/tmp/');
+        const isForbiddenInternal =
+          relLower === '.papercup' ||
+          (relLower.startsWith('.papercup/') && !isInPapercupTmp) ||
+          relLower === 'patch' ||
+          relLower.startsWith('patch/');
+        if (isForbiddenInternal) {
+          throw new VnDispatchError(`基础字体不能位于内部产物目录：${relInWs}`);
+        }
+        if (isInPapercupTmp) {
+          if (!explicitInstallRel) {
+            throw new VnDispatchError(
+              `位于 .papercup/tmp/ 的解包字体必须通过 installRel 显式指定目标安装相对路径（例如 installRel="font/NotoSansJP-Medium.ttf"）：${relInWs}`
+            );
+          }
+          installRel = explicitInstallRel;
+        } else {
+          installRel = explicitInstallRel || relInWs;
+        }
+        resolvedBase = inside;
+      } else if (path.isAbsolute(explicitBase)) {
+        const sysHit = findSystemBaseFont(explicitBase);
+        if (!sysHit) {
+          throw new VnDispatchError(
+            `基础字体必须在工作区内或 OS 系统字体白名单目录内且为普通文件：${explicitBase}`
+          );
+        }
+        isSystemBase = true;
+        resolvedBase = sysHit.path;
+      } else {
+        throw new VnDispatchError(`基础字体必须在工作区内且为普通文件：${explicitBase}`);
+      }
     }
-    const ext = path.extname(inside).toLowerCase();
-    if (!FONT_EXTS.has(ext)) {
-      throw new VnDispatchError(`不支持的字体格式（仅支持 .ttf / .otf / .ttc）：${explicitBase}`);
-    }
-    installRel = path.relative(workspace, inside).replace(/\\/g, '/');
-    if (installRel.startsWith('.papercup/') || installRel.startsWith('patch/')) {
-      throw new VnDispatchError(`基础字体不能位于内部产物目录：${installRel}`);
-    }
-    resolvedBase = inside;
   } else {
     const scanned = scanWorkspaceBundledFonts(workspace, targetLang);
     const needing = scanned.filter((f) => f.needsPatch);
     if (needing.length === 1) {
-      installRel = needing[0].relPath;
+      installRel = explicitInstallRel || needing[0].relPath;
     } else if (needing.length > 1) {
       throw new VnDispatchError(
         `检测到多个缺少目标语言字形的随附字体：${needing.map((f) => f.relPath).join('、')}；请通过 baseFont 参数指定要修补的字体。`
       );
     } else if (scanned.length === 1) {
-      installRel = scanned[0].relPath;
+      installRel = explicitInstallRel || scanned[0].relPath;
     } else if (scanned.length === 0) {
-      throw new VnDispatchError('工作区中未检测到随附字体（.ttf / .otf / .ttc）；如需修补特定字体请传入 baseFont。');
+      if (remapMode === 'sjis_fullwidth_slots') {
+        const sysHit = findSystemBaseFont('system:auto');
+        if (!sysHit) {
+          throw new VnDispatchError(
+            '工作区中未检测到随附字体（.ttf / .otf / .ttc），且未找到可用的系统基础字体（如 msgothic.ttc / msmincho.ttc）；请传入 baseFont。'
+          );
+        }
+        isSystemBase = true;
+        resolvedBase = sysHit.path;
+      } else {
+        throw new VnDispatchError('工作区中未检测到随附字体（.ttf / .otf / .ttc）；如需修补特定字体请传入 baseFont。');
+      }
     } else {
       throw new VnDispatchError(
         `检测到 ${scanned.length} 个随附字体且均已覆盖探针字形；如需强制重修请传入 baseFont：${scanned.map((f) => f.relPath).join('、')}`
       );
     }
-    resolvedBase = insideWorkspace(workspace, installRel) || path.join(workspace, ...installRel.split('/'));
+    if (!isSystemBase) {
+      const baseRel =
+        needing.length === 1 ? needing[0].relPath : scanned.length === 1 ? scanned[0].relPath : installRel;
+      resolvedBase = insideWorkspace(workspace, baseRel) || path.join(workspace, ...baseRel.split('/'));
+    }
+  }
+
+  if (isSystemBase) {
+    const exeInfo = inspectPrimaryGameExe(workspace, { homeDir: resolveHomeDir() });
+    const targetExePosix = exeInfo.exeRel ? exeInfo.exeRel.replace(/\\/g, '/').replace(/^\/+/, '') : '';
+    const rawExeDir = targetExePosix ? path.posix.dirname(targetExePosix) : '';
+    const exeDir = rawExeDir && rawExeDir !== '.' ? rawExeDir : '';
+    installRel = explicitInstallRel || (exeDir ? `${exeDir}/papercup_font.ttf` : 'papercup_font.ttf');
+    privateFamily = 'PCupFont';
   }
 
   const explicitFallback = (options.fallbackFont ?? '').trim();
-  const fallbackPath = findSystemFallbackCjkFont(explicitFallback || undefined);
+  const fallbackPath = findSystemFallbackCjkFont(explicitFallback || undefined, workspace);
   if (!fallbackPath) {
     throw new VnDispatchError(
       explicitFallback
@@ -2005,11 +2363,15 @@ export async function patchWorkspaceFont(
   fs.mkdirSync(path.dirname(outAbs), { recursive: true });
 
   const targetChars = collectWorkspaceTargetChars(workspace);
+  const charsetChars =
+    remapMode === 'sjis_fullwidth_slots'
+      ? Array.from(new Set([...targetChars, ...Array.from(ZH_SC_ONLY_PROBE_CHARS)]))
+      : targetChars;
   fs.mkdirSync(wsPaths.tmpDir, { recursive: true });
   const charsetFile = path.join(wsPaths.tmpDir, `font-charset-${process.pid}-${Date.now()}.txt`);
-  fs.writeFileSync(charsetFile, targetChars.join(''), 'utf8');
+  fs.writeFileSync(charsetFile, charsetChars.join(''), 'utf8');
 
-  const includeGb2312 = options.includeGb2312 ?? isZhTarget;
+  const includeGb2312 = options.includeGb2312 ?? (remapMode === 'sjis_fullwidth_slots' ? false : isZhTarget);
   const pyArgs = [
     '-I',
     scriptPath,
@@ -2019,6 +2381,7 @@ export async function patchWorkspaceFont(
     '--charset-file',
     charsetFile,
     ...(includeGb2312 ? ['--include-gb2312'] : []),
+    ...(privateFamily ? ['--private-family', privateFamily] : []),
     ...(remapMode === 'sjis_fullwidth_slots'
       ? ['--remap-mode', 'sjis_fullwidth_slots', '--remap-out', wsPaths.fontRemapFile]
       : []),
@@ -2098,11 +2461,18 @@ export async function patchWorkspaceFont(
     base_sha256: sha256Hex(baseBuf),
     sha256: sha256Hex(outBuf),
     bytes: outBuf.length,
-    base_family: String(parsedOut.base_family || ''),
+    base_family: String(parsedOut.base_family || privateFamily || ''),
     fallback_font: path.basename(fallbackPath),
     added_glyphs: Number(parsedOut.added_glyphs ?? 0),
     still_missing_count: Number(parsedOut.still_missing_count ?? 0),
     created_at: nowIso,
+    source_kind: isSystemBase ? 'system' : 'bundled',
+    ...(isSystemBase && privateFamily
+      ? {
+          private_family: privateFamily,
+          requires_proxy_load: true,
+        }
+      : {}),
     ...(remapMode === 'sjis_fullwidth_slots'
       ? {
           remap_mode: remapMode,
@@ -2128,11 +2498,16 @@ export async function patchWorkspaceFont(
     `家族名：${newEntry.base_family || '(未知)'}；回退字体：${newEntry.fallback_font}`,
     `新增字形：${newEntry.added_glyphs} 个；仍缺字形：${newEntry.still_missing_count} 个；输出大小：${newEntry.bytes} B`,
   ];
+  if (newEntry.requires_proxy_load) {
+    summaryLines.push(
+      `私有字体 Proxy 加载：source_kind=system；private_family=${newEntry.private_family || 'PCupFont'}；requires_proxy_load=true（vn_writeback 与 vn_smoke_test 将自动打包 papercup_font.ttf + Win32 Proxy DLL 通过 AddFontResourceExW(FR_PRIVATE) 加载）`
+    );
+  }
   if (remapMode === 'sjis_fullwidth_slots') {
     summaryLines.push(
       `CP932 全角空位重映射（${remapMode}）：已重映射 ${remappedCount ?? 0} 个非 SJIS 字符${
         remapOverflowCount > 0 ? `（警告：码位池溢出 ${remapOverflowCount} 个）` : ''
-      }；映射表：${WORKSPACE_FONT_REMAP_REL}（vn_writeback 将自动通过 PAPERCUP_CHAR_REMAP_PATH 传给 apply.py）`
+      }；映射表：${WORKSPACE_FONT_REMAP_REL}（schema=1；请读取 data["char_map"] 字典，而非顶层键；vn_writeback 将自动通过 PAPERCUP_CHAR_REMAP_PATH 传给 apply.py）`
     );
   }
   summaryLines.push(

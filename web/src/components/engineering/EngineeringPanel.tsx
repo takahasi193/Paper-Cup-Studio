@@ -1,14 +1,19 @@
 import * as React from 'react';
 import {
+  Archive,
   Check,
+  ChevronLeft,
   ChevronRight,
   CircleAlert,
   Clock,
   Compass,
   Cpu,
   FolderArchive,
+  FolderOpen,
   Gauge,
   GitBranch,
+  Image as ImageIcon,
+  Languages,
   Layers,
   ListChecks,
   RefreshCw,
@@ -16,16 +21,28 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import { EngineeringStatus, resolveEngineDisplay } from '@/lib/api.js';
+import { CorpusEditorDialog } from '@/components/dialogs/CorpusEditorDialog.js';
+import { Dialog } from '@/components/ui/Dialog.js';
+import type { ToastItem } from '@/components/ui/ToastRegion.js';
+import {
+  EngineeringStatus,
+  WorkbenchState,
+  buildWorkbenchReleaseZip,
+  fetchWorkbenchState,
+  openWorkbenchFolder,
+  resolveEngineDisplay,
+} from '@/lib/api.js';
 import { gsap, prefersReducedMotion, useGsapDetails } from '@/lib/gsap.js';
 import { cn } from '@/lib/utils.js';
 
 interface EngineeringPanelProps {
   status: EngineeringStatus | null;
+  workbenchState?: WorkbenchState | null;
   onRefresh: () => void | Promise<void>;
   onClose: () => void;
   closeDataAutofocus?: boolean;
   onSendPrompt?: (prompt: string) => void;
+  onShowToast?: (toast: Omit<ToastItem, 'id'>) => void;
   busy?: boolean;
   inDrawer?: boolean;
 }
@@ -98,14 +115,37 @@ function StageBead({
 
 export function EngineeringPanel({
   status,
+  workbenchState,
   onRefresh,
   onClose,
   closeDataAutofocus = false,
   onSendPrompt,
+  onShowToast,
   busy = false,
   inDrawer = false,
 }: EngineeringPanelProps) {
   const [refreshing, setRefreshing] = React.useState(false);
+  const [localWb, setLocalWb] = React.useState<WorkbenchState | null>(null);
+  const [corpusDialogOpen, setCorpusDialogOpen] = React.useState(false);
+  const [screenshotDialogOpen, setScreenshotDialogOpen] = React.useState(false);
+  const [activeShotIndex, setActiveShotIndex] = React.useState(0);
+  const [zipping, setZipping] = React.useState(false);
+  const [openingFolder, setOpeningFolder] = React.useState(false);
+
+  const wb = workbenchState !== undefined ? workbenchState : localWb;
+
+  React.useEffect(() => {
+    if (workbenchState !== undefined) return undefined;
+    const controller = new AbortController();
+    fetchWorkbenchState(false, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) {
+          setLocalWb(data);
+        }
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [workbenchState]);
 
   const pipelineRef = React.useRef<HTMLOListElement>(null);
   const refreshIconRef = React.useRef<SVGSVGElement>(null);
@@ -224,8 +264,77 @@ export function EngineeringPanel({
     setRefreshing(true);
     try {
       await onRefresh();
+      if (workbenchState === undefined) {
+        try {
+          const data = await fetchWorkbenchState(true);
+          setLocalWb(data);
+        } catch {
+          // Ignore transient refresh error
+        }
+      }
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const corpusStats = wb?.corpusStats ?? null;
+  const extractedCount = wb
+    ? wb.summaryCounts.scenarioTotal + wb.summaryCounts.uiTotal
+    : 0;
+  const hasCorpus = Boolean((corpusStats && corpusStats.total > 0) || extractedCount > 0);
+  const smokeReport = wb?.smokeReport ?? null;
+  const screenshots = smokeReport?.screenshotUrls ?? [];
+  const hasScreenshots = screenshots.length > 0;
+  const releaseSummary = wb?.releaseSummary ?? null;
+  const hasPatchArtifacts = Boolean(
+    releaseSummary &&
+      (releaseSummary.patchManifestExists || releaseSummary.artifacts.length > 0)
+  );
+  const clampedShotIndex = hasScreenshots
+    ? Math.max(0, Math.min(activeShotIndex, screenshots.length - 1))
+    : 0;
+  const activeShot = hasScreenshots ? screenshots[clampedShotIndex] : null;
+
+  const handleBuildZip = async () => {
+    if (zipping || busy || !hasPatchArtifacts) return;
+    setZipping(true);
+    try {
+      const res = await buildWorkbenchReleaseZip();
+      onShowToast?.({
+        tone: 'success',
+        title: '补丁 ZIP 打包完成',
+        message: `${res.zipRel}（共 ${res.fileCount} 个文件）`,
+      });
+      await handleRefresh();
+    } catch (err: unknown) {
+      onShowToast?.({
+        tone: 'error',
+        title: 'ZIP 打包失败',
+        message: err instanceof Error ? err.message : '打包失败',
+      });
+    } finally {
+      setZipping(false);
+    }
+  };
+
+  const handleOpenPatchFolder = async () => {
+    if (openingFolder || !hasPatchArtifacts) return;
+    setOpeningFolder(true);
+    try {
+      const res = await openWorkbenchFolder('patch');
+      onShowToast?.({
+        tone: 'info',
+        title: '已打开补丁目录',
+        message: res.path,
+      });
+    } catch (err: unknown) {
+      onShowToast?.({
+        tone: 'error',
+        title: '打开补丁目录失败',
+        message: err instanceof Error ? err.message : '打开目录失败',
+      });
+    } finally {
+      setOpeningFolder(false);
     }
   };
 
@@ -365,6 +474,97 @@ export function EngineeringPanel({
             </div>
           </section>
         )}
+
+        {/* Workspace Utilities & Artifacts */}
+        <section
+          aria-labelledby="workspace-tools-heading"
+          className="space-y-2 rounded-2xl border border-line bg-surface-raised/85 p-3.5"
+        >
+          <h3 id="workspace-tools-heading" className="text-[11px] font-semibold text-ink-3">
+            工作区工具与产物
+          </h3>
+
+          <div className="space-y-1.5">
+            <button
+              type="button"
+              disabled={!hasCorpus}
+              onClick={() => setCorpusDialogOpen(true)}
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-line bg-sheet px-3 py-2 text-left text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Languages className="size-3.5 shrink-0 text-string" aria-hidden="true" />
+                <span className="truncate">精修双语语料</span>
+              </span>
+              {corpusStats && corpusStats.total > 0 ? (
+                <span className="flex shrink-0 items-center gap-1">
+                  <span className="rounded-full border border-line bg-well px-1.5 py-0.5 font-mono text-[10px] text-ink-2">
+                    {corpusStats.translated}/{corpusStats.total}
+                  </span>
+                  {corpusStats.qaIssues > 0 && (
+                    <span className="rounded-full border border-warn/40 bg-warn-soft px-1.5 py-0.5 font-mono text-[10px] text-warn">
+                      QA {corpusStats.qaIssues}
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="shrink-0 text-[10.5px] text-ink-3">
+                  {hasCorpus ? `${extractedCount} 条` : '暂无语料'}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              disabled={!hasScreenshots}
+              onClick={() => {
+                setActiveShotIndex(0);
+                setScreenshotDialogOpen(true);
+              }}
+              className="flex w-full items-center justify-between gap-2 rounded-xl border border-line bg-sheet px-3 py-2 text-left text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <ImageIcon className="size-3.5 shrink-0 text-string" aria-hidden="true" />
+                <span className="truncate">查看冒烟截图</span>
+              </span>
+              {hasScreenshots ? (
+                <span
+                  className={cn(
+                    'shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[10px]',
+                    smokeReport?.ok
+                      ? 'border-ok/35 bg-ok-soft text-ok'
+                      : 'border-warn/40 bg-warn-soft text-warn'
+                  )}
+                >
+                  {screenshots.length} 张
+                </span>
+              ) : (
+                <span className="shrink-0 text-[10.5px] text-ink-3">暂无截图</span>
+              )}
+            </button>
+
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                disabled={!hasPatchArtifacts || zipping || busy}
+                onClick={() => void handleBuildZip()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-sheet px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+              >
+                <Archive className="size-3.5 shrink-0 text-string" aria-hidden="true" />
+                <span className="truncate">{zipping ? '打包中…' : '打包发布 ZIP'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!hasPatchArtifacts || openingFolder}
+                onClick={() => void handleOpenPatchFolder()}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-sheet px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+              >
+                <FolderOpen className="size-3.5 shrink-0 text-string" aria-hidden="true" />
+                <span className="truncate">{openingFolder ? '打开中…' : '打开补丁目录'}</span>
+              </button>
+            </div>
+          </div>
+        </section>
 
         {/* Batch Progress */}
         {batchProgress && batchProgress.totalBatches > 0 && (
@@ -666,6 +866,116 @@ export function EngineeringPanel({
           </div>
         </details>
       </div>
+
+      <CorpusEditorDialog
+        isOpen={corpusDialogOpen}
+        onClose={() => setCorpusDialogOpen(false)}
+        onCorpusUpdated={() => void handleRefresh()}
+        onShowToast={onShowToast}
+      />
+
+      <Dialog
+        isOpen={screenshotDialogOpen}
+        onClose={() => setScreenshotDialogOpen(false)}
+        title={
+          activeShot
+            ? `冒烟截图 · ${activeShot.label} (step ${activeShot.step})`
+            : '冒烟实机截图'
+        }
+        icon={<ImageIcon className="size-4 text-string" aria-hidden="true" />}
+        maxWidthClass="[--dialog-max-w:68rem]"
+      >
+        <div className="space-y-4 p-5">
+          {smokeReport && (
+            <div
+              className={cn(
+                'flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs',
+                smokeReport.ok
+                  ? 'border-ok/35 bg-ok-soft text-ok'
+                  : 'border-warn/40 bg-warn-soft text-warn'
+              )}
+            >
+              <span className="font-medium text-ink">{smokeReport.summary}</span>
+              <span className="font-mono text-[11px] text-ink-2">
+                {smokeReport.targetExe} ({smokeReport.targetArch}) · 推进 {smokeReport.stepsAdvanced} 步
+              </span>
+            </div>
+          )}
+
+          {activeShot ? (
+            <div className="space-y-3">
+              <div className="relative flex items-center justify-center rounded-xl border border-line bg-well/50 p-3">
+                <img
+                  src={activeShot.url}
+                  alt={`${activeShot.label} step ${activeShot.step}`}
+                  className="max-h-[60dvh] max-w-full rounded-lg object-contain shadow-[var(--shadow-card)]"
+                />
+              </div>
+
+              <div className="flex items-center justify-between gap-2 text-xs text-ink-2">
+                <span className="font-mono">
+                  {clampedShotIndex + 1} / {screenshots.length} · {activeShot.filename}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={screenshots.length <= 1}
+                    onClick={() =>
+                      setActiveShotIndex((i) => (i - 1 + screenshots.length) % screenshots.length)
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 text-xs text-ink disabled:opacity-45 cursor-pointer"
+                  >
+                    <ChevronLeft className="size-3.5" aria-hidden="true" />
+                    <span>上一张</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={screenshots.length <= 1}
+                    onClick={() => setActiveShotIndex((i) => (i + 1) % screenshots.length)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 text-xs text-ink disabled:opacity-45 cursor-pointer"
+                  >
+                    <span>下一张</span>
+                    <ChevronRight className="size-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+
+              {screenshots.length > 1 && (
+                <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
+                  {screenshots.map((shot, idx) => (
+                    <button
+                      key={`${shot.kind}:${shot.filename}`}
+                      type="button"
+                      onClick={() => setActiveShotIndex(idx)}
+                      className={cn(
+                        'overflow-hidden rounded-xl border bg-sheet text-left transition-colors cursor-pointer',
+                        idx === clampedShotIndex
+                          ? 'border-string ring-1 ring-string/40'
+                          : 'border-line hover:border-line-strong'
+                      )}
+                    >
+                      <div className="aspect-video w-full overflow-hidden bg-well">
+                        <img
+                          src={shot.url}
+                          alt={`${shot.label} step ${shot.step}`}
+                          className="h-full w-full object-cover"
+                        />
+                      </div>
+                      <div className="truncate px-2 py-1 text-[10.5px] text-ink-2">
+                        {shot.label} · {shot.step}
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-line-strong bg-well/40 px-4 py-8 text-center text-xs text-ink-3">
+              暂无冒烟实机截图。
+            </div>
+          )}
+        </div>
+      </Dialog>
     </div>
   );
 }

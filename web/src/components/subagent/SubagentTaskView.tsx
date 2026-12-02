@@ -61,6 +61,7 @@ import {
   reconcileBufferedChunks,
   reconcileOverlayWithSnapshot,
 } from '@/lib/subagentStreamReconcile.js';
+import { prefersReducedMotion } from '@/lib/gsap.js';
 import { cn } from '@/lib/utils.js';
 
 export interface SubagentTaskViewProps {
@@ -1347,7 +1348,7 @@ export function SubagentTaskView({
       {/* Main scroll region */}
       <div
         ref={scrollContainerRef}
-        className="pc-stage-scroll pc-scroller relative min-h-0 flex-1 overflow-y-auto"
+        className="pc-stage-scroll pc-scroller min-h-0 flex-1 overflow-y-auto"
       >
         <div className="mx-auto w-full max-w-[49rem] px-4 pt-5 pb-12 sm:px-6">
           {!resolvedTaskId && (
@@ -1467,7 +1468,15 @@ export function SubagentTaskView({
               type="button"
               onClick={() => {
                 setIsAtBottom(true);
-                bottomSentinelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                const scroller = scrollContainerRef.current;
+                if (scroller) {
+                  scroller.scrollTo({
+                    top: scroller.scrollHeight,
+                    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+                  });
+                } else {
+                  bottomSentinelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+                }
               }}
               className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface-raised/95 px-3 py-1 text-xs font-medium text-ink shadow-[var(--shadow-card)] backdrop-blur-sm hover:border-string hover:text-string-ink cursor-pointer"
             >

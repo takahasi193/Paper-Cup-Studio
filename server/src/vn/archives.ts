@@ -20,6 +20,7 @@ import {
   realpathSafe,
   resolvePathWithAncestors,
 } from './profile.js';
+export { projectHarnessDir };
 import { resolveWorkspacePaths } from './workspace-paths.js';
 import {
   assertSkillScriptVerified,
@@ -52,7 +53,7 @@ export const MAX_FILE_BYTES = 256 * 1024 * 1024;
 export const MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
 export const MAX_INDEX_BYTES = 64 * 1024 * 1024;
 export const MAX_ENTRIES = 65536;
-export const SCRIPT_TIMEOUT_MS = 30_000;
+export const SCRIPT_TIMEOUT_MS = 120_000;
 export const MAX_SCRIPT_BYTES = 256 * 1024;
 
 export const SKILL_POINTER = 'skill';
@@ -131,15 +132,19 @@ export function sha256Hex(data: Buffer | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
-export function adler32(data: Buffer): number {
+export function adler32Update(prev: number, data: Buffer): number {
   const MOD = 65521;
-  let s1 = 1;
-  let s2 = 0;
+  let s1 = prev & 0xffff;
+  let s2 = (prev >>> 16) & 0xffff;
   for (let i = 0; i < data.length; i++) {
     s1 = (s1 + data[i]) % MOD;
     s2 = (s2 + s1) % MOD;
   }
   return ((s2 << 16) | s1) >>> 0;
+}
+
+export function adler32(data: Buffer): number {
+  return adler32Update(1, data);
 }
 
 export function staysInside(root: string, name: string): string {
@@ -797,6 +802,67 @@ export interface Xp3Entry {
   directory: boolean;
 }
 
+export interface Xp3IndexMeta {
+  skippedDecoys: number;
+  dummyProtectedTolerated: number;
+  warnings: string[];
+}
+
+const XP3_ILLEGAL_WIN_CHARS_RE = /[\x00-\x1f*?"<>|:]/;
+const XP3_MAX_SAFE_PATH = 260;
+const XP3_MAX_SAFE_SEGMENT = 255;
+
+function isXp3DecoyOrInvalidPath(name: string): boolean {
+  if (XP3_ILLEGAL_WIN_CHARS_RE.test(name)) return true;
+  const normalized = name.replace(/\\/g, '/').trim();
+  if (!normalized || normalized.length > XP3_MAX_SAFE_PATH) return true;
+  const parts = normalized.split('/').filter((p) => p && p !== '.');
+  if (!parts.length || parts.some((p) => p.length > XP3_MAX_SAFE_SEGMENT || Buffer.byteLength(p, 'utf8') > XP3_MAX_SAFE_SEGMENT)) {
+    return true;
+  }
+  try {
+    staysInside('.', normalized);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+function readXp3Segments(
+  fd: number,
+  segments: Xp3Segment[],
+  maxBytes: number,
+  collectChunks: boolean
+): { chunks: Buffer[]; adler: number } {
+  const chunks: Buffer[] = [];
+  let expected = 0;
+  let runningAdler = 1;
+  for (const seg of segments) {
+    if (
+      !Number.isSafeInteger(seg.offset) ||
+      seg.offset < 0 ||
+      !Number.isSafeInteger(seg.orig) ||
+      seg.orig < 0 ||
+      !Number.isSafeInteger(seg.packed) ||
+      seg.packed < 0 ||
+      seg.packed > MAX_FILE_BYTES
+    ) {
+      throw new ArchiveError('XP3 分段参数不合法');
+    }
+    expected += seg.orig;
+    if (expected > maxBytes) throw new ArchiveError('解压体积超出上限');
+    const blob = Buffer.alloc(seg.packed);
+    if (seg.packed > 0 && fs.readSync(fd, blob, 0, seg.packed, seg.offset) !== seg.packed) {
+      throw new ArchiveError('XP3 条目被截断');
+    }
+    const raw = seg.flags & 1 ? zlib.inflateSync(blob, { maxOutputLength: Math.max(seg.orig, 1) }) : blob;
+    if (raw.length !== seg.orig) throw new ArchiveError('XP3 分段大小不一致');
+    runningAdler = adler32Update(runningAdler, raw);
+    if (collectChunks) chunks.push(raw);
+  }
+  return { chunks, adler: runningAdler >>> 0 };
+}
+
 export function parseXp3Header(head: Buffer, fileSize: number): { version: string; indexOffset: number } | null {
   if (head.length < 19 || !head.subarray(0, XP3_MAGIC.length).equals(XP3_MAGIC)) return null;
   const first = Number(head.readBigUInt64LE(11));
@@ -829,7 +895,7 @@ function* iterXp3Chunks(data: Buffer): Generator<[string, Buffer]> {
   }
 }
 
-export function loadXp3Index(archivePath: string, offset: number): Xp3Entry[] {
+export function loadXp3Index(archivePath: string, offset: number, metaOut?: Xp3IndexMeta): Xp3Entry[] {
   const fd = fs.openSync(archivePath, 'r');
   try {
     const meta = Buffer.alloc(17);
@@ -847,9 +913,14 @@ export function loadXp3Index(archivePath: string, offset: number): Xp3Entry[] {
 
     const entries: Xp3Entry[] = [];
     let sawFile = false;
+    let totalFileChunks = 0;
+    let skippedDecoys = 0;
+    let dummyProtectedTolerated = 0;
     for (const [magic, body] of iterXp3Chunks(raw)) {
       if (magic !== 'File') continue;
       sawFile = true;
+      totalFileChunks++;
+      if (totalFileChunks > MAX_ENTRIES * 2) throw new ArchiveError('XP3 索引不合法');
       let info: { name: string; flags: number; orig: number; packed: number } | null = null;
       let segments: Xp3Segment[] = [];
       let adlerVal: number | null = null;
@@ -880,16 +951,46 @@ export function loadXp3Index(archivePath: string, offset: number): Xp3Entry[] {
         }
       }
       if (!info) throw new ArchiveError('XP3 File 块不完整');
+      if (isXp3DecoyOrInvalidPath(info.name)) {
+        skippedDecoys++;
+        continue;
+      }
       if (segments.length === 0) {
         entries.push({ name: info.name, flags: info.flags, origSize: info.orig, packedSize: info.packed, segments: [], adler: adlerVal, directory: true });
       } else {
-        if (info.flags !== 0) throw new ArchiveError(`受保护的 XP3 条目：${info.name}`);
-        staysInside('.', info.name);
+        if (info.flags !== 0) {
+          let verified = false;
+          try {
+            const check = readXp3Segments(fd, segments, MAX_FILE_BYTES, false);
+            verified = adlerVal === null || check.adler === adlerVal;
+          } catch {
+            verified = false;
+          }
+          if (!verified) {
+            throw new ArchiveError(`受保护的 XP3 条目（加密或校验失败）：${info.name}`);
+          }
+          dummyProtectedTolerated++;
+        }
         entries.push({ name: info.name, flags: info.flags, origSize: info.orig, packedSize: info.packed, segments, adler: adlerVal, directory: false });
       }
       if (entries.length > MAX_ENTRIES) throw new ArchiveError('XP3 索引不合法');
     }
     if (!sawFile) throw new ArchiveError('XP3 索引缺少 File 块');
+    if (entries.length === 0 && skippedDecoys > 0) {
+      throw new ArchiveError('XP3 索引无有效条目（全部为非法路径或防提取诱饵）');
+    }
+    if (metaOut) {
+      const warnings: string[] = [];
+      if (skippedDecoys > 0) {
+        warnings.push(`跳过 ${skippedDecoys} 个非法路径或防提取诱饵 XP3 条目`);
+      }
+      if (dummyProtectedTolerated > 0) {
+        warnings.push(`放行 ${dummyProtectedTolerated} 个带虚拟保护标志位（flags !== 0）但实际未加密的 XP3 条目`);
+      }
+      metaOut.skippedDecoys = skippedDecoys;
+      metaOut.dummyProtectedTolerated = dummyProtectedTolerated;
+      metaOut.warnings = warnings;
+    }
     return entries;
   } finally {
     fs.closeSync(fd);
@@ -904,7 +1005,8 @@ export function unpackXp3(archivePath: string, destDir: string): string[] {
     fs.readSync(fd, head, 0, head.length, 0);
     const parsed = parseXp3Header(head, st.size);
     if (!parsed) throw new ArchiveError('不是有效的 XP3 封包');
-    const entries = loadXp3Index(archivePath, parsed.indexOffset);
+    const indexMeta: Xp3IndexMeta = { skippedDecoys: 0, dummyProtectedTolerated: 0, warnings: [] };
+    const entries = loadXp3Index(archivePath, parsed.indexOffset, indexMeta);
     fs.mkdirSync(destDir, { recursive: true });
     const written: string[] = [];
     const filesMeta: Array<Record<string, unknown>> = [];
@@ -916,20 +1018,23 @@ export function unpackXp3(archivePath: string, destDir: string): string[] {
         directories.push(entry.name);
         continue;
       }
-      const chunks: Buffer[] = [];
-      let expected = 0;
       const room = Math.min(MAX_FILE_BYTES, MAX_TOTAL_BYTES - total);
-      for (const seg of entry.segments) {
-        expected += seg.orig;
-        if (expected > room) throw new ArchiveError('解压体积超出上限');
-        const blob = Buffer.alloc(seg.packed);
-        if (fs.readSync(fd, blob, 0, seg.packed, seg.offset) !== seg.packed) throw new ArchiveError('XP3 条目被截断');
-        const raw = seg.flags & 1 ? zlib.inflateSync(blob, { maxOutputLength: Math.max(seg.orig, 1) }) : blob;
-        if (raw.length !== seg.orig) throw new ArchiveError('XP3 分段大小不一致');
-        chunks.push(raw);
+      let segResult: { chunks: Buffer[]; adler: number };
+      try {
+        segResult = readXp3Segments(fd, entry.segments, room, true);
+      } catch (err) {
+        if (entry.flags !== 0 && (!(err instanceof ArchiveError) || !err.message.includes('超出上限'))) {
+          throw new ArchiveError(`受保护的 XP3 条目（加密或校验失败）：${entry.name}`);
+        }
+        throw err;
       }
-      const data = Buffer.concat(chunks);
-      if (entry.adler !== null && adler32(data) !== entry.adler) throw new ArchiveError('XP3 校验和不匹配');
+      const data = Buffer.concat(segResult.chunks);
+      if (entry.adler !== null && segResult.adler !== entry.adler) {
+        if (entry.flags !== 0) {
+          throw new ArchiveError(`受保护的 XP3 条目（加密或校验失败）：${entry.name}`);
+        }
+        throw new ArchiveError('XP3 校验和不匹配');
+      }
       if (data.length > MAX_FILE_BYTES || total + data.length > MAX_TOTAL_BYTES) throw new ArchiveError('解压体积超出上限');
       const out = staysInside(destDir, entry.name);
       if (isSymlinkPath(out)) throw new ArchiveError(`路径不合法：${entry.name}`);
@@ -949,6 +1054,9 @@ export function unpackXp3(archivePath: string, destDir: string): string[] {
       archive_size: raw.length,
       files: filesMeta,
       directories,
+      skipped_decoys: indexMeta.skippedDecoys,
+      dummy_protected_tolerated: indexMeta.dummyProtectedTolerated,
+      warnings: indexMeta.warnings,
     };
     fs.writeFileSync(path.join(destDir, XP3_MANIFEST), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     return written;
@@ -1838,6 +1946,12 @@ const KNOWN_ENGINE_FINGERPRINTS: EngineFingerprintSpec[] = [
     engine: 'alicesoft',
     displayName: 'AliceSoft System 4',
     suffixes: ['.ain', '.ald'],
+  },
+  {
+    engine: 'catsystem2',
+    displayName: 'CatSystem2',
+    fileNames: ['cs2conf.dll'],
+    magicHex: [{ suffix: '.int', prefixHex: '4b494600' }],
   },
 ];
 
@@ -3026,7 +3140,7 @@ export async function runPythonScript(
   } catch (err) {
     const e = err as { killed?: boolean; code?: number | string; stderr?: string; stdout?: string; message?: string };
     if (e.killed) {
-      throw new ArchiveError(`脚本超时（超过 ${timeoutMs / 1000} 秒）：${path.basename(resolved)}`);
+      throw new ArchiveError(`脚本超时（超过 ${Math.round(timeoutMs / 1000)} 秒）：${path.basename(resolved)}`);
     }
     const rawDetail = (e.stderr?.trim() ? e.stderr : e.stdout?.trim() ? e.stdout : e.message) || '';
     const detail = formatPythonErrorDetail(String(rawDetail));
