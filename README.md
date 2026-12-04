@@ -1,5 +1,9 @@
 # Paper Cup Studio
 
+<p align="center">
+  <strong>简体中文</strong> · <a href="./README.en.md">English</a> · <a href="./README.ja.md">日本語</a>
+</p>
+
 **面向视觉小说（Visual Novel）本地化工程的多 Agent 协作工作台。**
 
 <p align="center">
