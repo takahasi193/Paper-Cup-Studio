@@ -683,8 +683,15 @@ export function scanWorkspaceBundledFonts(
   const probeCodepoints = buildProbeCharset(root, targetLang);
   const manifest = loadPatchedFontManifest(root);
   const manifestByRel = new Map<string, PatchedFontEntry>();
+  const manifestByBaseSha = new Map<string, PatchedFontEntry>();
   for (const entry of manifest.entries) {
     manifestByRel.set(normalizeRelKey(entry.install_rel), entry);
+    if (typeof entry.base_sha256 === 'string' && entry.base_sha256.trim()) {
+      const shaKey = entry.base_sha256.trim().toLowerCase();
+      if (!manifestByBaseSha.has(shaKey)) {
+        manifestByBaseSha.set(shaKey, entry);
+      }
+    }
   }
 
   const fontFiles: string[] = [];
@@ -744,7 +751,8 @@ export function scanWorkspaceBundledFonts(
 
     let alreadyPatched = false;
     let patchedMissingCount = missingChars.length;
-    const matchedEntry = manifestByRel.get(normalizeRelKey(relPath));
+    const matchedEntry =
+      manifestByRel.get(normalizeRelKey(relPath)) ?? manifestByBaseSha.get(fileSha.toLowerCase());
     if (matchedEntry) {
       const patchedFile = resolvePatchedFontFile(root, matchedEntry);
       if (

@@ -4,6 +4,7 @@ import {
   ChevronsUpDown,
   Menu,
   MessageSquare,
+  MonitorPlay,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
@@ -37,6 +38,10 @@ interface TopBarProps {
   hasEngineeringAlert?: boolean;
   onToggleEngineering: () => void;
   engineeringDrawerId: string;
+  isSmokeViewportOpen?: boolean;
+  isLiveSmokeRunning?: boolean;
+  onToggleSmokeViewport?: () => void;
+  smokeDrawerId?: string;
 }
 
 export function TopBar({
@@ -60,6 +65,10 @@ export function TopBar({
   hasEngineeringAlert = false,
   onToggleEngineering,
   engineeringDrawerId,
+  isSmokeViewportOpen = false,
+  isLiveSmokeRunning = false,
+  onToggleSmokeViewport,
+  smokeDrawerId,
 }: TopBarProps) {
   const sessionSelectId = React.useId();
   const rippleRef = React.useRef<HTMLSpanElement>(null);
@@ -206,6 +215,32 @@ export function TopBar({
             <Moon className="size-4" aria-hidden="true" />
           )}
         </button>
+
+        {onToggleSmokeViewport && (
+          <button
+            type="button"
+            onClick={onToggleSmokeViewport}
+            aria-pressed={isDesktopEngineering ? isSmokeViewportOpen : undefined}
+            aria-expanded={!isDesktopEngineering ? isSmokeViewportOpen : undefined}
+            aria-controls={!isDesktopEngineering ? smokeDrawerId : undefined}
+            aria-label="实时游戏视口"
+            title={isLiveSmokeRunning ? '实时游戏视口（后台运行中）' : '实时游戏视口'}
+            className={cn(
+              'relative inline-flex size-8 items-center justify-center rounded-lg border transition-colors cursor-pointer',
+              isSmokeViewportOpen
+                ? 'border-string/40 bg-string-soft text-string-ink'
+                : 'border-transparent text-ink-2 hover:border-line hover:bg-surface-raised hover:text-ink'
+            )}
+          >
+            <MonitorPlay className="size-4" aria-hidden="true" />
+            {isLiveSmokeRunning && (
+              <span
+                className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-ok"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+        )}
 
         <button
           type="button"

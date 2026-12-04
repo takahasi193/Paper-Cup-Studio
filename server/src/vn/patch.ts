@@ -16,6 +16,7 @@ import path from 'node:path';
 import {
   NSA_MANIFEST,
   PEZIP_MANIFEST,
+  RGSS_MANIFEST,
   RPA_MANIFEST,
   SKILL_MANIFEST,
   XP3_MANIFEST,
@@ -23,6 +24,7 @@ import {
   packDeltaXp3,
   repackNsa,
   repackPeZip,
+  repackRgss,
   resolveEngineJson,
   runPythonScript,
   scanWorkspace,
@@ -59,6 +61,7 @@ import {
 } from './profile.js';
 import { qaReport } from './qa.js';
 import { loadPatchedFontManifest, resolvePatchedFontFile } from './fonts.js';
+import { loadUiLocalizeManifest, resolveLocalizedUiAssetFile } from './ui-localize-config.js';
 import {
   ExportCopyError,
   copyTreeRecursive,
@@ -100,6 +103,7 @@ function expectedEngineFromManifest(mName: string, mData: Record<string, unknown
   if (mName === RPA_MANIFEST) return 'renpy';
   if (mName === NSA_MANIFEST) return 'nscripter';
   if (mName === PEZIP_MANIFEST) return 'pe-zip';
+  if (mName === RGSS_MANIFEST) return String(mData.engine || 'rpgmaker-vxace').trim() || 'rpgmaker-vxace';
   return '';
 }
 
@@ -232,7 +236,8 @@ export interface PatchArtifactEntry {
     | 'replace_file'
     | 'hook_config'
     | 'hook_proxy'
-    | 'font_patch';
+    | 'font_patch'
+    | 'ui_asset';
   patch_rel: string;
   install_rel: string;
   action: 'add' | 'replace';
@@ -240,6 +245,56 @@ export interface PatchArtifactEntry {
   bytes: number;
   source_archive?: string;
   changed_files?: number;
+}
+
+/**
+ * Copy any workspace-staged localized UI art assets (`.papercup/data/vn/ui-localize/manifest.json`)
+ * into `<patchDir>/files/<install_rel>` and return the newly added `ui_asset` artifact entries
+ * (skipping any `install_rel` already produced by the adapter or script writeback).
+ */
+export function mergeLocalizedUiAssetsIntoPatchDir(
+  workspace: string,
+  patchDir: string,
+  existingArtifacts: readonly PatchArtifactEntry[]
+): PatchArtifactEntry[] {
+  const ws = realpathSafe(workspace);
+  const uiManifest = loadUiLocalizeManifest(ws);
+  if (!uiManifest.entries.length) return [];
+
+  const existingKeys = new Set(existingArtifacts.map((a) => normArchiveRelKey(a.install_rel)));
+  const added: PatchArtifactEntry[] = [];
+
+  for (const entry of uiManifest.entries) {
+    const installRel = entry.install_rel.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!installRel) continue;
+    try {
+      staysInside('.', installRel);
+    } catch {
+      continue;
+    }
+    const dupKey = normArchiveRelKey(installRel);
+    if (existingKeys.has(dupKey)) continue;
+    const srcFile = resolveLocalizedUiAssetFile(ws, entry);
+    if (!srcFile) continue;
+
+    const patchRel = `files/${installRel}`;
+    const dstFile = path.join(patchDir, ...patchRel.split('/'));
+    if (isSymlinkPath(dstFile)) continue;
+    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
+    fs.copyFileSync(srcFile, dstFile);
+    const buf = fs.readFileSync(dstFile);
+    existingKeys.add(dupKey);
+    added.push({
+      kind: 'ui_asset',
+      patch_rel: patchRel,
+      install_rel: installRel,
+      action: 'add',
+      sha256: sha256Hex(buf),
+      bytes: buf.length,
+    });
+  }
+
+  return added;
 }
 
 export interface PatchManifest {
@@ -293,6 +348,7 @@ const MANIFEST_BASENAMES = new Set([
   XP3_MANIFEST,
   PEZIP_MANIFEST,
   NSA_MANIFEST,
+  RGSS_MANIFEST,
   SKILL_MANIFEST,
 ]);
 
@@ -348,7 +404,7 @@ const DIRECT_SKIP_EXTS = new Set([
 
 const MAX_DIRECT_COMPANION_BYTES = 32 * 1024 * 1024;
 const UNINSTALLER_EXE_RE =
-  /^(?:unins\d*|uninstall(?:er)?|install(?:$|[_.\-\s\d])|installer|setup|dx(?:web)?setup|vc_?redist|config(?:$|[_.\-\s\d])|crash(?:reporter|handler|sender)|updat(?:er|e(?:$|[_.\-\s\d]))|startup(?:$|[_.\-\s\d])|support[_-]?tools?|autorun)/i;
+  /^(?:unins\d*|uninstall(?:er)?|install(?:$|[_.\-\s\d])|installer|setup|dx(?:web)?setup|vc_?redist|config(?:$|[_.\-\s\d])|crash(?:reporter|handler|sender)|updat(?:er|e(?:$|[_.\-\s\d]))|startup(?:$|[_.\-\s\d])|support[_-]?tools?|autorun|notification_helper|chromedriver|elevation_service|nacl64)/i;
 const LAUNCHER_EXE_RE = /(?:^|[_.\-\s])launcher(?:$|[_.\-\s\d])/i;
 
 export const SHRINK_REPLACE_MIN_ORIGINAL_BYTES = 10 * 1024 * 1024;
@@ -698,7 +754,7 @@ function resetManagedPatchDirOutputs(patchDir: string, options: { keepHookConfig
 }
 
 export function resolvePatchEncodingAndHook(params: {
-  engineKind: 'xp3' | 'rpa' | 'pe-zip' | 'nsa' | 'skill' | 'direct';
+  engineKind: 'xp3' | 'rpa' | 'pe-zip' | 'nsa' | 'rgss' | 'skill' | 'direct';
   sourceEncoding: string;
   profile: LocalizationProfile;
   patchConfig: PatchConfig;
@@ -733,7 +789,7 @@ export function resolvePatchEncodingAndHook(params: {
   }
 
   const isZh = /^zh(?:[-_]|$)/i.test(profile.targetLang.trim());
-  const isNativeUnicodeEngine = engineKind === 'xp3' || engineKind === 'rpa' || engineKind === 'pe-zip';
+  const isNativeUnicodeEngine = engineKind === 'xp3' || engineKind === 'rpa' || engineKind === 'pe-zip' || engineKind === 'rgss';
   const isLegacyCp932Engine =
     engineKind === 'nsa' ||
     ((engineKind === 'skill' || engineKind === 'direct') &&
@@ -749,7 +805,7 @@ export function resolvePatchEncodingAndHook(params: {
   let defaultEncoding: string;
   if (engineKind === 'xp3') {
     defaultEncoding = 'utf-16le-bom';
-  } else if (engineKind === 'rpa' || engineKind === 'pe-zip') {
+  } else if (engineKind === 'rpa' || engineKind === 'pe-zip' || engineKind === 'rgss') {
     defaultEncoding = 'utf-8';
   } else if (isLegacyCp932Engine && isZh) {
     defaultEncoding = 'gbk';
@@ -1212,11 +1268,12 @@ export function stageDirectWorkspaceSubset(
   walk(sourceDirectRoot);
 }
 
-function manifestKindFromFilename(mName: string): 'xp3' | 'rpa' | 'pe-zip' | 'nsa' | 'skill' {
+function manifestKindFromFilename(mName: string): 'xp3' | 'rpa' | 'pe-zip' | 'nsa' | 'rgss' | 'skill' {
   if (mName === XP3_MANIFEST) return 'xp3';
   if (mName === RPA_MANIFEST) return 'rpa';
   if (mName === PEZIP_MANIFEST) return 'pe-zip';
   if (mName === NSA_MANIFEST) return 'nsa';
+  if (mName === RGSS_MANIFEST) return 'rgss';
   if (mName === SKILL_MANIFEST) return 'skill';
   throw new ExportCopyError(`不支持重打包的清单类型：${mName}`);
 }
@@ -1226,6 +1283,7 @@ function manifestEngineLabel(mName: string, mData: Record<string, unknown>): str
   if (mName === RPA_MANIFEST) return 'renpy';
   if (mName === PEZIP_MANIFEST) return 'pe-zip';
   if (mName === NSA_MANIFEST) return 'nscripter';
+  if (mName === RGSS_MANIFEST) return String(mData.engine || 'rpgmaker-vxace').trim() || 'rpgmaker-vxace';
   return String(mData.engine || 'custom').trim() || 'custom';
 }
 
@@ -1455,6 +1513,11 @@ export async function buildPatchBundle(
         proxyFontEntry = fontEntry;
         proxyFontInstallRel = installRel;
       }
+    }
+
+    const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, patchDir, allArtifacts);
+    if (addedUiAssets.length > 0) {
+      allArtifacts.push(...addedUiAssets);
     }
 
     if (proxyFontEntry) {
@@ -2044,6 +2107,8 @@ export async function buildPatchBundle(
           repackPeZip(mDir, targetArchive);
         } else if (mName === NSA_MANIFEST) {
           repackNsa(mDir, targetArchive);
+        } else if (mName === RGSS_MANIFEST) {
+          repackRgss(mDir, targetArchive);
         } else {
           throw new ExportCopyError(`不支持重打包的清单类型：${mName}`);
         }

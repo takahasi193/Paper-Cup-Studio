@@ -393,6 +393,11 @@ export function formatTraceOutput(
         const callers = (p.callers_static_va?.length ? p.callers_static_va : p.callers_va) || [];
         return `  ${p.api} "${p.path}" callers=[${callers.join(', ')}]`;
       }),
+      ...(data.mode === 'io_trace' && overlayAccess.length === 0 && looseProbes.length === 0
+        ? [
+            'loose_probe_caveat: baseline io_trace without overlayPath saw 0 loose-file probes. This does NOT prove loose-file override is unsupported (many engines skip per-file probes when loose subdirectories do not exist yet, or resolve overrides via internal paths). Before choosing full archive repack, stage 1 harmless extracted file via vn_re_trace(mode="io_trace", overlayPath=..., overlayTarget=...) to verify overlay_access.',
+          ]
+        : []),
       `io_events(${ioEvents.length}${totalIo}):`,
       ...ioEvents.map((e: any) => {
         const readExtra =

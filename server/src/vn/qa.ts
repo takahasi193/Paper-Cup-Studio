@@ -24,6 +24,17 @@ export interface QaReport {
 export const DEFAULT_CONTROL_PATTERN =
   /\[(?:\/?[A-Za-z_][^\]\n]*|%[^\]\n]*)\]|%[A-Za-z_][A-Za-z0-9_]*%|\\n|\\[A-Za-z]+(?:\[[^\]\n]*\])?/g;
 export const CONTROL_PATTERN = DEFAULT_CONTROL_PATTERN;
+export const RPGMAKER_CONTROL_PATTERN =
+  String.raw`\\[A-Za-z]+\[[^\]\n]*\]|\\(?:[Gg]|[Ff][BbIiRr])(?![A-Za-z0-9_])|\\[\{\}\$\.\|\!\>\<^\\]|%[1-9]|\b(?:if|en)\([^)\n]+\)`;
+
+export function isReflowableRpgMakerRowId(
+  id: string | null | undefined,
+  controlPattern?: string | null
+): boolean {
+  if (controlPattern !== RPGMAKER_CONTROL_PATTERN) return false;
+  const s = String(id ?? '').trim();
+  return s.endsWith('.msg') || s.endsWith('.msg401') || s.endsWith('.scroll');
+}
 const PLACEHOLDER_PATTERN = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧/g;
 const PLACEHOLDER_TEST_RE = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧/;
 const KANA_PATTERN = /[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F]/;
@@ -87,7 +98,7 @@ export function qaReport(
   target: string,
   profile: LocalizationProfile,
   glossary: Record<string, string>,
-  options?: { controlPattern?: string | null }
+  options?: { controlPattern?: string | null; allowLineReflow?: boolean }
 ): QaReport {
   const findings: QaFinding[] = [];
   const add = (rule: string, severity: 'error' | 'warning', message: string) => {
@@ -109,8 +120,14 @@ export function qaReport(
     add('control.unclosed', 'error', '译文存在未闭合方括号控制符。');
   }
 
-  const srcControls = extractControls(source, customPattern);
-  const tgtControls = extractControls(target, customPattern);
+  const rawSrcControls = extractControls(source, customPattern);
+  const rawTgtControls = extractControls(target, customPattern);
+  const srcControls = options?.allowLineReflow
+    ? rawSrcControls.filter((tok) => tok !== '\\n')
+    : rawSrcControls;
+  const tgtControls = options?.allowLineReflow
+    ? rawTgtControls.filter((tok) => tok !== '\\n')
+    : rawTgtControls;
   if (
     srcControls.length !== tgtControls.length ||
     srcControls.some((tok, idx) => tgtControls[idx] !== tok)

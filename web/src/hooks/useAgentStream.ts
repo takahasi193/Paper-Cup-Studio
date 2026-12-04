@@ -7,6 +7,7 @@ import {
   CompactionReason,
   CompactionSummaryInfo,
   getWorkspaceStreamUrl,
+  LiveSmokeState,
   ModelsState,
   PendingQueueState,
   QueuedCompactionInfo,
@@ -184,6 +185,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   } | null>(null);
   const [tokenUsage, setTokenUsage] = useState<SessionTokenUsageSnapshot | null>(null);
   const [chatForms, setChatForms] = useState<Record<string, ChatFormRecord>>({});
+  const [liveSmokeState, setLiveSmokeState] = useState<LiveSmokeState | null>(null);
 
   const thinkingRef = useRef('');
   const responseRef = useRef('');
@@ -645,6 +647,13 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       }
     });
 
+    es.addEventListener('smoke_live_state', (e) => {
+      const data = parseSseJson<LiveSmokeState>(e.data);
+      if (data && typeof data === 'object' && typeof data.status === 'string') {
+        setLiveSmokeState(data);
+      }
+    });
+
     es.addEventListener('session_changed', (e) => {
       const data = parseSseJson<SessionHistoryState>(e.data);
       if (!data) return;
@@ -1093,6 +1102,8 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     latestSessionsList,
     tokenUsage,
     applyTokenUsage,
+    liveSmokeState,
+    setLiveSmokeState,
     chatForms,
     upsertChatForm,
     appendCompactionResult,

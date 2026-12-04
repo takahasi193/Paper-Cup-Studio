@@ -31,6 +31,8 @@ export const MODEL_FAMILIES: Record<string, ModelWeights> = {
 const FAMILY_ALIAS_PATTERNS: Array<[RegExp, string]> = [
   [/qwen/i, 'qwen'],
   [/dashscope/i, 'qwen'],
+  [/(?:^|[-_./:])sakura(?:llm)?(?:$|[-_./:\d])/i, 'qwen'],
+  [/(?:^|[-_./:])(?:hy[-_]?mt|hunyuan)(?:$|[-_./:\d])/i, 'qwen'],
   [/deepseek/i, 'deepseek'],
   [/gemini/i, 'gemini'],
   [/claude/i, 'claude'],
@@ -85,13 +87,18 @@ export function estimateTextTokens(text: string, family = 'generic'): number {
   let score = 0;
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
-    if ((code >= 0x3040 && code <= 0x309f) || (code >= 0x30a0 && code <= 0x30ff) || (code >= 0x31f0 && code <= 0x31ff)) {
+    if (code >= 0xff65 && code <= 0xff9f) {
+      // Half-width Katakana (3-byte UTF-8, often byte-fallback split to ~1.5-2.5 BPE tokens/char)
+      score += weights.kana * 1.5;
+    } else if ((code >= 0x3040 && code <= 0x309f) || (code >= 0x30a0 && code <= 0x30ff) || (code >= 0x31f0 && code <= 0x31ff)) {
       score += weights.kana;
     } else if (
       (code >= 0x4e00 && code <= 0x9fff) ||
       (code >= 0x3400 && code <= 0x4dbf) ||
-      (code >= 0xf900 && code <= 0xfaff)
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0x3005 && code <= 0x3007)
     ) {
+      // CJK ideographs plus ideographic marks (々, 〆, 〇)
       score += weights.cjk;
     } else if ((code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a)) {
       score += weights.latin;
@@ -99,13 +106,27 @@ export function estimateTextTokens(text: string, family = 'generic'): number {
       score += weights.digit;
     } else if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
       score += weights.space;
-    } else if ((code >= 0x3000 && code <= 0x303f) || (code >= 0xff00 && code <= 0xffef) || isPunctuation(ch)) {
+    } else if (
+      (code >= 0xff10 && code <= 0xff19) ||
+      (code >= 0xff21 && code <= 0xff3a) ||
+      (code >= 0xff41 && code <= 0xff5a)
+    ) {
+      // Full-width digits (０-９) and Latin (Ａ-Ｚ, ａ-ｚ): 3-byte UTF-8, ~1 token/char rather than ASCII or punctuation
+      score += weights.other;
+    } else if (
+      (code >= 0x3000 && code <= 0x303f) ||
+      (code >= 0xff01 && code <= 0xff0f) ||
+      (code >= 0xff1a && code <= 0xff20) ||
+      (code >= 0xff3b && code <= 0xff40) ||
+      (code >= 0xff5b && code <= 0xff64) ||
+      isPunctuation(ch)
+    ) {
       score += weights.punct;
     } else {
       score += weights.other;
     }
   }
-  return Math.max(1, Math.ceil(score));
+  return Math.max(1, Math.ceil(Number(score.toFixed(9))));
 }
 
 export function estimateRecordTokens(record: Record<string, unknown>, family = 'generic'): number {

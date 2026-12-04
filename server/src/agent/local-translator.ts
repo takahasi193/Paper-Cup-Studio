@@ -674,8 +674,11 @@ export class LocalTranslatorClient {
         outputTokens = estimateTextTokens(text, family);
         estimated = true;
       }
+      const componentTotal = inputTokens + outputTokens;
       const totalTokens =
-        !estimated && Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : inputTokens + outputTokens;
+        !estimated && Number.isFinite(rawTotal) && rawTotal > 0
+          ? Math.max(rawTotal, componentTotal)
+          : componentTotal;
 
       return {
         retryWithoutThinkingKwargs: false as const,

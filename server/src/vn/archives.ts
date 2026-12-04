@@ -21,6 +21,13 @@ import {
   resolvePathWithAncestors,
 } from './profile.js';
 export { projectHarnessDir };
+import {
+  RGSS_MANIFEST,
+  detectRgssArchiveHeader,
+  repackRgss,
+  unpackRgss,
+} from './rgss.js';
+export { RGSS_MANIFEST, repackRgss, unpackRgss };
 import { resolveWorkspacePaths } from './workspace-paths.js';
 import {
   assertSkillScriptVerified,
@@ -42,7 +49,7 @@ export const NSA_MANIFEST = '.nsa-manifest.json';
 export const SKILL_MANIFEST = '.skill-manifest.json';
 export const COMPOSE_MANIFEST = '.compose-manifest.json';
 
-export const BUILTIN_ARCHIVE_KINDS = new Set(['rpa', 'xp3', 'pe-zip', 'nsa']);
+export const BUILTIN_ARCHIVE_KINDS = new Set(['rpa', 'xp3', 'pe-zip', 'nsa', 'rgss']);
 export const NO_UNPACKER_KINDS = new Set(['wolf', 'nscript', 'serialized']);
 
 export const MAX_SCAN_FILES = 256;
@@ -90,12 +97,13 @@ const TOP_ONLY_SKIP_DIRS = new Set([
   'release',
   'classify-src',
 ]);
-const PRIORITY_SUFFIX = new Set(['.rpa', '.xp3', '.int', '.unity3d', '.bundle', '.assets', '.exe', '.wolf', '.nsa']);
+const PRIORITY_SUFFIX = new Set(['.rpa', '.xp3', '.int', '.unity3d', '.bundle', '.assets', '.exe', '.wolf', '.nsa', '.rgssad', '.rgss2a', '.rgss3a']);
 const CANDIDATE_SUFFIX = new Set([
   '.rpa', '.xp3', '.int', '.unity3d', '.bundle', '.assets', '.exe', '.wolf',
   '.pak', '.dat', '.bin', '.arc', '.pack', '.vol', '.cpk',
   '.nsa', '.sar', '.pfs', '.yks', '.ypf', '.pck', '.zip', '.7z', '.rar',
   '.ain', '.ald', '.alm', '.gxp', '.vfs',
+  '.rgssad', '.rgss2a', '.rgss3a',
 ]);
 const RESERVED_CUSTOM_ENGINES = new Set(['renpy', 'kirikiri', 'nscripter']);
 
@@ -2405,6 +2413,13 @@ function classifyFile(root: string, filePath: string, matchers: EngineMatcher[])
   if (path.basename(filePath).toLowerCase() === 'nscript.dat') {
     return { engine: 'nscripter', path: rel, kind: 'nscript', version: '', extra: {} };
   }
+  if (suffix === '.rgssad' || suffix === '.rgss2a' || suffix === '.rgss3a') {
+    const rgss = detectRgssArchiveHeader(filePath);
+    if (rgss) {
+      return { engine: rgss.engine, path: rel, kind: 'rgss', version: `v${rgss.version}`, extra: { rgss_version: rgss.version } };
+    }
+    return { path: rel, size, suffix, head: unknownHead(head), reason: 'malformed rgss header' };
+  }
   if (suffix === '.nsa') {
     try {
       const idx = loadNsaIndex(filePath);
@@ -2737,6 +2752,24 @@ export function testBuiltinArchiveUnpackable(
         } catch {
           // Regular PE executable without appended ZIP archive
         }
+      } else if (suffix === '.rgssad' || suffix === '.rgss2a' || suffix === '.rgss3a') {
+        builtinKind = 'rgss';
+        const rgss = detectRgssArchiveHeader(archivePath);
+        if (!rgss) {
+          return {
+            isBuiltinFormat: true,
+            builtinKind: 'rgss',
+            canUnpack: false,
+            reason: 'malformed rgss header',
+          };
+        }
+        builtinHit = {
+          engine: rgss.engine,
+          path: path.basename(archivePath),
+          kind: 'rgss',
+          version: `v${rgss.version}`,
+          extra: { rgss_version: rgss.version },
+        };
       } else if (suffix === '.nsa') {
         builtinKind = 'nsa';
         try {
@@ -2784,6 +2817,7 @@ export function testBuiltinArchiveUnpackable(
       else if (builtinKind === 'xp3') unpackXp3(archivePath, tmpDir);
       else if (builtinKind === 'pe-zip') unpackPeZip(archivePath, tmpDir);
       else if (builtinKind === 'nsa') unpackNsa(archivePath, tmpDir);
+      else if (builtinKind === 'rgss') unpackRgss(archivePath, tmpDir);
     } catch (err) {
       return {
         isBuiltinFormat: true,
@@ -3149,7 +3183,7 @@ export async function runPythonScript(
 }
 
 export function findUnpackManifests(sourceOrWorkspace: string): string[] {
-  const names = new Set([SKILL_MANIFEST, COMPOSE_MANIFEST, RPA_MANIFEST, XP3_MANIFEST, PEZIP_MANIFEST, NSA_MANIFEST]);
+  const names = new Set([SKILL_MANIFEST, COMPOSE_MANIFEST, RPA_MANIFEST, XP3_MANIFEST, PEZIP_MANIFEST, NSA_MANIFEST, RGSS_MANIFEST]);
   const found: string[] = [];
   const root = realpathSafe(sourceOrWorkspace);
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) return found;

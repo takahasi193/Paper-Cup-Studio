@@ -29,7 +29,7 @@ import {
   staysInside,
 } from './archives.js';
 import { writebackVnCopy } from './core.js';
-import { type PatchArtifactEntry } from './patch.js';
+import { mergeLocalizedUiAssetsIntoPatchDir, type PatchArtifactEntry } from './patch.js';
 import {
   auditAdapterFontCoverage,
   type AdapterFontArtifactRef,
@@ -1261,6 +1261,12 @@ export async function verifyAdapterStatic(
     }
 
     const validatedPatch = validatePatchManifestBundle(probePatchDir);
+    const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, probePatchDir, validatedPatch.artifacts);
+    if (addedUiAssets.length > 0) {
+      validatedPatch.artifacts.push(...addedUiAssets);
+      validatedPatch.manifest.artifacts = validatedPatch.artifacts;
+      fs.writeFileSync(validatedPatch.manifestPath, JSON.stringify(validatedPatch.manifest, null, 2) + '\n', 'utf8');
+    }
     const fontWarnings = auditAdapterFontCoverage(
       cleanViewDir,
       probePatchDir,
@@ -1488,6 +1494,8 @@ export async function runRuntimeSmokeOracle(
     exeOverride?: string;
     homeDir?: string | null;
     skipVision?: boolean;
+    verifyUiLocalization?: boolean;
+    strictSilent?: boolean;
     useLocaleEmulator?: boolean;
     timeoutSec?: number;
     driver?: SmokeExecutionDriver;
@@ -1515,6 +1523,10 @@ export async function runRuntimeSmokeOracle(
     ...(isSavedProbePatch ? { probeModeOverride: 'pre_translate' as const } : {}),
     exeOverride: options.exeOverride,
     skipVision: options.skipVision,
+    ...(typeof options.verifyUiLocalization === 'boolean'
+      ? { verifyUiLocalization: options.verifyUiLocalization }
+      : {}),
+    ...(typeof options.strictSilent === 'boolean' ? { strictSilent: options.strictSilent } : {}),
     useLocaleEmulator: options.useLocaleEmulator,
     timeoutSec: options.timeoutSec,
     driver: options.driver,

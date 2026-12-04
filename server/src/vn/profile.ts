@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WORKSPACE_CHARACTERS_REL, WORKSPACE_PERSONA_REL, resolveWorkspacePaths } from './workspace-paths.js';
 import { findSkillPackageByEngine } from './skill-registry.js';
+import { RPGMAKER_CONTROL_PATTERN } from './qa.js';
 import { normalizeProxyDllName, type ProxyDllName } from './win32-proxy.js';
 
 export const POV_VALUES = new Set(['first', 'second', 'third', 'mixed', 'source']);
@@ -739,6 +740,20 @@ export function resolveWorkspaceControlPattern(
       const pat = extractControlPatternFromEngineJson(globalJson);
       if (pat) return pat;
     }
+  }
+
+  // 4) Built-in deterministic engine control patterns
+  if (
+    candidateEngines.some(
+      (eng) =>
+        eng === 'rpgmaker-mv' ||
+        eng === 'rpgmaker-mz' ||
+        eng === 'rpgmaker-xp' ||
+        eng === 'rpgmaker-vx' ||
+        eng === 'rpgmaker-vxace'
+    )
+  ) {
+    return RPGMAKER_CONTROL_PATTERN;
   }
   return null;
 }

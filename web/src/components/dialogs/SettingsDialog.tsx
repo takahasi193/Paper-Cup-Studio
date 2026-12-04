@@ -26,6 +26,7 @@ import {
   fetchModels,
   fetchQaEnhanceConfig,
   fetchSmokeConfig,
+  fetchUiLocalizeConfig,
   fetchWorkbenchState,
   installWorkbenchTool,
   LocalEndpointPresetInfo,
@@ -42,10 +43,13 @@ import {
   TranslatorConfigState,
   TranslatorConfigUpdateResponse,
   TranslatorMode,
+  UiLocalizeConfigState,
+  UiLocalizeFontStyle,
   unbindWorkbenchLocalTool,
   updateQaEnhanceConfig,
   updateSmokeConfig,
   updateTranslatorConfig,
+  updateUiLocalizeConfig,
   WorkbenchToolProvider,
 } from '@/lib/api.js';
 import { cn } from '@/lib/utils.js';
@@ -209,6 +213,19 @@ export function SettingsDialog({
   const [qaEnhanceMessage, setQaEnhanceMessage] = React.useState('');
   const [qaEnhanceError, setQaEnhanceError] = React.useState('');
 
+  // Optional UI Art Localization (Title / Config raster textures) configuration state
+  const uiLocalizeHeadingId = React.useId();
+  const uiLocalizeIncludeId = React.useId();
+  const uiLocalizeFontStyleId = React.useId();
+  const [uiLocalizeState, setUiLocalizeState] = React.useState<UiLocalizeConfigState | null>(null);
+  const [uiLocalizeEnabled, setUiLocalizeEnabled] = React.useState(false);
+  const [uiLocalizeVerifyInSmoke, setUiLocalizeVerifyInSmoke] = React.useState(true);
+  const [uiLocalizeInclude, setUiLocalizeInclude] = React.useState('title,conf,config');
+  const [uiLocalizeFontStyle, setUiLocalizeFontStyle] = React.useState<UiLocalizeFontStyle>('sans');
+  const [savingUiLocalize, setSavingUiLocalize] = React.useState(false);
+  const [uiLocalizeMessage, setUiLocalizeMessage] = React.useState('');
+  const [uiLocalizeError, setUiLocalizeError] = React.useState('');
+
   // OSS Toolbox configuration state
   const ossHeadingId = React.useId();
   const [ossProviders, setOssProviders] = React.useState<WorkbenchToolProvider[]>([]);
@@ -356,6 +373,20 @@ export function SettingsDialog({
       .catch(() => {
         // Ignore transient QA enhance config fetch errors on open
       });
+    fetchUiLocalizeConfig(controller.signal)
+      .then((cfg) => {
+        if (!active) return;
+        setUiLocalizeState(cfg);
+        setUiLocalizeEnabled(cfg.global.enabled);
+        setUiLocalizeVerifyInSmoke(cfg.global.verifyInSmoke);
+        setUiLocalizeInclude(cfg.global.include);
+        setUiLocalizeFontStyle(cfg.global.fontStyle);
+        setUiLocalizeError('');
+        setUiLocalizeMessage('');
+      })
+      .catch(() => {
+        // Ignore transient UI localize config fetch errors on open
+      });
     fetchModels(controller.signal)
       .then((state) => {
         if (!active) return;
@@ -404,6 +435,36 @@ export function SettingsDialog({
       setQaEnhanceError(err instanceof Error ? err.message : '保存翻译质量增强配置失败');
     } finally {
       setSavingQaEnhance(false);
+    }
+  };
+
+  const handleSaveUiLocalize = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingUiLocalize || busy) return;
+    setSavingUiLocalize(true);
+    setUiLocalizeError('');
+    setUiLocalizeMessage('');
+    try {
+      const next = await updateUiLocalizeConfig({
+        enabled: uiLocalizeEnabled,
+        verifyInSmoke: uiLocalizeVerifyInSmoke,
+        include: uiLocalizeInclude.trim(),
+        fontStyle: uiLocalizeFontStyle,
+      });
+      setUiLocalizeState(next);
+      setUiLocalizeEnabled(next.global.enabled);
+      setUiLocalizeVerifyInSmoke(next.global.verifyInSmoke);
+      setUiLocalizeInclude(next.global.include);
+      setUiLocalizeFontStyle(next.global.fontStyle);
+      const msg = next.effective.enabled
+        ? '已启用 UI 美术资源汉化（将在逆向解包后、冒烟前自动执行，并合并入补丁与冒烟核验）。'
+        : '已保存 UI 美术资源汉化配置（当前为默认关闭状态，不影响常规纯文本汉化流程）。';
+      setUiLocalizeMessage(msg);
+      onShowToast?.({ tone: 'success', title: 'UI 美术汉化配置已保存', message: msg, durationMs: 6500 });
+    } catch (err: unknown) {
+      setUiLocalizeError(err instanceof Error ? err.message : '保存 UI 美术汉化配置失败');
+    } finally {
+      setSavingUiLocalize(false);
     }
   };
 
@@ -1810,6 +1871,150 @@ export function SettingsDialog({
             >
               {savingQaEnhance && <progress className="pc-spinner text-on-string" aria-hidden="true" />}
               <span>{savingQaEnhance ? '保存中…' : '保存增强配置'}</span>
+            </button>
+          </div>
+        </form>
+
+        <form
+          onSubmit={(e) => void handleSaveUiLocalize(e)}
+          noValidate
+          aria-labelledby={uiLocalizeHeadingId}
+          className="space-y-4 border-t border-line pt-5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 id={uiLocalizeHeadingId} className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <SlidersHorizontal className="size-4 text-string" aria-hidden="true" />
+                <span>UI 美术资源汉化（标题 / 设置界面）</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-ink-3">
+                在逆向解包之后、冒烟测试之前，可选调用内置 <code className="font-mono">vn-ui-localize</code> 技能对按钮与设置面板图片做 Set-of-Mark 扫描与 4× 重绘，并在冒烟时自动核验 Title 与 Config 界面汉化效果。
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {uiLocalizeState?.workspaceOverride && (
+                <span className="rounded-full border border-string/35 bg-string-soft px-2 py-0.5 text-[11px] font-medium text-string-ink">
+                  工作区覆写
+                </span>
+              )}
+              {uiLocalizeState?.effective && (
+                <span className="rounded-full border border-line bg-well px-2 py-0.5 font-mono text-[11px] text-ink-2">
+                  {uiLocalizeState.effective.enabled ? '已启用' : '默认关闭'}
+                </span>
+              )}
+            </div>
+          </div>
+
+          {uiLocalizeState?.workspaceOverride && (
+            <div className="rounded-xl border border-line-strong bg-well px-3 py-2 text-xs text-ink-2">
+              当前工作区在 <code className="font-mono text-ink">papercup.toml [vn.ui_localize]</code> 中配置了覆写项，将优先于下方全局设置生效。
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            <div className="space-y-1">
+              <label className="pc-checkbox-label flex w-full">
+                <input
+                  type="checkbox"
+                  name="uiLocalizeEnabled"
+                  checked={uiLocalizeEnabled}
+                  disabled={savingUiLocalize || busy}
+                  onChange={(e) => setUiLocalizeEnabled(e.target.checked)}
+                  className="size-4 shrink-0"
+                />
+                <span className="text-xs font-medium text-ink">启用 UI 美术资源自动汉化（逆向后、冒烟前执行）</span>
+              </label>
+              <p className="pl-6 text-[11px] leading-4 text-ink-3">
+                默认关闭（用户可选）；需使用支持图像输入的多模态模型，成品会自动随补丁打包且绝不改写原游戏文件。
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label className="pc-checkbox-label flex w-full">
+                <input
+                  type="checkbox"
+                  name="uiLocalizeVerifyInSmoke"
+                  checked={uiLocalizeVerifyInSmoke}
+                  disabled={savingUiLocalize || busy}
+                  onChange={(e) => setUiLocalizeVerifyInSmoke(e.target.checked)}
+                  className="size-4 shrink-0"
+                />
+                <span className="text-xs font-medium text-ink">冒烟测试同步检查 Title 与 Config 界面汉化</span>
+              </label>
+              <p className="pl-6 text-[11px] leading-4 text-ink-3">
+                开启后，<code>boot</code> 冒烟在标题画面稳定后将自动定位并点击设置按钮截取 Config 界面，由视觉模型同时核验标题与设置页是否仍有未汉化日文 UI。
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor={uiLocalizeIncludeId} className="block text-xs font-medium text-ink">
+                默认扫描目录关键词
+              </label>
+              <input
+                id={uiLocalizeIncludeId}
+                name="uiLocalizeInclude"
+                type="text"
+                value={uiLocalizeInclude}
+                disabled={savingUiLocalize || busy}
+                onChange={(e) => setUiLocalizeInclude(e.target.value)}
+                placeholder="title,conf,config"
+                className="w-full rounded-xl border border-field bg-well px-3 py-1.5 font-mono text-xs text-ink outline-none focus:border-string"
+              />
+              <p className="text-[11px] leading-4 text-ink-3">
+                逗号分隔（如 <code className="font-mono">title,conf,config</code>）；留空则扫描全部 UI 子目录。
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor={uiLocalizeFontStyleId} className="block text-xs font-medium text-ink">
+                默认重绘字体风格
+              </label>
+              <select
+                id={uiLocalizeFontStyleId}
+                name="uiLocalizeFontStyle"
+                value={uiLocalizeFontStyle}
+                disabled={savingUiLocalize || busy}
+                onChange={(e) => setUiLocalizeFontStyle(e.target.value as UiLocalizeFontStyle)}
+                className="w-full rounded-xl border border-field bg-well px-3 py-1.5 text-xs text-ink outline-none focus:border-string"
+              >
+                <option value="sans">黑体 / 无衬线（sans，通用现代 UI）</option>
+                <option value="serif">宋体 / 衬线（serif，古典/和风 UI）</option>
+                <option value="round">圆体（round，可爱/柔和 UI）</option>
+              </select>
+            </div>
+          </div>
+
+          {uiLocalizeError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{uiLocalizeError}</span>
+            </div>
+          )}
+
+          {uiLocalizeMessage && !uiLocalizeError && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs text-ok"
+            >
+              <Check className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{uiLocalizeMessage}</span>
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              disabled={savingUiLocalize || busy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-string px-4 py-2 text-xs font-medium text-on-string transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              {savingUiLocalize && <progress className="pc-spinner text-on-string" aria-hidden="true" />}
+              <span>{savingUiLocalize ? '保存中…' : '保存 UI 汉化配置'}</span>
             </button>
           </div>
         </form>

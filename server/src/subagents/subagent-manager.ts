@@ -35,13 +35,10 @@ import {
 import { wrapModelRuntimeWithReasoningOffFallback } from '../agent/reasoning-effort-fallback.js';
 import {
   applyCompactionSettingsForModel,
-  computeCompactionThresholds,
   createPaperCupCompactionExtension,
-  estimateRealProjectedContextTokens,
   extractCompactionSummaryInfo,
-  hasPostUsageContextEdit,
   isPaperCupContextOverflow,
-  readPaperCupCompactionConfig,
+  resolveSessionContextUsage,
   type CompactionReason,
   type CompactionRole,
   type CompactionSummaryInfo,
@@ -972,44 +969,9 @@ function readSessionContextUsage(
   session: any,
   roleName?: string
 ): { tokens: number | null; contextWindow: number; percent: number | null; triggerTokens?: number } | null {
-  try {
-    const raw = session?.getContextUsage?.();
-    if (raw && typeof raw.contextWindow === 'number' && raw.contextWindow > 0) {
-      let tokens: number | null = typeof raw.tokens === 'number' ? raw.tokens : null;
-      let percent: number | null = typeof raw.percent === 'number' ? raw.percent : null;
-      const sm = session?.sessionManager;
-      if (
-        tokens !== null &&
-        sm &&
-        typeof sm.getBranch === 'function' &&
-        typeof sm.buildSessionProjection === 'function'
-      ) {
-        const branch = sm.getBranch();
-        if (hasPostUsageContextEdit(branch)) {
-          const realTokens = estimateRealProjectedContextTokens(sm.buildSessionProjection(), branch);
-          tokens = realTokens;
-          percent = (realTokens / raw.contextWindow) * 100;
-        }
-      }
-      let triggerTokens: number | undefined;
-      if (roleName && roleName !== 'translator') {
-        const compactionCfg = readPaperCupCompactionConfig();
-        if (compactionCfg.enabled) {
-          const compactRole: CompactionRole = roleName === 'reverser' ? 'reverser' : 'subagent';
-          triggerTokens = computeCompactionThresholds(raw.contextWindow, compactRole, compactionCfg).triggerTokens;
-        }
-      }
-      return {
-        tokens,
-        contextWindow: raw.contextWindow,
-        percent,
-        ...(triggerTokens !== undefined ? { triggerTokens } : {}),
-      };
-    }
-  } catch {
-    // Ignore context probe errors
-  }
-  return null;
+  const compactRole: CompactionRole | null =
+    roleName && roleName !== 'translator' ? (roleName === 'reverser' ? 'reverser' : 'subagent') : null;
+  return resolveSessionContextUsage(session, compactRole);
 }
 
 function isCompactionNoopError(message?: string | null): boolean {
@@ -1092,9 +1054,10 @@ function normalizeUsageRecord(rawUsage: any): {
   const output = addNumber(0, rawUsage.output);
   const cacheRead = addNumber(0, rawUsage.cacheRead);
   const cacheWrite = addNumber(0, rawUsage.cacheWrite);
+  const componentTotal = input + output + cacheRead + cacheWrite;
   const rawTotal = addNumber(0, rawUsage.totalTokens);
-  const totalTokens = rawTotal > 0 ? rawTotal : input + output + cacheRead + cacheWrite;
-  if (totalTokens <= 0 && input <= 0 && output <= 0 && cacheRead <= 0 && cacheWrite <= 0) {
+  const totalTokens = rawTotal > 0 ? Math.max(rawTotal, componentTotal) : componentTotal;
+  if (totalTokens <= 0 && componentTotal <= 0) {
     return null;
   }
   const rawReasoning = rawUsage.reasoning ?? rawUsage.reasoningTokens;
@@ -3886,22 +3849,15 @@ export class SubagentManager {
           observedModelKey = `${msg.provider}/${msg.model}`;
           snapshot.model = observedModelKey;
         }
-        if (msg.usage && typeof msg.usage === 'object') {
-          const msgInput = addNumber(0, msg.usage.input);
-          const msgOutput = addNumber(0, msg.usage.output);
-          const msgCacheRead = addNumber(0, msg.usage.cacheRead);
-          const msgCacheWrite = addNumber(0, msg.usage.cacheWrite);
-          const rawTotal = addNumber(0, msg.usage.totalTokens);
-          const msgTotal = rawTotal > 0 ? rawTotal : msgInput + msgOutput + msgCacheRead + msgCacheWrite;
-
-          usage.input += msgInput;
-          usage.output += msgOutput;
-          usage.cacheRead += msgCacheRead;
-          usage.cacheWrite += msgCacheWrite;
-          usage.totalTokens += msgTotal;
-          const rawReasoning = msg.usage.reasoning ?? msg.usage.reasoningTokens;
-          if (typeof rawReasoning === 'number' && Number.isFinite(rawReasoning) && rawReasoning >= 0) {
-            reasoningTokens += rawReasoning;
+        const normalizedUsage = normalizeUsageRecord(msg.usage);
+        if (normalizedUsage) {
+          usage.input += normalizedUsage.input;
+          usage.output += normalizedUsage.output;
+          usage.cacheRead += normalizedUsage.cacheRead;
+          usage.cacheWrite += normalizedUsage.cacheWrite;
+          usage.totalTokens += normalizedUsage.totalTokens;
+          if (normalizedUsage.reasoning !== undefined) {
+            reasoningTokens += normalizedUsage.reasoning;
             hasReasoningTokens = true;
           }
           snapshot.usage = {
@@ -3909,36 +3865,16 @@ export class SubagentManager {
             ...(hasReasoningTokens ? { reasoningTokens } : {}),
           };
 
-          if (msgTotal > 0 || msgInput > 0 || msgOutput > 0 || msgCacheRead > 0 || msgCacheWrite > 0) {
-            const rawCost = msg.usage.cost && typeof msg.usage.cost === 'object' ? msg.usage.cost : {};
-            const normalizedUsage: Usage = {
-              input: msgInput,
-              output: msgOutput,
-              cacheRead: msgCacheRead,
-              cacheWrite: msgCacheWrite,
-              ...(typeof rawReasoning === 'number' && Number.isFinite(rawReasoning) && rawReasoning >= 0
-                ? { reasoning: rawReasoning }
-                : {}),
-              totalTokens: msgTotal,
-              cost: {
-                input: addNumber(0, rawCost.input),
-                output: addNumber(0, rawCost.output),
-                cacheRead: addNumber(0, rawCost.cacheRead),
-                cacheWrite: addNumber(0, rawCost.cacheWrite),
-                total: addNumber(0, rawCost.total),
-              },
-            };
-            const usageListener = options.onUsage ?? this.defaultOnUsage;
-            usageListener?.({
-              sessionId: options.sessionId ?? null,
-              taskId,
-              role: roleName,
-              usageKind: options.usageKind || `subagent:${roleName}`,
-              provider: String(msg.provider || session.model?.provider || 'unknown'),
-              model: String(msg.responseModel || msg.model || session.model?.id || 'unknown'),
-              usage: normalizedUsage,
-            });
-          }
+          const usageListener = options.onUsage ?? this.defaultOnUsage;
+          usageListener?.({
+            sessionId: options.sessionId ?? null,
+            taskId,
+            role: roleName,
+            usageKind: options.usageKind || `subagent:${roleName}`,
+            provider: String(msg.provider || session.model?.provider || 'unknown'),
+            model: String(msg.responseModel || msg.model || session.model?.id || 'unknown'),
+            usage: normalizedUsage.usage,
+          });
           if (
             roleName === 'reverser' &&
             !runCtx.finalized &&

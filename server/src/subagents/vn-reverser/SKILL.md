@@ -33,7 +33,7 @@ This skill is mounted directly on the **main agent** (a full general coding agen
 ## 1. Fast 4-Stage Funnel (Route the Target First)
 
 > **Mandatory Pre-Serializer Checks (Run BEFORE writing custom binary unpack/repack serializers)**:
-> - **Delivery Chain Fast-Check**: Before investing in full archive repacking serializers or burning full `vn_smoke_test(overlayPath=...)` runs, verify the engine's actual runtime mount/load order using `vn_re_trace(mode="io_trace", overlayPath=...)` or startup/storage scripts (e.g., whether loose overrides work, whether `patch.xp3` requires a flat root vs. subdirectories, or how numbered archives mount). `vn_re_trace` stages the overlay in an isolated sandbox and reports exact `overlay_access` (`opened` / `read_bytes` / `dll_loaded`).
+> - **Delivery Chain Fast-Check**: Before investing in full archive repacking serializers or burning full `vn_smoke_test(overlayPath=...)` runs, verify the engine's actual runtime mount/load order using `vn_re_trace(mode="io_trace", overlayPath=...)` or startup/storage scripts (e.g., whether loose overrides work, whether `patch.xp3` requires a flat root vs. subdirectories, or how numbered archives mount). `vn_re_trace` stages the overlay in an isolated sandbox and reports exact `overlay_access` (`opened` / `read_bytes` / `dll_loaded`). Never treat baseline `loose_file_probes(0)` (without `overlayPath`) as proof that loose-file override is unsupported — always stage 1 harmless extracted file via `overlayPath`/`overlayTarget` to verify `overlay_access` before choosing full archive repack.
 > - **Full Font & Pre-rendered Bitmap/Atlas Audit**: Enumerate **all** bundled `.ttf`/`.otf`/`.ttc` weights/variants plus any pre-rendered bitmap/atlas assets (`.tft`, `_font_cache`, `*font_atlas*`, `*bitmap_font*`, `*glyph_atlas*`, `.fnt`, or font-list/mapping configs) before building patches, so loose TTFs are never silently bypassed by pre-rendered glyph caches or unpatched weights.
 
 1. **Stage 0 — Surface Triage + Knowledge Search + Consolidated Byte Oracle**:
@@ -58,7 +58,12 @@ This skill is mounted directly on the **main agent** (a full general coding agen
    4) **半动态 Buffer 替换 (File-level semi-dynamic buffer replacement hook)** preferred over text-level display hooks (avoids backlog desync and state corruption; last resort only, never mutate original game `.exe` on disk — emit hook DLL + `papercup_patch.ini` into `patch/`).
    - **Non-Native Packaged VN Runtimes**:
      - **Electron / ASAR / JS**: inspect ASAR header/index and `package.json`/renderer JS directly.
-     - **Unity / IL2CPP**: inspect `global-metadata.dat` header/magic and asset containers; unrecognized magic indicates encryption in native `GameAssembly.dll`.
+     - **Unity VN (Mono / IL2CPP / Utage / Naninovel / Fungus / Ink)**: follow the Unity triage ladder from `vn_detect` (`unity_meta` / `unity_framework` / `unity_font_triage` / `unity_tier`) — **NEVER blindly disassemble `GameAssembly.dll`**:
+       1. `direct_loose`: `StreamingAssets/` contains plaintext `.nani`, Utage CSV/TSV, or `.ink.json` -> extract & delta-patch directly without touching bundles or native binaries.
+       2. `assetbundle_unitypy`: unencrypted `UnityFS` AssetBundles / `resources.assets` -> inspect with `server/src/vn/scripts/unity_assets.py inspect` (`UnityPy`) to locate `TextAsset` / `MonoBehaviour` / `Font` / `TMP_FontAsset`; use `AssetRipper` (`tool_cache`) only as read-only structure reference.
+       3. `il2cpp_needs_triage`: verify `global-metadata.dat` magic `0xFAB11BAF` (`AF 1B B1 FA` LE) first; if plaintext, run `Il2CppDumper` (`tool_cache`) to recover `MonoBehaviour` class layouts instead of raw disassembly.
+       4. `encrypted_manual_triage`: non-`0xFAB11BAF` `global-metadata.dat` or non-`UnityFS` encrypted bundles -> stop raw disassembly, run `vn_re_trace(io_trace)` to locate the loader boundary or surface an explicit encryption caveat to the user.
+       5. **Font triage (TMP SDF vs Legacy Font)**: Legacy `Font` (`.ttf`/`.otf`) can be patched via `vn_patch_font` or replaced via `UnityPy`; static `TMP_FontAsset` (TextMeshPro SDF atlas) CANNOT be fixed by plain `.ttf` patching — report the exact Unity major version (`2018`/`2019`/`2022`/`6000`) and recommend matching-version Dynamic Fallback or BepInEx TMP Fallback bundles.
      - **Godot PCK**: check standalone `.pck` or embedded EOF trailer layout.
      - **SQLite / Structured Config**: read schema first on a quiescent copy (+ `-wal` if present).
 

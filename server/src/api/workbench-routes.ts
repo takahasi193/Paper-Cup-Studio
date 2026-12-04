@@ -3,6 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
 import { AppError, type AgentService } from '../agent/agent-service.js';
+import {
+  type LiveSmokeInputAction,
+  type LiveSmokeSourceMode,
+  clampNormCoord,
+  normalizeLiveSmokeKey,
+} from '../vn/smoke-live.js';
 import { resolveRequestRuntime } from './routes.js';
 import {
   WorkbenchError,
@@ -352,6 +358,194 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
       });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to read smoke screenshot');
+    }
+  });
+
+  app.get('/api/workbench/smoke/live/state', (c) => {
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json({ ok: true, state: runtime.getLiveSmokeState() });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to read live smoke viewport state');
+    }
+  });
+
+  app.post('/api/workbench/smoke/live/start', async (c) => {
+    const body = await readJsonBody(c);
+    const mode: LiveSmokeSourceMode | undefined =
+      body?.mode === 'auto' || body?.mode === 'patched' || body?.mode === 'raw' ? body.mode : undefined;
+    const exe = typeof body?.exe === 'string' && body.exe.trim() ? body.exe.trim() : undefined;
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const state = await runtime.startLiveSmoke({ mode, exe });
+      return c.json({ ok: true, state });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to start live smoke viewport');
+    }
+  });
+
+  app.post('/api/workbench/smoke/live/stop', async (c) => {
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const state = await runtime.stopLiveSmoke();
+      return c.json({ ok: true, state });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to stop live smoke viewport');
+    }
+  });
+
+  app.post('/api/workbench/smoke/live/input', async (c) => {
+    const body = await readJsonBody(c);
+    if (!body || typeof body.type !== 'string') {
+      return c.json({ error: 'Missing live smoke input action type.' }, 400);
+    }
+    let action: LiveSmokeInputAction;
+    if (body.type === 'capture') {
+      action = { type: 'capture' };
+    } else if (body.type === 'click') {
+      const xNorm = clampNormCoord(body.xNorm);
+      const yNorm = clampNormCoord(body.yNorm);
+      if (xNorm === null || yNorm === null) {
+        return c.json({ error: 'Click action requires numeric xNorm and yNorm in [0..1].' }, 400);
+      }
+      action = {
+        type: 'click',
+        xNorm,
+        yNorm,
+        button: body.button === 'right' ? 'right' : 'left',
+        foreground: Boolean(body.foreground),
+        ...(typeof body.strictSilent === 'boolean' ? { strictSilent: body.strictSilent } : {}),
+      };
+    } else if (body.type === 'key') {
+      const key = normalizeLiveSmokeKey(body.key);
+      if (!key) {
+        return c.json({ error: `Unsupported key: ${String(body.key)}` }, 400);
+      }
+      action = {
+        type: 'key',
+        key,
+        foreground: Boolean(body.foreground),
+        ...(typeof body.strictSilent === 'boolean' ? { strictSilent: body.strictSilent } : {}),
+      };
+    } else {
+      return c.json({ error: `Unsupported live smoke input type: ${body.type}` }, 400);
+    }
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const state = await runtime.sendLiveSmokeInput(action);
+      return c.json({ ok: true, state });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to send input to live smoke viewport');
+    }
+  });
+
+  app.get('/api/workbench/smoke/live/frame', async (c) => {
+    const fresh = c.req.query('fresh') === '1' || c.req.query('fresh') === 'true';
+    const format = c.req.query('format') === 'jpeg' ? 'jpeg' : 'png';
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      let frame = fresh ? null : runtime.getLatestLiveSmokeFrame();
+      if (!frame || (format === 'png' && frame.mimeType !== 'image/png' && fresh)) {
+        frame = await runtime.captureLiveSmokeFrame({ format, saveToDisk: false });
+      }
+      if (!frame) {
+        return c.json({ error: 'No live smoke frame available yet.' }, 404);
+      }
+      return new Response(new Uint8Array(frame.buffer), {
+        status: 200,
+        headers: {
+          'Content-Type': frame.mimeType,
+          'Cache-Control': 'no-store',
+          'X-Frame-Seq': String(frame.seq),
+          'X-Frame-Width': String(frame.width),
+          'X-Frame-Height': String(frame.height),
+          'X-Capture-Method': frame.captureMethod,
+          'X-Frame-Uniform': frame.uniform ? '1' : '0',
+        },
+      });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to capture live smoke frame');
+    }
+  });
+
+  app.get('/api/workbench/smoke/live/stream', (c) => {
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      const boundary = 'papercupframe';
+      const encoder = new TextEncoder();
+      let unsubscribe: (() => void) | null = null;
+      let closed = false;
+
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          const cleanup = () => {
+            if (closed) return;
+            closed = true;
+            if (unsubscribe) {
+              const fn = unsubscribe;
+              unsubscribe = null;
+              fn();
+            }
+          };
+
+          const abortSignal = c.req.raw?.signal;
+          if (abortSignal) {
+            if (abortSignal.aborted) {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+              return;
+            }
+            abortSignal.addEventListener('abort', () => {
+              cleanup();
+              try {
+                controller.close();
+              } catch {
+                // ignore
+              }
+            }, { once: true });
+          }
+
+          unsubscribe = runtime.subscribeLiveSmokeStream((frame) => {
+            if (closed) return;
+            try {
+              const header = encoder.encode(
+                `--${boundary}\r\nContent-Type: ${frame.mimeType}\r\nContent-Length: ${frame.buffer.length}\r\nX-Frame-Seq: ${frame.seq}\r\n\r\n`
+              );
+              const footer = encoder.encode('\r\n');
+              controller.enqueue(header);
+              controller.enqueue(new Uint8Array(frame.buffer));
+              controller.enqueue(footer);
+            } catch {
+              cleanup();
+            }
+          });
+        },
+        cancel() {
+          if (closed) return;
+          closed = true;
+          if (unsubscribe) {
+            const fn = unsubscribe;
+            unsubscribe = null;
+            fn();
+          }
+        },
+      });
+
+      return new Response(body, {
+        status: 200,
+        headers: {
+          'Content-Type': `multipart/x-mixed-replace; boundary=${boundary}`,
+          'Cache-Control': 'no-store, no-cache, must-revalidate',
+          Pragma: 'no-cache',
+          Connection: 'keep-alive',
+        },
+      });
+    } catch (err: any) {
+      return sendWorkbenchError(c, err, 'Failed to open live smoke stream');
     }
   });
 

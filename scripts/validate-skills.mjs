@@ -27,6 +27,7 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const ROOT = path.resolve(path.dirname(__filename), '..');
 const DEFAULT_SKILLS_DIR = path.join(ROOT, 'skills');
+const DEFAULT_ADAPTERS_DIR = path.join(ROOT, 'adapters');
 
 const SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -875,10 +876,352 @@ export function validateSkillsRoot(skillsDir = DEFAULT_SKILLS_DIR, options = {})
   return { ok, skillsDir: absRoot, results, errors: rootErrors };
 }
 
+const ALLOWED_ADAPTER_EXTS = new Set(['.json', '.md', '.py', '.txt']);
+const MAX_ADAPTER_FILES = 128;
+
+export function hashRawFileBytes(filePath) {
+  return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function validateAdapterCommandSpec(field, val, errors) {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    errors.push(`adapter.json missing valid "${field}" command object`);
+    return;
+  }
+  const cmd = val.command;
+  if (!Array.isArray(cmd) || cmd.length === 0 || !cmd.every((c) => typeof c === 'string' && c.trim().length > 0)) {
+    errors.push(`adapter.json "${field}.command" must be a non-empty string array`);
+    return;
+  }
+  const first = cmd[0].trim();
+  if (path.isAbsolute(first) || /^[A-Za-z]:[\\/]/.test(first)) {
+    errors.push(`adapter.json "${field}.command[0]" must not hardcode an absolute executable path`);
+  }
+}
+
+export function validateAdapterDirectory(adapterDir, options = {}) {
+  const absDir = path.resolve(adapterDir);
+  const adapterName = path.basename(absDir);
+  const errors = [];
+  const warnings = [];
+  const checkedFiles = [];
+
+  if (isSymlinkSafe(absDir) || !fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+    return {
+      ok: false,
+      adapterName,
+      directory: absDir,
+      errors: [`Adapter directory does not exist, is not a directory, or is a symlink: ${absDir}`],
+      warnings,
+      checkedFiles,
+    };
+  }
+
+  if (!SKILL_NAME_RE.test(adapterName) || adapterName.length > 64) {
+    errors.push(`Invalid adapter directory name "${adapterName}": must match ${SKILL_NAME_RE}`);
+  }
+
+  // 1) Walk all files under adapterDir (skipping __pycache__, rejecting symlinks and unexpected binaries)
+  const diskFiles = new Map();
+  const allPyFiles = [];
+  const walk = (cur) => {
+    const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      const full = path.join(cur, ent.name);
+      const rel = path.relative(absDir, full).replace(/\\/g, '/');
+      if (isSymlinkSafe(full)) {
+        errors.push(`Symlink not allowed inside adapter package: ${rel}`);
+        continue;
+      }
+      if (ent.isDirectory()) {
+        if (ent.name === '__pycache__') continue;
+        if (ent.name.startsWith('.')) {
+          errors.push(`Hidden directory not allowed inside adapter package: ${rel}/`);
+          continue;
+        }
+        walk(full);
+        continue;
+      }
+      if (!ent.isFile()) {
+        errors.push(`Non-regular file inside adapter package: ${rel}`);
+        continue;
+      }
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!ALLOWED_ADAPTER_EXTS.has(ext)) {
+        errors.push(`Unexpected file type inside community adapter package: ${rel}`);
+        continue;
+      }
+      if (diskFiles.size >= MAX_ADAPTER_FILES) {
+        errors.push(`Adapter file count exceeds limit (${MAX_ADAPTER_FILES})`);
+        return;
+      }
+      checkedFiles.push(rel);
+      if (rel !== 'adapter.json') {
+        diskFiles.set(rel, full);
+      }
+      if (ext === '.py') {
+        allPyFiles.push(full);
+      }
+    }
+  };
+  walk(absDir);
+
+  const manifestPath = path.join(absDir, 'adapter.json');
+  const skillMdPath = path.join(absDir, 'SKILL.md');
+
+  if (!fs.existsSync(manifestPath)) {
+    errors.push('Missing required file: adapter.json');
+  }
+  if (!fs.existsSync(skillMdPath)) {
+    errors.push('Missing required file: SKILL.md');
+  }
+
+  // 2) Validate adapter.json (schema: 2)
+  let manifest = null;
+  if (fs.existsSync(manifestPath) && !isSymlinkSafe(manifestPath)) {
+    const st = fs.statSync(manifestPath);
+    if (st.size <= 0 || st.size > MAX_JSON_BYTES) {
+      errors.push(`adapter.json size out of range (1..${MAX_JSON_BYTES} bytes)`);
+    } else {
+      const rawJson = fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '');
+      scanTextForSecretsAndPaths(`${adapterName}/adapter.json`, rawJson, errors);
+      try {
+        const parsed = JSON.parse(rawJson);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          errors.push('adapter.json must be a JSON object');
+        } else {
+          manifest = parsed;
+        }
+      } catch (err) {
+        errors.push(`adapter.json is not valid JSON: ${err.message}`);
+      }
+    }
+  }
+
+  if (manifest) {
+    const forbiddenKeys = [];
+    collectForbiddenJsonKeys(manifest, '', forbiddenKeys);
+    for (const keyPath of forbiddenKeys) {
+      errors.push(`adapter.json contains forbidden machine-local field: ${keyPath}`);
+    }
+
+    if (manifest.schema !== 2) {
+      errors.push(`adapter.json "schema" must be integer 2 (got ${JSON.stringify(manifest.schema)})`);
+    }
+
+    const nameField = typeof manifest.name === 'string' ? manifest.name.trim() : '';
+    if (!nameField || nameField !== adapterName || !SKILL_NAME_RE.test(nameField)) {
+      errors.push(`adapter.json "name" (${JSON.stringify(manifest.name)}) must match directory name "${adapterName}"`);
+    }
+
+    const engineField = typeof manifest.engine === 'string' ? manifest.engine.trim().toLowerCase() : '';
+    if (!engineField || !SKILL_NAME_RE.test(engineField)) {
+      errors.push(`adapter.json missing valid lowercase "engine" (got ${JSON.stringify(manifest.engine)})`);
+    }
+
+    validateAdapterCommandSpec('extract', manifest.extract, errors);
+    validateAdapterCommandSpec('build_patch', manifest.build_patch, errors);
+
+    if (manifest.match !== undefined) {
+      const m = manifest.match;
+      if (!m || typeof m !== 'object' || Array.isArray(m)) {
+        errors.push('adapter.json "match" must be an object');
+      } else {
+        const hasExts = Array.isArray(m.extensions) && m.extensions.length > 0;
+        const hasMagic =
+          typeof m.magic_hex === 'string' && /^[0-9a-fA-F]{2,64}$/.test(m.magic_hex) && m.magic_hex.length % 2 === 0;
+        if (!hasExts && !hasMagic) {
+          errors.push('adapter.json "match" must declare valid extensions and/or even-length magic_hex');
+        }
+        if (hasExts) {
+          for (const ext of m.extensions) {
+            if (typeof ext !== 'string' || !ext.startsWith('.') || ext.length < 2 || /[/\\ ]/.test(ext)) {
+              errors.push(`adapter.json match.extensions contains invalid extension: ${JSON.stringify(ext)}`);
+            }
+          }
+        }
+        if (
+          m.magic_offset !== undefined &&
+          (!Number.isInteger(m.magic_offset) || m.magic_offset < 0 || m.magic_offset > 4096)
+        ) {
+          errors.push('adapter.json match.magic_offset must be an integer in 0..4096');
+        }
+      }
+    }
+
+    // 3) Validate exact raw-byte sha256_files integrity (matches server/src/vn/adapter.ts)
+    const shaMap = manifest.sha256_files;
+    if (!shaMap || typeof shaMap !== 'object' || Array.isArray(shaMap)) {
+      errors.push('adapter.json missing required "sha256_files" object for repo/community integrity verification');
+    } else {
+      const declaredKeys = new Set();
+      for (const [rawKey, rawHash] of Object.entries(shaMap)) {
+        const rel = String(rawKey || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+        if (!rel || rel === 'adapter.json' || rel.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
+          errors.push(`adapter.json sha256_files contains invalid key: ${JSON.stringify(rawKey)}`);
+          continue;
+        }
+        const expected = typeof rawHash === 'string' ? rawHash.trim().toLowerCase() : '';
+        if (!SHA256_RE.test(expected)) {
+          errors.push(`adapter.json sha256_files[${rel}] is not a valid 64-hex SHA-256 digest`);
+          continue;
+        }
+        const full = path.join(absDir, rel);
+        if (isSymlinkSafe(full) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
+          errors.push(`adapter.json sha256_files declares missing file: ${rel}`);
+          continue;
+        }
+        const actual = hashRawFileBytes(full);
+        if (actual !== expected) {
+          errors.push(
+            `${rel} SHA-256 mismatch (expected ${expected.slice(0, 12)}, actual ${actual.slice(0, 12)})`
+          );
+          continue;
+        }
+        declaredKeys.add(rel);
+      }
+      for (const rel of diskFiles.keys()) {
+        if (!declaredKeys.has(rel)) {
+          errors.push(`File not registered in adapter.json sha256_files: ${rel}`);
+        }
+      }
+    }
+  }
+
+  // 4) Validate SKILL.md frontmatter & public-export hygiene
+  if (fs.existsSync(skillMdPath) && !isSymlinkSafe(skillMdPath)) {
+    const st = fs.statSync(skillMdPath);
+    if (st.size <= 0 || st.size > MAX_MD_BYTES) {
+      errors.push(`SKILL.md size out of range (1..${MAX_MD_BYTES} bytes)`);
+    } else {
+      const mdBuf = fs.readFileSync(skillMdPath);
+      if (mdBuf.includes(0x00)) {
+        errors.push('SKILL.md contains NUL bytes');
+      } else {
+        const mdText = mdBuf.toString('utf8');
+        scanTextForSecretsAndPaths(`${adapterName}/SKILL.md`, mdText, errors);
+        if (mdText.includes('PAPERCUP_DRAFT')) {
+          errors.push('SKILL.md contains PAPERCUP_DRAFT marker');
+        }
+        if (/disable-model-invocation:\s*(?:true|yes|1)/i.test(mdText)) {
+          errors.push('SKILL.md sets disable-model-invocation: true (draft not allowed)');
+        }
+        for (const rule of PRIVATE_DOC_REF_PATTERNS) {
+          if (rule.re.test(mdText)) {
+            errors.push(`SKILL.md references private dev trace (${rule.label})`);
+          }
+        }
+        const fm = parseFrontmatter(mdText);
+        if (!fm) {
+          errors.push('SKILL.md missing YAML frontmatter (--- ... ---)');
+        } else {
+          if (fm.name !== adapterName) {
+            errors.push(`SKILL.md frontmatter name (${JSON.stringify(fm.name)}) must match "${adapterName}"`);
+          }
+          if (!fm.description) {
+            errors.push('SKILL.md frontmatter missing description');
+          }
+          for (const key of Object.keys(fm)) {
+            if (FORBIDDEN_FRONTMATTER_KEYS.has(key)) {
+              errors.push(`SKILL.md frontmatter contains forbidden machine-local key: ${key}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 5) Hygiene scan across all non-manifest text/script files
+  for (const [rel, full] of diskFiles.entries()) {
+    if (rel === 'SKILL.md') continue;
+    const st = fs.statSync(full);
+    const maxBytes = rel.endsWith('.py') ? MAX_SCRIPT_BYTES : MAX_MD_BYTES;
+    if (st.size <= 0 || st.size > maxBytes) {
+      errors.push(`${rel} size out of range (1..${maxBytes} bytes)`);
+      continue;
+    }
+    const buf = fs.readFileSync(full);
+    if (buf.includes(0x00)) {
+      errors.push(`${rel} contains NUL bytes`);
+      continue;
+    }
+    const text = buf.toString('utf8');
+    if (text.includes('PAPERCUP_DRAFT')) {
+      errors.push(`${rel} contains PAPERCUP_DRAFT marker`);
+    }
+    scanTextForSecretsAndPaths(`${adapterName}/${rel}`, text, errors);
+    if (rel.endsWith('.md')) {
+      for (const rule of PRIVATE_DOC_REF_PATTERNS) {
+        if (rule.re.test(text)) {
+          errors.push(`${rel} references private dev trace (${rule.label})`);
+        }
+      }
+    }
+  }
+
+  // 6) Python AST static security audit on all .py files (including test_fixture.py)
+  if (allPyFiles.length > 0) {
+    const astAudit = runPythonAstAudit(allPyFiles, options.python);
+    for (const f of astAudit.findings) {
+      const rel = path.relative(absDir, f.file).replace(/\\/g, '/');
+      errors.push(`AST security violation in ${rel}:${f.line} [${f.rule}] ${f.detail}`);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    adapterName,
+    directory: absDir,
+    errors,
+    warnings,
+    checkedFiles,
+  };
+}
+
+export function validateAdaptersRoot(adaptersDir = DEFAULT_ADAPTERS_DIR, options = {}) {
+  const absRoot = path.resolve(adaptersDir);
+  if (isSymlinkSafe(absRoot) || !fs.existsSync(absRoot) || !fs.statSync(absRoot).isDirectory()) {
+    return {
+      ok: false,
+      adaptersDir: absRoot,
+      results: [],
+      errors: [`Adapters root directory does not exist or is not a directory: ${absRoot}`],
+    };
+  }
+
+  const rootErrors = [];
+  const adapterDirs = [];
+  for (const ent of fs.readdirSync(absRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(absRoot, ent.name);
+    if (ent.name.startsWith('.')) continue;
+    if (isSymlinkSafe(full)) {
+      rootErrors.push(`Symlink not allowed in adapters root: ${ent.name}`);
+      continue;
+    }
+    if (ent.isDirectory()) {
+      adapterDirs.push(full);
+    } else if (ent.isFile() && ent.name === 'README.md') {
+      const mdText = fs.readFileSync(full, 'utf8');
+      scanTextForSecretsAndPaths('adapters/README.md', mdText, rootErrors);
+      for (const rule of PRIVATE_DOC_REF_PATTERNS) {
+        if (rule.re.test(mdText)) {
+          rootErrors.push(`adapters/README.md references private dev trace (${rule.label})`);
+        }
+      }
+    }
+  }
+
+  const results = adapterDirs.map((dir) => validateAdapterDirectory(dir, options));
+  const ok = rootErrors.length === 0 && results.every((r) => r.ok);
+  return { ok, adaptersDir: absRoot, results, errors: rootErrors };
+}
+
 function parseArgs(argv) {
   const opts = {
     dir: '',
     skill: '',
+    adaptersDir: '',
+    adapter: '',
     python: '',
     json: false,
   };
@@ -889,25 +1232,34 @@ function parseArgs(argv) {
     else if (arg === '--dir' && argv[i + 1]) opts.dir = argv[++i];
     else if (arg.startsWith('--skill=')) opts.skill = arg.slice(8);
     else if (arg === '--skill' && argv[i + 1]) opts.skill = argv[++i];
+    else if (arg.startsWith('--adapters-dir=')) opts.adaptersDir = arg.slice(15);
+    else if (arg === '--adapters-dir' && argv[i + 1]) opts.adaptersDir = argv[++i];
+    else if (arg.startsWith('--adapter=')) opts.adapter = arg.slice(10);
+    else if (arg === '--adapter' && argv[i + 1]) opts.adapter = argv[++i];
     else if (arg.startsWith('--python=')) opts.python = arg.slice(9);
     else if (arg === '--python' && argv[i + 1]) opts.python = argv[++i];
     else if (arg === '-h' || arg === '--help') {
-      console.log('Usage: node scripts/validate-skills.mjs [--dir <skillsDir>] [--skill <skillDir>] [--python <cmd>] [--json]');
+      console.log(
+        'Usage: node scripts/validate-skills.mjs [--dir <skillsDir>] [--skill <skillDir>] [--adapters-dir <adaptersDir>] [--adapter <adapterDir>] [--python <cmd>] [--json]'
+      );
       process.exit(0);
     } else {
       throw new Error(`Unknown option: ${arg}`);
     }
   }
-  if (opts.dir && opts.skill) {
-    throw new Error('Cannot combine --dir and --skill.');
+  const exclusiveCount = [opts.dir, opts.skill, opts.adaptersDir, opts.adapter].filter(Boolean).length;
+  if (exclusiveCount > 1) {
+    throw new Error('Cannot combine --dir, --skill, --adapters-dir, and --adapter.');
   }
   return opts;
 }
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
+  const runOpts = { python: opts.python || undefined };
+
   if (opts.skill) {
-    const res = validateSkillDirectory(opts.skill, { python: opts.python || undefined });
+    const res = validateSkillDirectory(opts.skill, runOpts);
     if (opts.json) {
       console.log(JSON.stringify(res, null, 2));
     } else if (res.ok) {
@@ -919,15 +1271,59 @@ function main() {
     process.exit(res.ok ? 0 : 1);
   }
 
+  if (opts.adapter) {
+    const res = validateAdapterDirectory(opts.adapter, runOpts);
+    if (opts.json) {
+      console.log(JSON.stringify(res, null, 2));
+    } else if (res.ok) {
+      console.log(`[validate-skills] PASS adapter:${res.adapterName} (${res.checkedFiles.length} files verified + Python AST audit)`);
+    } else {
+      console.error(`[validate-skills] FAIL adapter:${res.adapterName}:`);
+      for (const err of res.errors) console.error(`  - ${err}`);
+    }
+    process.exit(res.ok ? 0 : 1);
+  }
+
+  if (opts.adaptersDir) {
+    const report = validateAdaptersRoot(opts.adaptersDir, runOpts);
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      for (const err of report.errors) console.error(`[validate-skills] ADAPTERS ROOT ERROR: ${err}`);
+      for (const res of report.results) {
+        if (res.ok) {
+          console.log(`[validate-skills] PASS adapter:${res.adapterName} (${res.checkedFiles.length} files verified + Python AST audit)`);
+        } else {
+          console.error(`[validate-skills] FAIL adapter:${res.adapterName}:`);
+          for (const err of res.errors) console.error(`  - ${err}`);
+        }
+      }
+      if (report.ok) {
+        console.log(`[validate-skills] All ${report.results.length} v2 adapter package(s) passed validation.`);
+      }
+    }
+    process.exit(report.ok ? 0 : 1);
+  }
+
   const rootDir = opts.dir || DEFAULT_SKILLS_DIR;
-  const report = validateSkillsRoot(rootDir, { python: opts.python || undefined });
+  const skillsReport = validateSkillsRoot(rootDir, runOpts);
+  const checkAdapters = !opts.dir && fs.existsSync(DEFAULT_ADAPTERS_DIR) && !isSymlinkSafe(DEFAULT_ADAPTERS_DIR);
+  const adaptersReport = checkAdapters ? validateAdaptersRoot(DEFAULT_ADAPTERS_DIR, runOpts) : null;
+  const overallOk = skillsReport.ok && (adaptersReport ? adaptersReport.ok : true);
+
   if (opts.json) {
-    console.log(JSON.stringify(report, null, 2));
+    console.log(
+      JSON.stringify(
+        adaptersReport ? { ok: overallOk, skills: skillsReport, adapters: adaptersReport } : skillsReport,
+        null,
+        2
+      )
+    );
   } else {
-    for (const err of report.errors) {
+    for (const err of skillsReport.errors) {
       console.error(`[validate-skills] ROOT ERROR: ${err}`);
     }
-    for (const res of report.results) {
+    for (const res of skillsReport.results) {
       if (res.ok) {
         console.log(`[validate-skills] PASS ${res.skillName} (${res.checkedFiles.length} files verified + Python AST audit)`);
       } else {
@@ -935,11 +1331,25 @@ function main() {
         for (const err of res.errors) console.error(`  - ${err}`);
       }
     }
-    if (report.ok) {
-      console.log(`[validate-skills] All ${report.results.length} skill package(s) passed validation.`);
+    if (adaptersReport) {
+      for (const err of adaptersReport.errors) {
+        console.error(`[validate-skills] ADAPTERS ROOT ERROR: ${err}`);
+      }
+      for (const res of adaptersReport.results) {
+        if (res.ok) {
+          console.log(`[validate-skills] PASS adapter:${res.adapterName} (${res.checkedFiles.length} files verified + Python AST audit)`);
+        } else {
+          console.error(`[validate-skills] FAIL adapter:${res.adapterName}:`);
+          for (const err of res.errors) console.error(`  - ${err}`);
+        }
+      }
+    }
+    if (overallOk) {
+      const adapterSuffix = adaptersReport ? ` + ${adaptersReport.results.length} v2 adapter package(s)` : '';
+      console.log(`[validate-skills] All ${skillsReport.results.length} skill package(s)${adapterSuffix} passed validation.`);
     }
   }
-  process.exit(report.ok ? 0 : 1);
+  process.exit(overallOk ? 0 : 1);
 }
 
 function isDirectEntry() {

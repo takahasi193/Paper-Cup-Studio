@@ -68,6 +68,9 @@ export const WORKSPACE_SMOKE_PRE_TRANSLATE_REL = '.papercup/data/vn/smoke/pre-tr
 export const WORKSPACE_FONTS_DATA_REL = '.papercup/data/vn/fonts';
 export const WORKSPACE_FONTS_MANIFEST_REL = '.papercup/data/vn/fonts/manifest.json';
 export const WORKSPACE_FONT_REMAP_REL = '.papercup/data/vn/fonts/char_remap.json';
+export const WORKSPACE_UI_LOCALIZE_DATA_REL = '.papercup/data/vn/ui-localize';
+export const WORKSPACE_UI_LOCALIZE_FILES_REL = '.papercup/data/vn/ui-localize/files';
+export const WORKSPACE_UI_LOCALIZE_MANIFEST_REL = '.papercup/data/vn/ui-localize/manifest.json';
 export const WORKSPACE_LOGS_REL = '.papercup/data/logs';
 export const WORKSPACE_HANDOFF_LOG_REL = '.papercup/data/logs/HANDOFF.md';
 
@@ -83,6 +86,8 @@ export const WORKSPACE_SMOKE_FRAMES_REL = '.papercup/tmp/smoke/frames';
 export const WORKSPACE_SMOKE_FAILURES_REL = '.papercup/tmp/smoke/failures';
 export const WORKSPACE_SMOKE_LAST_PROBE_REL = '.papercup/tmp/smoke/last-probe';
 export const WORKSPACE_RE_TRACE_TMP_REL = '.papercup/tmp/re-trace';
+export const WORKSPACE_UI_LOCALIZE_TMP_REL = '.papercup/tmp/ui_localize';
+export const WORKSPACE_UI_PATCHED_TMP_REL = '.papercup/tmp/ui_patched';
 export const WORKSPACE_DIAGNOSTICS_REL = '.papercup/tmp/diagnostics';
 export const WORKSPACE_SUBAGENT_TASKS_REL = '.papercup/tmp/diagnostics/subagent-tasks';
 export const WORKSPACE_TOOL_OUTPUTS_REL = '.papercup/tmp/diagnostics/tool-outputs';
@@ -92,7 +97,15 @@ export const WORKSPACE_COMPACTIONS_REL = `${WORKSPACE_DIAGNOSTICS_REL}/compactio
  * Reserved Paper Cup cache subdirectories under `.papercup/tmp/` (distinguished from
  * reverser probe scratch folders such as `.papercup/tmp/<engine>/`).
  */
-export const WORKSPACE_TMP_RESERVED_SUBDIRS = new Set(['unpacked', 'work', 'smoke', 're-trace', 'diagnostics']);
+export const WORKSPACE_TMP_RESERVED_SUBDIRS = new Set([
+  'unpacked',
+  'work',
+  'smoke',
+  're-trace',
+  'ui_localize',
+  'ui_patched',
+  'diagnostics',
+]);
 
 export interface WorkspacePaths {
   root: string;
@@ -136,6 +149,9 @@ export interface WorkspacePaths {
   fontsDataDir: string;
   fontsManifestFile: string;
   fontRemapFile: string;
+  uiLocalizeDataDir: string;
+  uiLocalizeFilesDir: string;
+  uiLocalizeManifestFile: string;
   logsDir: string;
   handoffLogFile: string;
 
@@ -150,6 +166,8 @@ export interface WorkspacePaths {
   smokeFailuresDir: string;
   smokeLastProbeDir: string;
   reTraceTmpDir: string;
+  uiLocalizeTmpDir: string;
+  uiPatchedTmpDir: string;
   diagnosticsDir: string;
   subagentTasksDir: string;
   toolOutputsDir: string;
@@ -223,6 +241,9 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
   const fontsDataDir = path.join(root, WORKSPACE_FONTS_DATA_REL);
   const fontsManifestFile = path.join(root, WORKSPACE_FONTS_MANIFEST_REL);
   const fontRemapFile = path.join(root, WORKSPACE_FONT_REMAP_REL);
+  const uiLocalizeDataDir = path.join(root, WORKSPACE_UI_LOCALIZE_DATA_REL);
+  const uiLocalizeFilesDir = path.join(root, WORKSPACE_UI_LOCALIZE_FILES_REL);
+  const uiLocalizeManifestFile = path.join(root, WORKSPACE_UI_LOCALIZE_MANIFEST_REL);
   const logsDir = path.join(dataDir, 'logs');
   const handoffLogFile = path.join(logsDir, 'HANDOFF.md');
 
@@ -237,6 +258,8 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
   const smokeFailuresDir = path.join(smokeTmpDir, 'failures');
   const smokeLastProbeDir = path.join(root, WORKSPACE_SMOKE_LAST_PROBE_REL);
   const reTraceTmpDir = path.join(tmpDir, 're-trace');
+  const uiLocalizeTmpDir = path.join(tmpDir, 'ui_localize');
+  const uiPatchedTmpDir = path.join(tmpDir, 'ui_patched');
   const diagnosticsDir = path.join(tmpDir, 'diagnostics');
   const subagentTasksDir = path.join(diagnosticsDir, 'subagent-tasks');
   const toolOutputsDir = path.join(diagnosticsDir, 'tool-outputs');
@@ -284,6 +307,9 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
     fontsDataDir,
     fontsManifestFile,
     fontRemapFile,
+    uiLocalizeDataDir,
+    uiLocalizeFilesDir,
+    uiLocalizeManifestFile,
     logsDir,
     handoffLogFile,
 
@@ -298,6 +324,8 @@ export function resolveWorkspacePaths(workspace: string): WorkspacePaths {
     smokeFailuresDir,
     smokeLastProbeDir,
     reTraceTmpDir,
+    uiLocalizeTmpDir,
+    uiPatchedTmpDir,
     diagnosticsDir,
     subagentTasksDir,
     toolOutputsDir,

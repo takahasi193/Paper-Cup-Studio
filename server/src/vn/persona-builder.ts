@@ -16,7 +16,7 @@ import {
   type LocalizationProfile,
   type ProjectMemory,
 } from './profile.js';
-import { checkCrossRowNameConsistency, qaReport } from './qa.js';
+import { checkCrossRowNameConsistency, isReflowableRpgMakerRowId, qaReport } from './qa.js';
 import { estimateRecordTokens, estimateTextTokens } from './tokens.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
@@ -1205,6 +1205,7 @@ export function validateAndPartitionQaFixes(
 
     const report = qaReport(row.source, normalizedTarget, profile, memory.glossary, {
       controlPattern,
+      allowLineReflow: isReflowableRpgMakerRowId(rowId, controlPattern),
     });
     if (report.blocked) {
       const errorReasons = report.findings

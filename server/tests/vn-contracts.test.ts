@@ -32,8 +32,20 @@ import {
 import {
   buildStudentTrajectory,
   parseSessionJsonlText,
+  renderTeacherStudentDiffMarkdown,
   renderTraceMarkdown,
 } from '../../scripts/extract-distill-trace.mjs';
+// @ts-ignore scripts/validate-skills.mjs is plain ESM without .d.ts declarations
+import {
+  hashRawFileBytes,
+  validateAdapterDirectory,
+  validateAdaptersRoot,
+} from '../../scripts/validate-skills.mjs';
+// @ts-ignore scripts/export-public.mjs is plain ESM without .d.ts declarations
+import {
+  PUBLIC_TOP_LEVEL_ALLOWLIST,
+  validateExportEntries,
+} from '../../scripts/export-public.mjs';
 
 import {
   chooseProxyDllName,
@@ -45,6 +57,7 @@ import {
 
 import {
   ArchiveError,
+  BUILTIN_ARCHIVE_KINDS,
   NO_UNPACKER_KINDS,
   SCRIPT_TIMEOUT_MS,
   adler32,
@@ -144,6 +157,17 @@ import {
   saveGlobalQaEnhanceConfig,
 } from '../src/vn/qa-enhance-config.js';
 import {
+  DEFAULT_UI_LOCALIZE_CONFIG,
+  getUiLocalizeConfigState,
+  hasPopulatedUiLocalizeManifest,
+  loadGlobalUiLocalizeConfig,
+  loadUiLocalizeManifest,
+  loadWorkspaceUiLocalizeOverride,
+  mergeUiLocalizeConfig,
+  normalizeUiLocalizeConfig,
+  saveGlobalUiLocalizeConfig,
+} from '../src/vn/ui-localize-config.js';
+import {
   bucketSummariesForFold,
   compareNaturalStrings,
   computeSpeakerStats,
@@ -159,7 +183,46 @@ import {
   type StoryMapChunkSummary,
   type StoryTreeFile,
 } from '../src/vn/persona-builder.js';
-import { checkCrossRowNameConsistency, qaReport } from '../src/vn/qa.js';
+import {
+  RPGMAKER_CONTROL_PATTERN,
+  buildControlPattern,
+  checkCrossRowNameConsistency,
+  isReflowableRpgMakerRowId,
+  qaReport,
+} from '../src/vn/qa.js';
+import {
+  RPGMAKER_ARCHIVE_KIND,
+  RPGMAKER_MV_ENGINE,
+  RPGMAKER_MZ_ENGINE,
+  RpgMakerAmbiguousRootError,
+  auditRpgMakerDialogueLayout,
+  buildRpgMakerPatchBundle,
+  decryptRpgMakerAssetBuffer,
+  detectPackedRpgMakerHint,
+  detectRpgMakerProject,
+  encryptRpgMakerAssetBuffer,
+  extractRpgMakerCorpus,
+  extractRpgMakerToWorkspace,
+  isRpgMakerEngine,
+} from '../src/vn/rpgmaker.js';
+import {
+  RGSS_MAGIC_PREFIX,
+  RGSS_MANIFEST,
+  RGSS_V1_INITIAL_KEY,
+  RPGMAKER_VXACE_ENGINE,
+  RPGMAKER_VX_ENGINE,
+  RPGMAKER_XP_ENGINE,
+  RgssAmbiguousRootError,
+  applyTranslationsToRvpackerTxt,
+  cryptRgssPayload,
+  detectRgssArchiveHeader,
+  detectRgssProject,
+  isRgssEngine,
+  parseRvpackerTxtFile,
+  repackRgss,
+  stageTranslatedRvpackerTxtDir,
+  unpackRgss,
+} from '../src/vn/rgss.js';
 import {
   CHARACTERS_REL,
   FORMS_DIR_REL,
@@ -217,9 +280,11 @@ import {
   buildPatchIni,
   getDestructiveShrinkReplaceReason,
   inspectPrimaryGameExe,
+  mergeLocalizedUiAssetsIntoPatchDir,
   readLastPatchMeta,
   readSkillRuntimeCharsetHint,
   resolvePatchEncodingAndHook,
+  type PatchArtifactEntry,
 } from '../src/vn/patch.js';
 import {
   PAPERCUP_ADAPTERS_REL,
@@ -237,6 +302,8 @@ import {
   WORKSPACE_SMOKE_PRE_TRANSLATE_REL,
   WORKSPACE_STORY_TREE_REL,
   WORKSPACE_TMP_RESERVED_SUBDIRS,
+  WORKSPACE_UI_LOCALIZE_FILES_REL,
+  WORKSPACE_UI_LOCALIZE_MANIFEST_REL,
   resolveWorkspacePaths,
 } from '../src/vn/workspace-paths.js';
 import {
@@ -260,6 +327,7 @@ import {
   SessionManager,
   SettingsManager,
   estimateTokens,
+  loadSkills,
   shouldCompact,
   type SessionEntry,
 } from '@earendil-works/pi-coding-agent';
@@ -272,15 +340,18 @@ import {
   archiveCompactionCheckpoint,
   buildDeterministicWorkspaceAnchor,
   buildDomainCompactionInstructions,
+  calculateEffectiveContextTokens,
   computeCompactionThresholds,
   createPaperCupCompactionExtension,
   estimatePromptMessageTokens,
   estimateRealProjectedContextTokens,
+  extractCompactionSummaryInfo,
   hasPostUsageContextEdit,
   isPaperCupContextOverflow,
   parseSlashCompactCommand,
   planToolResultPruneEdits,
   readPaperCupCompactionConfig,
+  resolveSessionContextUsage,
 } from '../src/agent/compaction.js';
 import {
   discoverProviderAndModels,
@@ -307,6 +378,7 @@ import {
 } from '../src/vn/skill-registry.js';
 import { AgentService } from '../src/agent/agent-service.js';
 import {
+  LAST_PATCH_META_REL,
   SMOKE_HARNESS_ERROR_RULES,
   SMOKE_PRE_TRANSLATE_REL,
   SMOKE_REPAIR_REL,
@@ -319,6 +391,7 @@ import {
   createTextractorStreamParser,
   evaluateSmokeFindings,
   evaluateSmokeRules,
+  extractWin32SmokeNativeCSharp,
   getWindowsSmokeDriverSource,
   isHarnessOnlyErrors,
   isNonDialogueConfigPath,
@@ -328,6 +401,8 @@ import {
   mergeSmokeStages,
   pickPreTranslateProbeRow,
   pickPreTranslateProbeRows,
+  prepareBuiltinRpgMakerPreTranslateProbe,
+  prepareRawSmokeSandbox,
   prepareReadOnlyTraceSandbox,
   prepareSmokeSandbox,
   prepareSmokeSandboxFromOverlay,
@@ -339,11 +414,28 @@ import {
   runSmokeTest,
   writeWindowsSmokeDriverScript,
   type SmokeDriverRunResult,
+  type SmokeExecutionDriver,
+  type SmokeVisionBridge,
 } from '../src/vn/smoke.js';
+import {
+  LIVE_SMOKE_KEY_VK_MAP,
+  LiveSmokeController,
+  buildWin32LiveSmokeDriverScript,
+  clampNormCoord,
+  normalizeLiveSmokeKey,
+  type LiveSmokeDriverExitInfo,
+  type LiveSmokeDriverFactory,
+  type LiveSmokeDriverLaunchParams,
+  type LiveSmokeFrame,
+  type LiveSmokeInputAction,
+  type LiveSmokeState,
+} from '../src/vn/smoke-live.js';
 import {
   DEFAULT_SMOKE_CONFIG,
   findLocaleEmulatorProfileGuid,
+  getSmokeConfigState,
   inspectSmokeTools,
+  loadGlobalSmokeConfig,
   loadWorkspaceSmokeOverride,
   mergeSmokeConfig,
   normalizeSmokeConfig,
@@ -364,6 +456,7 @@ import {
   BUILTIN_SUBAGENTS,
   resolveBuiltinOssToolboxSkillDir,
   resolveBuiltinReverserSkillDir,
+  resolveBuiltinUiLocalizeSkillDir,
 } from '../src/subagents/roles.js';
 import {
   REASONING_OFF_FALLBACK_LADDER,
@@ -415,6 +508,13 @@ import {
   resolveSkillReadFallbackPath,
 } from '../src/security/guarded-tools.js';
 import {
+  detectBlockedExternalWriteCommand,
+  detectBlockedHostMutationCommand,
+  detectBlockedHostSearchCommand,
+  detectBlockedProcessControlCommand,
+  detectBlockedSecretCommand,
+} from '../src/security/secrets.js';
+import {
   CURATED_VN_RE_REPOS,
   RE_LOOKUP_ALLOWED_HOSTS,
   createReverserTools,
@@ -439,14 +539,18 @@ import {
 import { config } from '../src/config.js';
 import {
   CURATED_VN_TOOLS,
+  RGSS_MARSHAL_EXTS,
   TOOL_DOWNLOAD_ALLOWED_HOSTS,
+  detectStage2Payload,
   extractZipSafely,
   fetchWebDocument,
   installToolFromUrl,
+  listHeadlessOssToolReadiness,
   listInstalledTools,
   listUnmanagedToolDirs,
   locateTool,
   probeHostTooling,
+  probeUnityPyHost,
   readCustomToolBindingDirs,
   resolveBoundToolDirectory,
   resolveGithubLatestReleaseAsset,
@@ -498,6 +602,7 @@ import {
   resolveBoundToolExecutables,
   resolveSafeSmokeFramePath,
   resolveSafeWorkbenchFolder,
+  runRvpackerTxtInsert,
   runVnTextPatchInsert,
   runWorkbenchHeadlessTool,
   runWorkbenchStructuredOrBuiltinExtract,
@@ -510,6 +615,14 @@ import {
   parsePsbDecompileJson,
   parseVnTextPatchJson,
 } from '../src/vn/structured-extract.js';
+import {
+  UnityAmbiguousRootError,
+  buildUnityLoosePatch,
+  detectUnityProject,
+  extractUnityLooseCorpus,
+  runUnityAssetsHelper,
+  type UnityTranslatedRow,
+} from '../src/vn/unity.js';
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -2630,6 +2743,13 @@ describe('5. QA, token estimation, profile/packet slicing & smoke engine rules',
       ['MiniMax-M1', 'minimax'],
       ['step-2-16k', 'step'],
       ['doubao-seed-pro', 'doubao'],
+      ['sakura-7b-v1.0.gguf', 'qwen'],
+      ['sakurallm-14b-q4_k_m.gguf', 'qwen'],
+      ['local/sakura-14b-v1.0', 'qwen'],
+      ['hy-mt-7b', 'qwen'],
+      ['HY-MT1.5-7B', 'qwen'],
+      ['hymt-7b-instruct', 'qwen'],
+      ['hunyuan-mt-7b', 'qwen'],
       ['unknown-local-model', 'generic'],
     ];
     for (const [model, expected] of familySamples) {
@@ -2639,7 +2759,59 @@ describe('5. QA, token estimation, profile/packet slicing & smoke engine rules',
     assert.equal(detectModelFamily('llama-pro1'), 'generic');
     assert.equal(detectModelFamily('hero3-chat'), 'generic');
     assert.equal(detectModelFamily('nextstep-7b'), 'generic');
+    assert.equal(detectModelFamily('asakura-chat'), 'generic');
+    assert.equal(detectModelFamily('myhunyuanx-7b'), 'generic');
     assert.equal(detectModelFamily('magpie/google/claude-sonnet'), 'claude');
+
+    // Unicode classification regressions: half-width katakana, full-width alphanumerics, 々/〆/〇, and actual CJK punctuation
+    for (const fam of ['qwen', 'deepseek', 'claude', 'gemini', 'generic'] as const) {
+      const w = MODEL_FAMILIES[fam];
+      const hwKana = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄ'; // 20 half-width katakana (0xff65..0xff9f)
+      const fwKana = 'アイウエオカキクケコサシスセソタチツテト'; // 20 full-width katakana
+      const hwKanaEst = estimateTextTokens(hwKana, fam);
+      const fwKanaEst = estimateTextTokens(fwKana, fam);
+      assert.equal(
+        hwKanaEst,
+        Math.ceil(20 * w.kana * 1.5),
+        `Half-width katakana (${fam}) must use weights.kana * 1.5, got ${hwKanaEst}`
+      );
+      assert.ok(
+        hwKanaEst > fwKanaEst,
+        `Half-width katakana (${hwKanaEst}) must estimate higher than full-width katakana (${fwKanaEst}) for ${fam}`
+      );
+
+      const fwDigits = '０１２３４５６７８９０１２３４５６７８９'; // 20 full-width digits
+      const asciiDigits = '01234567890123456789';
+      const fwLatin = 'ＡＢＣＤＥＦＧＨＩＪａｂｃｄｅｆｇｈｉｊ'; // 20 full-width Latin
+      const asciiLatin = 'ABCDEFGHIJabcdefghij';
+      const fwPunct = '。、！？「」（）：；。、！？「」（）：；'; // 20 CJK/full-width punct
+      assert.equal(
+        estimateTextTokens(fwDigits, fam),
+        Math.ceil(20 * w.other),
+        `Full-width digits (${fam}) must use weights.other rather than punct/digit`
+      );
+      assert.equal(
+        estimateTextTokens(fwLatin, fam),
+        Math.ceil(20 * w.other),
+        `Full-width Latin (${fam}) must use weights.other rather than punct/latin`
+      );
+      assert.ok(estimateTextTokens(fwDigits, fam) > estimateTextTokens(asciiDigits, fam));
+      assert.ok(estimateTextTokens(fwLatin, fam) > estimateTextTokens(asciiLatin, fam));
+      assert.ok(estimateTextTokens(fwLatin, fam) > estimateTextTokens(fwPunct, fam));
+
+      // Ideographic iteration/closing/zero marks (々 0x3005, 〆 0x3006, 〇 0x3007) -> cjk, NOT punct
+      const iterMarks = '々'.repeat(10) + '〆'.repeat(5) + '〇'.repeat(5);
+      const pureKanji = '漢'.repeat(20);
+      assert.equal(
+        estimateTextTokens(iterMarks, fam),
+        estimateTextTokens(pureKanji, fam),
+        `々/〆/〇 (${fam}) must classify as cjk (matching kanji weight), not punct`
+      );
+      assert.ok(
+        estimateTextTokens(iterMarks, fam) > estimateTextTokens(fwPunct, fam),
+        `々/〆/〇 (${fam}) must exceed punctuation token weight`
+      );
+    }
 
     // Every registered MODEL_FAMILIES entry yields positive deterministic estimates
     for (const fam of Object.keys(MODEL_FAMILIES)) {
@@ -7148,7 +7320,7 @@ describe('13. Three-Layer Context Compaction Contracts & Provider contextWindow 
 
     assert.equal(
       estimatePromptMessageTokens({ role: 'user', content: 'A'.repeat(400) } as unknown as AgentMessage),
-      100
+      estimateTextTokens('A'.repeat(400), 'generic')
     );
     assert.equal(
       estimatePromptMessageTokens({
@@ -7158,22 +7330,40 @@ describe('13. Three-Layer Context Compaction Contracts & Provider contextWindow 
         content: [{ type: 'text', text: 'B'.repeat(800) }],
         isError: false,
       } as unknown as AgentMessage),
-      200
+      estimateTextTokens('B'.repeat(800), 'generic')
     );
+    assert.equal(
+      estimatePromptMessageTokens({
+        role: 'user',
+        content: [
+          { type: 'image', data: 'AAAA', mimeType: 'image/png' },
+          { type: 'text', text: 'A'.repeat(100) },
+        ],
+      } as unknown as AgentMessage),
+      1200 + estimateTextTokens('A'.repeat(100), 'generic')
+    );
+    // CJK/Japanese text must use model-family-aware weights (no 3-4x chars/4 underestimation)
+    const jp400 = 'あいうえお漢字試験。'.repeat(40);
+    const jpGenericTokens = estimatePromptMessageTokens({ role: 'user', content: jp400 } as unknown as AgentMessage);
+    const jpGeminiTokens = estimatePromptMessageTokens({ role: 'user', content: jp400 } as unknown as AgentMessage, 'gemini');
+    const jpClaudeTokens = estimatePromptMessageTokens({ role: 'user', content: jp400 } as unknown as AgentMessage, 'claude');
+    assert.equal(jpGenericTokens, estimateTextTokens(jp400, 'generic'));
+    assert.ok(jpGenericTokens >= 400, `400-char Japanese message must estimate >= 400 tokens (not ~100), got ${jpGenericTokens}`);
+    assert.ok(jpClaudeTokens > jpGeminiTokens, `Claude CJK estimate (${jpClaudeTokens}) must exceed Gemini (${jpGeminiTokens})`);
     assert.ok(
       estimatePromptMessageTokens({
         role: 'system',
         content: 'S'.repeat(400),
         sections: { extra: 'E'.repeat(200) },
         toolsAdded: [{ name: 'bash' }],
-      } as unknown as AgentMessage) >= 150
+      } as unknown as AgentMessage) >= estimateTextTokens('S'.repeat(400), 'generic') + estimateTextTokens('E'.repeat(200), 'generic')
     );
     assert.equal(
       estimatePromptMessageTokens({
         role: 'compactionSummary',
         summary: 'C'.repeat(400),
       } as unknown as AgentMessage),
-      100
+      estimateTextTokens('C'.repeat(400), 'generic')
     );
 
     // 2. Real SessionManager projection with 40 deep-thinking turns (40 * 16,384 chars = 163,840 phantom tokens)
@@ -7523,6 +7713,312 @@ describe('13. Three-Layer Context Compaction Contracts & Provider contextWindow 
       );
       assert.ok(genuineThresholdRes.compaction.summary.includes('Genuine Threshold Compaction Summary'));
       assert.equal(streamFnCalls, 3);
+    });
+  });
+
+  it('13.9 validates calculateEffectiveContextTokens reasoning deduction, CJK-accurate L1 pruning/projected context/resolveSessionContextUsage & CJK tokensAfter', async () => {
+    // 1. calculateEffectiveContextTokens: deducts reasoning safely, clamps at promptTokens, exact when reasoning=0/absent
+    const baseCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    assert.equal(
+      calculateEffectiveContextTokens({
+        input: 20_000,
+        cacheRead: 10_000,
+        cacheWrite: 2_000,
+        output: 18_000,
+        reasoning: 15_000,
+        totalTokens: 50_000,
+        cost: baseCost,
+      } as any),
+      35_000,
+      'Must deduct reasoning (15K) from totalTokens (50K) -> 35K'
+    );
+    assert.equal(
+      calculateEffectiveContextTokens({
+        input: 20_000,
+        cacheRead: 5_000,
+        cacheWrite: 0,
+        output: 1_000,
+        reasoning: 10_000,
+        totalTokens: 26_000,
+        cost: baseCost,
+      } as any),
+      25_000,
+      'Must clamp effective tokens at promptTokens (input + cacheRead + cacheWrite = 25K) when reasoning > output'
+    );
+    assert.equal(
+      calculateEffectiveContextTokens({
+        input: 20_000,
+        cacheRead: 4_000,
+        cacheWrite: 1_000,
+        output: 5_000,
+        totalTokens: 30_000,
+        cost: baseCost,
+      } as any),
+      30_000,
+      'Must preserve exact rawTotal when reasoning is absent'
+    );
+    assert.equal(
+      calculateEffectiveContextTokens({
+        input: 12_000,
+        cacheRead: 3_000,
+        cacheWrite: 0,
+        output: 6_000,
+        reasoning: 4_000,
+        totalTokens: 0,
+        cost: baseCost,
+      } as any),
+      17_000,
+      'Must fall back to component sum (21K) minus reasoning (4K) when totalTokens is 0'
+    );
+    assert.equal(
+      calculateEffectiveContextTokens({
+        input: 80,
+        cacheRead: 50,
+        cacheWrite: 0,
+        output: 20,
+        totalTokens: 30,
+        cost: baseCost,
+      } as any),
+      150,
+      'Must enforce rawTotal >= componentFallback (150) when provider underreports totalTokens (30)'
+    );
+    assert.equal(
+      calculateEffectiveContextTokens({
+        input: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        output: 0,
+        totalTokens: 0,
+        cost: baseCost,
+      } as any),
+      0
+    );
+
+    // 2. CJK/Japanese planToolResultPruneEdits: no 4x underestimation on Japanese toolResults
+    const cjkSm = SessionManager.inMemory();
+    cjkSm.appendMessage({ role: 'user', content: 'スクリプト本文を解析して。', timestamp: Date.now() });
+    const jpPayload = '桜の花びらが舞い散る学園の校庭で、彼女は静かに微笑んだ。'.repeat(120); // ~3,360 chars -> ~3,700+ CJK tokens (chars/4 would only be ~840!)
+    for (let i = 0; i < 4; i++) {
+      const callId = `tc-cjk-${i}`;
+      cjkSm.appendMessage({
+        role: 'assistant',
+        content: [{ type: 'toolCall', id: callId, name: 'bash', arguments: { command: `cat script_${i}.ks` } }],
+        api: 'openai-completions',
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+        usage: {
+          input: 15_000 + i * 3_000,
+          cacheRead: 5_000,
+          cacheWrite: 0,
+          output: 12_000,
+          reasoning: 10_000,
+          totalTokens: 32_000 + i * 3_000,
+          cost: baseCost,
+        } as any,
+        stopReason: 'toolUse',
+        timestamp: Date.now() + i * 2,
+      });
+      cjkSm.appendMessage({
+        role: 'toolResult',
+        toolCallId: callId,
+        toolName: 'bash',
+        content: [{ type: 'text', text: i === 0 ? jpPayload : '短い結果です。'.repeat(20) }],
+        isError: false,
+        timestamp: Date.now() + i * 2 + 1,
+      });
+    }
+
+    const cjkBranch = cjkSm.getBranch();
+    // With pruneMinReclaimTokens = 2_000, old chars/4 (~840 tokens) would NEVER prune jpPayload; CJK-aware estimation MUST prune it!
+    const cjkPruneClaude = planToolResultPruneEdits(cjkBranch, {
+      pruneProtectTokens: 300,
+      pruneMinReclaimTokens: 2_000,
+      modelFamily: 'claude',
+    });
+    const cjkPruneGemini = planToolResultPruneEdits(cjkBranch, {
+      pruneProtectTokens: 300,
+      pruneMinReclaimTokens: 2_000,
+      modelFamily: 'gemini',
+    });
+    assert.equal(cjkPruneClaude.edits.length, 1, `CJK-aware prune must reclaim oversized Japanese toolResult, got ${JSON.stringify(cjkPruneClaude)}`);
+    assert.ok(
+      cjkPruneClaude.reclaimedTokens > 3_500 && cjkPruneGemini.reclaimedTokens > 2_500,
+      `Expected CJK reclaimed tokens >3500 (claude) / >2500 (gemini), got claude=${cjkPruneClaude.reclaimedTokens}, gemini=${cjkPruneGemini.reclaimedTokens}`
+    );
+    assert.ok(
+      cjkPruneClaude.reclaimedTokens > cjkPruneGemini.reclaimedTokens,
+      'Claude CJK prune reclamation must exceed Gemini due to higher CJK token weights'
+    );
+
+    // 3. estimateRealProjectedContextTokens & resolveSessionContextUsage: reasoning deduction + CJK trailing WITHOUT requiring context_edit!
+    assert.equal(hasPostUsageContextEdit(cjkBranch), false);
+    const trailingJpMsg = {
+      role: 'toolResult',
+      toolCallId: 'tc-cjk-3',
+      toolName: 'bash',
+      content: [{ type: 'text', text: '短い結果です。'.repeat(20) }],
+      isError: false,
+    } as unknown as AgentMessage;
+    // Latest assistant (i=3): input=24_000, cacheRead=5_000, output=12_000, reasoning=10_000, totalTokens=41_000 -> effective = 31_000
+    const expectedTrailingDs = estimatePromptMessageTokens(trailingJpMsg, 'deepseek');
+    const projectedDs = estimateRealProjectedContextTokens(cjkSm.buildSessionProjection(), cjkBranch, 0, 'deepseek');
+    assert.equal(
+      projectedDs,
+      31_000 + expectedTrailingDs,
+      `Expected effective 31,000 (41K - 10K reasoning) + CJK trailing (${expectedTrailingDs}), got ${projectedDs}`
+    );
+
+    // resolveSessionContextUsage applies reasoning deduction + CJK trailing unconditionally (even with NO context_edit)
+    const resolvedMain = resolveSessionContextUsage(
+      {
+        getContextUsage: () => ({ tokens: 41_035, contextWindow: 128_000, percent: (41_035 / 128_000) * 100 }),
+        sessionManager: cjkSm,
+        model: { id: 'deepseek-reasoner', provider: 'deepseek', contextWindow: 128_000 },
+      },
+      'main'
+    );
+    assert.ok(resolvedMain);
+    assert.equal(resolvedMain.tokens, projectedDs, 'resolveSessionContextUsage must deduct reasoning & apply CJK trailing without waiting for context_edit');
+    assert.equal(resolvedMain.triggerTokens, computeCompactionThresholds(128_000, 'main').triggerTokens);
+
+    // Post-compaction null contract preserved (tokens: null, percent: null) while triggerTokens follows role
+    const resolvedNullMain = resolveSessionContextUsage(
+      {
+        getContextUsage: () => ({ tokens: null, contextWindow: 128_000, percent: null }),
+        sessionManager: cjkSm,
+        model: { id: 'deepseek-reasoner', provider: 'deepseek', contextWindow: 128_000 },
+      },
+      'main'
+    );
+    assert.ok(resolvedNullMain);
+    assert.equal(resolvedNullMain.tokens, null);
+    assert.equal(resolvedNullMain.percent, null);
+    assert.equal(resolvedNullMain.triggerTokens, computeCompactionThresholds(128_000, 'main').triggerTokens);
+
+    const resolvedTranslator = resolveSessionContextUsage(
+      {
+        getContextUsage: () => ({ tokens: 41_035, contextWindow: 128_000, percent: 32 }),
+        sessionManager: cjkSm,
+        model: { id: 'deepseek-reasoner', provider: 'deepseek', contextWindow: 128_000 },
+      },
+      null
+    );
+    assert.ok(resolvedTranslator && resolvedTranslator.triggerTokens === undefined && !('triggerTokens' in resolvedTranslator));
+
+    // 4. CJK-accurate tokensAfter: both extractCompactionSummaryInfo fallback and live session_before_compact
+    const jpSummary = '## 要約\n' + '日本語の重要決定事項とアーカイブ構造オフセット。'.repeat(80); // ~1,846 chars -> ~1,900+ CJK tokens (chars/4 would be ~462)
+    const fakeCompactionEntry = {
+      type: 'compaction',
+      id: 'cmp-cjk-1',
+      parentId: null,
+      timestamp: new Date().toISOString(),
+      summary: jpSummary,
+      firstKeptEntryId: 'e-1',
+      tokensBefore: 40_000,
+    } as any;
+    const extractedInfo = extractCompactionSummaryInfo(fakeCompactionEntry, undefined, 'deepseek');
+    assert.equal(extractedInfo.tokensAfter, estimateTextTokens(jpSummary, 'deepseek'));
+    assert.ok(
+      extractedInfo.tokensAfter > 1_500,
+      `CJK summary fallback tokensAfter must reflect CJK weights (>1500, not ~460), got ${extractedInfo.tokensAfter}`
+    );
+
+    await withTempWorkspace(async ({ ws }) => {
+      const liveSm = SessionManager.inMemory();
+      liveSm.appendMessage({ role: 'user', content: '解析開始', timestamp: Date.now() });
+      liveSm.appendMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: '了解しました。' }],
+        api: 'openai-completions',
+        provider: 'deepseek',
+        model: 'deepseek-reasoner',
+        usage: {
+          input: 30_000,
+          cacheRead: 0,
+          cacheWrite: 0,
+          output: 10_000,
+          reasoning: 8_000,
+          totalTokens: 40_000,
+          cost: baseCost,
+        } as any,
+        stopReason: 'stop',
+        timestamp: Date.now() + 1,
+      });
+
+      const model = {
+        provider: 'deepseek',
+        id: 'deepseek-reasoner',
+        api: 'openai-completions',
+        baseUrl: 'http://127.0.0.1:1',
+        reasoning: true,
+        input: ['text'],
+        cost: baseCost,
+        contextWindow: 128_000,
+        maxTokens: 16_384,
+      } as any;
+      const faux = createFauxCore({
+        provider: 'deepseek',
+        models: [{ id: 'deepseek-reasoner', reasoning: false, contextWindow: 128_000 }],
+      });
+      faux.setResponses([() => fauxAssistantMessage(jpSummary)]);
+      const streamFn: StreamFn = (_reqModel, reqContext, reqOptions) =>
+        faux.streamSimple(faux.getModel(), reqContext, reqOptions);
+
+      const ext = createPaperCupCompactionExtension({
+        role: 'main',
+        cwd: ws,
+        config: DEFAULT_PAPERCUP_COMPACTION_CONFIG,
+        getModel: () => model,
+        getStreamFn: () => streamFn,
+      });
+      const handlers = new Map<string, (...args: any[]) => any>();
+      ext.factory({
+        on: (ev: string, fn: (...args: any[]) => any) => handlers.set(ev, fn),
+        getSettings: () => ({ retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 } }),
+      } as any);
+
+      const beforeCompact = handlers.get('session_before_compact');
+      assert.ok(beforeCompact);
+      const proj = liveSm.buildSessionProjection();
+      const compactResult = await beforeCompact!(
+        {
+          reason: 'manual',
+          preparation: {
+            firstKeptEntryId: proj.entries[proj.entries.length - 1].sourceEntry.id,
+            messagesToSummarize: proj.messages.slice(0, 1),
+            turnPrefixMessages: [],
+            isSplitTurn: false,
+            tokensBefore: 40_000,
+            fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+            settings: { enabled: true, reserveTokens: 32_000, keepRecentTokens: 4_000 },
+          },
+          branchEntries: liveSm.getBranch(),
+          signal: new AbortController().signal,
+        },
+        {
+          cwd: ws,
+          model,
+          thinkingLevel: 'off',
+          sessionManager: liveSm,
+          modelRegistry: {
+            getApiKeyAndHeaders: async () => ({ ok: true, apiKey: 'test-key' }),
+            streamSimple: streamFn,
+          },
+          getContextUsage: () => ({ tokens: 40_000, contextWindow: 128_000, percent: 31.25 }),
+        }
+      );
+
+      assert.ok(compactResult && !compactResult.cancel && compactResult.compaction?.details);
+      const details = compactResult.compaction.details as { tokensAfter: number };
+      assert.equal(
+        compactResult.compaction.tokensBefore,
+        32_000,
+        `effectiveTokensBefore must deduct 8K reasoning from 40K -> 32K, got ${compactResult.compaction.tokensBefore}`
+      );
+      assert.ok(
+        details.tokensAfter >= estimateTextTokens(jpSummary, 'deepseek'),
+        `Live compaction tokensAfter (${details.tokensAfter}) must use CJK-accurate estimation (>= ${estimateTextTokens(jpSummary, 'deepseek')}, not ~460)`
+      );
     });
   });
 });
@@ -20975,7 +21471,7 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
         bootBlock.includes('[PaperCupSmoke.Native]::PostClick($mainWin.Hwnd, $safeX, $safeY)') &&
         bootBlock.includes('$steadyStreak++') &&
         bootBlock.includes('if ($steadyStreak -ge 3) { break }') &&
-        bootBlock.includes('$bootMaxKept = [Math]::Max(1, [Math]::Min(3, $MaxScreenshots))') &&
+        bootBlock.includes('$bootMaxKept = if ($VerifyUiLocalization -eq 1 -and $MaxScreenshots -ge 2) { [Math]::Max(1, [Math]::Min(2, $MaxScreenshots - 1)) } else { [Math]::Max(1, [Math]::Min(3, $MaxScreenshots)) }') &&
         bootBlock.includes('$diffVsLastKept -ge 0.03') &&
         bootBlock.includes("'03_title.png'"),
       `Unexpected boot mode PS1 block:\n${bootBlock}`
@@ -27372,6 +27868,7843 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
         false,
         'When Stage 3 produces 0 valid character cards, empty {} persona.json MUST NOT be written to disk'
       );
+    });
+  });
+});
+
+/* ========================= Suite 37: Builtin vn-ui-localize Skill & Deterministic UI Image Pipeline ========================= */
+
+describe('37. Builtin vn-ui-localize skill: registration/hygiene, bash guard compatibility & deterministic scan/render/stage roundtrip', () => {
+  it('37.1 resolves builtin vn-ui-localize skill directory, loads cleanly via Pi Agent SDK loadSkills, and enforces public-hygiene rules', async () => {
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must return a valid skill directory');
+    assert.equal(fs.existsSync(skillDir), true, `Skill directory does not exist: ${skillDir}`);
+
+    const skillMdPath = path.join(skillDir, 'SKILL.md');
+    const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
+    assert.equal(fs.existsSync(skillMdPath), true, `Missing SKILL.md at ${skillMdPath}`);
+    assert.equal(fs.existsSync(scriptPath), true, `Missing scripts/ui_localize.py at ${scriptPath}`);
+
+    await withTempWorkspace(({ ws }) => {
+      const loaded = loadSkills({
+        cwd: ws,
+        agentDir: ws,
+        skillPaths: [skillDir],
+        includeDefaults: false,
+      });
+      assert.deepEqual(
+        loaded.diagnostics,
+        [],
+        `Expected zero loadSkills diagnostics for vn-ui-localize, got: ${JSON.stringify(loaded.diagnostics)}`
+      );
+      assert.equal(loaded.skills.length, 1, `Expected exactly 1 loaded skill, got: ${loaded.skills.length}`);
+      assert.equal(loaded.skills[0].name, 'vn-ui-localize');
+    });
+
+    const skillMd = fs.readFileSync(skillMdPath, 'utf8');
+    const forbiddenPrivateRefs = ['AGENTS.md', 'TODO.md', 'change/', 'scripts/export-public.mjs'];
+    for (const ref of forbiddenPrivateRefs) {
+      assert.equal(
+        skillMd.includes(ref),
+        false,
+        `Builtin public SKILL.md must not reference private dev-trace path "${ref}"`
+      );
+    }
+  });
+
+  it('37.2 allows scan, render, and stage CLI invocations under all 5 bash security guards when targeting workspace .papercup/tmp/', async () => {
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must return a valid skill directory');
+    const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
+
+    await withTempWorkspace(({ ws }) => {
+      const commands = [
+        {
+          label: 'scan',
+          cmd: `python "${scriptPath}" scan --input ".papercup/tmp/unpacked/pfs" --out ".papercup/tmp/ui_localize" --include "title,conf"`,
+        },
+        {
+          label: 'render',
+          cmd: `python "${scriptPath}" render --work ".papercup/tmp/ui_localize" --plan ".papercup/tmp/ui_localize/translations.json"`,
+        },
+        {
+          label: 'stage',
+          cmd: `python "${scriptPath}" stage --work ".papercup/tmp/ui_localize" --dest ".papercup/tmp/ui_patched"`,
+        },
+      ];
+
+      for (const { label, cmd } of commands) {
+        assert.equal(
+          detectBlockedSecretCommand(cmd, ws),
+          null,
+          `detectBlockedSecretCommand unexpectedly blocked "${label}": ${cmd}`
+        );
+        assert.equal(
+          detectBlockedHostMutationCommand(cmd, ws),
+          null,
+          `detectBlockedHostMutationCommand unexpectedly blocked "${label}": ${cmd}`
+        );
+        assert.equal(
+          detectBlockedHostSearchCommand(cmd, ws),
+          null,
+          `detectBlockedHostSearchCommand unexpectedly blocked "${label}": ${cmd}`
+        );
+        assert.equal(
+          detectBlockedProcessControlCommand(cmd, ws),
+          null,
+          `detectBlockedProcessControlCommand unexpectedly blocked "${label}": ${cmd}`
+        );
+        assert.equal(
+          detectBlockedExternalWriteCommand(cmd, ws),
+          null,
+          `detectBlockedExternalWriteCommand unexpectedly blocked "${label}": ${cmd}`
+        );
+      }
+    });
+  });
+
+  it('37.3 runs deterministic offline scan -> render -> stage roundtrip preserving alpha, state-2 plate, dimensions, and original input bytes', () => {
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must return a valid skill directory');
+    const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-ui-localize-test-'));
+    try {
+      const inDir = path.join(tmpRoot, 'unpacked');
+      const workDir = path.join(tmpRoot, 'work');
+      const stageDir = path.join(tmpRoot, 'staged');
+      fs.mkdirSync(inDir, { recursive: true });
+
+      // 1) Synthesize realistic 3-state button + 3 sibling semi-transparent panels + 1 unreadable encrypted file
+      const synthPy = [
+        'import importlib.util, os, sys',
+        'import numpy as np',
+        'from PIL import Image, ImageDraw',
+        '',
+        'script_path, in_dir = sys.argv[1], sys.argv[2]',
+        'spec = importlib.util.spec_from_file_location("ui_localize", script_path)',
+        'mod = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(mod)',
+        'font_path = mod.resolve_cjk_font_path("sans")',
+        'f_top = mod.load_font(font_path, 14, weight=700)',
+        'f_sub = mod.load_font(font_path, 12, weight=600)',
+        'f_panel = mod.load_font(font_path, 18, weight=700)',
+        '',
+        'os.makedirs(os.path.join(in_dir, "title"), exist_ok=True)',
+        'os.makedirs(os.path.join(in_dir, "conf"), exist_ok=True)',
+        '',
+        '# 3-state vertical button (160x120 = 3 x 160x40)',
+        'btn = Image.new("RGBA", (160, 120), (0, 0, 0, 0))',
+        'd = ImageDraw.Draw(btn)',
+        '# State 0: transparent bg + lavender text',
+        'd.text((16, 4), "PLAY", font=f_top, fill=(120, 82, 172, 255))',
+        'd.text((16, 22), "プレイ", font=f_sub, fill=(108, 72, 160, 255))',
+        '# State 1: transparent bg + amber text at identical coordinates',
+        'd.text((16, 44), "PLAY", font=f_top, fill=(215, 132, 38, 255))',
+        'd.text((16, 62), "プレイ", font=f_sub, fill=(205, 118, 32, 255))',
+        '# State 2: semi-transparent (alpha=160) solid plate + dark text',
+        'd.rectangle([0, 80, 159, 119], fill=(232, 224, 244, 160))',
+        'd.text((16, 84), "PLAY", font=f_top, fill=(58, 38, 92, 255))',
+        'd.text((16, 102), "プレイ", font=f_sub, fill=(52, 34, 86, 255))',
+        'btn.save(os.path.join(in_dir, "title", "bt_play.png"))',
+        '',
+        '# Three sibling semi-transparent (alpha=240) full-size panels (800x450, matching fullscreen_panel >=800x450 threshold) with non-overlapping labels',
+        'panel_w, panel_h = 800, 450',
+        'bg_rgba = (242, 238, 248, 240)',
+        'panel_specs = [',
+        '    ("bg01.png", [(48, 56, "画面モード"), (48, 120, "テキスト速度")]),',
+        '    ("bg02.png", [(280, 180, "サウンド設定"), (280, 240, "ボイス音量")]),',
+        '    ("bg03.png", [(48, 286, "既読スキップ"), (320, 56, "操作ガイド")]),',
+        ']',
+        'for fname, labels in panel_specs:',
+        '    im = Image.new("RGBA", (panel_w, panel_h), bg_rgba)',
+        '    pd = ImageDraw.Draw(im)',
+        '    for lx, ly, txt in labels:',
+        '        pd.text((lx, ly), txt, font=f_panel, fill=(46, 34, 68, 255))',
+        '    im.save(os.path.join(in_dir, "conf", fname))',
+        '',
+        '# Corrupted / encrypted non-PNG file',
+        'with open(os.path.join(in_dir, "conf", "encrypted.png"), "wb") as f:',
+        '    f.write(b"NOT_A_VALID_PNG_ENCRYPTED_BLOB\\x00\\xff\\xfe\\x01")',
+        'print("SYNTH_OK")',
+      ].join('\n');
+
+      const synthOut = execFileSync(config.pythonPath, ['-c', synthPy, scriptPath, inDir], {
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      assert.ok(synthOut.includes('SYNTH_OK'), `Unexpected synthesis output: ${synthOut}`);
+
+      // Hash all original input files before running CLI
+      const originalFiles = [
+        'title/bt_play.png',
+        'conf/bg01.png',
+        'conf/bg02.png',
+        'conf/bg03.png',
+        'conf/encrypted.png',
+      ];
+      const beforeHashes = new Map<string, string>(
+        originalFiles.map((rel) => [rel, sha256Hex(fs.readFileSync(path.join(inDir, rel)))])
+      );
+
+      // 2) Run `scan`
+      const scanStdout = execFileSync(
+        config.pythonPath,
+        [scriptPath, 'scan', '--input', inDir, '--out', workDir, '--include', 'title,conf'],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      const scanRes = JSON.parse(scanStdout) as {
+        ok: boolean;
+        skipped_unreadable: number;
+        manifest: string;
+        som_sheets: string[];
+      };
+      assert.equal(scanRes.ok, true);
+      assert.equal(scanRes.skipped_unreadable, 1);
+      assert.ok(Array.isArray(scanRes.som_sheets) && scanRes.som_sheets.length >= 1, 'Expected at least 1 SoM sheet');
+      for (const sheetPath of scanRes.som_sheets) {
+        assert.equal(fs.existsSync(sheetPath), true, `Missing SoM sheet on disk: ${sheetPath}`);
+        assert.ok(fs.statSync(sheetPath).size > 0, `Empty SoM sheet file: ${sheetPath}`);
+      }
+
+      const manifest = JSON.parse(fs.readFileSync(scanRes.manifest, 'utf8')) as {
+        assets: Array<{
+          rel: string;
+          w: number;
+          h: number;
+          kind: string;
+          multistate: { states: number; axis: string; frame_w: number; frame_h: number } | null;
+          regions: Array<{ id: string; erase_box: [number, number, number, number] }>;
+        }>;
+      };
+
+      const btnAsset = manifest.assets.find((a) => a.rel === 'title/bt_play.png');
+      assert.ok(btnAsset, `Expected title/bt_play.png in manifest: ${JSON.stringify(manifest.assets.map((a) => a.rel))}`);
+      assert.equal(btnAsset.multistate?.states, 3, `Expected 3-state button, got: ${JSON.stringify(btnAsset.multistate)}`);
+      assert.ok(btnAsset.regions.length >= 1, `Expected >= 1 region on title/bt_play.png`);
+
+      const bg01Asset = manifest.assets.find((a) => a.rel === 'conf/bg01.png');
+      assert.ok(bg01Asset, `Expected conf/bg01.png in manifest: ${JSON.stringify(manifest.assets.map((a) => a.rel))}`);
+      assert.equal(
+        bg01Asset.kind,
+        'fullscreen_panel',
+        `Expected conf/bg01.png to be detected as fullscreen_panel, got: ${bg01Asset.kind}`
+      );
+      assert.ok(bg01Asset.regions.length >= 1, `Expected >= 1 region on conf/bg01.png`);
+
+      // 3) Write translations.json translating a region on title/bt_play.png and a region on conf/bg01.png
+      const btnTargetReg = btnAsset.regions[btnAsset.regions.length - 1];
+      const bgTargetReg = bg01Asset.regions[0];
+      const planPath = path.join(workDir, 'translations.json');
+      fs.writeFileSync(
+        planPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            font_style: 'sans',
+            items: [
+              ...(btnAsset.regions.length > 1
+                ? [{ id: btnAsset.regions[0].id, action: 'keep', src: 'PLAY' }]
+                : []),
+              { id: btnTargetReg.id, action: 'translate', src: 'プレイ', zh: '开始游戏' },
+              { id: bgTargetReg.id, action: 'translate', src: '画面モード', zh: '画面模式' },
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      // 4) Run `render`
+      const renderStdout = execFileSync(
+        config.pythonPath,
+        [scriptPath, 'render', '--work', workDir, '--plan', planPath],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      const renderRes = JSON.parse(renderStdout) as {
+        ok: boolean;
+        rendered_count: number;
+        warnings: string[];
+        preview_images: string[];
+        output_dir: string;
+      };
+      assert.equal(renderRes.ok, true);
+      assert.equal(renderRes.rendered_count, 2);
+      assert.deepEqual(renderRes.warnings, []);
+      assert.ok(Array.isArray(renderRes.preview_images) && renderRes.preview_images.length >= 1);
+      for (const prevPath of renderRes.preview_images) {
+        assert.equal(fs.existsSync(prevPath), true, `Missing preview image on disk: ${prevPath}`);
+        assert.ok(fs.statSync(prevPath).size > 0, `Empty preview image: ${prevPath}`);
+      }
+
+      // Inspect rendered output pixels via Python (dimensions, translucent alpha on bg01, state-2 plate alpha on bt_play)
+      const btnOutPath = path.join(renderRes.output_dir, 'title', 'bt_play.png');
+      const bg01OutPath = path.join(renderRes.output_dir, 'conf', 'bg01.png');
+      assert.equal(fs.existsSync(btnOutPath), true);
+      assert.equal(fs.existsSync(bg01OutPath), true);
+
+      const verifyPixelsPy = [
+        'import json, sys',
+        'import numpy as np',
+        'from PIL import Image',
+        '',
+        'orig_btn_path, btn_path, orig_bg_path, bg_path, btn_box_json, bg_box_json, exp_bg_w, exp_bg_h = sys.argv[1:9]',
+        'btn_box = json.loads(btn_box_json)',
+        'bg_box = json.loads(bg_box_json)',
+        '',
+        'orig_btn_arr = np.array(Image.open(orig_btn_path).convert("RGBA"))',
+        'btn_im = Image.open(btn_path).convert("RGBA")',
+        'assert btn_im.size == (160, 120), f"bt_play size mismatch: {btn_im.size}"',
+        'btn_arr = np.array(btn_im)',
+        'ex0, ey0, ex1, ey1 = btn_box',
+        '# All 3 states must have visibly updated pixels inside the translated region',
+        'for s in range(3):',
+        '    y_off = s * 40',
+        '    o_roi = orig_btn_arr[y_off + ey0:y_off + ey1, ex0:ex1]',
+        '    n_roi = btn_arr[y_off + ey0:y_off + ey1, ex0:ex1]',
+        '    assert not np.array_equal(o_roi, n_roi), f"bt_play state {s} translated region was not updated"',
+        '    if s < 2:',
+        '        assert int((n_roi[:, :, 3] > 180).sum()) >= 15, f"bt_play state {s} missing rendered opaque text pixels"',
+        '# State 2 (rows 80..120) inside translated erase_box must preserve semi-transparent plate alpha (no transparent hole punched)',
+        's2_roi = btn_arr[80 + ey0:80 + ey1, ex0:ex1]',
+        's2_min_alpha = int(s2_roi[:, :, 3].min())',
+        'assert s2_min_alpha >= 120, f"State 2 plate punched transparent hole! min_alpha={s2_min_alpha}"',
+        '# Verify state 2 still has semi-transparent plate background pixels (< 250) around rendered text',
+        'assert 120 <= int(btn_arr[80 + ey0, 148, 3]) < 250, f"Unexpected state 2 margin alpha: {btn_arr[80 + ey0, 148, 3]}"',
+        '',
+        'orig_bg_arr = np.array(Image.open(orig_bg_path).convert("RGBA"))',
+        'bg_im = Image.open(bg_path).convert("RGBA")',
+        'assert bg_im.size == (int(exp_bg_w), int(exp_bg_h)), f"bg01 size mismatch: {bg_im.size}"',
+        'bg_arr = np.array(bg_im)',
+        '# Corner / clean background pixels must preserve translucent alpha (< 250)',
+        'bg_corner_alpha = int(bg_arr[4, 4, 3])',
+        'assert 0 < bg_corner_alpha < 250, f"bg01 corner alpha not translucent: {bg_corner_alpha}"',
+        '# Inside translated erase_box: pixels changed, translucent bg alpha preserved, and new dark ink rendered',
+        'bx0, by0, bx1, by1 = bg_box',
+        'orig_bg_roi = orig_bg_arr[by0:by1, bx0:bx1]',
+        'new_bg_roi = bg_arr[by0:by1, bx0:bx1]',
+        'assert not np.array_equal(orig_bg_roi, new_bg_roi), "bg01 translated region was not updated"',
+        'bg_roi_alpha = new_bg_roi[:, :, 3]',
+        'assert 180 < int(bg_roi_alpha.min()) < 250, f"bg01 translated region lost translucent bg alpha: min={int(bg_roi_alpha.min())}"',
+        'bg_diff = np.abs(new_bg_roi[:, :, :3].astype(np.int16) - np.array([242, 238, 248], dtype=np.int16)).max(axis=2)',
+        'assert int((bg_diff > 40).sum()) >= 25, "bg01 translated region missing rendered dark text pixels"',
+        'print("PIXELS_OK")',
+      ].join('\n');
+
+      const pixOut = execFileSync(
+        config.pythonPath,
+        [
+          '-c',
+          verifyPixelsPy,
+          path.join(inDir, 'title', 'bt_play.png'),
+          btnOutPath,
+          path.join(inDir, 'conf', 'bg01.png'),
+          bg01OutPath,
+          JSON.stringify(btnTargetReg.erase_box),
+          JSON.stringify(bgTargetReg.erase_box),
+          String(bg01Asset.w),
+          String(bg01Asset.h),
+        ],
+        { encoding: 'utf8', timeout: 15_000 }
+      );
+      assert.ok(pixOut.includes('PIXELS_OK'), `Unexpected pixel verification output: ${pixOut}`);
+
+      // 5) Run `stage` and verify staged files match rendered outputs & original inputs are byte-for-byte untouched
+      const stageStdout = execFileSync(
+        config.pythonPath,
+        [scriptPath, 'stage', '--work', workDir, '--dest', stageDir],
+        { encoding: 'utf8', timeout: 15_000 }
+      );
+      const stageRes = JSON.parse(stageStdout) as {
+        ok: boolean;
+        staged_count: number;
+        files: string[];
+      };
+      assert.equal(stageRes.ok, true);
+      assert.equal(stageRes.staged_count, 2);
+      const stagedBtnPath = path.join(stageDir, 'title', 'bt_play.png');
+      const stagedBg01Path = path.join(stageDir, 'conf', 'bg01.png');
+      assert.equal(fs.existsSync(stagedBtnPath), true);
+      assert.equal(fs.existsSync(stagedBg01Path), true);
+      assert.equal(sha256Hex(fs.readFileSync(stagedBtnPath)), sha256Hex(fs.readFileSync(btnOutPath)));
+      assert.equal(sha256Hex(fs.readFileSync(stagedBg01Path)), sha256Hex(fs.readFileSync(bg01OutPath)));
+
+      // 6) Verify unknown region ID triggers deterministic warning reporting without crashing
+      const warnPlanPath = path.join(workDir, 'translations_unknown_id.json');
+      fs.writeFileSync(
+        warnPlanPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            font_style: 'sans',
+            items: [
+              { id: btnTargetReg.id, action: 'translate', src: 'プレイ', zh: '开始游戏' },
+              { id: 'conf/bg01.png#999', action: 'translate', src: '存在しない', zh: '不存在' },
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+      const warnRenderStdout = execFileSync(
+        config.pythonPath,
+        [scriptPath, 'render', '--work', workDir, '--plan', warnPlanPath],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      const warnRenderRes = JSON.parse(warnRenderStdout) as {
+        ok: boolean;
+        rendered_count: number;
+        warnings: string[];
+      };
+      assert.equal(warnRenderRes.ok, true);
+      assert.equal(warnRenderRes.rendered_count, 1);
+      assert.equal(warnRenderRes.warnings.length, 1);
+      assert.ok(
+        warnRenderRes.warnings[0].includes('conf/bg01.png#999'),
+        `Expected unknown-ID warning mentioning conf/bg01.png#999, got: ${JSON.stringify(warnRenderRes.warnings)}`
+      );
+
+      for (const rel of originalFiles) {
+        const afterHash = sha256Hex(fs.readFileSync(path.join(inDir, rel)));
+        assert.equal(
+          afterHash,
+          beforeHashes.get(rel),
+          `Original input file "${rel}" was mutated during scan/render/stage!`
+        );
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('37.4 enforces opt-in ui_localize config defaults/persistence/workspace override, manifest staging, vn_status visibility & API routes', async () => {
+    // 1) Defaults & normalization
+    assert.deepEqual(DEFAULT_UI_LOCALIZE_CONFIG, {
+      enabled: false,
+      include: 'title,conf,config',
+      fontStyle: 'sans',
+      verifyInSmoke: true,
+    });
+    assert.deepEqual(
+      normalizeUiLocalizeConfig({
+        enabled: true,
+        include: ' title , , conf , config ',
+        font_style: 'serif',
+        verify_in_smoke: false,
+      }),
+      {
+        enabled: true,
+        include: 'title,conf,config',
+        fontStyle: 'serif',
+        verifyInSmoke: false,
+      }
+    );
+    assert.equal(normalizeUiLocalizeConfig({ fontStyle: 'invalid-font' as any }).fontStyle, 'sans');
+
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must return a valid skill directory');
+    const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
+
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const baseLocalizationToml = [
+        '[vn.localization]',
+        'narrative_pov = "first"',
+        'source_lang = "ja"',
+        'target_lang = "zh-CN"',
+        '',
+      ].join('\n');
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), baseLocalizationToml, 'utf8');
+
+      // 2) Initial state: disabled & no manifest -> getVnStatus omits UI 美术汉化
+      assert.deepEqual(loadGlobalUiLocalizeConfig(homeDir), DEFAULT_UI_LOCALIZE_CONFIG);
+      assert.equal(loadWorkspaceUiLocalizeOverride(ws), null);
+      assert.deepEqual(hasPopulatedUiLocalizeManifest(ws), {
+        ready: false,
+        entryCount: 0,
+        manifestRel: WORKSPACE_UI_LOCALIZE_MANIFEST_REL,
+      });
+      const statusDisabledClean = getVnStatus(ws, { homeDir });
+      assert.equal(
+        statusDisabledClean.includes('UI 美术汉化'),
+        false,
+        `Expected getVnStatus to omit UI 美术汉化 when disabled and no manifest exists, got:\n${statusDisabledClean}`
+      );
+
+      // 3) Global persistence to <homeDir>/ui-localize.json & vn_status before manifest generation
+      const savedGlobal = saveGlobalUiLocalizeConfig(
+        { enabled: true, include: 'title, conf, sys', fontStyle: 'serif', verifyInSmoke: false },
+        homeDir
+      );
+      assert.deepEqual(savedGlobal, {
+        enabled: true,
+        include: 'title,conf,sys',
+        fontStyle: 'serif',
+        verifyInSmoke: false,
+      });
+      const persistedPath = path.join(homeDir, 'ui-localize.json');
+      assert.equal(fs.existsSync(persistedPath), true, 'Expected ui-localize.json persisted under homeDir');
+      assert.deepEqual(loadGlobalUiLocalizeConfig(homeDir), savedGlobal);
+
+      const statusEnabledPending = getVnStatus(ws, { homeDir });
+      assert.ok(
+        statusEnabledPending.includes('UI 美术汉化：已启用') &&
+          statusEnabledPending.includes(`尚未生成 ${WORKSPACE_UI_LOCALIZE_MANIFEST_REL}`),
+        `Expected getVnStatus to surface enabled pending UI localization status, got:\n${statusEnabledPending}`
+      );
+
+      // 4) Workspace papercup.toml [vn.ui_localize] overrides global config
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        [
+          baseLocalizationToml,
+          '[vn.ui_localize]',
+          'enabled = true',
+          'include = "title, config"',
+          'font_style = "round"',
+          'verify_in_smoke = true',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+      const wsOverride = loadWorkspaceUiLocalizeOverride(ws);
+      assert.deepEqual(wsOverride, {
+        enabled: true,
+        include: 'title,config',
+        fontStyle: 'round',
+        verifyInSmoke: true,
+      });
+      const cfgState = getUiLocalizeConfigState(ws, homeDir);
+      assert.deepEqual(cfgState.global, savedGlobal);
+      assert.deepEqual(cfgState.workspaceOverride, wsOverride);
+      assert.deepEqual(cfgState.effective, mergeUiLocalizeConfig(savedGlobal, wsOverride));
+      assert.deepEqual(cfgState.effective, {
+        enabled: true,
+        include: 'title,config',
+        fontStyle: 'round',
+        verifyInSmoke: true,
+      });
+
+      // 5) Stage rendered UI assets via ui_localize.py stage --install-prefix --manifest-out --workspace
+      const workDir = path.join(root, 'ui-work');
+      const btnPng = buildTestPng(16, 16, 6, (x, y) => [x * 12, y * 12, 180, 255]);
+      const bgPng = buildTestPng(24, 16, 6, (x, y) => [200, x * 8, y * 10, 240]);
+      fs.mkdirSync(path.join(workDir, 'output', 'title'), { recursive: true });
+      fs.mkdirSync(path.join(workDir, 'output', 'conf'), { recursive: true });
+      fs.writeFileSync(path.join(workDir, 'output', 'title', 'bt_play.png'), btnPng);
+      fs.writeFileSync(path.join(workDir, 'output', 'conf', 'bg01.png'), bgPng);
+      fs.writeFileSync(
+        path.join(workDir, 'render_report.json'),
+        JSON.stringify({
+          rendered_files: [
+            { rel: 'title/bt_play.png', translated_regions: 2 },
+            { rel: 'conf/bg01.png', translated_regions: 4 },
+          ],
+        }),
+        'utf8'
+      );
+
+      const stageStdout = execFileSync(
+        config.pythonPath,
+        [
+          scriptPath,
+          'stage',
+          '--work',
+          workDir,
+          '--dest',
+          wsPaths.uiLocalizeFilesDir,
+          '--install-prefix',
+          'pc/ja',
+          '--manifest-out',
+          wsPaths.uiLocalizeManifestFile,
+          '--workspace',
+          ws,
+        ],
+        { encoding: 'utf8', timeout: 15_000 }
+      );
+      const stageRes = JSON.parse(stageStdout) as {
+        ok: boolean;
+        staged_count: number;
+        manifest_path: string;
+        install_prefix: string;
+        files: string[];
+      };
+      assert.equal(stageRes.ok, true);
+      assert.equal(stageRes.staged_count, 2);
+      assert.equal(stageRes.install_prefix, 'pc/ja');
+      assert.equal(fs.existsSync(wsPaths.uiLocalizeManifestFile), true);
+
+      const loadedManifest = loadUiLocalizeManifest(ws);
+      assert.equal(loadedManifest.schema, 1);
+      assert.equal(loadedManifest.install_prefix, 'pc/ja');
+      assert.equal(loadedManifest.entries.length, 2);
+      const btnEntry = loadedManifest.entries.find((e) => e.rel === 'title/bt_play.png');
+      const bgEntry = loadedManifest.entries.find((e) => e.rel === 'conf/bg01.png');
+      assert.ok(btnEntry && bgEntry, `Expected both staged entries in manifest: ${JSON.stringify(loadedManifest.entries)}`);
+      assert.equal(btnEntry!.install_rel, 'pc/ja/title/bt_play.png');
+      assert.equal(btnEntry!.staged_rel, `${WORKSPACE_UI_LOCALIZE_FILES_REL}/title/bt_play.png`);
+      assert.equal(btnEntry!.sha256, sha256Hex(btnPng));
+      assert.equal(btnEntry!.bytes, btnPng.length);
+      assert.equal(btnEntry!.translated_regions, 2);
+      assert.equal(bgEntry!.install_rel, 'pc/ja/conf/bg01.png');
+      assert.equal(bgEntry!.staged_rel, `${WORKSPACE_UI_LOCALIZE_FILES_REL}/conf/bg01.png`);
+      assert.equal(bgEntry!.sha256, sha256Hex(bgPng));
+      assert.equal(bgEntry!.bytes, bgPng.length);
+      assert.equal(bgEntry!.translated_regions, 4);
+
+      const readiness = hasPopulatedUiLocalizeManifest(ws);
+      assert.deepEqual(readiness, {
+        ready: true,
+        entryCount: 2,
+        manifestRel: WORKSPACE_UI_LOCALIZE_MANIFEST_REL,
+      });
+
+      // 6) vn_status surfaces ready state when enabled, and still notes existing manifest if disabled
+      const statusEnabledReady = getVnStatus(ws, { homeDir });
+      assert.ok(
+        statusEnabledReady.includes('UI 美术汉化：已启用') &&
+          statusEnabledReady.includes(`已就绪 ${WORKSPACE_UI_LOCALIZE_MANIFEST_REL}`) &&
+          statusEnabledReady.includes('2 张汉化 UI 资源'),
+        `Expected getVnStatus to surface ready UI localization manifest, got:\n${statusEnabledReady}`
+      );
+
+      // 7) GET/POST /api/ui-localize/config via AgentService + Hono router & getEngineeringStatus().uiLocalize
+      const svc = new AgentService(ws, { sessionMode: 'memory' });
+      const app = createApiRouter(svc);
+      try {
+        const getRes = await app.request('/api/ui-localize/config');
+        assert.equal(getRes.status, 200);
+        const getBody = (await getRes.json()) as {
+          global: typeof DEFAULT_UI_LOCALIZE_CONFIG;
+          workspaceOverride: Record<string, unknown> | null;
+          effective: typeof DEFAULT_UI_LOCALIZE_CONFIG;
+        };
+        assert.deepEqual(getBody.global, DEFAULT_UI_LOCALIZE_CONFIG);
+        assert.deepEqual(getBody.workspaceOverride, wsOverride);
+        assert.deepEqual(getBody.effective, {
+          enabled: true,
+          include: 'title,config',
+          fontStyle: 'round',
+          verifyInSmoke: true,
+        });
+
+        const badPostRes = await app.request('/api/ui-localize/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(['invalid']),
+        });
+        assert.equal(badPostRes.status, 400);
+
+        const postRes = await app.request('/api/ui-localize/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: true,
+            include: 'title,conf',
+            fontStyle: 'serif',
+            verifyInSmoke: false,
+          }),
+        });
+        assert.equal(postRes.status, 200);
+        const postBody = (await postRes.json()) as {
+          ok: boolean;
+          global: typeof DEFAULT_UI_LOCALIZE_CONFIG;
+          workspaceOverride: Record<string, unknown> | null;
+          effective: typeof DEFAULT_UI_LOCALIZE_CONFIG;
+        };
+        assert.equal(postBody.ok, true);
+        assert.deepEqual(postBody.global, {
+          enabled: true,
+          include: 'title,conf',
+          fontStyle: 'serif',
+          verifyInSmoke: false,
+        });
+        // Workspace override from papercup.toml still takes precedence in effective config
+        assert.deepEqual(postBody.effective, {
+          enabled: true,
+          include: 'title,config',
+          fontStyle: 'round',
+          verifyInSmoke: true,
+        });
+
+        const engStatus = (await svc.getEngineeringStatus({ forceRefresh: true })) as {
+          uiLocalize?: {
+            enabled: boolean;
+            include: string;
+            fontStyle: string;
+            verifyInSmoke: boolean;
+            hasWorkspaceOverride: boolean;
+            ready: boolean;
+            stagedCount: number;
+          };
+        };
+        assert.deepEqual(engStatus.uiLocalize, {
+          enabled: true,
+          include: 'title,config',
+          fontStyle: 'round',
+          verifyInSmoke: true,
+          hasWorkspaceOverride: true,
+          ready: true,
+          stagedCount: 2,
+        });
+      } finally {
+        (svc as any).disposeCurrentSessionState?.(true);
+      }
+
+      // Disabled globally & in workspace while manifest exists -> vn_status notes existing manifest will still merge
+      saveGlobalUiLocalizeConfig({ enabled: false }, homeDir);
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        `${baseLocalizationToml}\n[vn.ui_localize]\nenabled = false\n`,
+        'utf8'
+      );
+      const statusDisabledWithManifest = getVnStatus(ws, { homeDir });
+      assert.ok(
+        statusDisabledWithManifest.includes('UI 美术汉化：未启用') &&
+          statusDisabledWithManifest.includes(WORKSPACE_UI_LOCALIZE_MANIFEST_REL),
+        `Expected getVnStatus to mention existing manifest when disabled, got:\n${statusDisabledWithManifest}`
+      );
+    });
+  });
+
+  it('37.5 bundles staged ui_asset entries via mergeLocalizedUiAssetsIntoPatchDir (dedup + traversal guard) and v2 adapter build_patch env', async () => {
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const pngBtn = buildTestPng(12, 12, 6, (x, y) => [100 + x, 40 + y, 220, 255]);
+      const pngBg = buildTestPng(20, 14, 6, (x, y) => [240, 220 - x, 200 - y, 240]);
+      const pngDup = buildTestPng(10, 10, 6, () => [10, 20, 30, 255]);
+      const outsidePng = path.join(root, 'outside-secret.png');
+      fs.writeFileSync(outsidePng, pngDup);
+
+      fs.mkdirSync(path.join(wsPaths.uiLocalizeFilesDir, 'title'), { recursive: true });
+      fs.mkdirSync(path.join(wsPaths.uiLocalizeFilesDir, 'conf'), { recursive: true });
+      fs.writeFileSync(path.join(wsPaths.uiLocalizeFilesDir, 'title', 'bt_play.png'), pngBtn);
+      fs.writeFileSync(path.join(wsPaths.uiLocalizeFilesDir, 'conf', 'bg01.png'), pngBg);
+      fs.writeFileSync(path.join(wsPaths.uiLocalizeFilesDir, 'title', 'existing.png'), pngDup);
+
+      const dupInstallRel =
+        process.platform === 'win32' ? 'PC/JA/TITLE/EXISTING.PNG' : 'pc/ja/title/existing.png';
+      fs.mkdirSync(path.dirname(wsPaths.uiLocalizeManifestFile), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.uiLocalizeManifestFile,
+        JSON.stringify(
+          {
+            schema: 1,
+            updated_at: '2026-12-02T00:00:00Z',
+            install_prefix: 'pc/ja',
+            entries: [
+              {
+                rel: 'title/bt_play.png',
+                install_rel: 'pc/ja/title/bt_play.png',
+                staged_rel: `${WORKSPACE_UI_LOCALIZE_FILES_REL}/title/bt_play.png`,
+                sha256: sha256Hex(pngBtn),
+                bytes: pngBtn.length,
+              },
+              {
+                rel: 'conf/bg01.png',
+                install_rel: 'pc/ja/conf/bg01.png',
+                staged_rel: `${WORKSPACE_UI_LOCALIZE_FILES_REL}/conf/bg01.png`,
+                sha256: sha256Hex(pngBg),
+                bytes: pngBg.length,
+              },
+              {
+                rel: 'title/existing.png',
+                install_rel: dupInstallRel,
+                staged_rel: `${WORKSPACE_UI_LOCALIZE_FILES_REL}/title/existing.png`,
+                sha256: sha256Hex(pngDup),
+                bytes: pngDup.length,
+              },
+              {
+                rel: 'evil/escape_install.png',
+                install_rel: '../evil.png',
+                staged_rel: `${WORKSPACE_UI_LOCALIZE_FILES_REL}/title/bt_play.png`,
+                sha256: sha256Hex(pngBtn),
+                bytes: pngBtn.length,
+              },
+              {
+                rel: 'evil/escape_staged.png',
+                install_rel: 'pc/ja/evil_staged.png',
+                staged_rel: '../outside-secret.png',
+                sha256: sha256Hex(pngDup),
+                bytes: pngDup.length,
+              },
+            ],
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      // 1) Direct mergeLocalizedUiAssetsIntoPatchDir verification
+      const patchDir = path.join(root, 'direct-patch');
+      fs.mkdirSync(path.join(patchDir, 'files'), { recursive: true });
+      const existingArtifacts: PatchArtifactEntry[] = [
+        {
+          kind: 'replace_file',
+          patch_rel: 'files/pc/ja/title/existing.png',
+          install_rel: 'pc/ja/title/existing.png',
+          action: 'replace',
+          sha256: 'deadbeef',
+          bytes: 8,
+        },
+      ];
+      const added = mergeLocalizedUiAssetsIntoPatchDir(ws, patchDir, existingArtifacts);
+      assert.equal(added.length, 2, `Expected exactly 2 merged ui_asset entries, got: ${JSON.stringify(added)}`);
+      assert.deepEqual(added, [
+        {
+          kind: 'ui_asset',
+          patch_rel: 'files/pc/ja/title/bt_play.png',
+          install_rel: 'pc/ja/title/bt_play.png',
+          action: 'add',
+          sha256: sha256Hex(pngBtn),
+          bytes: pngBtn.length,
+        },
+        {
+          kind: 'ui_asset',
+          patch_rel: 'files/pc/ja/conf/bg01.png',
+          install_rel: 'pc/ja/conf/bg01.png',
+          action: 'add',
+          sha256: sha256Hex(pngBg),
+          bytes: pngBg.length,
+        },
+      ]);
+
+      assert.equal(fs.readFileSync(path.join(patchDir, 'files', 'pc', 'ja', 'title', 'bt_play.png')).equals(pngBtn), true);
+      assert.equal(fs.readFileSync(path.join(patchDir, 'files', 'pc', 'ja', 'conf', 'bg01.png')).equals(pngBg), true);
+      assert.equal(fs.existsSync(path.join(patchDir, 'files', 'pc', 'ja', 'title', 'existing.png')), false);
+      assert.equal(fs.existsSync(path.join(patchDir, 'evil.png')), false);
+      assert.equal(fs.existsSync(path.join(patchDir, 'files', 'pc', 'ja', 'evil_staged.png')), false);
+
+      // 2) v2 adapter build_patch receives PAPERCUP_UI_LOCALIZE_MANIFEST env & auto-merges ui_asset entries
+      const { adapterDir } = createSyntheticGdatFixture(ws, { lineCount: 10 });
+      const envProbePath = path.join(ws, '.papercup', 'tmp', 'ui_env_probe.txt');
+      const origBuildPy = fs.readFileSync(path.join(adapterDir, 'build_patch.py'), 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.py'),
+        [
+          'import os as _os, pathlib as _pl',
+          `_probe = _pl.Path(${JSON.stringify(envProbePath)})`,
+          '_probe.parent.mkdir(parents=True, exist_ok=True)',
+          '_probe.write_text(_os.environ.get("PAPERCUP_UI_LOCALIZE_MANIFEST", ""), "utf-8")',
+          origBuildPy,
+        ].join('\n'),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: null })!;
+      await runAdapterExtractToWorkspace(ws, adapter, { homeDir });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      for (const track of ['scenario', 'ui'] as const) {
+        const rows = fs
+          .readFileSync(wsPaths.buildTrackFile(track), 'utf8')
+          .trim()
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((l) => JSON.parse(l));
+        fs.writeFileSync(
+          wsPaths.resultsTrackFile(track),
+          rows.map((r, i) => JSON.stringify({ ...r, target: `中文${track}${i + 1}`, ok: true })).join('\n') + '\n',
+          'utf8'
+        );
+      }
+
+      const patchRes = await runAdapterBuildPatchForWorkspace(ws, adapter, { homeDir });
+      assert.equal(
+        fs.readFileSync(envProbePath, 'utf8'),
+        wsPaths.uiLocalizeManifestFile,
+        'v2 adapter build_patch must receive PAPERCUP_UI_LOCALIZE_MANIFEST pointing to workspace manifest'
+      );
+      const uiArtifacts = patchRes.artifacts.filter((a) => a.kind === 'ui_asset');
+      assert.equal(uiArtifacts.length, 3, `Expected 3 ui_asset artifacts merged into v2 patch (bt_play, bg01, existing), got ${uiArtifacts.length}`);
+      assert.ok(uiArtifacts.some((a) => a.install_rel === 'pc/ja/title/bt_play.png' && a.sha256 === sha256Hex(pngBtn)));
+      assert.ok(uiArtifacts.some((a) => a.install_rel === 'pc/ja/conf/bg01.png' && a.sha256 === sha256Hex(pngBg)));
+      assert.equal(fs.existsSync(path.join(patchRes.patchDir, 'files', 'pc', 'ja', 'title', 'bt_play.png')), true);
+      const installBat = fs.readFileSync(patchRes.installScript, 'utf8');
+      assert.ok(installBat.includes('pc\\ja\\title\\bt_play.png'), 'install_patch.bat must include merged ui_asset');
+    });
+  });
+
+  it('37.6 verifies smoke Title & Config UI localization contracts across PS5.1 AST, evaluateSmokeRules & createSmokeVisionBridge', async () => {
+    // 1) Embedded WINDOWS_SMOKE_DRIVER_PS1 source + PowerShell 5.1 AST syntax verification
+    const drvSrc = getWindowsSmokeDriverSource();
+    assert.ok(drvSrc.includes('[int]$VerifyUiLocalization = 0'), 'Driver must declare [int]$VerifyUiLocalization = 0');
+    assert.ok(drvSrc.includes("event = 'boot_title_ready'"), 'Driver must emit boot_title_ready event');
+    assert.ok(drvSrc.includes("action -eq 'click_config'"), 'Driver must handle click_config command');
+    assert.ok(drvSrc.includes("'04_config.png'"), 'Driver must capture 04_config.png');
+
+    await withTempWorkspace(async ({ root, ws }) => {
+      if (process.platform === 'win32') {
+        const ps1Path = path.join(root, '_smoke_driver_37_6.ps1');
+        writeWindowsSmokeDriverScript(ps1Path);
+        const checkerPath = path.join(root, 'check_37_6.ps1');
+        fs.writeFileSync(
+          checkerPath,
+          [
+            'param([string]$TargetPath)',
+            '$ErrorActionPreference = "Stop"',
+            '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
+            '$tokens = $null; $errors = $null',
+            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
+            'if ($errors -and $errors.Count -gt 0) { throw ("PS_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String)) }',
+            '$hasParam = @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq "VerifyUiLocalization" }).Count -eq 1',
+            'Write-Output ("PS51_AST_OK:" + $hasParam)',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+        const psOut = execFileSync(
+          'powershell.exe',
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
+          { encoding: 'utf8', timeout: 25_000, windowsHide: true }
+        ).trim();
+        assert.equal(psOut, 'PS51_AST_OK:True', `Unexpected PowerShell 5.1 AST verification output: ${psOut}`);
+      }
+
+      // 2) evaluateSmokeRules with verifyUiLocalization: true, smokeMode: 'boot', visionEnabled: true
+      const titlePngPath = path.join(root, '01_title.png');
+      const configPngPath = path.join(root, '04_config.png');
+      fs.writeFileSync(
+        titlePngPath,
+        buildTestPng(32, 24, 2, (x, y) => (y < 12 ? [30, 50, 120] : [220, 200, 160 + (x % 30)]))
+      );
+      fs.writeFileSync(
+        configPngPath,
+        buildTestPng(32, 24, 2, (x, y) => (x < 16 ? [240, 236, 248] : [60, 48, 96 + (y % 20)]))
+      );
+
+      // 2a) Both title & config frames present + clean visionInspection -> ok (0 errors, 0 config_not_captured warning)
+      const bothOkEval = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          configButtonClicked: true,
+          frames: [
+            { label: 'title', step: 0, path: titlePngPath, hash: 'h_title', width: 32, height: 24 },
+            { label: 'config', step: 1, path: configPngPath, hash: 'h_config', width: 32, height: 24 },
+          ],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        smokeMode: 'boot',
+        verifyUiLocalization: true,
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      assert.equal(
+        bothOkEval.findings.filter((f) => f.severity === 'error').length,
+        0,
+        `Expected 0 errors when title+config clean, got: ${JSON.stringify(bothOkEval.findings)}`
+      );
+      assert.equal(
+        bothOkEval.findings.some((f) => f.ruleId === 'ui_localize.config_not_captured'),
+        false,
+        'Must NOT emit ui_localize.config_not_captured when config frame is captured'
+      );
+
+      // 2b) Missing config frame -> emits warning with ruleId === 'ui_localize.config_not_captured'
+      const missingConfigEval = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          configButtonClicked: false,
+          frames: [{ label: 'title', step: 0, path: titlePngPath, hash: 'h_title', width: 32, height: 24 }],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        smokeMode: 'boot',
+        verifyUiLocalization: true,
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      const cfgWarn = missingConfigEval.findings.find((f) => f.ruleId === 'ui_localize.config_not_captured');
+      assert.ok(cfgWarn, `Expected ui_localize.config_not_captured warning, got: ${JSON.stringify(missingConfigEval.findings)}`);
+      assert.equal(cfgWarn!.severity, 'warning');
+      assert.equal(missingConfigEval.findings.filter((f) => f.severity === 'error').length, 0);
+
+      // 2c) untranslated_ui_title & untranslated_ui_config error defects -> fail with vision.defect error
+      for (const defectKind of ['untranslated_ui_title', 'untranslated_ui_config'] as const) {
+        const frameLabel = defectKind === 'untranslated_ui_title' ? 'title' : 'config';
+        const defectEval = evaluateSmokeRules({
+          driverResult: makeBaseDriverResult({
+            configButtonClicked: true,
+            frames: [
+              { label: 'title', step: 0, path: titlePngPath, hash: 'h_title', width: 32, height: 24 },
+              { label: 'config', step: 1, path: configPngPath, hash: 'h_config', width: 32, height: 24 },
+            ],
+          }),
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: false,
+          visionEnabled: true,
+          smokeMode: 'boot',
+          verifyUiLocalization: true,
+          visionInspection: {
+            status: 'checked',
+            defects: [
+              {
+                severity: 'error',
+                kind: defectKind,
+                description: `检测到未汉化的日文 UI（${defectKind}）`,
+                frame: frameLabel,
+              },
+            ],
+          },
+        });
+        const visionErr = defectEval.findings.find((f) => f.ruleId === 'vision.defect' && f.severity === 'error');
+        assert.ok(visionErr, `Expected vision.defect error for ${defectKind}, got: ${JSON.stringify(defectEval.findings)}`);
+        assert.equal(visionErr!.evidence?.kind, defectKind);
+      }
+
+      // 3) createSmokeVisionBridge: locateConfigButton & conditional prompt injection in inspectFrames
+      const fakeVisionModel = { id: 'faux-vision-ui', provider: 'faux', input: ['text', 'image'] } as any;
+      const capturedPrompts: string[] = [];
+      let callIdx = 0;
+      const mockResponses = [
+        JSON.stringify({ found: true, screenType: 'title', xNorm: 0.72, yNorm: 0.84, label: '环境设置' }),
+        JSON.stringify({ found: true, screenType: 'title', xNorm: 1.5, yNorm: -0.2, label: 'CONFIG' }),
+        JSON.stringify({ defects: [] }),
+        JSON.stringify({ defects: [] }),
+        JSON.stringify({ defects: [] }),
+      ];
+
+      const bridge = createSmokeVisionBridge({
+        getModel: () => fakeVisionModel,
+        getModelRuntime: () =>
+          ({
+            completeSimple: async (_model: unknown, context: any) => {
+              const userContent = context?.messages?.[0]?.content;
+              const promptText = Array.isArray(userContent)
+                ? userContent
+                    .filter((b: any) => b && b.type === 'text')
+                    .map((b: any) => b.text)
+                    .join('\n')
+                : String(userContent || '');
+              capturedPrompts.push(promptText);
+              const replyText = mockResponses[callIdx++] ?? JSON.stringify({ defects: [] });
+              return {
+                stopReason: 'stop',
+                content: [{ type: 'text', text: replyText }],
+              };
+            },
+          }) as any,
+      });
+
+      const cfgLoc = await bridge.locateConfigButton!(titlePngPath);
+      assert.deepEqual(cfgLoc, {
+        found: true,
+        screenType: 'title',
+        xNorm: 0.72,
+        yNorm: 0.84,
+        label: '环境设置',
+      });
+      const cfgLocClamped = await bridge.locateConfigButton!(titlePngPath);
+      assert.deepEqual(cfgLocClamped, {
+        found: true,
+        screenType: 'title',
+        xNorm: 0.95,
+        yNorm: 0.05,
+        label: 'CONFIG',
+      });
+
+      // inspectFrames with verifyUiLocalization: true -> injects BOTH untranslated_ui_title & untranslated_ui_config
+      const resWithUiCheck = await bridge.inspectFrames!(
+        [
+          { label: 'title', path: titlePngPath },
+          { label: 'config', path: configPngPath },
+        ],
+        {
+          targetLang: 'zh-CN',
+          sampleTranslations: [],
+          smokeMode: 'boot',
+          verifyUiLocalization: true,
+        }
+      );
+      assert.equal(resWithUiCheck.status, 'checked');
+      const promptWithUiCheck = capturedPrompts[2] ?? '';
+      assert.ok(
+        promptWithUiCheck.includes('untranslated_ui_title') && promptWithUiCheck.includes('untranslated_ui_config'),
+        `Expected verifyUiLocalization=true prompt to include both untranslated_ui_title and untranslated_ui_config, got:\n${promptWithUiCheck}`
+      );
+
+      // inspectFrames with verifyUiLocalization: false / omitted -> MUST NOT inject those two rules
+      const resFalse = await bridge.inspectFrames!([{ label: 'title', path: titlePngPath }], {
+        targetLang: 'zh-CN',
+        sampleTranslations: [],
+        smokeMode: 'boot',
+        verifyUiLocalization: false,
+      });
+      assert.equal(resFalse.status, 'checked');
+      const promptFalse = capturedPrompts[3] ?? '';
+      assert.equal(promptFalse.includes('untranslated_ui_title'), false);
+      assert.equal(promptFalse.includes('untranslated_ui_config'), false);
+
+      const resOmitted = await bridge.inspectFrames!([{ label: 'title', path: titlePngPath }], {
+        targetLang: 'zh-CN',
+        sampleTranslations: [],
+        smokeMode: 'boot',
+      });
+      assert.equal(resOmitted.status, 'checked');
+      const promptOmitted = capturedPrompts[4] ?? '';
+      assert.equal(promptOmitted.includes('untranslated_ui_title'), false);
+      assert.equal(promptOmitted.includes('untranslated_ui_config'), false);
+    });
+  });
+});
+
+/* ========================= Suite 38: Classify Manifest Totals & Distill Trace Complete Usage Ledger ========================= */
+
+describe('38. Classify manifest token total separation & extract-distill-trace complete usage ledger', () => {
+  it('38.1 generateBatches separates raw estimated_total_source_tokens from estimated_total_tokens_with_margin', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const buildDir = path.join(ws, '.papercup', 'data', 'build');
+      fs.mkdirSync(buildDir, { recursive: true });
+      const scenarioRows = [
+        { id: 's1.ks#1', file: 's1.ks', line: 1, scene: 'prologue', speaker: '美咲', kind: 'say', source: 'おはようございます、学園の校門前で待っていました。', track: 'scenario' },
+        { id: 's1.ks#2', file: 's1.ks', line: 2, scene: 'prologue', speaker: '悠斗', kind: 'say', source: 'ごめん、ちょっと寝坊したんだ。教室へ急ごう！', track: 'scenario' },
+        { id: 's2.ks#1', file: 's2.ks', line: 1, scene: 'class', speaker: '先生', kind: 'say', source: '今日は転校生を紹介します。皆さん仲良くしてくださいね。', track: 'scenario' },
+      ];
+      const uiRows = [
+        { id: 'ui.ks#1', file: 'ui.ks', line: 1, scene: 'title', speaker: '', kind: 'ui', source: 'はじめから', track: 'ui' },
+        { id: 'ui.ks#2', file: 'ui.ks', line: 2, scene: 'title', speaker: '', kind: 'ui', source: 'つづきから', track: 'ui' },
+      ];
+      fs.writeFileSync(
+        path.join(buildDir, 'scenario.jsonl'),
+        scenarioRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(buildDir, 'ui.jsonl'),
+        uiRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+
+      const cfg = defaultPlanConfig({
+        model: 'deepseek-chat',
+        max_source_tokens_per_batch: 65,
+        safety_margin_ratio: 0.25,
+      });
+      const returnedManifest = generateBatches(ws, cfg, { force: true }) as {
+        total_batches: number;
+        total_rows: number;
+        estimated_total_source_tokens: number;
+        estimated_total_tokens_with_margin: number;
+        batches: Array<{
+          batch_id: string;
+          estimated_source_tokens: number;
+          estimated_tokens_with_margin: number;
+        }>;
+      };
+      const manifestPath = resolveWorkspacePaths(ws).batchesManifestFile;
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as typeof returnedManifest;
+
+      assert.ok(manifest.batches.length >= 2, `Expected multiple batches to verify cross-batch summation, got ${manifest.batches.length}`);
+      const expectedRawSum = manifest.batches.reduce((acc, b) => acc + b.estimated_source_tokens, 0);
+      const expectedMarginSum = manifest.batches.reduce((acc, b) => acc + b.estimated_tokens_with_margin, 0);
+
+      assert.equal(
+        manifest.estimated_total_source_tokens,
+        expectedRawSum,
+        `estimated_total_source_tokens (${manifest.estimated_total_source_tokens}) must equal raw sum of batch.estimated_source_tokens (${expectedRawSum})`
+      );
+      assert.equal(
+        manifest.estimated_total_tokens_with_margin,
+        expectedMarginSum,
+        `estimated_total_tokens_with_margin (${manifest.estimated_total_tokens_with_margin}) must equal sum of batch.estimated_tokens_with_margin (${expectedMarginSum})`
+      );
+      assert.ok(
+        manifest.estimated_total_tokens_with_margin > manifest.estimated_total_source_tokens,
+        `With 25% safety margin, estimated_total_tokens_with_margin (${manifest.estimated_total_tokens_with_margin}) must strictly exceed estimated_total_source_tokens (${manifest.estimated_total_source_tokens})`
+      );
+      // Returned manifest object must match on-disk manifest
+      assert.equal(returnedManifest.estimated_total_source_tokens, expectedRawSum);
+      assert.equal(returnedManifest.estimated_total_tokens_with_margin, expectedMarginSum);
+    });
+  });
+
+  it('38.2 extract-distill-trace.mjs aggregates assistant, toolResult, type:"usage" (subagents/vision/local_mt/compaction), compaction & branch_summary usage without dropping any entries', async () => {
+    await withTempWorkspace(async ({ root, ws }) => {
+      const sessionPath = path.join(root, 'full-usage-session.jsonl');
+      const lines = [
+        // 1. Normal main assistant message
+        JSON.stringify({
+          type: 'message',
+          timestamp: '2026-12-01T10:00:00Z',
+          message: {
+            role: 'assistant',
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+            usage: { input: 1000, output: 200, cacheRead: 300, cacheWrite: 50, totalTokens: 1550 },
+            content: [{ type: 'toolCall', id: 'tc-1', name: 'vn_detect', arguments: {} }],
+          },
+        }),
+        // 2. Zero-usage errored assistant message (must not corrupt sums)
+        JSON.stringify({
+          type: 'message',
+          timestamp: '2026-12-01T10:00:02Z',
+          message: {
+            role: 'assistant',
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+            usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+            content: [],
+          },
+        }),
+        // 3. Main assistant message with underreported totalTokens (600 < 500+100+200 = 800)
+        JSON.stringify({
+          type: 'message',
+          timestamp: '2026-12-01T10:00:05Z',
+          message: {
+            role: 'assistant',
+            provider: 'deepseek',
+            model: 'deepseek-chat',
+            usage: { input: 500, output: 100, cacheRead: 200, cacheWrite: 0, totalTokens: 600 },
+            content: [{ type: 'text', text: 'Done.' }],
+          },
+        }),
+        // 4. toolResult carrying usage -> subagents
+        JSON.stringify({
+          type: 'message',
+          timestamp: '2026-12-01T10:00:06Z',
+          message: {
+            role: 'toolResult',
+            toolCallId: 'tc-1',
+            toolName: 'vn_detect',
+            isError: false,
+            usage: { input: 100, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 140 },
+            content: [{ type: 'text', text: '{"ok":true}' }],
+          },
+        }),
+        // 5. type: "usage" — subagent:reverser
+        JSON.stringify({
+          type: 'usage',
+          timestamp: '2026-12-01T10:00:10Z',
+          kind: 'subagent:reverser',
+          provider: 'deepseek',
+          model: 'deepseek-reasoner',
+          usage: { input: 2000, output: 500, cacheRead: 400, cacheWrite: 0, totalTokens: 2900 },
+        }),
+        // 6. type: "usage" — cloud:smoke-vision
+        JSON.stringify({
+          type: 'usage',
+          timestamp: '2026-12-01T10:00:15Z',
+          kind: 'cloud:smoke-vision',
+          provider: 'google',
+          model: 'gemini-2.5-flash',
+          usage: { input: 800, output: 120, cacheRead: 0, cacheWrite: 0, totalTokens: 920 },
+        }),
+        // 7. type: "usage" — local_mt:translator with totalTokens=0 fallback
+        JSON.stringify({
+          type: 'usage',
+          timestamp: '2026-12-01T10:00:20Z',
+          kind: 'local_mt:translator',
+          provider: 'local_mt',
+          model: 'sakura-7b',
+          usage: { input: 3000, output: 1500, cacheRead: 0, cacheWrite: 0, totalTokens: 0 },
+        }),
+        // 8. type: "usage" — compaction (e.g. subagent compaction forwarded to main ledger)
+        JSON.stringify({
+          type: 'usage',
+          timestamp: '2026-12-01T10:00:25Z',
+          kind: 'compaction',
+          provider: 'deepseek',
+          model: 'deepseek-chat',
+          usage: { input: 600, output: 150, cacheRead: 0, cacheWrite: 0, totalTokens: 750 },
+        }),
+        // 9. type: "compaction" with usage (previously dropped by `continue`!)
+        JSON.stringify({
+          type: 'compaction',
+          timestamp: '2026-12-01T10:00:30Z',
+          tokensBefore: 60000,
+          usage: { input: 900, output: 250, cacheRead: 100, cacheWrite: 0, totalTokens: 1250 },
+        }),
+        // 10. type: "branch_summary" with usage
+        JSON.stringify({
+          type: 'branch_summary',
+          timestamp: '2026-12-01T10:00:35Z',
+          usage: { input: 300, output: 80, cacheRead: 0, cacheWrite: 0, totalTokens: 380 },
+        }),
+      ].join('\n') + '\n';
+
+      fs.writeFileSync(sessionPath, lines, 'utf8');
+
+      // Direct module API verification
+      const traj = buildStudentTrajectory(parseSessionJsonlText(lines), {
+        workspace: ws,
+        sessionFile: sessionPath,
+        game: 'synth-ledger-game',
+      });
+
+      assert.equal(traj.compactions, 1);
+      // Breakdown checks
+      assert.deepEqual(traj.usage_breakdown.main, {
+        input: 1500,
+        output: 300,
+        cacheRead: 500,
+        cacheWrite: 50,
+        totalTokens: 2350, // 1550 + max(600, 800)
+      });
+      assert.deepEqual(traj.usage_breakdown.subagents, {
+        input: 2900, // 100 + 2000 + 800
+        output: 660, // 40 + 500 + 120
+        cacheRead: 400,
+        cacheWrite: 0,
+        totalTokens: 3960, // 140 + 2900 + 920
+      });
+      assert.deepEqual(traj.usage_breakdown.compaction, {
+        input: 1800, // 600 + 900 + 300
+        output: 480, // 150 + 250 + 80
+        cacheRead: 100,
+        cacheWrite: 0,
+        totalTokens: 2380, // 750 + 1250 + 380
+      });
+      assert.deepEqual(traj.usage_breakdown.local_mt, {
+        input: 3000,
+        output: 1500,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 4500,
+      });
+      // Grand total must equal exact sum across all 4 breakdown buckets
+      assert.deepEqual(traj.usage, {
+        input: 9200,
+        output: 2940,
+        cacheRead: 1000,
+        cacheWrite: 50,
+        totalTokens: 13190,
+      });
+
+      // Markdown & Diff rendering include breakdown and cloud/local_mt split
+      const md = renderTraceMarkdown(traj);
+      assert.ok(md.includes('Token 分项'), `trace.md must render Token 分项 line, got:\n${md}`);
+      assert.ok(
+        md.includes('main=2350') && md.includes('subagents=3960') && md.includes('compaction=2380') && md.includes('local_mt=4500'),
+        `trace.md Token 分项 must show exact breakdown numbers, got:\n${md}`
+      );
+
+      const diffMd = renderTeacherStudentDiffMarkdown(
+        { game: 'synth-ledger-game', model: 'teacher-model', duration_sec: 120, usage: { totalTokens: 5000 }, compactions: 0, tool_calls: {}, tool_errors: {} },
+        traj
+      );
+      assert.ok(
+        diffMd.includes('13190 (cloud 8690 + local_mt 4500)'),
+        `Diff markdown must display cloud/local_mt split when local_mt > 0, got:\n${diffMd}`
+      );
+
+      // CLI end-to-end verification via child_process
+      const extractScript = path.resolve(TEST_DIR, '..', '..', 'scripts', 'extract-distill-trace.mjs');
+      const outJson = path.join(root, 'cli-out', 'trajectory.json');
+      const outMd = path.join(root, 'cli-out', 'trace.md');
+      execFileSync(
+        process.execPath,
+        [extractScript, `--session=${sessionPath}`, `--workspace=${ws}`, `--out-json=${outJson}`, `--out-md=${outMd}`],
+        { encoding: 'utf8' }
+      );
+      const cliTraj = JSON.parse(fs.readFileSync(outJson, 'utf8'));
+      assert.deepEqual(cliTraj.usage, traj.usage);
+      assert.deepEqual(cliTraj.usage_breakdown, traj.usage_breakdown);
+      const cliMd = fs.readFileSync(outMd, 'utf8');
+      assert.ok(cliMd.includes('Token 分项'));
+    });
+  });
+});
+
+/* ========================= 39. Live Smoke Viewport Engine Contracts ========================= */
+
+describe('39. Live Smoke Viewport engine contracts (smoke-live.ts & raw sandbox)', () => {
+  const TINY_PNG_BYTES = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64'
+  );
+  const TINY_JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+
+  it('39.1 extracts shared PaperCupSmoke.Native C# and generates Win32 live driver handling capture/click/key/stop/Send-RightClick', () => {
+    const nativeCs = extractWin32SmokeNativeCSharp();
+    assert.ok(nativeCs.length > 500, 'Extracted C# block must be non-trivial');
+    assert.ok(nativeCs.includes('namespace PaperCupSmoke'), 'Expected PaperCupSmoke namespace');
+    assert.ok(nativeCs.includes('public static class Native'), 'Expected PaperCupSmoke.Native class');
+    assert.ok(nativeCs.includes('CreateKillOnCloseJob'), 'Expected Job Object kill-on-close helper');
+    assert.ok(nativeCs.includes('CaptureClientPng'), 'Expected CaptureClientPng helper');
+    assert.ok(nativeCs.includes('PostMessageW'), 'Expected PostMessageW P/Invoke');
+    assert.ok(nativeCs.includes('PostClick') && nativeCs.includes('ForegroundClick'), 'Expected click helpers');
+    assert.ok(nativeCs.includes('PostKey') && nativeCs.includes('ForegroundKey'), 'Expected key helpers');
+
+    const ps1 = buildWin32LiveSmokeDriverScript();
+    assert.ok(ps1.includes(nativeCs), 'Live driver script must reuse exact PaperCupSmoke.Native C# source');
+    assert.ok(
+      ps1.includes('Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Drawing'),
+      'Live driver script must compile PaperCupSmoke.Native with System.Drawing'
+    );
+    assert.ok(ps1.includes('[PaperCupSmoke.Native]::CreateKillOnCloseJob()'), 'Live driver must bind child to kill-on-close Job Object');
+    assert.ok(ps1.includes('function Send-RightClick('), 'Live driver must implement Send-RightClick');
+    assert.ok(
+      ps1.includes('$cmd -eq "stop"') &&
+        ps1.includes('$cmd -eq "capture"') &&
+        ps1.includes('$cmd -eq "click"') &&
+        ps1.includes('$cmd -eq "key"'),
+      'Live driver stdin loop must handle capture/click/key/stop commands'
+    );
+    assert.ok(
+      ps1.includes('Send-RightClick $win.Hwnd $px $py') &&
+        ps1.includes('[PaperCupSmoke.Native]::ForegroundClick(') &&
+        ps1.includes('[PaperCupSmoke.Native]::PostClick(') &&
+        ps1.includes('[PaperCupSmoke.Native]::ForegroundKey(') &&
+        ps1.includes('[PaperCupSmoke.Native]::PostKey('),
+      'Live driver must wire right click, foreground/background click, and foreground/background key dispatch'
+    );
+    assert.ok(
+      ps1.includes('[System.Drawing.Imaging.ImageFormat]::Jpeg') &&
+        ps1.includes('[PaperCupSmoke.Native]::CaptureClientPng('),
+      'Live driver must support both lossless PNG and JPEG stream frame capture'
+    );
+
+    // Helper contract checks: normalizeLiveSmokeKey & clampNormCoord
+    assert.equal(normalizeLiveSmokeKey('Return'), 'enter');
+    assert.equal(normalizeLiveSmokeKey(' ESC '), 'escape');
+    assert.equal(normalizeLiveSmokeKey('Control'), 'ctrl');
+    assert.equal(normalizeLiveSmokeKey('ArrowUp'), 'up');
+    assert.equal(normalizeLiveSmokeKey('ArrowDown'), 'down');
+    assert.equal(normalizeLiveSmokeKey('ArrowLeft'), 'left');
+    assert.equal(normalizeLiveSmokeKey('ArrowRight'), 'right');
+    assert.equal(normalizeLiveSmokeKey('space'), 'space');
+    assert.equal(normalizeLiveSmokeKey('f12'), null);
+    assert.equal(normalizeLiveSmokeKey(123), null);
+    assert.equal(LIVE_SMOKE_KEY_VK_MAP.enter, 0x0d);
+    assert.equal(LIVE_SMOKE_KEY_VK_MAP.space, 0x20);
+    assert.equal(LIVE_SMOKE_KEY_VK_MAP.escape, 0x1b);
+
+    assert.equal(clampNormCoord(-0.5), 0);
+    assert.equal(clampNormCoord(0.42), 0.42);
+    assert.equal(clampNormCoord(1.8), 1);
+    assert.equal(clampNormCoord('0.25'), 0.25);
+    assert.equal(clampNormCoord(Number.NaN), null);
+    assert.equal(clampNormCoord(Number.POSITIVE_INFINITY), null);
+    assert.equal(clampNormCoord('not-a-number'), null);
+  });
+
+  it('39.2 prepareRawSmokeSandbox builds an isolated hardlink sandbox without touching original files and cleans up completely', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'config.ini'), 'lang=ja\n', 'utf8');
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn]\nengine = "custom"\n', 'utf8');
+      fs.writeFileSync(path.join(ws, 'script.bak'), 'backup-should-be-excluded', 'utf8');
+      fs.mkdirSync(path.join(ws, 'save'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'save', 'slot01.sav'), 'USER_SAVE_DATA', 'utf8');
+      fs.mkdirSync(path.join(ws, 'patch'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'patch', 'ignored.dat'), 'PATCH_DIR_EXCLUDED', 'utf8');
+
+      // Large (>= 4 MiB) non-mutable archive file should be hardlinked (same inode / nlink > 1 when supported)
+      const largeArchivePath = path.join(ws, 'data.xp3');
+      const largeBuf = Buffer.alloc(4 * 1024 * 1024 + 64, 0x58);
+      fs.writeFileSync(largeArchivePath, largeBuf);
+      const origArchiveStat = fs.statSync(largeArchivePath);
+
+      const sandbox = prepareRawSmokeSandbox(ws, { homeDir });
+      try {
+        assert.equal(sandbox.mode, 'raw');
+        assert.equal(sandbox.exeRel, 'Game.exe');
+        assert.equal(sandbox.exeArch, 'x86');
+        assert.equal(path.resolve(sandbox.exePath), path.resolve(sandbox.sandboxDir, 'Game.exe'));
+        assert.equal(fs.existsSync(sandbox.sandboxDir), true);
+        assert.equal(fs.existsSync(sandbox.exePath), true);
+
+        // Large read-only archive staged via hardlink; mutable config.ini copied independently
+        const sbArchivePath = path.join(sandbox.sandboxDir, 'data.xp3');
+        assert.equal(fs.existsSync(sbArchivePath), true);
+        const sbArchiveStat = fs.statSync(sbArchivePath);
+        assert.equal(sbArchiveStat.size, origArchiveStat.size);
+        assert.equal(sbArchiveStat.ino, origArchiveStat.ino, 'Large >= 4 MiB read-only archive should be hardlinked into sandbox');
+
+        const sbConfigPath = path.join(sandbox.sandboxDir, 'config.ini');
+        assert.equal(fs.readFileSync(sbConfigPath, 'utf8'), 'lang=ja\n');
+        fs.writeFileSync(sbConfigPath, 'lang=mutated_in_sandbox\n', 'utf8');
+        assert.equal(
+          fs.readFileSync(path.join(ws, 'config.ini'), 'utf8'),
+          'lang=ja\n',
+          'Mutating copied config.ini in sandbox must NEVER touch original workspace file'
+        );
+
+        // Excluded engineering/save files must NOT leak into sandbox; fresh empty save/ dir must exist
+        assert.equal(fs.existsSync(path.join(sandbox.sandboxDir, 'papercup.toml')), false);
+        assert.equal(fs.existsSync(path.join(sandbox.sandboxDir, 'script.bak')), false);
+        assert.equal(fs.existsSync(path.join(sandbox.sandboxDir, 'patch')), false);
+        assert.equal(fs.existsSync(path.join(sandbox.sandboxDir, 'save')), true);
+        assert.equal(fs.existsSync(path.join(sandbox.sandboxDir, 'save', 'slot01.sav')), false);
+        assert.equal(fs.readFileSync(path.join(ws, 'save', 'slot01.sav'), 'utf8'), 'USER_SAVE_DATA');
+      } finally {
+        sandbox.cleanup();
+      }
+
+      assert.equal(fs.existsSync(sandbox.sandboxDir), false, 'cleanup() must delete the isolated sandbox directory');
+      assert.equal(fs.existsSync(path.join(ws, 'Game.exe')), true, 'cleanup() must preserve original workspace files');
+      assert.equal(fs.readFileSync(path.join(ws, 'config.ini'), 'utf8'), 'lang=ja\n');
+      assert.equal(fs.statSync(largeArchivePath).size, largeBuf.length);
+    });
+  });
+
+  it('39.3 LiveSmokeController enforces collapsed-panel capture, viewer-driven streaming, input validation/clamping & clean stop/cleanup', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+
+      const launchCalls: LiveSmokeDriverLaunchParams[] = [];
+      const captureFormats: Array<'png' | 'jpeg'> = [];
+      const receivedInputs: Array<Exclude<LiveSmokeInputAction, { type: 'capture' }>> = [];
+      const stateHistory: LiveSmokeState[] = [];
+      let driverStopCalls = 0;
+      let captureSeq = 0;
+
+      const mockDriverFactory: LiveSmokeDriverFactory = (params) => {
+        launchCalls.push(params);
+        const exitListeners = new Set<(info: { reason?: string; error?: string }) => void>();
+        return {
+          ready: Promise.resolve({
+            pid: 4242,
+            windowTitle: 'Test VN Live Window',
+            width: 1280,
+            height: 720,
+          }),
+          async capture(format) {
+            captureFormats.push(format);
+            captureSeq++;
+            const buf = format === 'jpeg' ? TINY_JPEG_BYTES : TINY_PNG_BYTES;
+            return {
+              buffer: buf,
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              width: 1280,
+              height: 720,
+              captureMethod: 'printwindow',
+              uniform: false,
+              hash: `frame-hash-${captureSeq}`,
+              windowTitle: 'Test VN Live Window',
+            };
+          },
+          async sendInput(action) {
+            receivedInputs.push(action);
+          },
+          async stop() {
+            driverStopCalls++;
+          },
+          onExit(listener) {
+            exitListeners.add(listener);
+            return () => exitListeners.delete(listener);
+          },
+        };
+      };
+
+      const controller = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        streamIntervalMs: 80,
+        driverFactory: mockDriverFactory,
+        onStateChange: (st) => stateHistory.push(st),
+      });
+
+      try {
+        // 1. Start cleanly in raw mode with 0 viewers -> initial PNG frame captured, stream paused
+        const started = await controller.start({ mode: 'raw' });
+        assert.equal(started.status, 'running');
+        assert.equal(started.mode, 'raw');
+        assert.equal(started.exeRel, 'Game.exe');
+        assert.equal(started.pid, 4242);
+        assert.equal(started.windowTitle, 'Test VN Live Window');
+        assert.equal(started.width, 1280);
+        assert.equal(started.height, 720);
+        assert.equal(started.frameSeq, 1);
+        assert.equal(started.viewerCount, 0);
+        assert.equal(started.pausedStream, true);
+        assert.equal(launchCalls.length, 1);
+        const sandboxDir = path.dirname(launchCalls[0].framesDir);
+        assert.equal(fs.existsSync(sandboxDir), true);
+        const initialFrame = controller.getLatestFrame();
+        assert.ok(initialFrame && initialFrame.mimeType === 'image/png' && initialFrame.seq === 1);
+        assert.deepEqual(captureFormats, ['png']);
+
+        // 2. Collapsed-panel capture invariant: viewerCount === 0 & pausedStream === true still captures fresh PNG and saves to disk
+        assert.equal(controller.getState().viewerCount, 0);
+        assert.equal(controller.getState().pausedStream, true);
+        const collapsedSnap = await controller.captureFrame({ format: 'png', saveToDisk: true });
+        assert.equal(collapsedSnap.seq, 2);
+        assert.equal(collapsedSnap.mimeType, 'image/png');
+        assert.equal(collapsedSnap.captureMethod, 'printwindow');
+        assert.ok(
+          collapsedSnap.savedPath && /^\.papercup\/tmp\/smoke\/live-snaps\/live_0002\.png$/.test(collapsedSnap.savedPath),
+          `Expected savedPath under .papercup/tmp/smoke/live-snaps/, got ${collapsedSnap.savedPath}`
+        );
+        const absSnap = path.join(ws, ...collapsedSnap.savedPath!.split('/'));
+        assert.equal(fs.existsSync(absSnap), true);
+        assert.equal(fs.readFileSync(absSnap).equals(TINY_PNG_BYTES), true);
+        assert.equal(controller.getState().viewerCount, 0);
+        assert.equal(controller.getState().pausedStream, true);
+
+        // 3. Viewer-driven streaming: attach viewer -> viewerCount=1, pausedStream=false, receives live JPEG frames
+        const streamedFrames: LiveSmokeFrame[] = [];
+        const unsub = controller.addViewer((frame) => streamedFrames.push(frame));
+        assert.equal(controller.getState().viewerCount, 1);
+        assert.equal(controller.getState().pausedStream, false);
+
+        const waitDeadline = Date.now() + 2000;
+        while (
+          streamedFrames.filter((f) => f.mimeType === 'image/jpeg').length < 2 &&
+          Date.now() < waitDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+        const jpegFrames = streamedFrames.filter((f) => f.mimeType === 'image/jpeg');
+        assert.ok(jpegFrames.length >= 2, `Expected >= 2 streamed JPEG frames, got ${jpegFrames.length}`);
+        assert.equal(jpegFrames[0].buffer.equals(TINY_JPEG_BYTES), true);
+
+        // Unsubscribe -> viewerCount=0, pausedStream=true, polling stops while game remains running
+        unsub();
+        const afterUnsub = controller.getState();
+        assert.equal(afterUnsub.viewerCount, 0);
+        assert.equal(afterUnsub.pausedStream, true);
+        assert.equal(afterUnsub.status, 'running');
+        const capturesAfterUnsub = captureFormats.length;
+        await new Promise((r) => setTimeout(r, 180));
+        assert.ok(
+          captureFormats.length <= capturesAfterUnsub + 1,
+          `Expected stream polling to pause after viewer unsubscribe (before=${capturesAfterUnsub}, after=${captureFormats.length})`
+        );
+
+        // 4. sendInput: click (clamping + right button + foreground), key (normalization), capture, and invalid input rejections
+        const afterClick = await controller.sendInput({
+          type: 'click',
+          xNorm: 1.45,
+          yNorm: -0.2,
+          button: 'right',
+          foreground: true,
+        });
+        assert.equal(afterClick.status, 'running');
+        assert.deepEqual(receivedInputs[0], {
+          type: 'click',
+          xNorm: 1,
+          yNorm: 0,
+          button: 'right',
+          foreground: true,
+        });
+
+        await assert.rejects(
+          () => controller.sendInput({ type: 'click', xNorm: Number.NaN, yNorm: 0.5 }),
+          SmokeError
+        );
+
+        const afterKey = await controller.sendInput({
+          type: 'key',
+          key: 'Return' as any,
+          foreground: false,
+        });
+        assert.equal(afterKey.status, 'running');
+        assert.deepEqual(receivedInputs[1], {
+          type: 'key',
+          key: 'enter',
+          foreground: false,
+        });
+
+        await assert.rejects(
+          () => controller.sendInput({ type: 'key', key: 'invalid_key' as any }),
+          SmokeError
+        );
+
+        const seqBeforeCap = controller.getState().frameSeq;
+        const afterCap = await controller.sendInput({ type: 'capture' });
+        assert.equal(afterCap.frameSeq, seqBeforeCap + 1);
+        assert.equal(controller.getLatestFrame()?.mimeType, 'image/png');
+
+        // 5. stop(): stops driver, removes sandbox directory, resets state to idle
+        const stopped = await controller.stop();
+        assert.equal(driverStopCalls, 1);
+        assert.equal(stopped.status, 'idle');
+        assert.equal(stopped.sessionId, null);
+        assert.equal(stopped.frameSeq, 0);
+        assert.equal(stopped.pausedStream, true);
+        assert.equal(controller.getLatestFrame(), null);
+        assert.equal(fs.existsSync(sandboxDir), false, 'stop() must clean up isolated sandbox directory');
+        assert.ok(stateHistory.some((s) => s.status === 'running') && stateHistory[stateHistory.length - 1].status === 'idle');
+      } finally {
+        await controller.stop();
+      }
+    });
+  });
+});
+
+/* ========================= 40. Branches A, B & D Regression & Contract Suite ========================= */
+
+describe('40. Branch A (loose-override trace), Branch B (UI-localize erasure/plate/single-panel) & Branch D (smoke click/strictSilent)', () => {
+  it('40.1 Branch A: formatTraceOutput loose_probe_caveat gating & re_trace.py PROBE_APIS / CreateFile:miss recording', () => {
+    const baseIoPayload = {
+      ok: true,
+      supported: true,
+      mode: 'io_trace',
+      arch: 'x86',
+      stop_reason: 'timeout',
+      main_image_base: '0x400000',
+      preferred_image_base: '0x400000',
+      hooked_apis: ['CreateFileW', 'GetFileAttributesExW', 'FindFirstFileExW'],
+      overlay_access: [] as any[],
+      loose_file_probes: [] as any[],
+      total_loose_probes: 0,
+      io_events: [] as any[],
+      total_io_events: 0,
+    };
+
+    // 1a) io_trace with empty overlay_access + empty loose_file_probes -> MUST emit loose_probe_caveat
+    const caveatRes = formatTraceOutput(JSON.stringify(baseIoPayload));
+    assert.equal(caveatRes.isError, false);
+    assert.ok(
+      caveatRes.text.includes('loose_probe_caveat:'),
+      `Expected loose_probe_caveat on baseline io_trace with 0 probes and 0 overlay_access, got:\n${caveatRes.text}`
+    );
+    assert.ok(
+      caveatRes.text.includes('overlayPath') && caveatRes.text.includes('overlay_access'),
+      `Expected loose_probe_caveat guidance to instruct staging overlayPath, got:\n${caveatRes.text}`
+    );
+
+    // 1b) io_trace with non-empty overlay_access -> MUST NOT emit loose_probe_caveat
+    const withOverlayRes = formatTraceOutput(
+      JSON.stringify({
+        ...baseIoPayload,
+        overlay_access: [
+          {
+            rel: 'data/scene01.ks',
+            probed: 1,
+            create_attempts: 1,
+            opened: 1,
+            read_bytes: 128,
+            dll_loaded: false,
+            callers_static_va: ['0x401100'],
+          },
+        ],
+      })
+    );
+    assert.equal(withOverlayRes.isError, false);
+    assert.equal(
+      withOverlayRes.text.includes('loose_probe_caveat:'),
+      false,
+      `Must NOT emit loose_probe_caveat when overlay_access is non-empty:\n${withOverlayRes.text}`
+    );
+
+    // 1c) io_trace with non-empty loose_file_probes (including CreateFileW:miss) -> MUST NOT emit loose_probe_caveat
+    const withProbesRes = formatTraceOutput(
+      JSON.stringify({
+        ...baseIoPayload,
+        loose_file_probes: [
+          {
+            api: 'CreateFileW:miss',
+            path: 'data/scene01.ks',
+            callers_static_va: ['0x401234'],
+          },
+        ],
+        total_loose_probes: 1,
+      })
+    );
+    assert.equal(withProbesRes.isError, false);
+    assert.equal(
+      withProbesRes.text.includes('loose_probe_caveat:'),
+      false,
+      `Must NOT emit loose_probe_caveat when loose_file_probes is non-empty:\n${withProbesRes.text}`
+    );
+    assert.ok(
+      withProbesRes.text.includes('CreateFileW:miss "data/scene01.ks"'),
+      `Expected CreateFileW:miss probe line in formatted output:\n${withProbesRes.text}`
+    );
+
+    // 1d) va_snapshot & read_watch -> MUST NOT emit loose_probe_caveat even when probes & overlay_access are empty
+    const vaSnapRes = formatTraceOutput(
+      JSON.stringify({
+        ...baseIoPayload,
+        mode: 'va_snapshot',
+        va_snapshot: { armed_vas: [], unresolved_vas: [], hits: [] },
+      })
+    );
+    assert.equal(vaSnapRes.isError, false);
+    assert.equal(
+      vaSnapRes.text.includes('loose_probe_caveat:'),
+      false,
+      `Must NOT emit loose_probe_caveat on va_snapshot:\n${vaSnapRes.text}`
+    );
+
+    const readWatchRes = formatTraceOutput(
+      JSON.stringify({
+        ...baseIoPayload,
+        mode: 'read_watch',
+        read_watch: { armed: false, file: '', read_offset: 0, watch_addr: null, before_hex: '', hits: [] },
+      })
+    );
+    assert.equal(readWatchRes.isError, false);
+    assert.equal(
+      readWatchRes.text.includes('loose_probe_caveat:'),
+      false,
+      `Must NOT emit loose_probe_caveat on read_watch:\n${readWatchRes.text}`
+    );
+
+    // 2) Python unit test importing re_trace.py: PROBE_APIS / TARGET_APIS & CreateFileW/A:miss recording vs OS noise filtering
+    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+    const pyTest = [
+      'import argparse, importlib.util, sys, types',
+      'spec = importlib.util.spec_from_file_location("re_trace", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      '',
+      '# Verify extended PROBE_APIS & TARGET_APIS membership',
+      'required_probes = ("GetFileAttributesW", "GetFileAttributesA", "GetFileAttributesExW", "GetFileAttributesExA", "FindFirstFileW", "FindFirstFileExW", "FindFirstFileA")',
+      'for api in required_probes:',
+      '    assert api in mod.Win32Tracer.PROBE_APIS, f"{api} missing from PROBE_APIS"',
+      '    assert api in mod.Win32Tracer.TARGET_APIS, f"{api} missing from TARGET_APIS"',
+      '',
+      'cwd = r"C:\\Sandbox\\GameDir"',
+      'args = argparse.Namespace(',
+      '    exe="__nonexistent__.exe",',
+      '    cwd=cwd,',
+      '    mode="io_trace",',
+      '    target_filter="",',
+      '    watch_overlay_file=[],',
+      '    overlay_root="",',
+      '    va=[],',
+      '    max_hits=12,',
+      '    max_events=120,',
+      ')',
+      'tracer = mod.Win32Tracer(args)',
+      'tracer.is_wow64 = False',
+      'tracer.capture_main_callers = lambda _ctx: (["0x140001000"], ["0x140001000"])',
+      'dummy_ctx = types.SimpleNamespace(Rax=0, Eax=0, Rsp=0, Esp=0)',
+      '',
+      '# 2a) New PROBE_APIS record relative/sandbox paths into loose_probes and skip OS noise',
+      'tracer.record_io_event("GetFileAttributesExW", "data/patch.xp3", dummy_ctx)',
+      'tracer.record_io_event("GetFileAttributesExA", r"C:\\Sandbox\\GameDir\\override\\font.bin", dummy_ctx)',
+      'tracer.record_io_event("FindFirstFileExW", "script/*.ks", dummy_ctx)',
+      'tracer.record_io_event("FindFirstFileA", "voice/*.ogg", dummy_ctx)',
+      'noise_before = tracer.os_noise_skipped',
+      'tracer.record_io_event("GetFileAttributesExW", r"C:\\Windows\\System32\\ntdll.dll", dummy_ctx)',
+      'tracer.record_io_event("FindFirstFileExW", r"C:\\Windows\\Fonts\\msgothic.ttc", dummy_ctx)',
+      'assert tracer.os_noise_skipped >= noise_before + 2, f"Expected OS noise skipped >= +2, got {tracer.os_noise_skipped}"',
+      '',
+      'probe_pairs = {(p["api"], p["path"]) for p in tracer.loose_probes}',
+      'assert ("GetFileAttributesExW", "data/patch.xp3") in probe_pairs',
+      'assert ("GetFileAttributesExA", r"C:\\Sandbox\\GameDir\\override\\font.bin") in probe_pairs',
+      'assert ("FindFirstFileExW", "script/*.ks") in probe_pairs',
+      'assert ("FindFirstFileA", "voice/*.ogg") in probe_pairs',
+      'assert all("windows" not in p["path"].lower() for p in tracer.loose_probes)',
+      '',
+      '# 2b) handle_ret_bp(CreateFile_ret): failed opens (INVALID_HANDLE_VALUE) on workspace/relative paths record <api>:miss',
+      'ev_miss_w = tracer.record_io_event("CreateFileW", "data/loose_scene.ks", dummy_ctx)',
+      'ctx_fail_64 = types.SimpleNamespace(Rax=0xFFFFFFFFFFFFFFFF, Eax=0xFFFFFFFF)',
+      'tracer.handle_ret_bp(101, None, ctx_fail_64, ("CreateFile_ret", 101, "data/loose_scene.ks", ev_miss_w, None, "CreateFileW"))',
+      'assert ev_miss_w["opened"] is False',
+      '',
+      '# Failed open via CreateFileA on sandbox absolute path (WOW64 32-bit INVALID_HANDLE_VALUE)',
+      'tracer.is_wow64 = True',
+      'sandbox_miss = r"C:\\Sandbox\\GameDir\\text\\opening.txt"',
+      'ev_miss_a = tracer.record_io_event("CreateFileA", sandbox_miss, dummy_ctx)',
+      'ctx_fail_32 = types.SimpleNamespace(Rax=0xFFFFFFFF, Eax=0xFFFFFFFF)',
+      'tracer.handle_ret_bp(102, None, ctx_fail_32, ("CreateFile_ret", 102, sandbox_miss, ev_miss_a, None, "CreateFileA"))',
+      'assert ev_miss_a["opened"] is False',
+      '',
+      '# Failed open on OS noise and on sandbox .dll/.exe must NOT enter loose_probes',
+      'tracer.handle_ret_bp(103, None, ctx_fail_32, ("CreateFile_ret", 103, r"C:\\Windows\\System32\\missing.dat", None, None, "CreateFileW"))',
+      'tracer.handle_ret_bp(104, None, ctx_fail_32, ("CreateFile_ret", 104, r"C:\\Sandbox\\GameDir\\optional_hook.dll", None, None, "CreateFileW"))',
+      'tracer.handle_ret_bp(105, None, ctx_fail_32, ("CreateFile_ret", 105, r"C:\\OtherDir\\outside.dat", None, None, "CreateFileW"))',
+      '',
+      '# Successful open must NOT record :miss and MUST populate open_handles',
+      'ev_ok = tracer.record_io_event("CreateFileW", "data/opened_ok.bin", dummy_ctx)',
+      'ctx_ok_32 = types.SimpleNamespace(Rax=0x240, Eax=0x240)',
+      'tracer.handle_ret_bp(106, None, ctx_ok_32, ("CreateFile_ret", 106, "data/opened_ok.bin", ev_ok, None, "CreateFileW"))',
+      'assert ev_ok["opened"] is True',
+      'assert 0x240 in tracer.open_handles',
+      '',
+      'final_pairs = {(p["api"], p["path"]) for p in tracer.loose_probes}',
+      'assert ("CreateFileW:miss", "data/loose_scene.ks") in final_pairs, f"Missing CreateFileW:miss in {final_pairs}"',
+      'assert ("CreateFileA:miss", sandbox_miss) in final_pairs, f"Missing CreateFileA:miss in {final_pairs}"',
+      'assert all(p["path"] != r"C:\\Windows\\System32\\missing.dat" for p in tracer.loose_probes)',
+      'assert all(p["path"] != r"C:\\Sandbox\\GameDir\\optional_hook.dll" for p in tracer.loose_probes)',
+      'assert all(p["path"] != r"C:\\OtherDir\\outside.dat" for p in tracer.loose_probes)',
+      'assert all(p["path"] != "data/opened_ok.bin" for p in tracer.loose_probes)',
+      'print("BRANCH_A_RE_TRACE_OK")',
+    ].join('\n');
+
+    const pyOut = execFileSync(config.pythonPath, ['-c', pyTest, reTraceScript], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    assert.ok(pyOut.includes('BRANCH_A_RE_TRACE_OK'), `Unexpected re_trace.py test output: ${pyOut}`);
+  });
+
+  it('40.2 Branch B: ui_localize.py detects pastel/halo text without touching kept CONFIG, preserves gradient button plates via row_interp & scans standalone notice cards', () => {
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must resolve a valid directory');
+    const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-ui-branch-b-'));
+    try {
+      const inDir = path.join(tmpRoot, 'unpacked');
+      const workDir = path.join(tmpRoot, 'work');
+      fs.mkdirSync(inDir, { recursive: true });
+
+      // 1) Synthesize all 3 deterministic Branch B fixtures & assert DEFAULT_INCLUDE_KEYWORDS
+      const synthPy = [
+        'import importlib.util, json, os, sys',
+        'import numpy as np',
+        'from PIL import Image, ImageDraw, ImageFilter',
+        '',
+        'script_path, in_dir, meta_out = sys.argv[1], sys.argv[2], sys.argv[3]',
+        'spec = importlib.util.spec_from_file_location("ui_localize", script_path)',
+        'mod = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(mod)',
+        '',
+        'for kw in ("caution", "notice", "warn", "guide", "manual"):',
+        '    assert kw in mod.DEFAULT_INCLUDE_KEYWORDS, f"Missing keyword {kw} in DEFAULT_INCLUDE_KEYWORDS"',
+        '',
+        'font_path = mod.resolve_cjk_font_path("sans")',
+        'f_panel = mod.load_font(font_path, 20, weight=700)',
+        'f_btn = mod.load_font(font_path, 16, weight=700)',
+        'f_card_h = mod.load_font(font_path, 24, weight=700)',
+        'f_card_b = mod.load_font(font_path, 18, weight=600)',
+        '',
+        'os.makedirs(os.path.join(in_dir, "conf"), exist_ok=True)',
+        'os.makedirs(os.path.join(in_dir, "title"), exist_ok=True)',
+        'os.makedirs(os.path.join(in_dir, "notice"), exist_ok=True)',
+        'os.makedirs(os.path.join(in_dir, "warn"), exist_ok=True)',
+        '',
+        '# Fixture A: 3 sibling shared panels (800x450) on cream canvas.',
+        '# bg01 has kept "CONFIG" label + nearby pastel pink text (similar luminance to cream canvas!) + soft halo.',
+        'panel_w, panel_h = 800, 450',
+        'cream = (236, 238, 228, 255)  # lum ~ 236.3',
+        'pastel_pink = (255, 204, 246, 255)  # lum ~ 224.0 (delta_lum ~ 12.3 < 22, chroma_diff = 34 > 18)',
+        'dark_ink = (48, 36, 72, 255)',
+        '',
+        'bg01 = Image.new("RGBA", (panel_w, panel_h), cream)',
+        'd01 = ImageDraw.Draw(bg01)',
+        'config_pos = (48, 60)',
+        'd01.text(config_pos, "CONFIG", font=f_panel, fill=dark_ink)',
+        'cfg_bb = list(d01.textbbox(config_pos, "CONFIG", font=f_panel))',
+        '',
+        '# Place pastel pink text 26px to the right of CONFIG with a soft outer halo extending ~5px outward',
+        'pastel_x = cfg_bb[2] + 26',
+        'pastel_y = 60',
+        'pastel_text = "画面表示設定モード"',
+        'p_bb = list(d01.textbbox((pastel_x, pastel_y), pastel_text, font=f_panel))',
+        '# Paint soft outer halo band (chroma_diff ~ 13, between soft_halo_mask>7 and text_mask>18) around pastel bbox',
+        'halo_layer = Image.new("RGBA", (panel_w, panel_h), (0, 0, 0, 0))',
+        'hd = ImageDraw.Draw(halo_layer)',
+        'hd.rectangle([p_bb[0] - 6, p_bb[1] - 4, p_bb[2] + 6, p_bb[3] + 4], fill=(249, 225, 241, 255))',
+        'hd.text((pastel_x, pastel_y), pastel_text, font=f_panel, fill=pastel_pink)',
+        'bg01.alpha_composite(halo_layer)',
+        'bg01.save(os.path.join(in_dir, "conf", "bg01.png"))',
+        '',
+        '# Sibling bg02 and bg03 with non-overlapping labels so consensus clean_bg recovers pure cream canvas',
+        'for fname, labels in [',
+        '    ("bg02.png", [(80, 200, "サウンド音量"), (460, 200, "ボイス設定")]),',
+        '    ("bg03.png", [(80, 320, "操作ガイド"), (460, 320, "既読スキップ")]),',
+        ']:',
+        '    im = Image.new("RGBA", (panel_w, panel_h), cream)',
+        '    dd = ImageDraw.Draw(im)',
+        '    for lx, ly, txt in labels:',
+        '        dd.text((lx, ly), txt, font=f_panel, fill=dark_ink)',
+        '    im.save(os.path.join(in_dir, "conf", fname))',
+        '',
+        '# Fixture B: 3-state solid gradient button (220x150 = 3 x 220x50) including disabled state 2',
+        'bw, bh = 220, 50',
+        'btn_arr = np.zeros((bh * 3, bw, 4), dtype=np.uint8)',
+        'clean_plates = []',
+        'plate_specs = [',
+        '    # (base_rgb, dy_rgb, dx_rgb, border_rgb, text_rgb)',
+        '    ((218, 212, 236), (-0.45, -0.40, -0.25), (0.05, 0.04, 0.03), (92, 74, 128), (52, 36, 86)),   # normal',
+        '    ((244, 224, 198), (-0.40, -0.35, -0.30), (0.04, 0.05, 0.03), (176, 118, 52), (120, 62, 18)), # hover',
+        '    ((196, 198, 204), (-0.50, -0.50, -0.45), (0.05, 0.05, 0.05), (124, 126, 132), (108, 110, 118)), # disabled',
+        ']',
+        'yy, xx = np.indices((bh, bw))',
+        'for s_idx, (base, dy, dx, bdr, ink) in enumerate(plate_specs):',
+        '    plate = np.zeros((bh, bw, 4), dtype=np.uint8)',
+        '    for c in range(3):',
+        '        vals = np.clip(np.round(base[c] + yy * dy[c] + xx * dx[c]), 0, 255).astype(np.uint8)',
+        '        plate[:, :, c] = vals',
+        '    plate[:, :, 3] = 255',
+        '    # 3px crisp outer border',
+        '    plate[:3, :, :3] = bdr',
+        '    plate[-3:, :, :3] = bdr',
+        '    plate[:, :3, :3] = bdr',
+        '    plate[:, -3:, :3] = bdr',
+        '    clean_plates.append(plate.copy())',
+        '    frame_im = Image.fromarray(plate, "RGBA")',
+        '    fd = ImageDraw.Draw(frame_im)',
+        '    lbl = "ウィンドウ表示"',
+        '    tbb = fd.textbbox((0, 0), lbl, font=f_btn)',
+        '    tw, th = tbb[2] - tbb[0], tbb[3] - tbb[1]',
+        '    tx = (bw - tw) // 2 - tbb[0]',
+        '    ty = (bh - th) // 2 - tbb[1]',
+        '    fd.text((tx, ty), lbl, font=f_btn, fill=(*ink, 255))',
+        '    btn_arr[s_idx * bh:(s_idx + 1) * bh, :] = np.array(frame_im)',
+        'Image.fromarray(btn_arr, "RGBA").save(os.path.join(in_dir, "title", "btn_mode.png"))',
+        'np.save(os.path.join(in_dir, "_clean_plates.npy"), np.stack(clean_plates, axis=0))',
+        '',
+        '# Fixture C1: Standalone notice card (800x450) in notice/caution_test.png',
+        'card_im = Image.new("RGBA", (800, 450), (34, 38, 54, 255))',
+        'cd = ImageDraw.Draw(card_im)',
+        'card_box = [100, 55, 700, 395]',
+        'cd.rounded_rectangle(card_box, radius=18, fill=(246, 244, 240, 255), outline=(182, 142, 88, 255), width=4)',
+        'for cy, txt, fnt in [',
+        '    (110, "ご注意", f_card_h),',
+        '    (185, "本作品はフィクションです", f_card_b),',
+        '    (255, "実在の人物団体とは一切関係ありません", f_card_b),',
+        ']:',
+        '    tbb = cd.textbbox((0, 0), txt, font=fnt)',
+        '    tw = tbb[2] - tbb[0]',
+        '    cd.text(((800 - tw) // 2 - tbb[0], cy), txt, font=fnt, fill=(44, 38, 52, 255))',
+        'card_im.save(os.path.join(in_dir, "notice", "caution_test.png"))',
+        '',
+        '# Fixture C2: Noisy non-card illustration (800x450) in warn/warn_cg_noise.png',
+        'rng = np.random.default_rng(20261203)',
+        'noise_rgb = rng.integers(0, 256, size=(450, 800, 3), dtype=np.uint8)',
+        'noise_rgba = np.dstack([noise_rgb, np.full((450, 800), 255, dtype=np.uint8)])',
+        'Image.fromarray(noise_rgba, "RGBA").save(os.path.join(in_dir, "warn", "warn_cg_noise.png"))',
+        '',
+        'with open(meta_out, "w", encoding="utf-8") as mf:',
+        '    json.dump({"cfg_bb": cfg_bb, "pastel_bb": p_bb, "cream": list(cream), "bw": bw, "bh": bh}, mf)',
+        'print("BRANCH_B_SYNTH_OK")',
+      ].join('\n');
+
+      const metaPath = path.join(tmpRoot, 'synth_meta.json');
+      const synthOut = execFileSync(config.pythonPath, ['-c', synthPy, scriptPath, inDir, metaPath], {
+        encoding: 'utf8',
+        timeout: 30_000,
+      });
+      assert.ok(synthOut.includes('BRANCH_B_SYNTH_OK'), `Unexpected synthesis output: ${synthOut}`);
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        cfg_bb: [number, number, number, number];
+        pastel_bb: [number, number, number, number];
+        cream: [number, number, number, number];
+        bw: number;
+        bh: number;
+      };
+
+      // 2) Run `scan` with DEFAULT_INCLUDE_KEYWORDS (no --include flag!)
+      const scanStdout = execFileSync(
+        config.pythonPath,
+        [scriptPath, 'scan', '--input', inDir, '--out', workDir],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      const scanRes = JSON.parse(scanStdout) as { ok: boolean; manifest: string; som_sheets: string[] };
+      assert.equal(scanRes.ok, true);
+
+      const manifest = JSON.parse(fs.readFileSync(scanRes.manifest, 'utf8')) as {
+        assets: Array<{
+          rel: string;
+          kind: string;
+          clean_bg_rel?: string;
+          multistate: { states: number; axis: string; frame_w: number; frame_h: number } | null;
+          regions: Array<{
+            id: string;
+            bbox: [number, number, number, number];
+            erase_box: [number, number, number, number];
+            render_x?: number;
+            align?: string;
+            state_styles: Array<{ erase_mode?: string; bg_rgba?: number[] }>;
+          }>;
+        }>;
+      };
+
+      // 2a) Shared panel bg01: both CONFIG and pastel pink region detected separately
+      const bg01Asset = manifest.assets.find((a) => a.rel === 'conf/bg01.png');
+      assert.ok(bg01Asset, `Expected conf/bg01.png in manifest: ${JSON.stringify(manifest.assets.map((a) => a.rel))}`);
+      assert.equal(bg01Asset.kind, 'fullscreen_panel');
+      assert.ok(bg01Asset.clean_bg_rel, 'Shared panel must record clean_bg_rel');
+      const cfgReg = bg01Asset.regions.find((r) => r.bbox[0] <= meta.cfg_bb[0] + 6 && r.bbox[2] <= meta.cfg_bb[2] + 8);
+      const pastelReg = bg01Asset.regions.find((r) => r.bbox[0] >= meta.pastel_bb[0] - 8 && r.bbox[2] >= meta.pastel_bb[2] - 8);
+      assert.ok(cfgReg, `Expected CONFIG label region on bg01, got: ${JSON.stringify(bg01Asset.regions)}`);
+      assert.ok(pastelReg, `Expected pastel pink low-luminance-contrast label detected on bg01, got: ${JSON.stringify(bg01Asset.regions)}`);
+      // Soft halo growth must expand erase_box past tight bbox without encroaching on CONFIG
+      assert.ok(
+        pastelReg.erase_box[2] >= meta.pastel_bb[2] + 6,
+        `Expected pastel erase_box right edge (${pastelReg.erase_box[2]}) to grow through +6px soft halo (${meta.pastel_bb[2] + 6})`
+      );
+      assert.ok(
+        pastelReg.erase_box[0] >= cfgReg.bbox[2] + 2,
+        `Expected pastel erase_box left edge (${pastelReg.erase_box[0]}) to stay strictly clear of CONFIG right edge (${cfgReg.bbox[2]})`
+      );
+
+      // 2b) Multistate gradient solid button -> multistate_panel, 3 states, row_interp, center + render_x
+      const btnAsset = manifest.assets.find((a) => a.rel === 'title/btn_mode.png');
+      assert.ok(btnAsset, `Expected title/btn_mode.png in manifest`);
+      assert.equal(btnAsset.kind, 'multistate_panel');
+      assert.equal(btnAsset.multistate?.states, 3);
+      assert.equal(btnAsset.regions.length, 1);
+      const btnReg = btnAsset.regions[0];
+      assert.equal(btnReg.align, 'center');
+      assert.equal(typeof btnReg.render_x, 'number');
+      assert.equal(btnReg.state_styles.length, 3);
+      for (let s = 0; s < 3; s++) {
+        assert.equal(btnReg.state_styles[s].erase_mode, 'row_interp', `State ${s} must use row_interp erase_mode`);
+      }
+
+      // 2c) Standalone notice card discovered via DEFAULT_INCLUDE_KEYWORDS; noisy CG returns 0 regions
+      const cautionAsset = manifest.assets.find((a) => a.rel === 'notice/caution_test.png');
+      assert.ok(cautionAsset, `Expected notice/caution_test.png discovered via DEFAULT_INCLUDE_KEYWORDS`);
+      assert.equal(cautionAsset.kind, 'single_panel');
+      assert.ok(
+        cautionAsset.regions.length >= 2,
+        `Expected >= 2 text regions on notice/caution_test.png, got ${cautionAsset.regions.length}`
+      );
+      for (const r of cautionAsset.regions) {
+        assert.equal(r.state_styles[0]?.erase_mode, 'solid');
+      }
+
+      const noiseAsset = manifest.assets.find((a) => a.rel === 'warn/warn_cg_noise.png');
+      assert.ok(noiseAsset, `Expected warn/warn_cg_noise.png discovered via DEFAULT_INCLUDE_KEYWORDS`);
+      assert.equal(noiseAsset.kind, 'single_panel');
+      assert.equal(
+        noiseAsset.regions.length,
+        0,
+        `Noisy non-card illustration must return 0 regions, got ${noiseAsset.regions.length}`
+      );
+
+      // 3) Render localized outputs for all 3 fixtures
+      const planPath = path.join(workDir, 'translations.json');
+      const cautionItems = cautionAsset.regions.map((r, idx) => ({
+        id: r.id,
+        action: 'translate',
+        zh: idx === 0 ? '注意事项' : idx === 1 ? '本作品纯属虚构' : '与现实人物团体无关',
+      }));
+      fs.writeFileSync(
+        planPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            font_style: 'sans',
+            items: [
+              { id: cfgReg.id, action: 'keep', src: 'CONFIG' },
+              { id: pastelReg.id, action: 'translate', src: '画面表示設定モード', zh: '显' },
+              { id: btnReg.id, action: 'translate', src: 'ウィンドウ表示', zh: '窗口' },
+              ...cautionItems,
+            ],
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      const renderStdout = execFileSync(
+        config.pythonPath,
+        [scriptPath, 'render', '--work', workDir, '--plan', planPath],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      const renderRes = JSON.parse(renderStdout) as { ok: boolean; rendered_count: number; output_dir: string };
+      assert.equal(renderRes.ok, true);
+      assert.equal(renderRes.rendered_count, 3);
+
+      // 4) Pixel-level deterministic assertions on rendered outputs
+      const verifyPy = [
+        'import json, os, sys',
+        'import numpy as np',
+        'from PIL import Image',
+        '',
+        'in_dir, work_dir, out_dir, meta_path = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
+        'with open(meta_path, "r", encoding="utf-8") as f:',
+        '    meta = json.load(f)',
+        'with open(os.path.join(work_dir, "manifest.json"), "r", encoding="utf-8") as f:',
+        '    manifest = json.load(f)',
+        '',
+        '# 4a) Shared panel bg01: kept CONFIG 100% untouched byte-for-byte; erased pastel tail + halo has 0 residual diff vs clean_bg',
+        'orig_bg01 = np.array(Image.open(os.path.join(in_dir, "conf", "bg01.png")).convert("RGBA"))',
+        'rend_bg01 = np.array(Image.open(os.path.join(out_dir, "conf", "bg01.png")).convert("RGBA"))',
+        'bg01_meta = next(a for a in manifest["assets"] if a["rel"] == "conf/bg01.png")',
+        'clean_bg = np.array(Image.open(os.path.join(work_dir, bg01_meta["clean_bg_rel"])).convert("RGBA"))',
+        'cx0, cy0, cx1, cy1 = meta["cfg_bb"]',
+        'assert np.array_equal(orig_bg01[cy0:cy1, cx0:cx1], rend_bg01[cy0:cy1, cx0:cx1]), "Kept CONFIG label pixels were modified!"',
+        '# Right half of the old pastel text + its +6px right halo (far right of single-char "显") must equal clean_bg with zero diff',
+        'px0, py0, px1, py1 = meta["pastel_bb"]',
+        'tail_x0 = px0 + (px1 - px0) // 2',
+        'tail_patch = rend_bg01[py0 - 4:py1 + 4, tail_x0:px1 + 6]',
+        'clean_tail = clean_bg[py0 - 4:py1 + 4, tail_x0:px1 + 6]',
+        'max_tail_diff = int(np.abs(tail_patch.astype(np.int16) - clean_tail.astype(np.int16)).max())',
+        'assert max_tail_diff == 0, f"Expected 0 residual halo diff vs clean_bg in erased tail, got {max_tail_diff}"',
+        '',
+        '# 4b) Multistate gradient solid button: gradient preserved without flat seam + Chinese text dead-center across all 3 states',
+        'clean_plates = np.load(os.path.join(in_dir, "_clean_plates.npy"))',
+        'orig_btn = np.array(Image.open(os.path.join(in_dir, "title", "btn_mode.png")).convert("RGBA"))',
+        'rend_btn = np.array(Image.open(os.path.join(out_dir, "title", "btn_mode.png")).convert("RGBA"))',
+        'btn_meta = next(a for a in manifest["assets"] if a["rel"] == "title/btn_mode.png")',
+        'ex0, ey0, ex1, ey1 = btn_meta["regions"][0]["erase_box"]',
+        'bw, bh = meta["bw"], meta["bh"]',
+        'for s in range(3):',
+        '    orig_f = orig_btn[s * bh:(s + 1) * bh, :]',
+        '    rend_f = rend_btn[s * bh:(s + 1) * bh, :]',
+        '    plate_f = clean_plates[s]',
+        '    # Outer 3px border untouched byte-for-byte',
+        '    assert np.array_equal(orig_f[:3, :], rend_f[:3, :]), f"State {s} top border modified"',
+        '    assert np.array_equal(orig_f[-3:, :], rend_f[-3:, :]), f"State {s} bottom border modified"',
+        '    assert np.array_equal(orig_f[:, :3], rend_f[:, :3]), f"State {s} left border modified"',
+        '    assert np.array_equal(orig_f[:, -3:], rend_f[:, -3:]), f"State {s} right border modified"',
+        '    # Check restored background pixels inside erase_box (excluding rendered "窗口" glyph pixels) match gradient plate cleanly',
+        '    diff_from_plate = np.abs(rend_f[:, :, :3].astype(np.int16) - plate_f[:, :, :3].astype(np.int16)).max(axis=2)',
+        '    glyph_mask = diff_from_plate > 12',
+        '    assert int(glyph_mask[ey0:ey1, :].sum()) >= 40, f"State {s} missing rendered Chinese text glyphs"',
+        '    # Center-of-mass X of rendered Chinese text must be dead-center within frame',
+        '    gx = np.where(glyph_mask[ey0:ey1, :])[1]',
+        '    center_x = float((int(gx.min()) + int(gx.max())) / 2.0)',
+        '    assert abs(center_x - bw / 2.0) <= 4.0, f"State {s} Chinese text off-center: center_x={center_x}, expected ~{bw/2.0}"',
+        '    # Left & right exposed erased strips inside erase_box (where old wider Japanese text was erased) must match smooth gradient',
+        '    left_strip_x1 = min(int(gx.min()) - 2, ex0 + 14)',
+        '    assert left_strip_x1 > ex0 + 2, f"State {s} expected exposed left erased zone"',
+        '    strip_rend = rend_f[ey0:ey1, ex0:left_strip_x1, :3].astype(np.int16)',
+        '    strip_plate = plate_f[ey0:ey1, ex0:left_strip_x1, :3].astype(np.int16)',
+        '    max_grad_err = int(np.abs(strip_rend - strip_plate).max())',
+        '    assert max_grad_err <= 3, f"State {s} row_interp gradient error too high ({max_grad_err} > 3)"',
+        '    # Verify vertical gradient actually varies across rows (not a flat constant rectangle!)',
+        '    row_means = strip_rend[:, :, 0].mean(axis=1)',
+        '    assert float(row_means[0] - row_means[-1]) >= 4.0, f"State {s} restored strip appears flat instead of preserving vertical gradient: {row_means[0]} vs {row_means[-1]}"',
+        '',
+        '# 4c) Standalone notice card: outer background & rounded border 100% untouched byte-for-byte, interior localized',
+        'orig_card = np.array(Image.open(os.path.join(in_dir, "notice", "caution_test.png")).convert("RGBA"))',
+        'rend_card = np.array(Image.open(os.path.join(out_dir, "notice", "caution_test.png")).convert("RGBA"))',
+        'assert orig_card.shape == rend_card.shape',
+        '# Outer bands around card [100, 55, 700, 395] + border stroke untouched',
+        'assert np.array_equal(orig_card[:62, :], rend_card[:62, :]), "Card top outer/border region modified"',
+        'assert np.array_equal(orig_card[388:, :], rend_card[388:, :]), "Card bottom outer/border region modified"',
+        'assert np.array_equal(orig_card[:, :108], rend_card[:, :108]), "Card left outer/border region modified"',
+        'assert np.array_equal(orig_card[:, 692:], rend_card[:, 692:]), "Card right outer/border region modified"',
+        '# Interior pixels changed (Japanese replaced with Chinese)',
+        'interior_diff = int(np.abs(orig_card[80:360, 140:660].astype(np.int16) - rend_card[80:360, 140:660].astype(np.int16)).max())',
+        'assert interior_diff > 100, f"Expected card interior text to change after render, max diff={interior_diff}"',
+        'print("BRANCH_B_PIXELS_OK")',
+      ].join('\n');
+
+      const verifyOut = execFileSync(
+        config.pythonPath,
+        ['-c', verifyPy, inDir, workDir, renderRes.output_dir, metaPath],
+        { encoding: 'utf8', timeout: 30_000 }
+      );
+      assert.ok(verifyOut.includes('BRANCH_B_PIXELS_OK'), `Unexpected pixel verification output: ${verifyOut}`);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('40.3a Branch D (smoke-config): strictSilent default, normalization, persistence & papercup.toml override', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      assert.equal(DEFAULT_SMOKE_CONFIG.strictSilent, false);
+
+      // normalizeSmokeConfig defaults, boolean override, and non-boolean rejection
+      assert.equal(normalizeSmokeConfig({}).strictSilent, false);
+      assert.equal(normalizeSmokeConfig({ strictSilent: true }).strictSilent, true);
+      assert.equal(
+        normalizeSmokeConfig({ strictSilent: 'true' as any }, { ...DEFAULT_SMOKE_CONFIG, strictSilent: true }).strictSilent,
+        true
+      );
+
+      // saveGlobalSmokeConfig / loadGlobalSmokeConfig roundtrip
+      const savedTrue = saveGlobalSmokeConfig({ strictSilent: true }, homeDir);
+      assert.equal(savedTrue.strictSilent, true);
+      assert.equal(loadGlobalSmokeConfig(homeDir).strictSilent, true);
+
+      const savedFalse = saveGlobalSmokeConfig({ strictSilent: false }, homeDir);
+      assert.equal(savedFalse.strictSilent, false);
+      assert.equal(loadGlobalSmokeConfig(homeDir).strictSilent, false);
+
+      // Workspace papercup.toml [vn.smoke] strict_silent = true overrides global false
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nstrict_silent = true\n', 'utf8');
+      const wsOverrideSnake = loadWorkspaceSmokeOverride(ws);
+      assert.equal(wsOverrideSnake?.strictSilent, true);
+      assert.equal(mergeSmokeConfig(savedFalse, wsOverrideSnake).strictSilent, true);
+      assert.equal(getSmokeConfigState(ws, homeDir).effective.strictSilent, true);
+
+      // CamelCase strictSilent = false overrides global true
+      saveGlobalSmokeConfig({ strictSilent: true }, homeDir);
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nstrictSilent = false\n', 'utf8');
+      const wsOverrideCamel = loadWorkspaceSmokeOverride(ws);
+      assert.equal(wsOverrideCamel?.strictSilent, false);
+      assert.equal(getSmokeConfigState(ws, homeDir).effective.strictSilent, false);
+    });
+  });
+
+  it('40.3b Branch D (smoke.ts & smoke-live.ts): Win32 C# Add-Type/PS5.1 AST, strictSilent guards, input.ignored_background warning & LiveSmokeController forwarding', async () => {
+    const nativeCs = extractWin32SmokeNativeCSharp();
+    const smokePs1 = getWindowsSmokeDriverSource();
+    const livePs1 = buildWin32LiveSmokeDriverScript();
+
+    // 1) C# [PaperCupSmoke.Native] timing, right-click & foreground safety contracts
+    assert.ok(nativeCs.includes('public static void PostRightClick('), 'Missing PostRightClick in PaperCupSmoke.Native');
+    assert.ok(nativeCs.includes('public static void ForegroundClick('), 'Missing ForegroundClick alias');
+    assert.ok(nativeCs.includes('public static void ForegroundKey('), 'Missing ForegroundKey alias');
+    assert.ok(nativeCs.includes('public static void SendForegroundRightClick('), 'Missing SendForegroundRightClick');
+    assert.ok(nativeCs.includes('AttachThreadInput'), 'TryBringToForeground must use AttachThreadInput');
+    assert.ok(nativeCs.includes('IsPointOnTargetWindow'), 'Foreground click must guard with IsPointOnTargetWindow');
+    assert.ok(nativeCs.includes('GetForegroundWindow() == hwnd'), 'TryBringToForeground must verify foreground activation');
+
+    // Split SendInput(1, ...) with non-zero hold durations (65ms key, 80ms mouse, 120ms hover)
+    assert.ok(
+      nativeCs.includes('SendInput(1, down, Marshal.SizeOf(typeof(INPUT)))') &&
+        nativeCs.includes('SendInput(1, up, Marshal.SizeOf(typeof(INPUT)))'),
+      'SendForegroundKey / SendMouseClickInputs must split DOWN and UP into separate SendInput(1, ...) calls'
+    );
+    assert.ok(nativeCs.includes('System.Threading.Thread.Sleep(65);'), 'Expected 65ms hold duration in PostClick/SendForegroundKey');
+    assert.ok(nativeCs.includes('System.Threading.Thread.Sleep(60);'), 'Expected 60ms hold/hover duration in PostKey/PostClick');
+    assert.ok(nativeCs.includes('System.Threading.Thread.Sleep(80);'), 'Expected 80ms mouse button hold in SendMouseClickInputs');
+    assert.ok(nativeCs.includes('System.Threading.Thread.Sleep(120);'), 'Expected 120ms hover delay before foreground click');
+
+    // 2) PowerShell driver strictSilent parameters & guards
+    assert.ok(smokePs1.includes('[int]$StrictSilent = 0'), 'WINDOWS_SMOKE_DRIVER_PS1 must declare [int]$StrictSilent = 0');
+    assert.ok(smokePs1.includes('$StrictSilent -eq 1'), 'WINDOWS_SMOKE_DRIVER_PS1 must guard foreground fallback branches with $StrictSilent -eq 1');
+    assert.ok(smokePs1.includes('inputIgnoredBackground = [bool]$inputIgnoredBackground'), 'WINDOWS_SMOKE_DRIVER_PS1 must emit inputIgnoredBackground');
+
+    assert.ok(livePs1.includes('[int]$StrictSilent = 0'), 'Live smoke driver must declare [int]$StrictSilent = 0');
+    assert.ok(livePs1.includes('function Get-QuickFrameHash('), 'Live smoke driver must define Get-QuickFrameHash');
+    assert.ok(livePs1.includes('$effectiveStrict'), 'Live smoke driver must compute per-action/default $effectiveStrict');
+    assert.ok(livePs1.includes('inputIgnoredBackground = $ignoredBg'), 'Live smoke driver must emit inputIgnoredBackground');
+    assert.ok(
+      livePs1.includes('[PaperCupSmoke.Native]::ForegroundClick(') &&
+        livePs1.includes('[PaperCupSmoke.Native]::SendForegroundRightClick(') &&
+        livePs1.includes('[PaperCupSmoke.Native]::ForegroundKey('),
+      'Live smoke driver must call ForegroundClick, SendForegroundRightClick, and ForegroundKey'
+    );
+
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      // 3) Windows PowerShell 5.1 AST + real C# Add-Type compilation verification
+      if (process.platform === 'win32') {
+        const smokePs1Path = path.join(root, '_smoke_40_3.ps1');
+        const livePs1Path = path.join(root, '_live_40_3.ps1');
+        const csPath = path.join(root, '_native_40_3.cs');
+        writeWindowsSmokeDriverScript(smokePs1Path);
+        fs.writeFileSync(livePs1Path, '\uFEFF' + livePs1, 'utf8');
+        fs.writeFileSync(csPath, nativeCs, 'utf8');
+
+        const checkerPath = path.join(root, 'check_40_3.ps1');
+        fs.writeFileSync(
+          checkerPath,
+          [
+            'param([string]$SmokePath, [string]$LivePath, [string]$CsPath)',
+            '$ErrorActionPreference = "Stop"',
+            'foreach ($p in @($SmokePath, $LivePath)) {',
+            '  $raw = Get-Content -LiteralPath $p -Raw -Encoding UTF8',
+            '  $tokens = $null; $errors = $null',
+            '  $ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
+            '  if ($errors -and $errors.Count -gt 0) { throw ("PS_PARSE_ERR(" + $p + "): " + ($errors | ForEach-Object { $_.Message } | Out-String)) }',
+            '  $hasStrict = @($ast.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -eq "StrictSilent" }).Count -eq 1',
+            '  if (-not $hasStrict) { throw ("MISSING_STRICT_SILENT_PARAM:" + $p) }',
+            '}',
+            '$csRaw = Get-Content -LiteralPath $CsPath -Raw -Encoding UTF8',
+            'Add-Type -TypeDefinition $csRaw -ReferencedAssemblies System.Drawing | Out-Null',
+            '$t = [PaperCupSmoke.Native]',
+            'foreach ($m in @("PostClick", "PostRightClick", "PostKey", "SendForegroundClick", "SendForegroundRightClick", "SendForegroundKey", "ForegroundClick", "ForegroundKey")) {',
+            '  if ($null -eq $t.GetMethod($m)) { throw ("MISSING_CS_METHOD:" + $m) }',
+            '}',
+            'Write-Output "PS51_AST_AND_CS_OK"',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+        const psOut = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            checkerPath,
+            '-SmokePath',
+            smokePs1Path,
+            '-LivePath',
+            livePs1Path,
+            '-CsPath',
+            csPath,
+          ],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        ).trim();
+        assert.equal(psOut, 'PS51_AST_AND_CS_OK', `Unexpected PS5.1 AST + Add-Type output: ${psOut}`);
+      }
+
+      // 4) evaluateSmokeRules emits warning input.ignored_background when inputIgnoredBackground === true (and omits when false)
+      const framePngPath = path.join(root, 'frame_40_3.png');
+      fs.writeFileSync(
+        framePngPath,
+        buildTestPng(32, 24, 2, (x, y) => (y < 12 ? [40, 60, 120] : [220, 210, 170 + (x % 20)]))
+      );
+
+      const ignoredEval = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          inputMode: 'background',
+          inputIgnoredBackground: true,
+          frames: [{ label: 'title', step: 0, path: framePngPath, hash: 'h_bg', width: 32, height: 24 }],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        smokeMode: 'boot',
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      const bgWarn = ignoredEval.findings.find((f) => f.ruleId === 'input.ignored_background');
+      assert.ok(bgWarn, `Expected input.ignored_background warning, got: ${JSON.stringify(ignoredEval.findings)}`);
+      assert.equal(bgWarn!.severity, 'warning');
+      assert.equal(ignoredEval.findings.filter((f) => f.severity === 'error').length, 0);
+
+      const normalEval = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          inputMode: 'background',
+          inputIgnoredBackground: false,
+          frames: [{ label: 'title', step: 0, path: framePngPath, hash: 'h_bg', width: 32, height: 24 }],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: false,
+        visionEnabled: true,
+        smokeMode: 'boot',
+        visionInspection: { status: 'checked', defects: [] },
+      });
+      assert.equal(
+        normalEval.findings.some((f) => f.ruleId === 'input.ignored_background'),
+        false,
+        'Must NOT emit input.ignored_background when inputIgnoredBackground is false'
+      );
+
+      // 5) LiveSmokeController forwards strictSilent from config into driverFactory AND per-action strictSilent into driver.sendInput
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'papercup.toml'), '[vn.smoke]\nstrict_silent = true\n', 'utf8');
+
+      const TINY_PNG_BYTES = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+        'base64'
+      );
+      const launchParamsLog: LiveSmokeDriverLaunchParams[] = [];
+      const sentInputsLog: Array<Exclude<LiveSmokeInputAction, { type: 'capture' }>> = [];
+      const mockFactory: LiveSmokeDriverFactory = (params) => {
+        launchParamsLog.push(params);
+        return {
+          ready: Promise.resolve({ pid: 5151, windowTitle: 'StrictSilent VN', width: 800, height: 600 }),
+          async capture(format) {
+            return {
+              buffer: TINY_PNG_BYTES,
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              width: 800,
+              height: 600,
+              captureMethod: 'printwindow',
+              uniform: false,
+              hash: 'h_live_strict',
+              windowTitle: 'StrictSilent VN',
+            };
+          },
+          async sendInput(action) {
+            sentInputsLog.push(action);
+          },
+          async stop() {},
+          onExit() {
+            return () => {};
+          },
+        };
+      };
+
+      const controller = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        driverFactory: mockFactory,
+      });
+      try {
+        await controller.start({ mode: 'raw' });
+        assert.equal(launchParamsLog.length, 1);
+        assert.equal(
+          launchParamsLog[0].strictSilent,
+          true,
+          'LiveSmokeController.start must forward effective strictSilent=true from config to driverFactory'
+        );
+
+        await controller.sendInput({
+          type: 'click',
+          xNorm: 0.5,
+          yNorm: 0.6,
+          button: 'left',
+          foreground: false,
+          strictSilent: true,
+        });
+        assert.equal(
+          sentInputsLog[0]?.strictSilent,
+          true,
+          `LiveSmokeController.sendInput(click) must forward strictSilent=true to driver.sendInput, got: ${JSON.stringify(sentInputsLog[0])}`
+        );
+
+        await controller.sendInput({
+          type: 'key',
+          key: 'enter',
+          foreground: false,
+          strictSilent: false,
+        });
+        assert.equal(
+          sentInputsLog[1]?.strictSilent,
+          false,
+          `LiveSmokeController.sendInput(key) must forward strictSilent=false to driver.sendInput, got: ${JSON.stringify(sentInputsLog[1])}`
+        );
+      } finally {
+        await controller.stop();
+      }
+    });
+  });
+});
+
+/* ========================= 41. Near-Duplicate Panel Deduplication & Smoke Sleep-Prevention ========================= */
+
+describe('41. Near-duplicate panel deduplication in ui_localize.py & Win32 smoke sleep-prevention contract', () => {
+  it('41.1 _deduplicate_near_identical_panels & _recover_consensus_bg eliminate duplicate-variant ghosting without merging sparse tabs or blank canvases', () => {
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must resolve a valid directory');
+    const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
+
+    const pyTest = [
+      'import importlib.util, sys',
+      'import numpy as np',
+      'from PIL import Image, ImageDraw',
+      '',
+      'spec = importlib.util.spec_from_file_location("ui_localize", sys.argv[1])',
+      'mod = importlib.util.module_from_spec(spec)',
+      'spec.loader.exec_module(mod)',
+      '',
+      'font_path = mod.resolve_cjk_font_path("sans")',
+      'f_txt = mod.load_font(font_path, 22, weight=700)',
+      'f_small = mod.load_font(font_path, 16, weight=700)',
+      '',
+      'H, W = 450, 800',
+      '# Smooth micro-textured canvas (soft gradient) + shared 6px outer frame common to all sibling panels',
+      'yy, xx = np.indices((H, W))',
+      'base_canvas = np.zeros((H, W, 3), dtype=np.uint8)',
+      'base_canvas[:, :, 0] = np.clip(np.round(238 - yy * 0.03 + xx * 0.01), 0, 255).astype(np.uint8)',
+      'base_canvas[:, :, 1] = np.clip(np.round(236 - yy * 0.02), 0, 255).astype(np.uint8)',
+      'base_canvas[:, :, 2] = np.clip(np.round(228 + yy * 0.02 - xx * 0.005), 0, 255).astype(np.uint8)',
+      '',
+      'def make_panel(labels=None, with_frame=True):',
+      '    arr = base_canvas.copy()',
+      '    if with_frame:',
+      '        arr[:6, :, :] = [90, 72, 118]',
+      '        arr[-6:, :, :] = [90, 72, 118]',
+      '        arr[:, :6, :] = [90, 72, 118]',
+      '        arr[:, -6:, :] = [90, 72, 118]',
+      '    if not labels:',
+      '        return arr',
+      '    im = Image.fromarray(arr, "RGB")',
+      '    d = ImageDraw.Draw(im)',
+      '    for x, y, txt, color, fnt in labels:',
+      '        d.text((x, y), txt, font=fnt, fill=color)',
+      '    return np.array(im, dtype=np.uint8)',
+      '',
+      'dark_ink = (48, 36, 72)',
+      'light_pastel = (255, 198, 242)  # light pastel text close in luminance to canvas',
+      '',
+      '# 1) Positive case: [bg01, bg02, bg03, bg03_tr] -> deduplicates bg03_tr -> 3 reps -> 0 ghosting in clean_bg',
+      'bg01 = make_panel([(80, 70, "画面モード設定", dark_ink, f_txt)])',
+      'bg02 = make_panel([(420, 180, "サウンド音量調整", dark_ink, f_txt)])',
+      'bg03_labels = [',
+      '    (80, 280, "テキスト表示速度の調整", dark_ink, f_txt),',
+      '    (80, 330, "メッセージ枠の透明度設定", light_pastel, f_txt),',
+      ']',
+      'bg03 = make_panel(bg03_labels)',
+      '# Near-identical trial copy of bg03: identical main labels + tiny extra trial badge in corner',
+      'bg03_tr = make_panel(bg03_labels + [(660, 48, "TRIAL", dark_ink, f_small)])',
+      '',
+      'deduped = mod._deduplicate_near_identical_panels([bg01, bg02, bg03, bg03_tr])',
+      'assert len(deduped) == 3, f"Expected [bg01, bg02, bg03, bg03_tr] to deduplicate to 3 reps, got {len(deduped)}"',
+      'assert np.array_equal(deduped[0], bg01)',
+      'assert np.array_equal(deduped[1], bg02)',
+      'assert np.array_equal(deduped[2], bg03)',
+      '',
+      'clean_bg = mod._recover_consensus_bg([bg01, bg02, bg03, bg03_tr])',
+      'assert clean_bg.shape == (H, W, 3) and clean_bg.dtype == np.uint8',
+      '# Verify ZERO ghost residue in both dark and light-pastel text zones of bg03/bg03_tr',
+      'dark_zone_diff = int(np.abs(clean_bg[272:316, 72:420].astype(np.int16) - base_canvas[272:316, 72:420].astype(np.int16)).max())',
+      'light_zone_diff = int(np.abs(clean_bg[322:366, 72:440].astype(np.int16) - base_canvas[322:366, 72:440].astype(np.int16)).max())',
+      'assert dark_zone_diff == 0, f"Expected 0 residual diff in bg03 dark text zone, got {dark_zone_diff}"',
+      'assert light_zone_diff == 0, f"Expected 0 residual diff in bg03 light pastel text zone, got {light_zone_diff}"',
+      '# Clean interior canvas outside text regions must also match base_canvas with 0 diff',
+      'clean_mid_diff = int(np.abs(clean_bg[120:170, 120:360].astype(np.int16) - base_canvas[120:170, 120:360].astype(np.int16)).max())',
+      'assert clean_mid_diff == 0, f"Expected 0 diff in untouched interior canvas, got {clean_mid_diff}"',
+      '',
+      '# 2) Negative case: 3 sparse distinct tabs (97%+ identical globally) with non-overlapping text -> MUST keep all 3',
+      'sp0 = make_panel([(90, 90, "画面設定", dark_ink, f_txt)])',
+      'sp1 = make_panel([(420, 210, "音声設定", dark_ink, f_txt)])',
+      'sp2 = make_panel([(220, 340, "操作設定", dark_ink, f_txt)])',
+      'for a, b in ((sp0, sp1), (sp1, sp2), (sp0, sp2)):',
+      '    same_ratio = float(np.mean(np.all(a == b, axis=2)))',
+      '    assert same_ratio >= 0.97, f"Expected sparse panels to be >= 97% identical globally, got {same_ratio:.4f}"',
+      'sparse_deduped = mod._deduplicate_near_identical_panels([sp0, sp1, sp2])',
+      'assert len(sparse_deduped) == 3, f"Sparse distinct tabs must NOT be falsely merged, got {len(sparse_deduped)}"',
+      '',
+      '# 3) Boundary case A: 2 pure blank canvases + 1 text panel -> MUST keep both blank canvases as voters',
+      'blank1 = make_panel(None)',
+      'blank2 = make_panel(None)',
+      'with_text = make_panel([(120, 160, "既読スキップ設定", dark_ink, f_txt)])',
+      'blank_deduped = mod._deduplicate_near_identical_panels([blank1, blank2, with_text])',
+      'assert len(blank_deduped) == 3, f"Pure blank canvases must be preserved as voters, got {len(blank_deduped)}"',
+      'blank_clean = mod._recover_consensus_bg([blank1, blank2, with_text])',
+      'blank_text_diff = int(np.abs(blank_clean[152:196, 112:380].astype(np.int16) - base_canvas[152:196, 112:380].astype(np.int16)).max())',
+      'assert blank_text_diff == 0, f"Expected 0 diff when 2 blank canvases outvote 1 text panel, got {blank_text_diff}"',
+      '',
+      '# 4) Boundary case B1: 3 completely identical text panels -> safe return & clean_bg completes without error',
+      'ident_panel = make_panel([(100, 140, "システム設定メニュー", dark_ink, f_txt)])',
+      'ident_list = [ident_panel.copy(), ident_panel.copy(), ident_panel.copy()]',
+      'ident_deduped = mod._deduplicate_near_identical_panels(ident_list)',
+      'assert len(ident_deduped) >= 2, f"Expected safe >=2 panels for identical copies, got {len(ident_deduped)}"',
+      'ident_clean = mod._recover_consensus_bg(ident_list)',
+      'assert ident_clean.shape == (H, W, 3) and ident_clean.dtype == np.uint8',
+      '',
+      '# 5) Boundary case B2: 4 near-identical copies where 3 are identical and 1 shifts by 2px (would collapse to 1 rep < 2) -> safe fallback to original list',
+      'shift_base = make_panel([(100, 140, "システム設定メニュー", dark_ink, f_txt), (100, 200, "メッセージ速度設定", dark_ink, f_txt)])',
+      'shift_var = make_panel([(102, 140, "システム設定メニュー", dark_ink, f_txt), (102, 200, "メッセージ速度設定", dark_ink, f_txt)])',
+      'all_near_dup = [shift_base.copy(), shift_base.copy(), shift_base.copy(), shift_var]',
+      'fallback_deduped = mod._deduplicate_near_identical_panels(all_near_dup)',
+      'assert len(fallback_deduped) >= 2, f"Expected <2 fallback to preserve original list, got {len(fallback_deduped)}"',
+      'fallback_clean = mod._recover_consensus_bg(all_near_dup)',
+      'assert fallback_clean.shape == (H, W, 3) and fallback_clean.dtype == np.uint8',
+      '',
+      'print("SUITE_41_DEDUP_OK")',
+    ].join('\n');
+
+    const pyOut = execFileSync(config.pythonPath, ['-c', pyTest, scriptPath], {
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    assert.ok(pyOut.includes('SUITE_41_DEDUP_OK'), `Unexpected dedup test output: ${pyOut}`);
+  });
+
+  it('41.2 smoke.ts & smoke-live.ts enforce SetThreadExecutionState PreventSystemSleep/RestoreSystemSleep in try/finally and pass live Win32 verification', async () => {
+    const nativeCs = extractWin32SmokeNativeCSharp();
+    const smokePs1 = getWindowsSmokeDriverSource();
+    const livePs1 = buildWin32LiveSmokeDriverScript();
+
+    // 1) C# P/Invoke, constants & helper declarations
+    assert.ok(
+      nativeCs.includes('public const uint ES_SYSTEM_REQUIRED = 0x00000001;'),
+      'Missing ES_SYSTEM_REQUIRED constant in PaperCupSmoke.Native'
+    );
+    assert.ok(
+      nativeCs.includes('public const uint ES_DISPLAY_REQUIRED = 0x00000002;'),
+      'Missing ES_DISPLAY_REQUIRED constant in PaperCupSmoke.Native'
+    );
+    assert.ok(
+      nativeCs.includes('public const uint ES_CONTINUOUS = 0x80000000;'),
+      'Missing ES_CONTINUOUS constant in PaperCupSmoke.Native'
+    );
+    assert.ok(
+      nativeCs.includes('public static extern uint SetThreadExecutionState(uint esFlags);'),
+      'Missing SetThreadExecutionState P/Invoke in PaperCupSmoke.Native'
+    );
+    assert.ok(
+      nativeCs.includes('public static uint PreventSystemSleep()') &&
+        nativeCs.includes('SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)'),
+      'PreventSystemSleep() must call SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)'
+    );
+    assert.ok(
+      nativeCs.includes('public static uint RestoreSystemSleep()') &&
+        nativeCs.includes('SetThreadExecutionState(ES_CONTINUOUS)'),
+      'RestoreSystemSleep() must call SetThreadExecutionState(ES_CONTINUOUS)'
+    );
+
+    // 2) Structural try / finally placement assertions in BOTH batch smoke driver and live smoke driver
+    const assertSleepGuards = (label: string, script: string) => {
+      const preventCall = '[PaperCupSmoke.Native]::PreventSystemSleep() | Out-Null';
+      const restoreCall = '[PaperCupSmoke.Native]::RestoreSystemSleep() | Out-Null';
+      const preventIdx = script.indexOf(preventCall);
+      const restoreIdx = script.indexOf(restoreCall);
+      assert.ok(preventIdx > 0, `${label} must call PreventSystemSleep()`);
+      assert.ok(restoreIdx > preventIdx, `${label} must call RestoreSystemSleep() after PreventSystemSleep()`);
+
+      const tryBeforePrevent = script.lastIndexOf('try {', preventIdx);
+      assert.ok(
+        tryBeforePrevent >= 0 && preventIdx - tryBeforePrevent < 120,
+        `${label} must call PreventSystemSleep() immediately inside the main try { block`
+      );
+
+      const finallyBeforeRestore = script.lastIndexOf('} finally {', restoreIdx);
+      assert.ok(
+        finallyBeforeRestore > preventIdx && restoreIdx - finallyBeforeRestore < 120,
+        `${label} must call RestoreSystemSleep() inside the } finally { cleanup block`
+      );
+    };
+
+    assertSleepGuards('WINDOWS_SMOKE_DRIVER_PS1', smokePs1);
+    assertSleepGuards('buildWin32LiveSmokeDriverScript()', livePs1);
+
+    // 3) Real Windows PowerShell 5.1 AST + Add-Type + live SetThreadExecutionState state transition test
+    if (process.platform === 'win32') {
+      await withTempWorkspace(async ({ root }) => {
+        const smokePs1Path = path.join(root, '_smoke_41_2.ps1');
+        const livePs1Path = path.join(root, '_live_41_2.ps1');
+        const csPath = path.join(root, '_native_41_2.cs');
+        writeWindowsSmokeDriverScript(smokePs1Path);
+        fs.writeFileSync(livePs1Path, '\uFEFF' + livePs1, 'utf8');
+        fs.writeFileSync(csPath, nativeCs, 'utf8');
+
+        const checkerPath = path.join(root, 'check_41_2.ps1');
+        fs.writeFileSync(
+          checkerPath,
+          [
+            'param([string]$SmokePath, [string]$LivePath, [string]$CsPath)',
+            '$ErrorActionPreference = "Stop"',
+            'foreach ($p in @($SmokePath, $LivePath)) {',
+            '  $raw = Get-Content -LiteralPath $p -Raw -Encoding UTF8',
+            '  $tokens = $null; $errors = $null',
+            '  $ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
+            '  if ($errors -and $errors.Count -gt 0) { throw ("PS_PARSE_ERR(" + $p + "): " + ($errors | ForEach-Object { $_.Message } | Out-String)) }',
+            '}',
+            '$csRaw = Get-Content -LiteralPath $CsPath -Raw -Encoding UTF8',
+            'Add-Type -TypeDefinition $csRaw -ReferencedAssemblies System.Drawing | Out-Null',
+            '$r1 = [uint32][PaperCupSmoke.Native]::PreventSystemSleep()',
+            '$r2 = [uint32][PaperCupSmoke.Native]::RestoreSystemSleep()',
+            '$r3 = [uint32][PaperCupSmoke.Native]::RestoreSystemSleep()',
+            'if ($r1 -eq [uint32]0) { throw "PREVENT_RETURNED_ZERO" }',
+            '$expectedActive = [Convert]::ToUInt32("80000003", 16)',
+            '$expectedIdle = [Convert]::ToUInt32("80000000", 16)',
+            '$constMask = [uint32]([PaperCupSmoke.Native]::ES_CONTINUOUS -bor [PaperCupSmoke.Native]::ES_SYSTEM_REQUIRED -bor [PaperCupSmoke.Native]::ES_DISPLAY_REQUIRED)',
+            'if ($constMask -ne $expectedActive) { throw ("CONST_MASK_MISMATCH:0x" + $constMask.ToString("X8")) }',
+            'if (($r2 -band $expectedActive) -ne $expectedActive) {',
+            '  throw ("FIRST_RESTORE_PREV_STATE_MISMATCH:0x" + $r2.ToString("X8"))',
+            '}',
+            'if ($r3 -ne $expectedIdle) {',
+            '  throw ("SECOND_RESTORE_PREV_STATE_MISMATCH:0x" + $r3.ToString("X8"))',
+            '}',
+            'Write-Output ("SLEEP_GUARD_OK:0x" + $r1.ToString("X8") + ":0x" + $r2.ToString("X8") + ":0x" + $r3.ToString("X8"))',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+
+        const psOut = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            checkerPath,
+            '-SmokePath',
+            smokePs1Path,
+            '-LivePath',
+            livePs1Path,
+            '-CsPath',
+            csPath,
+          ],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        ).trim();
+        assert.ok(
+          psOut.startsWith('SLEEP_GUARD_OK:'),
+          `Unexpected PowerShell 5.1 AST / SetThreadExecutionState output: ${psOut}`
+        );
+      });
+    }
+  });
+});
+
+/* ========================= 42. Built-in RPG Maker MV / MZ Engine Contracts ========================= */
+
+describe('42. Built-in RPG Maker MV / MZ Engine Contracts', () => {
+  interface RpgmFixtureOptions {
+    variant: 'mv' | 'mz';
+    encryptionKey?: string;
+    hasEncryptedImages?: boolean;
+    hasEncryptedAudio?: boolean;
+    fallbackFonts?: string;
+    mainFontFilename?: string;
+    includePluginClues?: boolean;
+    extraMap1Events?: unknown[];
+    extraMap2Events?: unknown[];
+    commonEvents?: unknown[];
+    troops?: unknown[];
+  }
+
+  function writeJson(filePath: string, data: unknown): void {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+  }
+
+  function writeLocalizationToml(ws: string, targetLang = 'zh-CN'): void {
+    const toml = [
+      '[vn.localization]',
+      'narrative_pov = "third"',
+      'source_lang = "ja"',
+      `target_lang = ${JSON.stringify(targetLang)}`,
+      'max_len_ratio = 0',
+      'max_len_abs = 0',
+      'require_glossary = false',
+      'residue_check = true',
+      '',
+    ].join('\n');
+    fs.writeFileSync(path.join(ws, 'papercup.toml'), toml, 'utf8');
+  }
+
+  function createSyntheticRpgmWorkspace(ws: string, opts: RpgmFixtureOptions): {
+    dataDir: string;
+    jsDir: string;
+    fontsDir: string;
+    dataRel: string;
+  } {
+    const isMv = opts.variant === 'mv';
+    const contentRoot = isMv ? path.join(ws, 'www') : ws;
+    const dataDir = path.join(contentRoot, 'data');
+    const jsDir = path.join(contentRoot, 'js');
+    const fontsDir = path.join(contentRoot, 'fonts');
+    const dataRel = isMv ? 'www/data' : 'data';
+
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(jsDir, { recursive: true });
+    fs.mkdirSync(fontsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'Game.exe'), Buffer.alloc(512, 0x4d));
+    writeJson(path.join(ws, 'package.json'), {
+      name: `synthetic-${opts.variant}`,
+      main: isMv ? 'www/index.html' : 'index.html',
+    });
+    fs.writeFileSync(path.join(contentRoot, 'index.html'), '<!doctype html><html></html>\n', 'utf8');
+    fs.writeFileSync(
+      path.join(jsDir, isMv ? 'rpg_core.js' : 'rmmz_core.js'),
+      '// synthetic rpg maker core stub\n',
+      'utf8'
+    );
+
+    if (isMv) {
+      const mainFont = opts.mainFontFilename ?? 'mplus-1m-regular.ttf';
+      fs.writeFileSync(
+        path.join(fontsDir, 'gamefont.css'),
+        `@font-face { font-family: GameFont; src: url("${mainFont}"); }\n`,
+        'utf8'
+      );
+      fs.writeFileSync(path.join(fontsDir, mainFont), Buffer.from('SYNTHETIC_TTF_STUB'));
+    } else {
+      const mainFont = opts.mainFontFilename ?? 'mplus-1m-regular.woff';
+      fs.writeFileSync(path.join(fontsDir, mainFont), Buffer.from('wOFF_SYNTHETIC_STUB'));
+    }
+
+    const pluginsEntries = opts.includePluginClues
+      ? [
+          {
+            name: 'CustomHudPlugin',
+            status: true,
+            description: 'Synthetic HUD plugin',
+            parameters: {
+              headerLabel: 'カスタム画面タイトル',
+              nestedJson: JSON.stringify({ subTitle: 'サブメニュー表示' }),
+              numericFlag: '1',
+            },
+          },
+          {
+            name: 'DisabledPlugin',
+            status: false,
+            description: 'Should be ignored',
+            parameters: {
+              unusedLabel: '無効プラグイン文字列',
+            },
+          },
+        ]
+      : [];
+    fs.writeFileSync(
+      path.join(jsDir, 'plugins.js'),
+      `// Generated by RPG Maker.\nvar $plugins =\n${JSON.stringify(pluginsEntries, null, 2)};\n`,
+      'utf8'
+    );
+
+    const systemObj: Record<string, unknown> = {
+      gameTitle: '合成RPGテスト',
+      currencyUnit: 'ゴールド',
+      startMapId: 1,
+      hasEncryptedImages: Boolean(opts.hasEncryptedImages),
+      hasEncryptedAudio: Boolean(opts.hasEncryptedAudio),
+      ...(opts.encryptionKey !== undefined ? { encryptionKey: opts.encryptionKey } : {}),
+      switches: ['', '内部スイッチ禁止抽出'],
+      variables: ['', '内部変数禁止抽出'],
+      elements: ['', '炎属性'],
+      skillTypes: ['', '魔法'],
+      weaponTypes: ['', '剣'],
+      armorTypes: ['', '盾'],
+      equipTypes: ['', '武器'],
+      terms: {
+        basic: ['レベル', 'Lv'],
+        commands: ['戦う', '逃げる'],
+        params: ['最大ＨＰ', '攻撃力'],
+        messages: {
+          actionFailure: '%1には効かなかった！',
+          alwaysDash: '常時ダッシュ',
+        },
+      },
+    };
+    if (!isMv) {
+      systemObj.advanced = {
+        mainFontFilename: opts.mainFontFilename ?? 'mplus-1m-regular.woff',
+        fallbackFonts: opts.fallbackFonts ?? 'Verdana, sans-serif',
+      };
+    }
+    writeJson(path.join(dataDir, 'System.json'), systemObj);
+
+    writeJson(path.join(dataDir, 'MapInfos.json'), [
+      null,
+      { id: 1, name: '内部マップ情報名禁止抽出01', parentId: 0, order: 1 },
+      { id: 2, name: '内部マップ情報名禁止抽出02', parentId: 0, order: 2 },
+    ]);
+
+    const defaultMap1Events = opts.extraMap1Events ?? [
+      null,
+      {
+        id: 1,
+        name: 'EV001',
+        pages: [
+          {
+            list: [
+              { code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2, isMv ? '' : 'エリス'] },
+              {
+                code: 401,
+                indent: 0,
+                parameters: [isMv ? '\\n<アリス>おはようございます。' : 'おはようございます。'],
+              },
+              { code: 401, indent: 0, parameters: ['今日もいい天気ですね。'] },
+              { code: 0, indent: 0, parameters: [] },
+            ],
+          },
+        ],
+      },
+    ];
+    writeJson(path.join(dataDir, 'Map001.json'), {
+      displayName: '始まりの広場',
+      note: '<MapNote: マップノート禁止抽出>',
+      events: defaultMap1Events,
+    });
+
+    if (opts.extraMap2Events) {
+      writeJson(path.join(dataDir, 'Map002.json'), {
+        displayName: '北の森林',
+        note: '<MapNote2: マップ2ノート禁止抽出>',
+        events: opts.extraMap2Events,
+      });
+    }
+
+    writeJson(
+      path.join(dataDir, 'CommonEvents.json'),
+      opts.commonEvents ?? [
+        null,
+        {
+          id: 1,
+          name: 'CE001',
+          list: [
+            { code: 101, indent: 0, parameters: ['', 0, 0, 2, isMv ? '' : 'エリス'] },
+            { code: 401, indent: 0, parameters: ['コモンイベントの案内です。'] },
+            { code: 0, indent: 0, parameters: [] },
+          ],
+        },
+      ]
+    );
+
+    writeJson(
+      path.join(dataDir, 'Troops.json'),
+      opts.troops ?? [
+        null,
+        {
+          id: 1,
+          name: 'Slime*2',
+          pages: [
+            {
+              list: [
+                { code: 101, indent: 0, parameters: ['', 0, 0, 2, ''] },
+                { code: 401, indent: 0, parameters: ['敵が襲いかかってきた！'] },
+                { code: 0, indent: 0, parameters: [] },
+              ],
+            },
+          ],
+        },
+      ]
+    );
+
+    writeJson(path.join(dataDir, 'Actors.json'), [
+      null,
+      {
+        id: 1,
+        name: 'リード',
+        nickname: '見習い騎士',
+        profile: '旅を始めたばかりの若者。',
+        note: '<ActorNote: アクターノート禁止抽出>',
+      },
+    ]);
+    writeJson(path.join(dataDir, 'Classes.json'), [
+      null,
+      { id: 1, name: '勇者', note: '<ClassNote: クラスノート禁止抽出>' },
+    ]);
+    writeJson(path.join(dataDir, 'Skills.json'), [
+      null,
+      {
+        id: 1,
+        name: 'ファイア',
+        description: '炎で敵単体を焼く。',
+        message1: 'は%1を唱えた！',
+        message2: '辺りが炎に包まれた！',
+        note: '<SkillNote: スキルノート禁止抽出>',
+      },
+    ]);
+    writeJson(path.join(dataDir, 'Items.json'), [
+      null,
+      { id: 1, name: 'ポーション', description: 'ＨＰを少し回復する。', note: '<ItemNote: アイテムノート禁止抽出>' },
+    ]);
+    writeJson(path.join(dataDir, 'Weapons.json'), [
+      null,
+      { id: 1, name: '鉄の剣', description: '扱いやすい剣。', note: '<WeaponNote: 武器ノート禁止抽出>' },
+    ]);
+    writeJson(path.join(dataDir, 'Armors.json'), [
+      null,
+      { id: 1, name: '木の盾', description: '軽い盾。', note: '<ArmorNote: 防具ノート禁止抽出>' },
+    ]);
+    writeJson(path.join(dataDir, 'Enemies.json'), [
+      null,
+      { id: 1, name: 'スライム', note: '<EnemyNote: 敵ノート禁止抽出>' },
+    ]);
+    writeJson(path.join(dataDir, 'States.json'), [
+      null,
+      {
+        id: 1,
+        name: '毒',
+        message1: 'は毒にかかった！',
+        message2: 'は毒に侵された！',
+        message3: 'は毒に苦しんでいる！',
+        message4: 'の毒が治った！',
+        note: '<StateNote: ステートノート禁止抽出>',
+      },
+    ]);
+
+    return { dataDir, jsDir, fontsDir, dataRel };
+  }
+
+  it('42.1 detection, packed NW.js triage, exe priority, plugin clues & encryptionKey security hygiene', async () => {
+    const SECRET_KEY = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
+
+    // 1) Valid MV detection + plugin/script non-ASCII clues + encryptionKey hygiene
+    await withTempWorkspace(async ({ ws }) => {
+      createSyntheticRpgmWorkspace(ws, {
+        variant: 'mv',
+        encryptionKey: SECRET_KEY,
+        hasEncryptedImages: true,
+        hasEncryptedAudio: true,
+        includePluginClues: true,
+        extraMap1Events: [
+          null,
+          {
+            id: 1,
+            name: 'EV001',
+            pages: [
+              {
+                list: [
+                  { code: 101, indent: 0, parameters: ['', 0, 0, 2] },
+                  { code: 401, indent: 0, parameters: ['こんにちは、冒険者さん。'] },
+                  { code: 356, indent: 0, parameters: ['CustomHud タイトル表示'] },
+                  { code: 357, indent: 0, parameters: ['CustomHud', 'showBanner', 'バナー表示', { text: '限定告知' }] },
+                  { code: 355, indent: 0, parameters: ['const msg = "スクリプト内文字列";'] },
+                  { code: 655, indent: 0, parameters: ['console.log("継続スクリプト行");'] },
+                  { code: 0, indent: 0, parameters: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+      const det = detectRpgMakerProject(ws);
+      assert.ok(det, 'MV project must be detected');
+      assert.equal(det.engine, RPGMAKER_MV_ENGINE);
+      assert.equal(det.variant, 'mv');
+      assert.equal(det.displayName, 'RPG Maker MV');
+      assert.equal(det.contentRootRel, 'www');
+      assert.equal(det.dataDirRel, 'www/data');
+      assert.equal(det.jsDirRel, 'www/js');
+      assert.equal(det.fontsDirRel, 'www/fonts');
+      assert.equal(det.systemJsonRel, 'www/data/System.json');
+      assert.equal(det.mainFontFilename, 'mplus-1m-regular.ttf');
+      assert.equal(det.startMapId, 1);
+      assert.equal(det.mapFileCount, 1);
+      assert.equal(det.defaultExe, 'Game.exe');
+      assert.equal(det.hasEncryptedImages, true);
+      assert.equal(det.hasEncryptedAudio, true);
+      assert.equal(det.hasEncryptionKey, true);
+      assert.equal(isRpgMakerEngine(det.engine), true);
+
+      // Plugin/script clue diagnostics
+      assert.equal(det.pluginClues.enabledPluginCount, 1);
+      assert.equal(det.pluginClues.pluginsWithNonAsciiParams.length, 1);
+      assert.equal(det.pluginClues.pluginsWithNonAsciiParams[0].name, 'CustomHudPlugin');
+      assert.ok(det.pluginClues.pluginsWithNonAsciiParams[0].nonAsciiParamCount >= 2);
+      assert.equal(det.pluginClues.pluginCommandCount, 2);
+      assert.equal(det.pluginClues.pluginCommandNonAsciiCount, 2);
+      assert.equal(det.pluginClues.inlineScriptNonAsciiCount, 2);
+
+      // Security invariant: raw encryptionKey secret MUST NEVER leak in detection or summary
+      assert.ok(
+        !JSON.stringify(det).includes(SECRET_KEY),
+        'detectRpgMakerProject must never expose raw encryptionKey secret'
+      );
+
+      const summary = detectVnEngineSummary(ws);
+      assert.equal(summary.engineId, RPGMAKER_MV_ENGINE);
+      assert.equal(summary.engineName, 'RPG Maker MV');
+      assert.equal(summary.engineKnown, true);
+      assert.ok(summary.text.includes('rpgmaker-mv'));
+      assert.ok(summary.text.includes(RPGMAKER_ARCHIVE_KIND));
+      assert.ok(summary.text.includes('rpgmaker_crypto'));
+      assert.ok(summary.text.includes('encryptedImages=true'));
+      assert.ok(summary.text.includes('hasKeyInSystemJson=true'));
+      assert.ok(summary.text.includes('rpgmaker_plugin_clues'));
+      assert.ok(summary.text.includes('CustomHudPlugin'));
+      assert.ok(
+        !summary.text.includes(SECRET_KEY),
+        'detectVnEngineSummary must NEVER leak raw encryptionKey secret'
+      );
+
+      // Extraction reports warnings for plugin/script clues WITHOUT extracting them into corpus
+      const extracted = extractRpgMakerCorpus(ws);
+      assert.ok(extracted.warnings.length >= 2, 'Extraction should warn about plugin params and script/plugin commands');
+      const allSources = extracted.rows.map((r) => r.source).join('\n');
+      for (const forbidden of [
+        'カスタム画面タイトル',
+        'サブメニュー表示',
+        '無効プラグイン文字列',
+        'タイトル表示',
+        '限定告知',
+        'スクリプト内文字列',
+        '継続スクリプト行',
+        SECRET_KEY,
+      ]) {
+        assert.ok(!allSources.includes(forbidden), `Forbidden plugin/script/secret string leaked into corpus: ${forbidden}`);
+      }
+    });
+
+    // 2) Valid MZ detection (advanced.mainFontFilename .woff + fallbackFonts)
+    await withTempWorkspace(async ({ ws }) => {
+      createSyntheticRpgmWorkspace(ws, {
+        variant: 'mz',
+        mainFontFilename: 'mplus-1m-regular.woff',
+        fallbackFonts: 'Verdana, sans-serif',
+      });
+
+      const det = detectRpgMakerProject(ws);
+      assert.ok(det, 'MZ project must be detected');
+      assert.equal(det.engine, RPGMAKER_MZ_ENGINE);
+      assert.equal(det.variant, 'mz');
+      assert.equal(det.displayName, 'RPG Maker MZ');
+      assert.equal(det.contentRootRel, '.');
+      assert.equal(det.dataDirRel, 'data');
+      assert.equal(det.mainFontFilename, 'mplus-1m-regular.woff');
+      assert.equal(det.fallbackFonts, 'Verdana, sans-serif');
+      assert.deepEqual(det.woffFontFiles, ['fonts/mplus-1m-regular.woff']);
+
+      const summary = detectVnEngineSummary(ws);
+      assert.equal(summary.engineId, RPGMAKER_MZ_ENGINE);
+      assert.equal(summary.engineName, 'RPG Maker MZ');
+      assert.equal(summary.engineKnown, true);
+      assert.ok(summary.text.includes('rpgmaker_woff_fonts'));
+      assert.ok(summary.text.includes('fonts/mplus-1m-regular.woff'));
+    });
+
+    // 3) Negative test: generic directory with package.json + unrelated data/System.json (no terms/startMapId)
+    await withTempWorkspace(async ({ ws }) => {
+      writeJson(path.join(ws, 'package.json'), { name: 'not-rpgmaker', version: '1.0.0' });
+      writeJson(path.join(ws, 'data', 'System.json'), { appName: 'GenericTool', theme: 'dark', flags: [1, 2, 3] });
+
+      assert.equal(detectRpgMakerProject(ws), null, 'Unrelated data/System.json must NOT be detected as RPG Maker');
+      assert.equal(detectPackedRpgMakerHint(ws), null, 'Generic package.json without NW.js markers must NOT trigger packed hint');
+      const summary = detectVnEngineSummary(ws);
+      assert.equal(summary.engineId, null);
+      assert.equal(summary.engineKnown, false);
+    });
+
+    // 4) Packed single-EXE NW.js project triage hint
+    await withTempWorkspace(async ({ ws }) => {
+      fs.writeFileSync(path.join(ws, 'nw.dll'), Buffer.alloc(128, 0x90));
+      fs.writeFileSync(path.join(ws, 'Game.exe'), Buffer.alloc(1024, 0x4d));
+      writeJson(path.join(ws, 'package.json'), { name: 'packed-game', main: 'www/index.html' });
+
+      assert.equal(detectRpgMakerProject(ws), null);
+      const hint = detectPackedRpgMakerHint(ws);
+      assert.ok(hint, 'Packed NW.js RPG Maker layout must trigger detectPackedRpgMakerHint');
+      assert.equal(hint.detected, true);
+      assert.ok(hint.evidence.includes('nw.dll'));
+      assert.ok(hint.evidence.some((e) => e.includes('www/index.html')));
+      assert.ok(hint.evidence.includes('Game.exe'));
+
+      const summary = detectVnEngineSummary(ws);
+      assert.equal(summary.engineKnown, false);
+      assert.ok(
+        summary.engineHints?.some((h) => h.engine === 'rpgmaker-packed' && h.confidence === 'high'),
+        `Expected rpgmaker-packed high-confidence hint in detectVnEngineSummary, got: ${JSON.stringify(summary.engineHints)}`
+      );
+      assert.ok(summary.text.includes('rpgmaker-packed'));
+    });
+
+    // 5) inspectPrimaryGameExe prioritizes Game.exe over larger NW.js/Chromium helper executables
+    await withTempWorkspace(async ({ ws }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), Buffer.alloc(512, 0x00));
+      fs.writeFileSync(path.join(ws, 'notification_helper.exe'), Buffer.alloc(16 * 1024, 0x00));
+      fs.writeFileSync(path.join(ws, 'chromedriver.exe'), Buffer.alloc(32 * 1024, 0x00));
+
+      const inspected = inspectPrimaryGameExe(ws);
+      assert.equal(
+        inspected.exeRel,
+        'Game.exe',
+        `Expected Game.exe to beat larger helper EXEs, got: ${inspected.exeRel}`
+      );
+    });
+  });
+
+  it('42.2 extraction, track classification, speaker deduplication & safe exclusions (MV + MZ)', async () => {
+    const SECRET_KEY = '00112233445566778899aabbccddeeff';
+
+    // 1) MV comprehensive extraction + inline speaker dedup + pure control tag exclusion + safe exclusions
+    await withTempWorkspace(async ({ ws }) => {
+      createSyntheticRpgmWorkspace(ws, {
+        variant: 'mv',
+        encryptionKey: SECRET_KEY,
+        includePluginClues: true,
+        extraMap1Events: [
+          null,
+          {
+            id: 1,
+            name: 'EV001',
+            pages: [
+              {
+                list: [
+                  // \n<Name> with multi-line 401
+                  { code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2] },
+                  { code: 401, indent: 0, parameters: ['\\n<アリス>おはよう！'] },
+                  { code: 401, indent: 0, parameters: ['準備はできた？'] },
+                  // \nc<Name>
+                  { code: 101, indent: 0, parameters: ['Actor2', 1, 0, 2] },
+                  { code: 401, indent: 0, parameters: ['\\nc<ボブ>ばっちりだよ。'] },
+                  // \nr<Name> repeating same speaker アリス -> must deduplicate to 1 name row
+                  { code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2] },
+                  { code: 401, indent: 0, parameters: ['\\nr<アリス>じゃあ出発しよう。'] },
+                  // Pure control tag \n<\N[1]> -> MUST NOT produce bogus kind="name" row
+                  { code: 101, indent: 0, parameters: ['', 0, 0, 2] },
+                  { code: 401, indent: 0, parameters: ['\\n<\\N[1]>よろしくお願いします。'] },
+                  // 102 choices + 402 branches + 404 (402 must NOT duplicate choices)
+                  { code: 102, indent: 0, parameters: [['東の道へ行く', '西の道へ行く'], 1, 0, 2, 0] },
+                  { code: 402, indent: 0, parameters: [0, '東の道へ行く'] },
+                  { code: 101, indent: 1, parameters: ['', 0, 0, 2] },
+                  { code: 401, indent: 1, parameters: ['東の道を選んだ。'] },
+                  { code: 0, indent: 1, parameters: [] },
+                  { code: 402, indent: 0, parameters: [1, '西の道へ行く'] },
+                  { code: 101, indent: 1, parameters: ['', 0, 0, 2] },
+                  { code: 401, indent: 1, parameters: ['西の道を選んだ。'] },
+                  { code: 0, indent: 1, parameters: [] },
+                  { code: 404, indent: 0, parameters: [] },
+                  // 105 + 405 scrolling text merged with \n
+                  { code: 105, indent: 0, parameters: [2, false] },
+                  { code: 405, indent: 0, parameters: ['むかしむかし、あるところに'] },
+                  { code: 405, indent: 0, parameters: ['小さな村がありました。'] },
+                  // 355/655 and 356/357 excluded from corpus
+                  { code: 356, indent: 0, parameters: ['PluginCmd 除外プラグイン命令'] },
+                  { code: 357, indent: 0, parameters: ['MyPlugin', 'act', '除外MZ命令', {}] },
+                  { code: 355, indent: 0, parameters: ['var secret = "除外スクリプト355";'] },
+                  { code: 655, indent: 0, parameters: ['var secret2 = "除外スクリプト655";'] },
+                  { code: 0, indent: 0, parameters: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+      const res = extractRpgMakerCorpus(ws);
+      assert.equal(res.engine, RPGMAKER_MV_ENGINE);
+
+      // Consecutive 401 merged with literal \n and \n<アリス> stripped into speaker
+      const aliceFirst = res.scenarioRows.find((r) => r.source === 'おはよう！\\n準備はできた？');
+      assert.ok(aliceFirst, 'Consecutive 401 lines must merge with literal \\n');
+      assert.equal(aliceFirst.speaker, 'アリス');
+      assert.equal(aliceFirst.kind, 'say');
+
+      const bobRow = res.scenarioRows.find((r) => r.source === 'ばっちりだよ。');
+      assert.ok(bobRow);
+      assert.equal(bobRow.speaker, 'ボブ');
+
+      const aliceRepeat = res.scenarioRows.find((r) => r.source === 'じゃあ出発しよう。');
+      assert.ok(aliceRepeat);
+      assert.equal(aliceRepeat.speaker, 'アリス');
+
+      // Pure control speaker \n<\N[1]> must NOT be extracted as a name row and stays intact in source
+      const ctrlSpeakerRow = res.scenarioRows.find((r) => r.source === '\\n<\\N[1]>よろしくお願いします。');
+      assert.ok(ctrlSpeakerRow, 'Pure control tag \\n<\\N[1]> must remain intact in say source');
+      assert.equal(ctrlSpeakerRow.speaker, '');
+
+      // Speaker deduplication: exactly 2 #spk.* rows (アリス once, ボブ once), no \N[1]
+      const spkRows = res.uiRows.filter((r) => r.id.includes('#spk.'));
+      assert.deepEqual(
+        spkRows.map((r) => r.source),
+        ['アリス', 'ボブ']
+      );
+      assert.ok(spkRows.every((r) => r.kind === 'name'));
+
+      // 102 choices extracted once each, never duplicated by 402
+      const choiceRows = res.scenarioRows.filter((r) => r.kind === 'choice');
+      assert.deepEqual(
+        choiceRows.map((r) => r.source),
+        ['東の道へ行く', '西の道へ行く']
+      );
+
+      // 105 + 405 scrolling text merged into 1 scenario say row
+      const scrollRow = res.scenarioRows.find(
+        (r) => r.source === 'むかしむかし、あるところに\\n小さな村がありました。'
+      );
+      assert.ok(scrollRow, '105+405 scrolling text must merge with literal \\n');
+      assert.equal(scrollRow.kind, 'say');
+
+      // CommonEvents & Troops extracted into scenario
+      assert.ok(res.scenarioRows.some((r) => r.file === 'www/data/CommonEvents.json' && r.source === 'コモンイベントの案内です。'));
+      assert.ok(res.scenarioRows.some((r) => r.file === 'www/data/Troops.json' && r.source === '敵が襲いかかってきた！'));
+
+      // Map displayName + System.json visible terms + all 8 database files in UI
+      const uiSources = new Set(res.uiRows.map((r) => r.source));
+      for (const expectedUi of [
+        '始まりの広場',
+        '合成RPGテスト',
+        'ゴールド',
+        'レベル',
+        '戦う',
+        '最大ＨＰ',
+        '%1には効かなかった！',
+        '常時ダッシュ',
+        '炎属性',
+        '魔法',
+        '剣',
+        '盾',
+        '武器',
+        'リード',
+        '見習い騎士',
+        '旅を始めたばかりの若者。',
+        '勇者',
+        'ファイア',
+        '炎で敵単体を焼く。',
+        'は%1を唱えた！',
+        '辺りが炎に包まれた！',
+        'ポーション',
+        'ＨＰを少し回復する。',
+        '鉄の剣',
+        '木の盾',
+        'スライム',
+        '毒',
+        'は毒にかかった！',
+        'の毒が治った！',
+      ]) {
+        assert.ok(uiSources.has(expectedUi), `Expected UI text missing from corpus: ${expectedUi}`);
+      }
+
+      // Safe exclusions strictly absent from entire corpus
+      const fullCorpusText = res.rows.map((r) => `${r.id} ${r.source}`).join('\n');
+      for (const excluded of [
+        '内部スイッチ禁止抽出',
+        '内部変数禁止抽出',
+        '内部マップ情報名禁止抽出01',
+        'マップノート禁止抽出',
+        'アクターノート禁止抽出',
+        'クラスノート禁止抽出',
+        'スキルノート禁止抽出',
+        'アイテムノート禁止抽出',
+        '武器ノート禁止抽出',
+        '防具ノート禁止抽出',
+        '敵ノート禁止抽出',
+        'ステートノート禁止抽出',
+        '除外プラグイン命令',
+        '除外MZ命令',
+        '除外スクリプト355',
+        '除外スクリプト655',
+        SECRET_KEY,
+      ]) {
+        assert.ok(!fullCorpusText.includes(excluded), `Unsafe/internal string leaked into corpus: ${excluded}`);
+      }
+    });
+
+    // 2) MZ fixture: 120+ repeated 101[4] speakerName dedup + auditCorpusStructureQuality + 320/324/325
+    await withTempWorkspace(async ({ ws }) => {
+      const list: unknown[] = [];
+      for (let idx = 0; idx < 130; idx++) {
+        const spk = idx % 2 === 0 ? 'エリス' : 'カイト';
+        list.push({ code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2, spk] });
+        list.push({ code: 401, indent: 0, parameters: [`「テスト対話第${idx + 1}番です。」`] });
+      }
+      // 320 Change Name, 324 Change Nickname, 325 Change Profile
+      list.push({ code: 320, indent: 0, parameters: [1, '覚醒リード'] });
+      list.push({ code: 324, indent: 0, parameters: [1, '光の騎士'] });
+      list.push({ code: 325, indent: 0, parameters: [1, '新たな使命を背負った青年。'] });
+      list.push({ code: 0, indent: 0, parameters: [] });
+
+      createSyntheticRpgmWorkspace(ws, {
+        variant: 'mz',
+        extraMap1Events: [null, { id: 1, name: 'EV001', pages: [{ list }] }],
+      });
+
+      const res = extractRpgMakerCorpus(ws);
+      assert.equal(res.engine, RPGMAKER_MZ_ENGINE);
+
+      const spkRows = res.uiRows.filter((r) => r.id.includes('#spk.'));
+      assert.equal(spkRows.length, 2, `130 repeated 101[4] speakers must deduplicate to 2 rows, got ${spkRows.length}`);
+      assert.deepEqual(
+        spkRows.map((r) => r.source),
+        ['エリス', 'カイト']
+      );
+
+      const mapSayRows = res.scenarioRows.filter((r) => r.file === 'data/Map001.json' && r.kind === 'say');
+      assert.equal(mapSayRows.length, 130);
+      assert.equal(mapSayRows[0].speaker, 'エリス');
+      assert.equal(mapSayRows[1].speaker, 'カイト');
+
+      // 320/324/325 extraction
+      const cmd320 = res.uiRows.find((r) => r.id.endsWith('.cmd320'));
+      const cmd324 = res.uiRows.find((r) => r.id.endsWith('.cmd324'));
+      const cmd325 = res.uiRows.find((r) => r.id.endsWith('.cmd325'));
+      assert.ok(cmd320 && cmd320.kind === 'name' && cmd320.source === '覚醒リード');
+      assert.ok(cmd324 && cmd324.kind === 'system' && cmd324.source === '光の騎士');
+      assert.ok(cmd325 && cmd325.kind === 'system' && cmd325.source === '新たな使命を背負った青年。');
+
+      // Structure audit must pass with ZERO duplicate_name_explosion
+      const structAudit = auditCorpusStructureQuality(res.rows);
+      assert.equal(structAudit.ok, true, `Expected clean structure audit, warnings: ${structAudit.warnings.join('; ')}`);
+      assert.equal(
+        structAudit.samples.filter((s) => s.category === 'duplicate_name_explosion').length,
+        0
+      );
+    });
+  });
+
+  it('42.3 control codes QA (RPGMAKER_CONTROL_PATTERN) & dialogue layout audit', async () => {
+    // 1) resolveWorkspaceControlPattern returns RPGMAKER_CONTROL_PATTERN for MV & MZ
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      assert.equal(resolveWorkspaceControlPattern(ws, homeDir, RPGMAKER_MV_ENGINE), RPGMAKER_CONTROL_PATTERN);
+      assert.equal(resolveWorkspaceControlPattern(ws, homeDir, RPGMAKER_MZ_ENGINE), RPGMAKER_CONTROL_PATTERN);
+
+      // Also resolves automatically from build manifest without explicitEngine argument
+      createSyntheticRpgmWorkspace(ws, { variant: 'mz' });
+      extractRpgMakerToWorkspace(ws);
+      assert.equal(resolveWorkspaceControlPattern(ws, homeDir), RPGMAKER_CONTROL_PATTERN);
+    });
+
+    // 2) qaReport with RPGMAKER_CONTROL_PATTERN accepts all standard MV/MZ control codes when preserved
+    const profile = makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN', residueCheck: true });
+    const allControlsSrc =
+      '\\C[14]\\I[64]\\FS[28]\\PX[10]\\PY[20]\\N[2]と\\P[1]は\\V[1]\\Gを\\{獲得\\}\\$\\.\\|\\!\\>速く\\<\\^\\\\ %1 %2\\n次の行';
+    const allControlsTgt =
+      '\\C[14]\\I[64]\\FS[28]\\PX[10]\\PY[20]\\N[2]和\\P[1]获得了\\V[1]\\G\\{奖励\\}\\$\\.\\|\\!\\>快速\\<\\^\\\\ %1 %2\\n下一行';
+
+    const passRep = qaReport(allControlsSrc, allControlsTgt, profile, {}, {
+      controlPattern: RPGMAKER_CONTROL_PATTERN,
+    });
+    assert.equal(
+      passRep.blocked,
+      false,
+      `Expected preserved MV/MZ control codes to pass QA, got: ${passRep.lines().join('; ')}`
+    );
+
+    // Dropping or altering any control code must block with control.mismatch
+    const brokenCases: Array<{ label: string; src: string; tgt: string }> = [
+      { label: 'drop \\V[1]', src: '所持金は\\V[1]\\Gです。', tgt: '持有金币为\\G。' },
+      { label: 'alter \\C[14]', src: '\\C[14]重要\\C[0]なお知らせ', tgt: '\\C[2]重要\\C[0]通知' },
+      { label: 'drop \\FS[28]', src: '\\FS[28]大きな声\\FS[22]', tgt: '大声说\\FS[22]' },
+      { label: 'drop \\.', src: 'ちょっと待って\\.ね。', tgt: '稍微等一下哦。' },
+      { label: 'drop %1', src: '%1は%2のダメージを受けた！', tgt: '受到了%2点伤害！' },
+      { label: 'drop \\n', src: '一行目\\n二行目', tgt: '第一行第二行' },
+      { label: 'drop \\{', src: '\\{驚き！\\}', tgt: '好惊讶！\\}' },
+    ];
+    for (const tc of brokenCases) {
+      const rep = qaReport(tc.src, tc.tgt, profile, {}, { controlPattern: RPGMAKER_CONTROL_PATTERN });
+      assert.equal(rep.blocked, true, `Expected QA block for case: ${tc.label}`);
+      assert.ok(
+        rep.findings.some((f) => f.rule === 'control.mismatch'),
+        `Expected control.mismatch for ${tc.label}, got: ${rep.lines().join('; ')}`
+      );
+    }
+
+    // allowLineReflow: true permits \n line count reflow while STILL strictly blocking dropped real control codes
+    const reflowPass = qaReport(
+      '\\C[14]\\V[1]\\C[0]一行目\\n二行目%1',
+      '\\C[14]\\V[1]\\C[0]第一行\\n第二行\\n第三行%1',
+      profile,
+      {},
+      { controlPattern: RPGMAKER_CONTROL_PATTERN, allowLineReflow: true }
+    );
+    assert.equal(
+      reflowPass.blocked,
+      false,
+      `Expected allowLineReflow=true to allow \\n count change when real controls preserved, got: ${reflowPass.lines().join('; ')}`
+    );
+    for (const reflowBroken of [
+      { label: 'reflow drop \\C[14]', src: '\\C[14]重要\\C[0]\\n二行目', tgt: '重要\\C[0]合并一行' },
+      { label: 'reflow drop \\V[1]', src: '所持金\\V[1]\\nゴールド', tgt: '持有金币' },
+      { label: 'reflow drop %1', src: '%1は倒れた\\n次へ', tgt: '倒下了\\n继续\\n下一段' },
+    ]) {
+      const rep = qaReport(reflowBroken.src, reflowBroken.tgt, profile, {}, {
+        controlPattern: RPGMAKER_CONTROL_PATTERN,
+        allowLineReflow: true,
+      });
+      assert.equal(rep.blocked, true, `allowLineReflow=true must STILL block ${reflowBroken.label}`);
+      assert.ok(rep.findings.some((f) => f.rule === 'control.mismatch'));
+    }
+
+    assert.equal(isReflowableRpgMakerRowId('data/Map001.json#e1.p0.c0.msg', RPGMAKER_CONTROL_PATTERN), true);
+    assert.equal(isReflowableRpgMakerRowId('data/Map001.json#e1.p0.c5.msg401', RPGMAKER_CONTROL_PATTERN), true);
+    assert.equal(isReflowableRpgMakerRowId('data/Map001.json#e1.p0.c10.scroll', RPGMAKER_CONTROL_PATTERN), true);
+    assert.equal(isReflowableRpgMakerRowId('data/Map001.json#e1.p0.c6.choice.0', RPGMAKER_CONTROL_PATTERN), false);
+    assert.equal(isReflowableRpgMakerRowId('data/Map001.json#spk.0', RPGMAKER_CONTROL_PATTERN), false);
+    assert.equal(isReflowableRpgMakerRowId('data/Map001.json#e1.p0.c0.msg', null), false);
+
+    // 3) auditRpgMakerDialogueLayout: line count (>4) and face-aware width limits (24 vs 30)
+    const faceMap = new Map<string, boolean>([
+      ['row_ok', true],
+      ['row_5lines', false],
+      ['row_25cjk_face', true],
+      ['row_25cjk_noface', false],
+      ['row_31cjk_noface', false],
+      ['row_ctrl_heavy_face', true],
+      ['row_ascii_face_ok', true],
+      ['row_ascii_face_over', true],
+    ]);
+
+    const cjk25 = 'あ'.repeat(25);
+    const cjk31 = 'あ'.repeat(31);
+    const warnings = auditRpgMakerDialogueLayout(
+      [
+        { id: 'row_ok', file: 'data/Map001.json', target: '第一行\\n第二行\\n第三行\\n第四行' },
+        { id: 'row_5lines', file: 'data/Map001.json', target: '一\\n二\\n三\\n四\\n五' },
+        { id: 'row_25cjk_face', file: 'data/Map001.json', target: cjk25 },
+        { id: 'row_25cjk_noface', file: 'data/Map001.json', target: cjk25 },
+        { id: 'row_31cjk_noface', file: 'data/Map001.json', target: cjk31 },
+        {
+          id: 'row_ctrl_heavy_face',
+          file: 'data/Map001.json',
+          target: '\\C[14]\\I[64]\\FS[28]\\V[1]' + '汉'.repeat(22) + '\\C[0]',
+        },
+        { id: 'row_ascii_face_ok', file: 'data/Map001.json', target: 'A'.repeat(48) }, // 24.0 units
+        { id: 'row_ascii_face_over', file: 'data/Map001.json', target: 'A'.repeat(50) }, // 25.0 units
+        { id: 'untracked_ui_row', file: 'data/System.json', target: '一\\n二\\n三\\n四\\n五\\n六' },
+      ],
+      faceMap
+    );
+
+    const rulesById = new Map<string, string[]>();
+    for (const w of warnings) {
+      const arr = rulesById.get(w.id) ?? [];
+      arr.push(w.rule);
+      rulesById.set(w.id, arr);
+    }
+
+    assert.equal(rulesById.has('row_ok'), false, '4-line short dialog must not warn');
+    assert.deepEqual(rulesById.get('row_5lines'), ['rpgmaker.line_count']);
+    assert.deepEqual(rulesById.get('row_25cjk_face'), ['rpgmaker.line_width']);
+    assert.equal(rulesById.has('row_25cjk_noface'), false, '25 CJK chars must pass without face portrait (limit 30)');
+    assert.deepEqual(rulesById.get('row_31cjk_noface'), ['rpgmaker.line_width']);
+    assert.equal(rulesById.has('row_ctrl_heavy_face'), false, 'Control codes must be stripped before measuring line width');
+    assert.equal(rulesById.has('row_ascii_face_ok'), false, '48 ASCII chars = 24.0 full-width units must pass');
+    assert.deepEqual(rulesById.get('row_ascii_face_over'), ['rpgmaker.line_width']);
+    assert.equal(rulesById.has('untracked_ui_row'), false, 'Non-dialogue rows outside faceFlagById must be ignored');
+  });
+
+  const buildRichSayEvents = (variant: 'mv' | 'mz') => {
+    const isMv = variant === 'mv';
+    const list: unknown[] = [
+      // 2-line 401 -> will be spliced to 3 lines in writeback test
+      { code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2, isMv ? '' : 'エリス'] },
+      {
+        code: 401,
+        indent: 0,
+        parameters: [isMv ? '\\n<アリス>最初の挨拶です。' : '最初の挨拶です。'],
+      },
+      { code: 401, indent: 0, parameters: ['二行目のメッセージです。'] },
+      // 3-line 401 -> will be shrunk to 1 line, preserving MV \nc<アリス> tag variant
+      { code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2, isMv ? '' : 'エリス'] },
+      {
+        code: 401,
+        indent: 0,
+        parameters: [isMv ? '\\nc<アリス>長い説明その一。' : '長い説明その一。'],
+      },
+      { code: 401, indent: 0, parameters: ['長い説明その二。'] },
+      { code: 401, indent: 0, parameters: ['長い説明その三。'] },
+      // Choice 102 + 402 branches + nested 401 at indent=1 + 404
+      { code: 102, indent: 0, parameters: [['森へ進む', '村へ戻る'], 1, 0, 2, 0] },
+      { code: 402, indent: 0, parameters: [0, '森へ進む'] },
+      { code: 101, indent: 1, parameters: ['', 0, 0, 2, isMv ? '' : 'エリス'] },
+      {
+        code: 401,
+        indent: 1,
+        parameters: [isMv ? '\\nr<アリス>森の奥へ向かおう。' : '森の奥へ向かおう。'],
+      },
+      { code: 401, indent: 1, parameters: ['気をつけて進んでね。'] },
+      { code: 0, indent: 1, parameters: [] },
+      { code: 402, indent: 0, parameters: [1, '村へ戻る'] },
+      { code: 101, indent: 1, parameters: ['', 0, 0, 2, ''] },
+      { code: 401, indent: 1, parameters: ['村で休むことにした。'] },
+      { code: 0, indent: 1, parameters: [] },
+      { code: 404, indent: 0, parameters: [] },
+      // 105 + 2-line 405 scrolling text -> will be spliced to 4 lines
+      { code: 105, indent: 0, parameters: [2, false] },
+      { code: 405, indent: 0, parameters: ['物語のプロローグ一行目。'] },
+      { code: 405, indent: 0, parameters: ['物語のプロローグ二行目。'] },
+      // Dialogue with inline control codes for Oracle 1 control-probe slot
+      { code: 101, indent: 0, parameters: ['', 0, 0, 2, ''] },
+      { code: 401, indent: 0, parameters: ['\\C[14]\\N[1]\\C[0]は\\V[1]\\Gを手に入れた！'] },
+    ];
+    // Additional clean say rows so Oracle 1 say coverage ratio comfortably passes without override
+    for (let i = 1; i <= 10; i++) {
+      list.push({ code: 101, indent: 0, parameters: ['', 0, 0, 2, ''] });
+      list.push({ code: 401, indent: 0, parameters: [`「冒険の記録その${i}を書き残した。」`] });
+    }
+    list.push({ code: 0, indent: 0, parameters: [] });
+    return [null, { id: 1, name: 'EV001', pages: [{ list }] }];
+  };
+
+  it('42.4a MV patch writeback roundtrip, variable-length 401/405 splicing, 402 sync, workspace v2 override & Oracle 1', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      createSyntheticRpgmWorkspace(ws, {
+        variant: 'mv',
+        extraMap1Events: buildRichSayEvents('mv'),
+        extraMap2Events: [
+          null,
+          {
+            id: 1,
+            name: 'EV002',
+            pages: [
+              {
+                list: [
+                  { code: 101, indent: 0, parameters: ['', 0, 0, 2] },
+                  // Untouched dialogue text but shares speaker アリス via \nc<アリス> -> speaker fan-out must still rewrite Map002!
+                  { code: 401, indent: 0, parameters: ['\\nc<アリス>ここではまだ誰も話していない。'] },
+                  { code: 0, indent: 0, parameters: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      writeLocalizationToml(ws, 'zh-CN');
+
+      const map1OrigBytes = fs.readFileSync(path.join(ws, 'www/data/Map001.json'));
+      const enemiesOrigBytes = fs.readFileSync(path.join(ws, 'www/data/Enemies.json'));
+
+      // 1) resolveWorkspaceGameAdapter + Oracle 1 (verifyAdapterStatic) on MV
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(adapter, 'MV workspace must resolve built-in adapter');
+      assert.equal(adapter.kind, 'builtin');
+      assert.equal(adapter.engine, RPGMAKER_MV_ENGINE);
+      assert.equal(adapter.builtinEngine?.archiveKind, RPGMAKER_ARCHIVE_KIND);
+
+      const oracleRes = await verifyAdapterStatic(ws, adapter, { homeDir });
+      assert.equal(oracleRes.ok, true, 'Oracle 1 must pass on synthetic MV workspace');
+      assert.equal(oracleRes.engine, RPGMAKER_MV_ENGINE);
+      assert.ok(oracleRes.probes.length >= 2, 'Oracle 1 must verify multiple probe rows');
+      assert.ok(oracleRes.neighborsChecked > 0, 'Oracle 1 must verify untouched neighbor rows');
+      assert.ok(
+        fs.readFileSync(path.join(ws, 'www/data/Map001.json')).equals(map1OrigBytes),
+        'Oracle 1 must never mutate original game files'
+      );
+
+      // 2) classifyVnScripts -> results staging -> writebackVnCopy
+      const classifyOut = await classifyVnScripts(ws, { homeDir });
+      assert.ok(classifyOut.includes('rpgmaker-mv'));
+
+      const wsPaths = resolveWorkspacePaths(ws);
+      const scenRows = fs
+        .readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const uiRows = fs
+        .readFileSync(wsPaths.buildTrackFile('ui'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+      const scenOut = scenRows.map((row) => {
+        const src = String(row.source);
+        let target = src;
+        if (src === '最初の挨拶です。\\n二行目のメッセージです。') {
+          target = '第一句问候。\\n第二句问候。\\n第三句补充说明。'; // 2 -> 3 lines
+        } else if (src === '長い説明その一。\\n長い説明その二。\\n長い説明その三。') {
+          target = '合并后的单行说明。'; // 3 -> 1 line
+        } else if (src === '森へ進む') {
+          target = '前往森林';
+        } else if (src === '村へ戻る') {
+          target = '返回村庄';
+        } else if (src === '森の奥へ向かおう。\\n気をつけて進んでね。') {
+          target = '深入森林吧。\\n注意脚下。\\n保持警惕。'; // indent=1, 2 -> 3 lines
+        } else if (src === '物語のプロローグ一行目。\\n物語のプロローグ二行目。') {
+          target = '序章第一行。\\n序章第二行。\\n序章第三行。\\n序章第四行。'; // 405: 2 -> 4 lines
+        }
+        return { ...row, target, ok: true };
+      });
+
+      const uiOut = uiRows.map((row) => {
+        const src = String(row.source);
+        let target = src;
+        if (String(row.id).includes('#spk.') && src === 'アリス') {
+          target = '爱丽丝';
+        }
+        return { ...row, target, ok: true };
+      });
+
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenOut.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('ui'),
+        uiOut.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+
+      const wb = await writebackVnCopy(ws, { homeDir });
+      assert.equal(wb.ok, true);
+      const patchDir = String(wb.patch_dir);
+      const manifest = JSON.parse(fs.readFileSync(String(wb.manifest_path), 'utf8')) as {
+        format: string;
+        engine: string;
+        artifacts: PatchArtifactEntry[];
+      };
+      assert.equal(manifest.format, 'papercup-delta-patch');
+      assert.equal(manifest.engine, RPGMAKER_MV_ENGINE);
+      assert.ok(fs.existsSync(path.join(patchDir, 'install_patch.bat')));
+      assert.ok(fs.existsSync(path.join(patchDir, 'uninstall_patch.bat')));
+
+      // Minimal delta: untouched Enemies.json / Actors.json / System.json must NOT be emitted
+      const artifactRels = manifest.artifacts.map((a) => a.install_rel);
+      assert.ok(artifactRels.includes('www/data/Map001.json'));
+      assert.ok(artifactRels.includes('www/data/Map002.json'), 'Speaker fan-out must emit Map002.json');
+      assert.ok(!artifactRels.includes('www/data/Enemies.json'), 'Untouched Enemies.json must NOT be in minimal delta patch');
+      assert.ok(!artifactRels.includes('www/data/System.json'), 'Untouched MV System.json must NOT be in minimal delta patch');
+
+      // Inspect spliced Map001.json commands
+      const patchedMap1 = JSON.parse(
+        fs.readFileSync(path.join(patchDir, 'www/data/Map001.json'), 'utf8')
+      ) as { events: Array<null | { pages: Array<{ list: Array<{ code: number; indent: number; parameters: unknown[] }> }> }> };
+      const cmds = patchedMap1.events[1]!.pages[0].list;
+
+      // Block 1: 2-line 401 -> 3-line 401 with \n<爱丽丝> preserved
+      assert.equal(cmds[0].code, 101);
+      assert.equal(cmds[1].code, 401);
+      assert.equal(cmds[1].indent, 0);
+      assert.equal(cmds[1].parameters[0], '\\n<爱丽丝>第一句问候。');
+      assert.equal(cmds[2].code, 401);
+      assert.equal(cmds[2].parameters[0], '第二句问候。');
+      assert.equal(cmds[3].code, 401);
+      assert.equal(cmds[3].parameters[0], '第三句补充说明。');
+
+      // Block 2: 3-line 401 -> 1-line 401 with \nc<爱丽丝> tag variant preserved
+      assert.equal(cmds[4].code, 101);
+      assert.equal(cmds[5].code, 401);
+      assert.equal(cmds[5].parameters[0], '\\nc<爱丽丝>合并后的单行说明。');
+
+      // Immediately following 102 + 402 branches synced automatically + indent=1 401 splice (2 -> 3) + 404 intact
+      assert.equal(cmds[6].code, 102);
+      assert.deepEqual(cmds[6].parameters[0], ['前往森林', '返回村庄']);
+      assert.equal(cmds[7].code, 402);
+      assert.deepEqual(cmds[7].parameters, [0, '前往森林']);
+      assert.equal(cmds[8].code, 101);
+      assert.equal(cmds[8].indent, 1);
+      assert.equal(cmds[9].code, 401);
+      assert.equal(cmds[9].indent, 1);
+      assert.equal(cmds[9].parameters[0], '\\nr<爱丽丝>深入森林吧。');
+      assert.equal(cmds[10].code, 401);
+      assert.equal(cmds[10].indent, 1);
+      assert.equal(cmds[10].parameters[0], '注意脚下。');
+      assert.equal(cmds[11].code, 401);
+      assert.equal(cmds[11].indent, 1);
+      assert.equal(cmds[11].parameters[0], '保持警惕。');
+      assert.equal(cmds[12].code, 0);
+      assert.equal(cmds[12].indent, 1);
+      assert.equal(cmds[13].code, 402);
+      assert.deepEqual(cmds[13].parameters, [1, '返回村庄']);
+
+      const idx404 = cmds.findIndex((c) => c.code === 404);
+      assert.ok(idx404 > 13, '404 branch terminator must remain intact after 401 splicing');
+      const idx105 = cmds.findIndex((c) => c.code === 105);
+      assert.equal(idx105, idx404 + 1, '105 scrolling block must follow 404 cleanly');
+      const scroll405s = cmds.slice(idx105 + 1, idx105 + 5);
+      assert.deepEqual(
+        scroll405s.map((c) => [c.code, c.indent, c.parameters[0]]),
+        [
+          [405, 0, '序章第一行。'],
+          [405, 0, '序章第二行。'],
+          [405, 0, '序章第三行。'],
+          [405, 0, '序章第四行。'],
+        ]
+      );
+
+      // Speaker fan-out to Map002.json preserving \nc< tag variant even though dialogue text was untouched
+      const patchedMap2 = JSON.parse(
+        fs.readFileSync(path.join(patchDir, 'www/data/Map002.json'), 'utf8')
+      ) as { events: Array<null | { pages: Array<{ list: Array<{ code: number; parameters: unknown[] }> }> }> };
+      assert.equal(
+        patchedMap2.events[1]!.pages[0].list[1].parameters[0],
+        '\\nc<爱丽丝>ここではまだ誰も話していない。'
+      );
+
+      // Originals inside workspace remain completely untouched
+      assert.ok(fs.readFileSync(path.join(ws, 'www/data/Map001.json')).equals(map1OrigBytes));
+      assert.ok(fs.readFileSync(path.join(ws, 'www/data/Enemies.json')).equals(enemiesOrigBytes));
+
+      // 3) Workspace-tier v2 adapter.json overrides builtin rpgmaker-mv
+      const customAdapterDir = path.join(ws, '.papercup', 'adapters', 'custom-rpgm');
+      writeJson(path.join(customAdapterDir, 'adapter.json'), {
+        schema: 2,
+        name: 'custom-rpgm',
+        engine: 'rpgmaker-mv',
+        extract: { command: ['{python}', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+        build_patch: {
+          command: ['{python}', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'],
+        },
+      });
+      const overridden = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(overridden);
+      assert.equal(overridden.kind, 'v2');
+      assert.equal(overridden.tier, 'workspace');
+      assert.equal(overridden.name, 'custom-rpgm');
+
+      fs.rmSync(customAdapterDir, { recursive: true, force: true });
+      const restored = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(restored);
+      assert.equal(restored.kind, 'builtin');
+      assert.equal(restored.engine, RPGMAKER_MV_ENGINE);
+    });
+  });
+
+  it('42.4b MZ Oracle 1, speaker 101[4] fan-out & MZ CJK fallbackFonts injection/idempotency', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      createSyntheticRpgmWorkspace(ws, {
+        variant: 'mz',
+        fallbackFonts: 'Verdana, sans-serif',
+        extraMap1Events: buildRichSayEvents('mz'),
+        extraMap2Events: [
+          null,
+          {
+            id: 1,
+            name: 'EV002',
+            pages: [
+              {
+                list: [
+                  { code: 101, indent: 0, parameters: ['Actor1', 0, 0, 2, 'エリス'] },
+                  { code: 401, indent: 0, parameters: ['北の森林へ到着した。'] },
+                  { code: 0, indent: 0, parameters: [] },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      writeLocalizationToml(ws, 'zh-CN');
+
+      const sysOrigBytes = fs.readFileSync(path.join(ws, 'data/System.json'));
+
+      // 1) Oracle 1 passes on synthetic MZ workspace
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(adapter);
+      assert.equal(adapter.kind, 'builtin');
+      assert.equal(adapter.engine, RPGMAKER_MZ_ENGINE);
+
+      const oracleRes = await verifyAdapterStatic(ws, adapter, { homeDir });
+      assert.equal(oracleRes.ok, true, 'Oracle 1 must pass on synthetic MZ workspace');
+      assert.equal(oracleRes.engine, RPGMAKER_MZ_ENGINE);
+      assert.ok(oracleRes.probes.length >= 2);
+      assert.ok(oracleRes.neighborsChecked > 0);
+      assert.ok(fs.readFileSync(path.join(ws, 'data/System.json')).equals(sysOrigBytes));
+
+      // 2) classifyVnScripts -> results staging -> writebackVnCopy verifies 101[4] speaker fan-out + CJK fallbackFonts
+      await classifyVnScripts(ws, { homeDir });
+      const wsPaths = resolveWorkspacePaths(ws);
+      const scenRows = fs
+        .readFileSync(wsPaths.buildTrackFile('scenario'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+      const uiRows = fs
+        .readFileSync(wsPaths.buildTrackFile('ui'), 'utf8')
+        .trim()
+        .split(/\r?\n/)
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+      const scenOut = scenRows.map((row) => ({ ...row, target: String(row.source), ok: true }));
+      const uiOut = uiRows.map((row) => {
+        const src = String(row.source);
+        const target = String(row.id).includes('#spk.') && src === 'エリス' ? '爱丽丝' : src;
+        return { ...row, target, ok: true };
+      });
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenOut.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('ui'),
+        uiOut.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+
+      const wb = await writebackVnCopy(ws, { homeDir });
+      assert.equal(wb.ok, true);
+      const patchDir = String(wb.patch_dir);
+
+      // Verify speaker 101[4] fanned out across Map001, Map002, and CommonEvents
+      const patchedMap1 = JSON.parse(
+        fs.readFileSync(path.join(patchDir, 'data/Map001.json'), 'utf8')
+      ) as { events: Array<null | { pages: Array<{ list: Array<{ code: number; parameters: unknown[] }> }> }> };
+      const map1Speakers = patchedMap1.events[1]!.pages[0].list
+        .filter((c) => c.code === 101 && c.parameters[4])
+        .map((c) => c.parameters[4]);
+      assert.deepEqual(map1Speakers, ['爱丽丝', '爱丽丝', '爱丽丝']);
+
+      const patchedMap2 = JSON.parse(
+        fs.readFileSync(path.join(patchDir, 'data/Map002.json'), 'utf8')
+      ) as { events: Array<null | { pages: Array<{ list: Array<{ code: number; parameters: unknown[] }> }> }> };
+      assert.equal(patchedMap2.events[1]!.pages[0].list[0].parameters[4], '爱丽丝');
+
+      const patchedCe = JSON.parse(
+        fs.readFileSync(path.join(patchDir, 'data/CommonEvents.json'), 'utf8')
+      ) as Array<null | { list: Array<{ code: number; parameters: unknown[] }> }>;
+      assert.equal(patchedCe[1]!.list[0].parameters[4], '爱丽丝');
+
+      // Verify MZ advanced.fallbackFonts injected CJK stack before sans-serif
+      const patchedSys = JSON.parse(
+        fs.readFileSync(path.join(patchDir, 'data/System.json'), 'utf8')
+      ) as { advanced: { fallbackFonts: string } };
+      assert.equal(
+        patchedSys.advanced.fallbackFonts,
+        'Verdana, Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif'
+      );
+
+      // Verify idempotency: when System.json already has CJK fallback and no System.json text changed,
+      // System.json is NOT mutated or emitted again
+      fs.writeFileSync(path.join(ws, 'data/System.json'), JSON.stringify(patchedSys, null, 2), 'utf8');
+      const patchDir2 = path.join(ws, '.papercup', 'tmp', 'patch-idempotent');
+      const wb2 = buildRpgMakerPatchBundle(
+        ws,
+        makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' }),
+        makeMemory(),
+        { dest: patchDir2 }
+      );
+      const rels2 = wb2.artifacts.map((a) => a.install_rel);
+      assert.ok(
+        !rels2.includes('data/System.json'),
+        `Idempotent CJK fallbackFonts must not re-dirty untouched System.json, got artifacts: ${rels2.join(', ')}`
+      );
+    });
+  });
+});
+
+/* ========================= Suite 43: RPG Maker XP / VX / VX Ace (RGSS1/2/3) & rvpacker-txt-rs ========================= */
+
+describe('43. RPG Maker XP / VX / VX Ace (RGSS1/2/3) & rvpacker-txt-rs Integration Contracts', () => {
+  const refAdvanceKeyV1 = (key: number): number => (Math.imul(key >>> 0, 7) + 3) >>> 0;
+  const refDeriveV3TocKey = (seed: number): number => (Math.imul(seed >>> 0, 9) + 3) >>> 0;
+  const refU32Le = (val: number): [number, number, number, number] => {
+    const u = val >>> 0;
+    return [u & 0xff, (u >>> 8) & 0xff, (u >>> 16) & 0xff, (u >>> 24) & 0xff];
+  };
+  const refCryptPayload = (data: Buffer, initialKey: number): Buffer => {
+    const out = Buffer.allocUnsafe(data.length);
+    let k = initialKey >>> 0;
+    let kb = refU32Le(k);
+    for (let i = 0; i < data.length; i++) {
+      if (i > 0 && i % 4 === 0) {
+        k = refAdvanceKeyV1(k);
+        kb = refU32Le(k);
+      }
+      out[i] = data[i] ^ kb[i % 4];
+    }
+    return out;
+  };
+
+  /** Independent reference builder for RGSSAD v1 / v2 archives (`RGSSAD\0` + version byte 1 or 2). */
+  function buildReferenceRgssV1Buffer(
+    entries: Array<{ internalPath: string; data: Buffer }>,
+    versionByte: 1 | 2 = 1
+  ): Buffer {
+    const chunks: Buffer[] = [];
+    const header = Buffer.alloc(8);
+    RGSS_MAGIC_PREFIX.copy(header, 0);
+    header[7] = versionByte;
+    chunks.push(header);
+
+    let key = RGSS_V1_INITIAL_KEY;
+    for (const ent of entries) {
+      const nameBytes = Buffer.from(ent.internalPath, 'utf8');
+      const lenBuf = Buffer.allocUnsafe(4);
+      lenBuf.writeUInt32LE((nameBytes.length ^ key) >>> 0, 0);
+      key = refAdvanceKeyV1(key);
+
+      const encName = Buffer.allocUnsafe(nameBytes.length);
+      for (let i = 0; i < nameBytes.length; i++) {
+        encName[i] = nameBytes[i] ^ (key & 0xff);
+        key = refAdvanceKeyV1(key);
+      }
+
+      const sizeBuf = Buffer.allocUnsafe(4);
+      sizeBuf.writeUInt32LE((ent.data.length ^ key) >>> 0, 0);
+      key = refAdvanceKeyV1(key);
+
+      const encPayload = refCryptPayload(ent.data, key);
+      chunks.push(lenBuf, encName, sizeBuf, encPayload);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  /** Independent reference builder for RGSSAD v3 (`.rgss3a`) archives (`RGSSAD\0\x03` + uint32 seed). */
+  function buildReferenceRgssV3Buffer(
+    entries: Array<{ internalPath: string; data: Buffer; entryKey: number }>,
+    seed: number
+  ): Buffer {
+    const tocKey = refDeriveV3TocKey(seed);
+    const tocKeyBytes = refU32Le(tocKey);
+    const chunks: Buffer[] = [];
+
+    const header = Buffer.alloc(12);
+    RGSS_MAGIC_PREFIX.copy(header, 0);
+    header[7] = 3;
+    header.writeUInt32LE(seed >>> 0, 8);
+    chunks.push(header);
+
+    const prepared = entries.map((ent) => {
+      const nameBytes = Buffer.from(ent.internalPath, 'utf8');
+      const encPayload = refCryptPayload(ent.data, ent.entryKey);
+      return { nameBytes, encPayload, entryKey: ent.entryKey >>> 0, size: ent.data.length };
+    });
+
+    const tocBytes = 16 + prepared.reduce((acc, p) => acc + 16 + p.nameBytes.length, 0);
+    let dataOffset = 12 + tocBytes;
+    for (const item of prepared) {
+      const rec = Buffer.allocUnsafe(16);
+      rec.writeUInt32LE((dataOffset ^ tocKey) >>> 0, 0);
+      rec.writeUInt32LE((item.size ^ tocKey) >>> 0, 4);
+      rec.writeUInt32LE((item.entryKey ^ tocKey) >>> 0, 8);
+      rec.writeUInt32LE((item.nameBytes.length ^ tocKey) >>> 0, 12);
+      const encName = Buffer.allocUnsafe(item.nameBytes.length);
+      for (let i = 0; i < item.nameBytes.length; i++) {
+        encName[i] = item.nameBytes[i] ^ tocKeyBytes[i % 4];
+      }
+      chunks.push(rec, encName);
+      dataOffset += item.size;
+    }
+
+    const terminator = Buffer.allocUnsafe(16);
+    for (let off = 0; off < 16; off += 4) {
+      terminator.writeUInt32LE(tocKey >>> 0, off);
+    }
+    chunks.push(terminator);
+    for (const item of prepared) {
+      chunks.push(item.encPayload);
+    }
+    return Buffer.concat(chunks);
+  }
+
+  it('43.1 byte-exact RGSSAD v1 (.rgssad), v2 (.rgss2a), & v3 (.rgss3a) archive roundtrip & Zip-Slip security guards', async () => {
+    assert.equal(BUILTIN_ARCHIVE_KINDS.has('rgss'), true, 'rgss must be registered in BUILTIN_ARCHIVE_KINDS');
+
+    // Verify symmetric payload XOR cipher across edge lengths (0, 1, 3, 4, 5, 13, 17)
+    for (const len of [0, 1, 3, 4, 5, 13, 17]) {
+      const plain = Buffer.from(Array.from({ length: len }, (_, i) => (i * 37 + 11) & 0xff));
+      const enc = cryptRgssPayload(plain, 0x9e3779b1);
+      assert.ok(enc.equals(refCryptPayload(plain, 0x9e3779b1)), `cryptRgssPayload must match reference spec for len=${len}`);
+      assert.ok(cryptRgssPayload(enc, 0x9e3779b1).equals(plain), `cryptRgssPayload must be self-inverse for len=${len}`);
+    }
+
+    const samplePayloads = {
+      map: Buffer.from([0x04, 0x08, 0x6f, 0x3a, 0x09, 0x52, 0x50, 0x47, 0x00, 0xfe, 0xed, 0xfa, 0xce]), // 13 bytes (non-mult-4)
+      empty: Buffer.alloc(0), // 0 bytes
+      jpPath: Buffer.from([0x04, 0x08, 0x22, 0x05, 0x48]), // 5 bytes (non-mult-4)
+      oneByte: Buffer.from([0x7f]), // 1 byte
+    };
+    const mutatedMapPayload = Buffer.from([0x04, 0x08, 0x6f, 0x3a, 0x09, 0x5a, 0x48, 0x43, 0x4e, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66]); // 15 bytes
+
+    const variants: Array<{
+      label: string;
+      filename: string;
+      expectedVersion: 1 | 2 | 3;
+      expectedEngine: string;
+      seed?: number;
+      buildBuffer: () => Buffer;
+    }> = [
+      {
+        label: 'RGSSAD v1 (.rgssad / XP)',
+        filename: 'Game.rgssad',
+        expectedVersion: 1,
+        expectedEngine: RPGMAKER_XP_ENGINE,
+        buildBuffer: () =>
+          buildReferenceRgssV1Buffer(
+            [
+              { internalPath: 'Data\\Map001.rxdata', data: samplePayloads.map },
+              { internalPath: 'Data\\Empty.rxdata', data: samplePayloads.empty },
+              { internalPath: 'Data\\日本語マップ.rxdata', data: samplePayloads.jpPath },
+              { internalPath: 'Graphics\\System\\One.bin', data: samplePayloads.oneByte },
+            ],
+            1
+          ),
+      },
+      {
+        label: 'RGSS2A v1-header (.rgss2a / VX)',
+        filename: 'Game.rgss2a',
+        expectedVersion: 1,
+        expectedEngine: RPGMAKER_VX_ENGINE,
+        buildBuffer: () =>
+          buildReferenceRgssV1Buffer(
+            [
+              { internalPath: 'Data\\Map001.rvdata', data: samplePayloads.map },
+              { internalPath: 'Data\\Empty.rvdata', data: samplePayloads.empty },
+              { internalPath: 'Data\\日本語マップ.rvdata', data: samplePayloads.jpPath },
+              { internalPath: 'Graphics\\System\\One.bin', data: samplePayloads.oneByte },
+            ],
+            1
+          ),
+      },
+      {
+        label: 'RGSS2A v2-header (.rgss2a / VX)',
+        filename: 'Game.rgss2a',
+        expectedVersion: 2,
+        expectedEngine: RPGMAKER_VX_ENGINE,
+        buildBuffer: () =>
+          buildReferenceRgssV1Buffer(
+            [
+              { internalPath: 'Data\\Map001.rvdata', data: samplePayloads.map },
+              { internalPath: 'Data\\Empty.rvdata', data: samplePayloads.empty },
+              { internalPath: 'Data\\日本語マップ.rvdata', data: samplePayloads.jpPath },
+              { internalPath: 'Graphics\\System\\One.bin', data: samplePayloads.oneByte },
+            ],
+            2
+          ),
+      },
+      {
+        label: 'RGSS3A v3 (.rgss3a / VX Ace)',
+        filename: 'Game.rgss3a',
+        expectedVersion: 3,
+        expectedEngine: RPGMAKER_VXACE_ENGINE,
+        seed: 0xcafebabe,
+        buildBuffer: () =>
+          buildReferenceRgssV3Buffer(
+            [
+              { internalPath: 'Data\\Map001.rvdata2', data: samplePayloads.map, entryKey: 0x11223344 },
+              { internalPath: 'Data\\Empty.rvdata2', data: samplePayloads.empty, entryKey: 0x55667788 },
+              { internalPath: 'Data\\日本語マップ.rvdata2', data: samplePayloads.jpPath, entryKey: 0x99aabbcc },
+              { internalPath: 'Graphics\\System\\One.bin', data: samplePayloads.oneByte, entryKey: 0xddeeff01 },
+            ],
+            0xcafebabe
+          ),
+      },
+    ];
+
+    for (const variant of variants) {
+      await withTempWorkspace(async ({ root, ws, homeDir }) => {
+        const archivePath = path.join(ws, variant.filename);
+        const origBytes = variant.buildBuffer();
+        fs.writeFileSync(archivePath, origBytes);
+
+        // 1) Header detection & workspace scan
+        const hdr = detectRgssArchiveHeader(archivePath);
+        assert.deepEqual(
+          hdr,
+          { version: variant.expectedVersion, engine: variant.expectedEngine },
+          `detectRgssArchiveHeader mismatch for ${variant.label}`
+        );
+
+        const scan = scanWorkspace(ws, homeDir);
+        assert.equal(scan.hits.length, 1, `Expected 1 RGSS hit for ${variant.label}`);
+        assert.equal(scan.hits[0].kind, 'rgss');
+        assert.equal(scan.hits[0].engine, variant.expectedEngine);
+        assert.equal(scan.hits[0].path, variant.filename);
+
+        // 2) vn_unpack via unpackVnArchives
+        const unpackMsg = await unpackVnArchives(ws, { homeDir });
+        assert.ok(unpackMsg.includes(variant.filename), `Expected unpack summary to mention ${variant.filename}`);
+
+        const unpackedDir = path.join(resolveWorkspacePaths(ws).unpackedDir, 'Game');
+        const manifestPath = path.join(unpackedDir, RGSS_MANIFEST);
+        assert.ok(fs.existsSync(manifestPath), `Expected ${RGSS_MANIFEST} after unpack for ${variant.label}`);
+
+        const mapExt = variant.expectedEngine === RPGMAKER_VXACE_ENGINE
+          ? '.rvdata2'
+          : variant.expectedEngine === RPGMAKER_VX_ENGINE
+            ? '.rvdata'
+            : '.rxdata';
+
+        assert.ok(
+          fs.readFileSync(path.join(unpackedDir, 'Data', `Map001${mapExt}`)).equals(samplePayloads.map),
+          `Map001 payload mismatch for ${variant.label}`
+        );
+        assert.ok(
+          fs.readFileSync(path.join(unpackedDir, 'Data', `Empty${mapExt}`)).equals(samplePayloads.empty),
+          `Empty payload mismatch for ${variant.label}`
+        );
+        assert.ok(
+          fs.readFileSync(path.join(unpackedDir, 'Data', `日本語マップ${mapExt}`)).equals(samplePayloads.jpPath),
+          `UTF-8 Japanese path payload mismatch for ${variant.label}`
+        );
+        assert.ok(
+          fs.readFileSync(path.join(unpackedDir, 'Graphics', 'System', 'One.bin')).equals(samplePayloads.oneByte),
+          `1-byte payload mismatch for ${variant.label}`
+        );
+
+        // 3) Mutate payload + inject ignored files (dotfiles, *.bak, rvpacker_txt/, vntextpatch_json/)
+        fs.writeFileSync(path.join(unpackedDir, 'Data', `Map001${mapExt}`), mutatedMapPayload);
+        fs.writeFileSync(path.join(unpackedDir, '.hidden-note'), 'ignore-me', 'utf8');
+        fs.writeFileSync(path.join(unpackedDir, 'Data', `Map001${mapExt}.bak`), samplePayloads.map);
+        fs.mkdirSync(path.join(unpackedDir, 'rvpacker_txt', 'translation'), { recursive: true });
+        fs.writeFileSync(path.join(unpackedDir, 'rvpacker_txt', 'translation', 'maps.txt'), 'foo<#>bar\n', 'utf8');
+        fs.mkdirSync(path.join(unpackedDir, 'vntextpatch_json'), { recursive: true });
+        fs.writeFileSync(path.join(unpackedDir, 'vntextpatch_json', 'ignore.json'), '[]', 'utf8');
+
+        // Anti-overwrite guard: repackRgss must refuse overwriting manifest.source
+        assert.throws(
+          () => repackRgss(unpackedDir, archivePath),
+          /拒绝覆盖原 RGSS 封包/,
+          `repackRgss must refuse overwriting source archive for ${variant.label}`
+        );
+
+        // 4) Repack via repackVnArchives to external dir and verify roundtrip fidelity
+        const repackOutDir = path.join(root, 'repacked-out');
+        const repackMsg = await repackVnArchives(ws, { dest: repackOutDir });
+        assert.ok(repackMsg.includes('原包未改动'), `Expected repackVnArchives confirmation for ${variant.label}`);
+        const repackedArchive = path.join(repackOutDir, variant.filename);
+        assert.ok(fs.existsSync(repackedArchive), `Expected repacked archive at ${repackedArchive}`);
+
+        // Original archive bytes must remain untouched
+        assert.ok(fs.readFileSync(archivePath).equals(origBytes), `Original archive mutated for ${variant.label}`);
+
+        // On v3, verify seed preserved in header bytes 8..12
+        if (variant.seed !== undefined) {
+          const repackedBuf = fs.readFileSync(repackedArchive);
+          assert.equal(repackedBuf[7], 3);
+          assert.equal(repackedBuf.readUInt32LE(8), variant.seed, 'RGSS3A repack must preserve manifest seed');
+        }
+
+        // Re-unpack repacked archive into clean dir and verify every entry byte-for-byte
+        const verifyDir = path.join(root, 'repacked-verify');
+        const reUnpack = unpackRgss(repackedArchive, verifyDir);
+        assert.equal(reUnpack.version, variant.expectedVersion);
+        assert.equal(reUnpack.engine, variant.expectedEngine);
+        assert.equal(reUnpack.fileCount, 4, `Ignored dotfiles/.bak/rvpacker_txt must not be packed for ${variant.label}`);
+
+        assert.ok(fs.readFileSync(path.join(verifyDir, 'Data', `Map001${mapExt}`)).equals(mutatedMapPayload));
+        assert.ok(fs.readFileSync(path.join(verifyDir, 'Data', `Empty${mapExt}`)).equals(samplePayloads.empty));
+        assert.ok(fs.readFileSync(path.join(verifyDir, 'Data', `日本語マップ${mapExt}`)).equals(samplePayloads.jpPath));
+        assert.ok(fs.readFileSync(path.join(verifyDir, 'Graphics', 'System', 'One.bin')).equals(samplePayloads.oneByte));
+        assert.equal(fs.existsSync(path.join(verifyDir, '.hidden-note')), false);
+        assert.equal(fs.existsSync(path.join(verifyDir, 'Data', `Map001${mapExt}.bak`)), false);
+        assert.equal(fs.existsSync(path.join(verifyDir, 'rvpacker_txt')), false);
+        assert.equal(fs.existsSync(path.join(verifyDir, 'vntextpatch_json')), false);
+      });
+    }
+
+    // 5) Security negative tests: hand-crafted Zip-Slip traversal filenames in v1 and v3 archives
+    await withTempWorkspace(({ root }) => {
+      const badCases: Array<{ name: string; file: string; buf: Buffer; escapedFile: string }> = [
+        {
+          name: 'v1 backslash traversal (..\\escape.txt)',
+          file: path.join(root, 'evil_v1.rgssad'),
+          buf: buildReferenceRgssV1Buffer([{ internalPath: '..\\escape.txt', data: Buffer.from('pwned') }], 1),
+          escapedFile: path.join(root, 'escape.txt'),
+        },
+        {
+          name: 'v3 backslash traversal (..\\escape_v3.txt)',
+          file: path.join(root, 'evil_v3.rgss3a'),
+          buf: buildReferenceRgssV3Buffer(
+            [{ internalPath: '..\\escape_v3.txt', data: Buffer.from('pwned'), entryKey: 0x12345678 }],
+            0x0badf00d
+          ),
+          escapedFile: path.join(root, 'escape_v3.txt'),
+        },
+        {
+          name: 'v3 nested traversal (Data\\..\\..\\escape_nested.txt)',
+          file: path.join(root, 'evil_nested.rgss3a'),
+          buf: buildReferenceRgssV3Buffer(
+            [{ internalPath: 'Data\\..\\..\\escape_nested.txt', data: Buffer.from('pwned'), entryKey: 0x22334455 }],
+            0x0badf00d
+          ),
+          escapedFile: path.join(root, 'escape_nested.txt'),
+        },
+      ];
+
+      for (const tc of badCases) {
+        fs.writeFileSync(tc.file, tc.buf);
+        const destDir = path.join(root, `safe-dest-${path.basename(tc.file, path.extname(tc.file))}`);
+        assert.throws(
+          () => unpackRgss(tc.file, destDir),
+          /越界遍历风险/,
+          `unpackRgss must reject Zip-Slip entry for ${tc.name}`
+        );
+        assert.equal(
+          fs.existsSync(tc.escapedFile),
+          false,
+          `Zip-Slip must NOT write outside destDir (${tc.escapedFile})`
+        );
+      }
+
+      // Malformed header rejected by detectRgssArchiveHeader
+      const badMagic = path.join(root, 'bad.rgss3a');
+      fs.writeFileSync(badMagic, Buffer.from('NOTRGSS\x03\x00\x00\x00\x00'));
+      assert.equal(detectRgssArchiveHeader(badMagic), null);
+    });
+  });
+
+  it('43.2 packed & loose RGSS project detection, control pattern resolution & Stage 2 payload routing', async () => {
+    // 1) Packed .rgss3a workspace with Game.ini + Game.exe + Fonts/
+    await withTempWorkspace(({ ws }) => {
+      fs.writeFileSync(
+        path.join(ws, 'Game.rgss3a'),
+        buildReferenceRgssV3Buffer(
+          [{ internalPath: 'Data\\System.rvdata2', data: Buffer.from([0x04, 0x08, 0x30]), entryKey: 0x13579bdf }],
+          0x2468ace0
+        )
+      );
+      fs.writeFileSync(
+        path.join(ws, 'Game.ini'),
+        '[Game]\r\nRTP=RPGVXAce\r\nLibrary=System\\RGSS301.dll\r\nScripts=Data\\Scripts.rvdata2\r\nTitle=合成RGSS3テスト\r\n',
+        'utf8'
+      );
+      fs.writeFileSync(path.join(ws, 'Game.exe'), Buffer.from('MZ\x90\x00'));
+      fs.mkdirSync(path.join(ws, 'Fonts'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Fonts', 'SampleCJK.ttf'), Buffer.from('OTTO\x00\x01'));
+
+      const det = detectRgssProject(ws);
+      assert.ok(det, 'Expected packed .rgss3a workspace to be detected');
+      assert.equal(det.engine, RPGMAKER_VXACE_ENGINE);
+      assert.equal(det.displayName, 'RPG Maker VX Ace');
+      assert.equal(det.rgssVersion, 3);
+      assert.equal(det.layout, 'archive');
+      assert.equal(det.archiveRel, 'Game.rgss3a');
+      assert.equal(det.gameTitle, '合成RGSS3テスト');
+      assert.equal(det.libraryDll, 'System\\RGSS301.dll');
+      assert.equal(det.defaultExe, 'Game.exe');
+      assert.equal(det.supportsLocalFontsDir, true);
+      assert.deepEqual(det.bundledFontFiles, ['Fonts/SampleCJK.ttf']);
+
+      const summary = detectVnEngineSummary(ws);
+      assert.equal(summary.engineId, RPGMAKER_VXACE_ENGINE);
+      assert.equal(summary.engineName, 'RPG Maker VX Ace');
+      assert.equal(summary.engineKnown, true);
+      assert.ok(
+        summary.text.includes('RGSS 封包优先级高于散文件') && summary.text.includes('vn_unpack'),
+        `Expected archive-priority guidance in detectVnEngineSummary, got:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('Fonts/SampleCJK.ttf'),
+        `Expected Fonts/ info in detectVnEngineSummary, got:\n${summary.text}`
+      );
+    });
+
+    // 2) Loose Game.ini + Ruby Marshal (0x04 0x08) Data/System.{rvdata2,rvdata,rxdata} + fake non-Marshal rejection
+    const looseCases: Array<{
+      ext: '.rvdata2' | '.rvdata' | '.rxdata';
+      engine: string;
+      rgssVersion: 1 | 2 | 3;
+      supportsLocalFontsDir: boolean;
+    }> = [
+      { ext: '.rvdata2', engine: RPGMAKER_VXACE_ENGINE, rgssVersion: 3, supportsLocalFontsDir: true },
+      { ext: '.rvdata', engine: RPGMAKER_VX_ENGINE, rgssVersion: 2, supportsLocalFontsDir: false },
+      { ext: '.rxdata', engine: RPGMAKER_XP_ENGINE, rgssVersion: 1, supportsLocalFontsDir: false },
+    ];
+
+    for (const lc of looseCases) {
+      await withTempWorkspace(({ ws }) => {
+        fs.writeFileSync(path.join(ws, 'Game.ini'), `[Game]\r\nTitle=Loose-${lc.engine}\r\n`, 'utf8');
+        fs.mkdirSync(path.join(ws, 'Data'), { recursive: true });
+        fs.writeFileSync(path.join(ws, 'Data', `System${lc.ext}`), Buffer.from([0x04, 0x08, 0x6f, 0x3a]));
+        fs.writeFileSync(path.join(ws, 'Data', `Scripts${lc.ext}`), Buffer.from([0x04, 0x08, 0x5b, 0x00]));
+
+        const det = detectRgssProject(ws);
+        assert.ok(det, `Expected loose ${lc.ext} workspace to be detected`);
+        assert.equal(det.engine, lc.engine);
+        assert.equal(det.rgssVersion, lc.rgssVersion);
+        assert.equal(det.layout, 'loose');
+        assert.equal(det.archiveRel, null);
+        assert.equal(det.dataDirRel, 'Data');
+        assert.equal(det.systemDataRel, `Data/System${lc.ext}`);
+        assert.equal(det.hasScriptsData, true);
+        assert.equal(det.supportsLocalFontsDir, lc.supportsLocalFontsDir);
+
+        const summary = detectVnEngineSummary(ws);
+        assert.equal(summary.engineId, lc.engine);
+        assert.equal(summary.engineKnown, true);
+        assert.ok(
+          summary.text.includes('rgss-loose') && summary.text.includes('rvpacker-txt-rs'),
+          `Expected loose RGSS rvpacker-txt-rs guidance, got:\n${summary.text}`
+        );
+      });
+    }
+
+    // Non-Marshal fake Data/System.rvdata2 must be rejected
+    await withTempWorkspace(({ ws }) => {
+      fs.writeFileSync(path.join(ws, 'Game.ini'), '[Game]\r\nTitle=Fake\r\n', 'utf8');
+      fs.mkdirSync(path.join(ws, 'Data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Data', 'System.rvdata2'), Buffer.from('NOT_RUBY_MARSHAL_HEADER'));
+      assert.equal(detectRgssProject(ws), null, 'Non-Marshal Data/System.rvdata2 must not be detected as RGSS');
+    });
+
+    // 3) Control pattern resolution & isRgssEngine checks
+    assert.equal(isRgssEngine(RPGMAKER_XP_ENGINE), true);
+    assert.equal(isRgssEngine(RPGMAKER_VX_ENGINE), true);
+    assert.equal(isRgssEngine(RPGMAKER_VXACE_ENGINE), true);
+    assert.equal(isRgssEngine(RPGMAKER_MV_ENGINE), false);
+    assert.equal(isRgssEngine('kirikiri'), false);
+    assert.equal(isRgssEngine(null), false);
+
+    await withTempWorkspace(({ ws, homeDir }) => {
+      assert.equal(resolveWorkspaceControlPattern(ws, homeDir, RPGMAKER_XP_ENGINE), RPGMAKER_CONTROL_PATTERN);
+      assert.equal(resolveWorkspaceControlPattern(ws, homeDir, RPGMAKER_VX_ENGINE), RPGMAKER_CONTROL_PATTERN);
+      assert.equal(resolveWorkspaceControlPattern(ws, homeDir, RPGMAKER_VXACE_ENGINE), RPGMAKER_CONTROL_PATTERN);
+    });
+
+    // 4) RGSS_MARSHAL_EXTS & detectStage2Payload routing
+    assert.equal(RGSS_MARSHAL_EXTS.has('.rxdata'), true);
+    assert.equal(RGSS_MARSHAL_EXTS.has('.rvdata'), true);
+    assert.equal(RGSS_MARSHAL_EXTS.has('.rvdata2'), true);
+
+    await withTempWorkspace(({ ws }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const dataOut = path.join(wsPaths.unpackedDir, 'Game', 'Data');
+      fs.mkdirSync(dataOut, { recursive: true });
+      fs.writeFileSync(path.join(dataOut, 'Map001.rxdata'), Buffer.from([0x04, 0x08, 0x30]));
+      fs.writeFileSync(path.join(dataOut, 'Map002.rvdata'), Buffer.from([0x04, 0x08, 0x30]));
+      fs.writeFileSync(path.join(dataOut, 'Map003.rvdata2'), Buffer.from([0x04, 0x08, 0x30]));
+
+      const beforeDecode = detectStage2Payload(ws);
+      assert.equal(beforeDecode.counts.rgss_marshal, 3);
+      assert.equal(beforeDecode.counts.rvpacker_txt, 0);
+      assert.equal(beforeDecode.needsSecondaryDecode, 'rvpacker-txt-rs');
+      assert.equal(beforeDecode.readyForBuiltinClassify, false);
+
+      const rvTxtDir = path.join(wsPaths.unpackedDir, 'rvpacker_txt', 'translation');
+      fs.mkdirSync(rvTxtDir, { recursive: true });
+      fs.writeFileSync(path.join(rvTxtDir, 'maps.txt'), '<!-- Map --><#>1\nおはよう！<#>\n', 'utf8');
+
+      const afterDecode = detectStage2Payload(ws);
+      assert.equal(afterDecode.counts.rgss_marshal, 3);
+      assert.equal(afterDecode.counts.rvpacker_txt, 1);
+      assert.equal(afterDecode.needsSecondaryDecode, null);
+      assert.equal(afterDecode.readyForBuiltinClassify, true);
+    });
+  });
+
+  it('43.3 pure-Node rvpacker-txt-rs .txt bidirectional bridge & extractStructuredUnpackedCorpus', async () => {
+    await withTempWorkspace(({ ws }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const rvRoot = path.join(wsPaths.unpackedDir, 'rvpacker_txt');
+      const transDir = path.join(rvRoot, 'translation');
+      fs.mkdirSync(transDir, { recursive: true });
+
+      const mapsRaw = [
+        '<!-- Map --><#>1',
+        '<!-- IN-GAME DISPLAYED NAME: -->',
+        '始まりの森<#>',
+        '<!> Event 1 dialogue',
+        'おはよう！\\#今日もいい天気だね。<#>',
+        '',
+        '\\C[14]\\N[1]\\C[0]は剣を構えた。<#>',
+      ].join('\r\n') + '\r\n';
+
+      const commonEventsRaw = [
+        '<!-- CommonEvent --><#>1',
+        '旅の記録をつけますか？<#>',
+      ].join('\n') + '\n';
+
+      const systemRaw = [
+        'ニューゲーム<#>',
+        'コンティニュー<#>',
+      ].join('\n') + '\n';
+
+      const actorsRaw = [
+        '<!-- Actor --><#>1',
+        'リード<#>',
+      ].join('\n') + '\n';
+
+      const metadataContent = JSON.stringify({ engine: 'vxace', version: 1 }) + '\n';
+
+      fs.writeFileSync(path.join(transDir, 'maps.txt'), mapsRaw, 'utf8');
+      fs.writeFileSync(path.join(transDir, 'commonevents.txt'), commonEventsRaw, 'utf8');
+      fs.writeFileSync(path.join(transDir, 'system.txt'), systemRaw, 'utf8');
+      fs.writeFileSync(path.join(transDir, 'actors.txt'), actorsRaw, 'utf8');
+      fs.writeFileSync(path.join(transDir, '.rvpacker-metadata'), metadataContent, 'utf8');
+
+      // 1) Direct parseRvpackerTxtFile contract
+      const parsedMaps = parseRvpackerTxtFile('rvpacker_txt/translation/maps.txt', mapsRaw);
+      assert.equal(parsedMaps.length, 3);
+
+      assert.equal(parsedMaps[0].id, 'rvpacker_txt/translation/maps.txt#3');
+      assert.equal(parsedMaps[0].scene, 'Map:1');
+      assert.equal(parsedMaps[0].source, '始まりの森');
+      assert.equal(parsedMaps[0].track, 'ui');
+      assert.equal(parsedMaps[0].kind, 'system');
+
+      assert.equal(parsedMaps[1].id, 'rvpacker_txt/translation/maps.txt#5');
+      assert.equal(parsedMaps[1].scene, 'Map:1');
+      assert.equal(parsedMaps[1].source, 'おはよう！\\n今日もいい天気だね。');
+      assert.equal(parsedMaps[1].track, 'scenario');
+      assert.equal(parsedMaps[1].kind, 'say');
+
+      assert.equal(parsedMaps[2].id, 'rvpacker_txt/translation/maps.txt#7');
+      assert.equal(parsedMaps[2].source, '\\C[14]\\N[1]\\C[0]は剣を構えた。');
+      assert.equal(parsedMaps[2].track, 'scenario');
+      assert.equal(parsedMaps[2].kind, 'say');
+
+      // 2) extractStructuredUnpackedCorpus contract
+      const extracted = extractStructuredUnpackedCorpus(ws, { engine: RPGMAKER_VXACE_ENGINE });
+      assert.ok(extracted, 'extractStructuredUnpackedCorpus must recognize rvpacker_txt/*.txt');
+      assert.equal(extracted.sourceKind, 'rvpacker_txt');
+      assert.equal(extracted.fileCount, 4);
+      assert.equal(extracted.classification.engine, RPGMAKER_VXACE_ENGINE);
+      assert.equal(extracted.classification.profile, 'rvpacker');
+
+      // Scenario track: maps.txt dialogues (2) + commonevents.txt (1) = 3 rows
+      assert.equal(extracted.classification.scenario.length, 3);
+      assert.deepEqual(
+        extracted.classification.scenario.map((r) => ({ source: r.source, kind: r.kind, scene: r.scene })),
+        [
+          { source: '旅の記録をつけますか？', kind: 'say', scene: 'CommonEvent:1' },
+          { source: 'おはよう！\\n今日もいい天気だね。', kind: 'say', scene: 'Map:1' },
+          { source: '\\C[14]\\N[1]\\C[0]は剣を構えた。', kind: 'say', scene: 'Map:1' },
+        ]
+      );
+
+      // UI track: actors.txt (system) + maps display name (system) + system.txt (menu x 2) = 4 rows
+      assert.equal(extracted.classification.ui.length, 4);
+      assert.deepEqual(
+        extracted.classification.ui.map((r) => ({ source: r.source, kind: r.kind })),
+        [
+          { source: 'リード', kind: 'system' },
+          { source: '始まりの森', kind: 'system' },
+          { source: 'ニューゲーム', kind: 'menu' },
+          { source: 'コンティニュー', kind: 'menu' },
+        ]
+      );
+
+      // 3) applyTranslationsToRvpackerTxt: byte-exact preservation, \n -> \# conversion, <#> rejection
+      const mapTranslations = new Map<string, string>([
+        ['rvpacker_txt/translation/maps.txt#3', '起始之森'],
+        ['rvpacker_txt/translation/maps.txt#5', '早上好！\\n今天天气真好。'],
+        // Line 7 intentionally omitted to verify untouched row preservation
+      ]);
+
+      const appliedMaps = applyTranslationsToRvpackerTxt(
+        mapsRaw,
+        'rvpacker_txt/translation/maps.txt',
+        mapTranslations
+      );
+      assert.equal(appliedMaps.appliedCount, 2);
+      const expectedMapsOut = [
+        '<!-- Map --><#>1',
+        '<!-- IN-GAME DISPLAYED NAME: -->',
+        '始まりの森<#>起始之森',
+        '<!> Event 1 dialogue',
+        'おはよう！\\#今日もいい天気だね。<#>早上好！\\#今天天气真好。',
+        '',
+        '\\C[14]\\N[1]\\C[0]は剣を構えた。<#>',
+      ].join('\r\n') + '\r\n';
+      assert.equal(appliedMaps.text, expectedMapsOut, 'Comments, CRLF, blank lines, and untouched rows must be preserved byte-for-byte');
+
+      // Target containing `<#>` must be rejected
+      assert.throws(
+        () =>
+          applyTranslationsToRvpackerTxt(
+            mapsRaw,
+            'rvpacker_txt/translation/maps.txt',
+            new Map([['rvpacker_txt/translation/maps.txt#5', '非法<#>分隔符']])
+          ),
+        /rvpacker 分隔符 <#>/,
+        'applyTranslationsToRvpackerTxt must reject targets containing <#>'
+      );
+
+      // 4) stageTranslatedRvpackerTxtDir using IDs emitted by extractStructuredUnpackedCorpus
+      const allTranslations = new Map<string, string>([
+        ['rvpacker_txt/translation/maps.txt#3', '起始之森'],
+        ['rvpacker_txt/translation/maps.txt#5', '早上好！\\n今天天气真好。'],
+        ['rvpacker_txt/translation/commonevents.txt#2', '要记录旅途日志吗？'],
+        ['rvpacker_txt/translation/system.txt#1', '新的开始'],
+        ['rvpacker_txt/translation/actors.txt#2', '里德'],
+      ]);
+
+      // 4a) Staging from rvpacker_txt root
+      const stageOutFromRoot = path.join(wsPaths.tmpDir, 'rvpacker_stage_from_root');
+      const resFromRoot = stageTranslatedRvpackerTxtDir(rvRoot, stageOutFromRoot, allTranslations);
+      assert.equal(resFromRoot.filesWritten, 5); // 4 .txt + .rvpacker-metadata
+      assert.equal(resFromRoot.appliedRows, 5);
+      assert.equal(fs.readFileSync(path.join(stageOutFromRoot, 'translation', 'maps.txt'), 'utf8'), expectedMapsOut);
+      assert.equal(
+        fs.readFileSync(path.join(stageOutFromRoot, 'translation', '.rvpacker-metadata'), 'utf8'),
+        metadataContent,
+        '.rvpacker-metadata must be preserved byte-for-byte'
+      );
+      assert.equal(
+        fs.readFileSync(path.join(stageOutFromRoot, 'translation', 'system.txt'), 'utf8'),
+        'ニューゲーム<#>新的开始\nコンティニュー<#>\n'
+      );
+
+      // 4b) Staging from rvpacker_txt/translation subdir (exact call pattern used by runRvpackerTxtInsert)
+      const stageOutFromSubdir = path.join(wsPaths.tmpDir, 'rvpacker_stage_from_translation');
+      const resFromSubdir = stageTranslatedRvpackerTxtDir(transDir, stageOutFromSubdir, allTranslations);
+      assert.equal(resFromSubdir.filesWritten, 5);
+      assert.equal(
+        resFromSubdir.appliedRows,
+        5,
+        'stageTranslatedRvpackerTxtDir(translationDir, ...) must match IDs emitted by extractStructuredUnpackedCorpus (rvpacker_txt/translation/<file>#<line>)'
+      );
+      assert.equal(fs.readFileSync(path.join(stageOutFromSubdir, 'maps.txt'), 'utf8'), expectedMapsOut);
+      assert.equal(fs.readFileSync(path.join(stageOutFromSubdir, '.rvpacker-metadata'), 'utf8'), metadataContent);
+    });
+  });
+
+  it('43.4 rvpacker-txt-rs OSS catalog, binding discovery & runRvpackerTxtInsert security boundaries', async () => {
+    // 1) Curated catalog check
+    const curated = CURATED_VN_TOOLS.find((t) => t.id === 'rvpacker-txt-rs');
+    assert.ok(curated, 'CURATED_VN_TOOLS must include rvpacker-txt-rs');
+    assert.equal(curated.kind, 'downloadable');
+    assert.equal(curated.repo, 'RPG-Maker-Translation-Tools/rvpacker-txt-rs');
+    assert.ok(curated.tags.includes('rgss') && curated.tags.includes('rvdata2'));
+
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      // Create a loose RGSS3 workspace so providers recommend rvpacker-txt-rs
+      fs.writeFileSync(path.join(ws, 'Game.ini'), '[Game]\r\nTitle=BoundTest\r\n', 'utf8');
+      fs.mkdirSync(path.join(ws, 'Data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'Data', 'System.rvdata2'), Buffer.from([0x04, 0x08, 0x30]));
+      fs.mkdirSync(path.join(ws, '.papercup', 'tmp', 'unpacked', 'rvpacker_txt', 'translation'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, '.papercup', 'tmp', 'unpacked', 'rvpacker_txt', 'translation', 'maps.txt'),
+        '<!-- Map --><#>1\nテスト<#>\n',
+        'utf8'
+      );
+
+      // 2) Before binding: readiness exposes rvpacker-txt-rs as not installed; provider is recommended on RGSS workspace
+      const readinessBefore = listHeadlessOssToolReadiness(homeDir);
+      const rvReadinessBefore = readinessBefore.find((r) => r.id === 'rvpacker-txt-rs');
+      assert.ok(rvReadinessBefore, 'listHeadlessOssToolReadiness must expose rvpacker-txt-rs');
+      assert.equal(rvReadinessBefore.installed, false);
+
+      const providersBefore = listWorkbenchToolProviders(ws, { homeDir });
+      const rvProviderBefore = providersBefore.find((p) => p.id === 'rvpacker-txt-rs');
+      assert.ok(rvProviderBefore, 'listWorkbenchToolProviders must include rvpacker-txt-rs');
+      assert.equal(rvProviderBefore.stage, 'decode_script');
+      assert.equal(rvProviderBefore.executionMode, 'headless');
+      assert.equal(rvProviderBefore.recommended, true, 'rvpacker-txt-rs must be recommended on RGSS workspace');
+      assert.equal(rvProviderBefore.installed, false);
+      assert.equal(rvProviderBefore.bindable, true);
+
+      // 3) Bind custom local directory containing rvpacker-txt-rs.exe
+      const customToolDir = path.join(root, 'local-rvpacker-bin');
+      fs.mkdirSync(customToolDir, { recursive: true });
+      const fakeExe = path.join(customToolDir, 'rvpacker-txt-rs.exe');
+      fs.writeFileSync(fakeExe, Buffer.from('MZ\x90\x00'));
+
+      const bindRes = bindWorkbenchLocalToolDir({
+        toolId: 'rvpacker-txt-rs',
+        dirPath: customToolDir,
+        homeDir,
+      });
+      assert.equal(bindRes.ok, true);
+      assert.equal(bindRes.bindingGroup, 'rvpacker-txt-rs');
+      assert.deepEqual(bindRes.detectedExecutables, ['rvpacker-txt-rs.exe']);
+
+      const readinessAfter = listHeadlessOssToolReadiness(homeDir);
+      const rvReadinessAfter = readinessAfter.find((r) => r.id === 'rvpacker-txt-rs');
+      assert.ok(rvReadinessAfter);
+      assert.equal(rvReadinessAfter.installed, true);
+      assert.equal(rvReadinessAfter.source, 'custom_dir');
+      assert.equal(path.basename(rvReadinessAfter.executablePath || '').toLowerCase(), 'rvpacker-txt-rs.exe');
+
+      const providersAfter = listWorkbenchToolProviders(ws, { homeDir });
+      const rvProviderAfter = providersAfter.find((p) => p.id === 'rvpacker-txt-rs');
+      assert.ok(rvProviderAfter);
+      assert.equal(rvProviderAfter.installed, true);
+      assert.equal(rvProviderAfter.source, 'custom_dir');
+      assert.equal(rvProviderAfter.recommended, true);
+      assert.equal(path.basename(rvProviderAfter.executablePath || '').toLowerCase(), 'rvpacker-txt-rs.exe');
+
+      // 4) runRvpackerTxtInsert strict .papercup/tmp/ boundary enforcement
+      const forbiddenOutDirs = [
+        '.',
+        'Data',
+        '.papercup/data/results',
+        '.papercup/tmp',
+        '../escaped-out',
+      ];
+      for (const badOut of forbiddenOutDirs) {
+        await assert.rejects(
+          () =>
+            runRvpackerTxtInsert({
+              workspace: ws,
+              sourceDir: '.',
+              txtDir: '.papercup/tmp/unpacked/rvpacker_txt',
+              outDir: badOut,
+              homeDir,
+            }),
+          (err: unknown) =>
+            err instanceof WorkbenchError &&
+            err.statusCode === 403 &&
+            /安全拦截/.test(err.message),
+          `runRvpackerTxtInsert must reject outDir="${badOut}" with 403 WorkbenchError`
+        );
+      }
+    });
+  });
+});
+
+/* ========================= 44. Nested Root BFS, Font vmtx, ChoiceEX QA, .rpgmvp/.png_ Crypto & Smoke Black Grace ========================= */
+
+describe('44. Nested Root BFS, Font vmtx, ChoiceEX Controls, Encrypted RPGM Images & Smoke Cold-Boot Grace', () => {
+  const RPGMV_HEADER = Buffer.from('5250474d560000000003010000000000', 'hex');
+
+  function writeJsonFile(filePath: string, data: unknown): void {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf8');
+  }
+
+  function makeSyntheticPng(tag: string): Buffer {
+    // Valid 8-byte PNG signature + synthetic IHDR-like chunk + payload (>= 48 bytes)
+    const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const ihdr = Buffer.from([
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+      0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x10,
+      0x08, 0x06, 0x00, 0x00, 0x00,
+    ]);
+    const body = Buffer.from(`SYNTHETIC_PNG_PAYLOAD:${tag}:0123456789ABCDEF`, 'utf8');
+    return Buffer.concat([sig, ihdr, body]);
+  }
+
+  function seedMinimalMvTree(
+    gameDir: string,
+    opts: {
+      gameTitle?: string;
+      fontFilename?: string;
+      hasEncryptedImages?: boolean;
+      encryptionKey?: string;
+      dialogueLine?: string;
+    } = {}
+  ): void {
+    const contentRoot = path.join(gameDir, 'www');
+    const dataDir = path.join(contentRoot, 'data');
+    const jsDir = path.join(contentRoot, 'js');
+    const fontsDir = path.join(contentRoot, 'fonts');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(jsDir, { recursive: true });
+    fs.mkdirSync(fontsDir, { recursive: true });
+
+    const fontFile = opts.fontFilename ?? 'mplus-1m-regular.ttf';
+    fs.writeFileSync(path.join(gameDir, 'Game.exe'), Buffer.alloc(256, 0x4d));
+    writeJsonFile(path.join(gameDir, 'package.json'), { name: 'nested-mv', main: 'www/index.html' });
+    fs.writeFileSync(path.join(contentRoot, 'index.html'), '<!doctype html><html></html>\n', 'utf8');
+    fs.writeFileSync(path.join(jsDir, 'rpg_core.js'), '// stub\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fontsDir, 'gamefont.css'),
+      `@font-face { font-family: GameFont; src: url("${fontFile}"); }\n`,
+      'utf8'
+    );
+    fs.writeFileSync(path.join(fontsDir, fontFile), Buffer.from('SYNTHETIC_TTF_BYTES'));
+
+    const sysObj: Record<string, unknown> = {
+      gameTitle: opts.gameTitle ?? 'ネストMVテスト',
+      currencyUnit: 'G',
+      startMapId: 1,
+      hasEncryptedImages: Boolean(opts.hasEncryptedImages),
+      hasEncryptedAudio: false,
+      ...(opts.encryptionKey !== undefined ? { encryptionKey: opts.encryptionKey } : {}),
+      terms: {
+        basic: ['レベル', 'Lv'],
+        commands: ['戦う', '逃げる'],
+        params: ['最大ＨＰ'],
+        messages: { alwaysDash: '常時ダッシュ' },
+      },
+    };
+    writeJsonFile(path.join(dataDir, 'System.json'), sysObj);
+    writeJsonFile(path.join(dataDir, 'MapInfos.json'), [null, { id: 1, name: 'Map001', parentId: 0, order: 1 }]);
+    writeJsonFile(path.join(dataDir, 'Map001.json'), {
+      displayName: '始まりの部屋',
+      events: [
+        null,
+        {
+          id: 1,
+          name: 'EV001',
+          pages: [
+            {
+              list: [
+                { code: 101, indent: 0, parameters: ['', 0, 0, 2] },
+                { code: 401, indent: 0, parameters: [opts.dialogueLine ?? 'おはようございます。'] },
+                { code: 0, indent: 0, parameters: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  function seedMinimalMzTree(
+    gameDir: string,
+    opts: {
+      gameTitle?: string;
+      fontFilename?: string;
+      hasEncryptedImages?: boolean;
+      encryptionKey?: string;
+      dialogueLine?: string;
+    } = {}
+  ): void {
+    const dataDir = path.join(gameDir, 'data');
+    const jsDir = path.join(gameDir, 'js');
+    const fontsDir = path.join(gameDir, 'fonts');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(jsDir, { recursive: true });
+    fs.mkdirSync(fontsDir, { recursive: true });
+
+    const fontFile = opts.fontFilename ?? 'mplus-1m-regular.woff';
+    fs.writeFileSync(path.join(gameDir, 'Game.exe'), Buffer.alloc(256, 0x4d));
+    writeJsonFile(path.join(gameDir, 'package.json'), { name: 'nested-mz', main: 'index.html' });
+    fs.writeFileSync(path.join(gameDir, 'index.html'), '<!doctype html><html></html>\n', 'utf8');
+    fs.writeFileSync(path.join(jsDir, 'rmmz_core.js'), '// stub\n', 'utf8');
+    fs.writeFileSync(path.join(fontsDir, fontFile), Buffer.from('wOFF_SYNTHETIC'));
+
+    const sysObj: Record<string, unknown> = {
+      gameTitle: opts.gameTitle ?? 'ネストMZテスト',
+      currencyUnit: 'G',
+      startMapId: 1,
+      hasEncryptedImages: Boolean(opts.hasEncryptedImages),
+      hasEncryptedAudio: false,
+      ...(opts.encryptionKey !== undefined ? { encryptionKey: opts.encryptionKey } : {}),
+      advanced: {
+        mainFontFilename: fontFile,
+        fallbackFonts: 'Verdana, sans-serif',
+      },
+      terms: {
+        basic: ['レベル', 'Lv'],
+        commands: ['戦う', '逃げる'],
+        params: ['最大ＨＰ'],
+        messages: { alwaysDash: '常時ダッシュ' },
+      },
+    };
+    writeJsonFile(path.join(dataDir, 'System.json'), sysObj);
+    writeJsonFile(path.join(dataDir, 'MapInfos.json'), [null, { id: 1, name: 'Map001', parentId: 0, order: 1 }]);
+    writeJsonFile(path.join(dataDir, 'Map001.json'), {
+      displayName: '始まりの広間',
+      events: [
+        null,
+        {
+          id: 1,
+          name: 'EV001',
+          pages: [
+            {
+              list: [
+                { code: 101, indent: 0, parameters: ['', 0, 0, 2, 'アリス'] },
+                { code: 401, indent: 0, parameters: [opts.dialogueLine ?? 'こんにちは、旅人さん。'] },
+                { code: 0, indent: 0, parameters: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  function listFilesRecursivePosix(dir: string, prefix = ''): string[] {
+    if (!fs.existsSync(dir)) return [];
+    const out: string[] = [];
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const rel = prefix ? `${prefix}/${ent.name}` : ent.name;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        out.push(...listFilesRecursivePosix(full, rel));
+      } else if (ent.isFile()) {
+        out.push(rel);
+      }
+    }
+    return out;
+  }
+
+  it('44.1 bounded BFS recursive root detection (MV/MZ + RGSS + packed NW.js + ambiguity & exclusions)', async () => {
+    // 1) Depth-1 nested MV workspace: detect + extract + patch build
+    await withTempWorkspace(async ({ ws }) => {
+      const nestedMvDir = path.join(ws, 'NestedMV');
+      seedMinimalMvTree(nestedMvDir, {
+        fontFilename: 'mplus-1m-regular.ttf',
+        dialogueLine: 'ネストされたMVの会話です。',
+      });
+      const origMapRaw = fs.readFileSync(path.join(nestedMvDir, 'www', 'data', 'Map001.json'), 'utf8');
+
+      const det = detectRpgMakerProject(ws);
+      assert.ok(det, 'Depth-1 nested MV project must be detected');
+      assert.equal(det.engine, RPGMAKER_MV_ENGINE);
+      assert.equal(det.variant, 'mv');
+      assert.equal(det.gameRootRel, 'NestedMV');
+      assert.equal(det.contentRootRel, 'NestedMV/www');
+      assert.equal(det.dataDirRel, 'NestedMV/www/data');
+      assert.equal(det.systemJsonRel, 'NestedMV/www/data/System.json');
+      assert.equal(det.defaultExe, 'NestedMV/Game.exe');
+      assert.equal(det.mainFontFilename, 'mplus-1m-regular.ttf');
+      assert.deepEqual(det.bundledFontFiles, ['NestedMV/www/fonts/mplus-1m-regular.ttf']);
+
+      const extracted = extractRpgMakerCorpus(ws);
+      const msgRow = extracted.scenarioRows.find((r) => r.source === 'ネストされたMVの会話です。');
+      assert.ok(msgRow, 'Nested MV dialogue row must be extracted');
+      assert.equal(msgRow.file, 'NestedMV/www/data/Map001.json');
+
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.dirname(wsPaths.resultsTrackFile('scenario')), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({
+          ...msgRow,
+          target: '这是嵌套目录中的MV对话。',
+          ok: true,
+        }) + '\n',
+        'utf8'
+      );
+
+      const patchRes = buildRpgMakerPatchBundle(
+        ws,
+        makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' }),
+        makeMemory()
+      );
+      const mapArt = patchRes.artifacts.find((a) => a.install_rel === 'NestedMV/www/data/Map001.json');
+      assert.ok(mapArt, `Expected workspace-relative install_rel "NestedMV/www/data/Map001.json", got: ${JSON.stringify(patchRes.artifacts)}`);
+      assert.equal(patchRes.hook.target_exe, 'NestedMV/Game.exe');
+
+      const manifest = JSON.parse(fs.readFileSync(patchRes.manifest_path, 'utf8')) as {
+        hook: { target_exe: string | null };
+        artifacts: PatchArtifactEntry[];
+      };
+      assert.equal(manifest.hook.target_exe, 'NestedMV/Game.exe');
+      assert.ok(manifest.artifacts.some((a) => a.install_rel === 'NestedMV/www/data/Map001.json'));
+
+      // Original nested game file must remain untouched
+      assert.equal(fs.readFileSync(path.join(nestedMvDir, 'www', 'data', 'Map001.json'), 'utf8'), origMapRaw);
+    });
+
+    // 2) Depth-2 nested MZ workspace
+    await withTempWorkspace(async ({ ws }) => {
+      seedMinimalMzTree(path.join(ws, 'Outer', 'InnerMZ'), { fontFilename: 'mplus-1m-regular.woff' });
+
+      const det = detectRpgMakerProject(ws);
+      assert.ok(det, 'Depth-2 nested MZ project must be detected');
+      assert.equal(det.engine, RPGMAKER_MZ_ENGINE);
+      assert.equal(det.variant, 'mz');
+      assert.equal(det.gameRootRel, 'Outer/InnerMZ');
+      assert.equal(det.contentRootRel, 'Outer/InnerMZ');
+      assert.equal(det.dataDirRel, 'Outer/InnerMZ/data');
+      assert.equal(det.systemJsonRel, 'Outer/InnerMZ/data/System.json');
+      assert.equal(det.defaultExe, 'Outer/InnerMZ/Game.exe');
+      assert.deepEqual(det.bundledFontFiles, ['Outer/InnerMZ/fonts/mplus-1m-regular.woff']);
+    });
+
+    // 3) Depth-1 nested packed NW.js without System.json
+    await withTempWorkspace(async ({ ws }) => {
+      const packedSub = path.join(ws, 'PackedSub');
+      fs.mkdirSync(packedSub, { recursive: true });
+      fs.writeFileSync(path.join(packedSub, 'nw.dll'), Buffer.alloc(128, 0x90));
+      writeJsonFile(path.join(packedSub, 'package.json'), { name: 'packed-nested', main: 'www/index.html' });
+      fs.writeFileSync(path.join(packedSub, 'Game.exe'), Buffer.alloc(256, 0x4d));
+
+      assert.equal(detectRpgMakerProject(ws), null);
+      const hint = detectPackedRpgMakerHint(ws);
+      assert.ok(hint, 'Depth-1 nested packed NW.js layout must be detected');
+      assert.equal(hint.detected, true);
+      assert.equal(hint.gameRootRel, 'PackedSub');
+      assert.ok(hint.evidence.includes('PackedSub/nw.dll'));
+      assert.ok(hint.evidence.includes('PackedSub/Game.exe'));
+    });
+
+    // 4) Depth-1 nested loose RGSS + Depth-1 nested packed RGSS (via repackRgss)
+    await withTempWorkspace(async ({ ws }) => {
+      const subRgss = path.join(ws, 'SubRgss');
+      fs.mkdirSync(path.join(subRgss, 'Data'), { recursive: true });
+      fs.writeFileSync(path.join(subRgss, 'Game.ini'), '[Game]\r\nTitle=NestedLooseRGSS\r\n', 'utf8');
+      fs.writeFileSync(path.join(subRgss, 'Game.exe'), Buffer.alloc(256, 0x4d));
+      fs.writeFileSync(path.join(subRgss, 'Data', 'System.rvdata2'), Buffer.from([0x04, 0x08, 0x6f, 0x3a]));
+
+      const det = detectRgssProject(ws);
+      assert.ok(det, 'Depth-1 nested loose RGSS must be detected');
+      assert.equal(det.engine, RPGMAKER_VXACE_ENGINE);
+      assert.equal(det.layout, 'loose');
+      assert.equal(det.gameRootRel, 'SubRgss');
+      assert.equal(det.dataDirRel, 'SubRgss/Data');
+      assert.equal(det.systemDataRel, 'SubRgss/Data/System.rvdata2');
+      assert.equal(det.archiveRel, null);
+      assert.equal(det.defaultExe, 'SubRgss/Game.exe');
+    });
+
+    await withTempWorkspace(async ({ root, ws }) => {
+      const rgssSrc = path.join(root, 'rgss-pack-src');
+      fs.mkdirSync(path.join(rgssSrc, 'Data'), { recursive: true });
+      fs.writeFileSync(path.join(rgssSrc, 'Data', 'System.rvdata2'), Buffer.from([0x04, 0x08, 0x6f, 0x3a]));
+
+      const subPack = path.join(ws, 'SubPack');
+      fs.mkdirSync(subPack, { recursive: true });
+      fs.writeFileSync(path.join(subPack, 'Game.ini'), '[Game]\r\nTitle=NestedPackedRGSS\r\n', 'utf8');
+      fs.writeFileSync(path.join(subPack, 'Game.exe'), Buffer.alloc(256, 0x4d));
+      repackRgss(rgssSrc, path.join(subPack, 'Game.rgss3a'));
+
+      const det = detectRgssProject(ws);
+      assert.ok(det, 'Depth-1 nested packed RGSS must be detected');
+      assert.equal(det.engine, RPGMAKER_VXACE_ENGINE);
+      assert.equal(det.layout, 'archive');
+      assert.equal(det.gameRootRel, 'SubPack');
+      assert.equal(det.archiveRel, 'SubPack/Game.rgss3a');
+      assert.equal(det.dataDirRel, null);
+      assert.equal(det.defaultExe, 'SubPack/Game.exe');
+    });
+
+    // 5) Ambiguous same-depth MV conflict
+    await withTempWorkspace(async ({ ws }) => {
+      seedMinimalMvTree(path.join(ws, 'A'));
+      seedMinimalMvTree(path.join(ws, 'B'));
+
+      assert.throws(
+        () => detectRpgMakerProject(ws),
+        (err: unknown) =>
+          err instanceof RpgMakerAmbiguousRootError &&
+          err.candidates.includes('A') &&
+          err.candidates.includes('B') &&
+          err.message.includes('A') &&
+          err.message.includes('B'),
+        'Ambiguous same-depth MV roots must throw RpgMakerAmbiguousRootError listing both A and B'
+      );
+
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('rpgmaker_ambiguous_roots') &&
+          summary.text.includes('A') &&
+          summary.text.includes('B'),
+        `detectVnEngineSummary must not crash and must include rpgmaker_ambiguous_roots listing A & B, got:\n${summary.text}`
+      );
+    });
+
+    // 6) Ambiguous same-depth RGSS conflict
+    await withTempWorkspace(async ({ ws }) => {
+      for (const name of ['RgssA', 'RgssB']) {
+        const dir = path.join(ws, name, 'Data');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'System.rvdata2'), Buffer.from([0x04, 0x08, 0x30]));
+      }
+
+      assert.throws(
+        () => detectRgssProject(ws),
+        (err: unknown) =>
+          err instanceof RgssAmbiguousRootError &&
+          err.candidates.includes('RgssA') &&
+          err.candidates.includes('RgssB') &&
+          err.message.includes('RgssA') &&
+          err.message.includes('RgssB'),
+        'Ambiguous same-depth RGSS roots must throw RgssAmbiguousRootError listing both RgssA and RgssB'
+      );
+
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('rgss_ambiguous_roots') &&
+          summary.text.includes('RgssA') &&
+          summary.text.includes('RgssB'),
+        `detectVnEngineSummary must not crash and must include rgss_ambiguous_roots listing RgssA & RgssB, got:\n${summary.text}`
+      );
+    });
+
+    // 7) Shallowest-first priority: Depth-0 wins over nested copies (even multiple nested copies)
+    await withTempWorkspace(async ({ ws }) => {
+      seedMinimalMvTree(ws, { gameTitle: 'RootMV' });
+      seedMinimalMvTree(path.join(ws, 'NestedA'), { gameTitle: 'NestedA' });
+      seedMinimalMvTree(path.join(ws, 'NestedB'), { gameTitle: 'NestedB' });
+
+      const det = detectRpgMakerProject(ws);
+      assert.ok(det);
+      assert.equal(det.gameRootRel, '.');
+      assert.equal(det.gameTitle, 'RootMV');
+      assert.equal(det.dataDirRel, 'www/data');
+    });
+
+    // 8) Excluded hidden/internal directories (.papercup, backup, tmp, .hidden) are ignored
+    await withTempWorkspace(async ({ ws }) => {
+      for (const ignored of ['.papercup/MirrorMV', 'backup/CopyMV', 'tmp/StagingMV', '.hidden/SecretMV']) {
+        seedMinimalMvTree(path.join(ws, ...ignored.split('/')));
+      }
+      for (const ignored of ['.papercup/MirrorRGSS', 'backup/CopyRGSS', 'tmp/StagingRGSS']) {
+        const d = path.join(ws, ...ignored.split('/'), 'Data');
+        fs.mkdirSync(d, { recursive: true });
+        fs.writeFileSync(path.join(d, 'System.rvdata2'), Buffer.from([0x04, 0x08, 0x30]));
+      }
+      assert.equal(detectRpgMakerProject(ws), null, 'Excluded/hidden MV copies must be ignored');
+      assert.equal(detectRgssProject(ws), null, 'Excluded/hidden RGSS copies must be ignored');
+
+      // Adding one legitimate nested MV alongside ignored copies resolves cleanly with zero ambiguity
+      seedMinimalMvTree(path.join(ws, 'ActualGame'), { gameTitle: 'LegitMV' });
+      const det = detectRpgMakerProject(ws);
+      assert.ok(det);
+      assert.equal(det.gameRootRel, 'ActualGame');
+      assert.equal(det.gameTitle, 'LegitMV');
+    });
+  });
+
+  it('44.2 patch_font.py vmtx vertical metrics preservation & post-write structural verification', async () => {
+    await withTempWorkspace(({ root }) => {
+      const patchScript = path.resolve(TEST_DIR, '../src/vn/scripts/patch_font.py');
+      const baseTtf = path.join(root, 'base_vmtx.ttf');
+      const fbTtf = path.join(root, 'fallback_vmtx.ttf');
+      const outTtf = path.join(root, 'patched_vmtx.ttf');
+      const charsetFile = path.join(root, 'chars.txt');
+      fs.writeFileSync(charsetFile, '中你这', 'utf8');
+
+      // Build minimal valid TTFs containing vmtx + vhea + hmtx + glyf + cmap via fontTools.fontBuilder.FontBuilder
+      const buildPy = [
+        'import sys',
+        'from fontTools.fontBuilder import FontBuilder',
+        'from fontTools.pens.ttGlyphPen import TTGlyphPen',
+        '',
+        'def make_square_glyph(x0, y0, x1, y1):',
+        '    pen = TTGlyphPen(None)',
+        '    pen.moveTo((x0, y0))',
+        '    pen.lineTo((x0, y1))',
+        '    pen.lineTo((x1, y1))',
+        '    pen.lineTo((x1, y0))',
+        '    pen.closePath()',
+        '    return pen.glyph()',
+        '',
+        'def build_ttf(out_path, family, upm, glyph_defs):',
+        '    glyph_order = [".notdef"] + [name for name, _, _, _ in glyph_defs]',
+        '    fb = FontBuilder(upm, isTTF=True)',
+        '    fb.setupGlyphOrder(glyph_order)',
+        '    cmap = {cp: name for name, cp, _, _ in glyph_defs}',
+        '    fb.setupCharacterMap(cmap)',
+        '    glyf = {".notdef": make_square_glyph(50, 0, upm - 50, int(upm * 0.8))}',
+        '    hmtx = {".notdef": (upm, 50)}',
+        '    vmtx = {".notdef": (upm, 100)}',
+        '    for name, _cp, v_adv, tsb in glyph_defs:',
+        '        glyf[name] = make_square_glyph(80, 0, upm - 80, int(upm * 0.85))',
+        '        hmtx[name] = (upm, 80)',
+        '        vmtx[name] = (v_adv, tsb)',
+        '    fb.setupGlyf(glyf)',
+        '    fb.setupHorizontalMetrics(hmtx)',
+        '    fb.setupHorizontalHeader(ascent=int(upm * 0.85), descent=-int(upm * 0.15))',
+        '    fb.setupVerticalMetrics(vmtx)',
+        '    fb.setupVerticalHeader(ascent=int(upm * 0.5), descent=-int(upm * 0.5))',
+        '    fb.setupNameTable({"familyName": family, "styleName": "Regular"})',
+        '    fb.setupOS2(sTypoAscender=int(upm * 0.85), sTypoDescender=-int(upm * 0.15), usWinAscent=int(upm * 0.85), usWinDescent=int(upm * 0.15))',
+        '    fb.setupPost()',
+        '    fb.save(out_path)',
+        '',
+        'build_ttf(sys.argv[1], "BaseVmtxFont", 1000, [("uni4E2D", 0x4E2D, 1000, 120)])',
+        'build_ttf(sys.argv[2], "FallbackVmtxFont", 2048, [("uni4F60", 0x4F60, 2048, 160), ("uni8FD9", 0x8FD9, 2048, 180)])',
+      ].join('\n');
+
+      execFileSync(config.pythonPath, ['-c', buildPy, baseTtf, fbTtf], {
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+
+      const run = spawnSync(
+        config.pythonPath,
+        ['-I', patchScript, baseTtf, fbTtf, outTtf, '--charset-file', charsetFile],
+        { encoding: 'utf8', windowsHide: true }
+      );
+      assert.equal(run.status, 0, `patch_font.py failed (exit=${run.status}):\nstdout=${run.stdout}\nstderr=${run.stderr}`);
+
+      const patchResult = JSON.parse(run.stdout.trim()) as {
+        ok: boolean;
+        added_glyphs: number;
+        still_missing_count: number;
+        base_family: string;
+      };
+      assert.equal(patchResult.ok, true);
+      assert.ok(patchResult.added_glyphs >= 2, `Expected added_glyphs >= 2, got ${patchResult.added_glyphs}`);
+      assert.equal(patchResult.still_missing_count, 0);
+
+      const inspectPy = [
+        'import json, sys',
+        'from fontTools.ttLib import TTFont',
+        'tt = TTFont(sys.argv[1])',
+        'cmap = tt.getBestCmap() or {}',
+        'glyph_order = tt.getGlyphOrder()',
+        'hmtx = tt["hmtx"].metrics',
+        'has_vmtx = "vmtx" in tt',
+        'has_vhea = "vhea" in tt',
+        'vmtx = tt["vmtx"].metrics if has_vmtx else {}',
+        'g_ni = cmap.get(0x4F60)',
+        'g_zhe = cmap.get(0x8FD9)',
+        'g_zhong = cmap.get(0x4E2D)',
+        'print(json.dumps({',
+        '    "numGlyphs": int(tt["maxp"].numGlyphs),',
+        '    "glyphOrderLen": len(glyph_order),',
+        '    "hmtxLen": len(hmtx),',
+        '    "hasVmtx": has_vmtx,',
+        '    "hasVhea": has_vhea,',
+        '    "vmtxLen": len(vmtx),',
+        '    "gZhong": g_zhong,',
+        '    "gNi": g_ni,',
+        '    "gZhe": g_zhe,',
+        '    "vmtxNi": list(vmtx[g_ni]) if g_ni in vmtx else None,',
+        '    "vmtxZhe": list(vmtx[g_zhe]) if g_zhe in vmtx else None,',
+        '}))',
+      ].join('\n');
+
+      const inspectedRaw = execFileSync(config.pythonPath, ['-c', inspectPy, outTtf], {
+        encoding: 'utf8',
+        windowsHide: true,
+      }).trim();
+      const info = JSON.parse(inspectedRaw) as {
+        numGlyphs: number;
+        glyphOrderLen: number;
+        hmtxLen: number;
+        hasVmtx: boolean;
+        hasVhea: boolean;
+        vmtxLen: number;
+        gZhong: string | null;
+        gNi: string | null;
+        gZhe: string | null;
+        vmtxNi: [number, number] | null;
+        vmtxZhe: [number, number] | null;
+      };
+
+      assert.equal(info.hasVmtx, true, 'Patched font must retain vmtx table');
+      assert.equal(info.hasVhea, true, 'Patched font must retain vhea table');
+      assert.equal(info.numGlyphs, info.glyphOrderLen, 'maxp.numGlyphs must equal len(glyphOrder)');
+      assert.equal(info.numGlyphs, info.hmtxLen, 'maxp.numGlyphs must equal len(hmtx.metrics)');
+      assert.equal(info.numGlyphs, info.vmtxLen, 'maxp.numGlyphs must equal len(vmtx.metrics)');
+      assert.ok(info.gZhong, 'Original glyph "中" (U+4E2D) must remain in cmap');
+      assert.ok(info.gNi, 'Patched glyph "你" (U+4F60) must exist in getBestCmap()');
+      assert.ok(info.gZhe, 'Patched glyph "这" (U+8FD9) must exist in getBestCmap()');
+      assert.ok(info.vmtxNi && info.vmtxNi[0] > 0, `Expected positive vertical advance for "你", got ${JSON.stringify(info.vmtxNi)}`);
+      assert.ok(info.vmtxZhe && info.vmtxZhe[0] > 0, `Expected positive vertical advance for "这", got ${JSON.stringify(info.vmtxZhe)}`);
+    });
+  });
+
+  it('44.3 RPGMAKER_CONTROL_PATTERN protects MPP_ChoiceEX if(...)/en(...) without false positives on English words', () => {
+    const profile = makeProfile({
+      sourceLang: 'ja',
+      targetLang: 'zh-CN',
+      residueCheck: true,
+      maxLenRatio: 0,
+      maxLenAbs: 0,
+    });
+    const opts = { controlPattern: RPGMAKER_CONTROL_PATTERN };
+
+    // 1) Spaced if(...) preserved -> pass; dropped or mutated -> control.mismatch
+    const passSpaced = qaReport('1日目 if(s[211])', '第1天 if(s[211])', profile, {}, opts);
+    assert.equal(passSpaced.blocked, false, `Expected 0 errors, got: ${passSpaced.lines().join('; ')}`);
+    assert.equal(passSpaced.findings.length, 0);
+
+    const dropSpaced = qaReport('1日目 if(s[211])', '第1天', profile, {}, opts);
+    assert.equal(dropSpaced.blocked, true);
+    assert.ok(dropSpaced.findings.some((f) => f.rule === 'control.mismatch'));
+
+    const mutateSpaced = qaReport('1日目 if(s[211])', '第1天 if(s[999])', profile, {}, opts);
+    assert.equal(mutateSpaced.blocked, true);
+    assert.ok(mutateSpaced.findings.some((f) => f.rule === 'control.mismatch'));
+
+    // 2) No-space if(...)
+    const passNoSpace = qaReport('1日目if(s[211])', '第1天if(s[211])', profile, {}, opts);
+    assert.equal(passNoSpace.blocked, false, `Expected 0 errors, got: ${passNoSpace.lines().join('; ')}`);
+    assert.equal(passNoSpace.findings.length, 0);
+
+    const dropNoSpace = qaReport('1日目if(s[211])', '第1天', profile, {}, opts);
+    assert.equal(dropNoSpace.blocked, true);
+    assert.ok(dropNoSpace.findings.some((f) => f.rule === 'control.mismatch'));
+
+    const mutateNoSpace = qaReport('1日目if(s[211])', '第1天if(s[999])', profile, {}, opts);
+    assert.equal(mutateNoSpace.blocked, true);
+    assert.ok(mutateNoSpace.findings.some((f) => f.rule === 'control.mismatch'));
+
+    // 3) en(...) expression
+    const passEn = qaReport('特別ルート en(v[5]>=2)', '特别路线 en(v[5]>=2)', profile, {}, opts);
+    assert.equal(passEn.blocked, false, `Expected 0 errors, got: ${passEn.lines().join('; ')}`);
+    assert.equal(passEn.findings.length, 0);
+
+    const dropEn = qaReport('特別ルート en(v[5]>=2)', '特别路线', profile, {}, opts);
+    assert.equal(dropEn.blocked, true);
+    assert.ok(dropEn.findings.some((f) => f.rule === 'control.mismatch'));
+
+    const mutateEn = qaReport('特別ルート en(v[5]>=2)', '特别路线 en(v[5]>=3)', profile, {}, opts);
+    assert.equal(mutateEn.blocked, true);
+    assert.ok(mutateEn.findings.some((f) => f.rule === 'control.mismatch'));
+
+    // 4) Non-control English words must NOT match buildControlPattern(RPGMAKER_CONTROL_PATTERN)
+    const re = buildControlPattern(RPGMAKER_CONTROL_PATTERN);
+    assert.equal('life(1)'.match(re), null, '"life(1)" must NOT match RPGMAKER_CONTROL_PATTERN');
+    assert.equal('open(1)'.match(re), null, '"open(1)" must NOT match RPGMAKER_CONTROL_PATTERN');
+    assert.equal('cliff(s[1])'.match(re), null, '"cliff(s[1])" must NOT match RPGMAKER_CONTROL_PATTERN');
+    assert.equal('kitchen(v[5]>=2)'.match(re), null, '"kitchen(v[5]>=2)" must NOT match RPGMAKER_CONTROL_PATTERN');
+    assert.deepEqual('1日目 if(s[211])'.match(re), ['if(s[211])']);
+    assert.deepEqual('1日目if(s[211])'.match(re), ['if(s[211])']);
+    assert.deepEqual('特別ルート en(v[5]>=2)'.match(re), ['en(v[5]>=2)']);
+  });
+
+  it('44.4 pure-Node .rpgmvp / .png_ 16-byte XOR decrypt/re-encrypt & vn-ui-localize patch bridge', async () => {
+    const SECRET_KEY = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+    const BAD_KEY = 'zz_not_hex_secret_key_0123456789';
+
+    // 1) Unit tests: encryptRpgMakerAssetBuffer & decryptRpgMakerAssetBuffer
+    const plainPng = makeSyntheticPng('unit-roundtrip');
+    const encBuf = encryptRpgMakerAssetBuffer(plainPng, SECRET_KEY);
+    assert.equal(encBuf.length, plainPng.length + 16);
+    assert.ok(encBuf.subarray(0, 16).equals(RPGMV_HEADER), 'Encrypted buffer must begin with exact 16-byte RPGMV header');
+    // Payload bytes after the first 16 encrypted bytes must match plaintext verbatim
+    assert.ok(encBuf.subarray(32).equals(plainPng.subarray(16)), 'Only the first 16 payload bytes are XORed');
+    const decBuf = decryptRpgMakerAssetBuffer(encBuf, SECRET_KEY);
+    assert.ok(decBuf.equals(plainPng), 'Decrypting encrypted PNG must roundtrip byte-for-byte');
+
+    // Negative cases: invalid header, too-short buffer, invalid key hex — none may leak secret key
+    const badHeaderBuf = Buffer.concat([Buffer.alloc(16, 0xaa), plainPng]);
+    assert.throws(
+      () => decryptRpgMakerAssetBuffer(badHeaderBuf, SECRET_KEY),
+      (err: unknown) => err instanceof Error && !err.message.includes(SECRET_KEY),
+      'Invalid header must throw without leaking encryptionKey'
+    );
+    assert.throws(
+      () => decryptRpgMakerAssetBuffer(Buffer.alloc(24, 0x00), SECRET_KEY),
+      (err: unknown) => err instanceof Error && !err.message.includes(SECRET_KEY),
+      'Too-short encrypted buffer must throw without leaking encryptionKey'
+    );
+    assert.throws(
+      () => encryptRpgMakerAssetBuffer(Buffer.alloc(10, 0x00), SECRET_KEY),
+      (err: unknown) => err instanceof Error && !err.message.includes(SECRET_KEY),
+      'Too-short plain buffer must throw without leaking encryptionKey'
+    );
+    assert.throws(
+      () => encryptRpgMakerAssetBuffer(plainPng, BAD_KEY),
+      (err: unknown) => err instanceof Error && !err.message.includes(BAD_KEY),
+      'Invalid hex key in encrypt must throw without leaking the key string'
+    );
+    assert.throws(
+      () => decryptRpgMakerAssetBuffer(encBuf, BAD_KEY),
+      (err: unknown) => err instanceof Error && !err.message.includes(BAD_KEY),
+      'Invalid hex key in decrypt must throw without leaking the key string'
+    );
+
+    // 2) Integration test on nested MV workspace (.rpgmvp)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const subMv = path.join(ws, 'SubMV');
+      seedMinimalMvTree(subMv, {
+        hasEncryptedImages: true,
+        encryptionKey: SECRET_KEY,
+        dialogueLine: 'タイトル画面のテストです。',
+      });
+      const origTitlePng = makeSyntheticPng('mv-original-title');
+      const origTitleEnc = encryptRpgMakerAssetBuffer(origTitlePng, SECRET_KEY);
+      const origRpgmvpPath = path.join(subMv, 'www', 'img', 'titles1', 'Title.rpgmvp');
+      fs.mkdirSync(path.dirname(origRpgmvpPath), { recursive: true });
+      fs.writeFileSync(origRpgmvpPath, origTitleEnc);
+
+      // Transparent unpack via unpackVnArchives
+      const unpackOut = await unpackVnArchives(ws, { homeDir });
+      assert.ok(!unpackOut.includes(SECRET_KEY), 'unpackVnArchives output must NEVER leak encryptionKey');
+
+      const unpackedPngPath = path.join(
+        ws,
+        '.papercup',
+        'tmp',
+        'unpacked',
+        'rpgmaker_img',
+        'SubMV',
+        'www',
+        'img',
+        'titles1',
+        'Title.png'
+      );
+      assert.ok(fs.existsSync(unpackedPngPath), `Expected decrypted PNG at ${unpackedPngPath}`);
+      const unpackedBytes = fs.readFileSync(unpackedPngPath);
+      assert.ok(
+        unpackedBytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])),
+        'Decrypted PNG must start with valid PNG magic bytes'
+      );
+      assert.ok(unpackedBytes.equals(origTitlePng), 'Decrypted PNG must match original plaintext bytes exactly');
+
+      // Stage localized Title.png into vn-ui-localize + translate one scenario row
+      const localizedTitlePng = makeSyntheticPng('mv-localized-zh-title');
+      const stagedAssetRel = '.papercup/data/vn/ui-localize/assets/Title.png';
+      const stagedAssetAbs = path.join(ws, ...stagedAssetRel.split('/'));
+      fs.mkdirSync(path.dirname(stagedAssetAbs), { recursive: true });
+      fs.writeFileSync(stagedAssetAbs, localizedTitlePng);
+
+      const uiManifestAbs = path.join(ws, '.papercup', 'data', 'vn', 'ui-localize', 'manifest.json');
+      writeJsonFile(uiManifestAbs, {
+        schema: 1,
+        updated_at: '2026-12-03T00:00:00Z',
+        entries: [
+          {
+            rel: 'SubMV/www/img/titles1/Title.png',
+            install_rel: 'SubMV/www/img/titles1/Title.png',
+            staged_rel: stagedAssetRel,
+            sha256: sha256Hex(localizedTitlePng),
+            bytes: localizedTitlePng.length,
+          },
+        ],
+      });
+
+      const extracted = extractRpgMakerCorpus(ws);
+      const msgRow = extracted.scenarioRows.find((r) => r.source === 'タイトル画面のテストです。');
+      assert.ok(msgRow);
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.dirname(wsPaths.resultsTrackFile('scenario')), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({ ...msgRow, target: '这是标题界面测试。', ok: true }) + '\n',
+        'utf8'
+      );
+
+      const patchRes = buildRpgMakerPatchBundle(
+        ws,
+        makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' }),
+        makeMemory()
+      );
+      const uiArt = patchRes.artifacts.find((a) => a.kind === 'ui_asset');
+      assert.ok(uiArt, `Expected ui_asset artifact in patch bundle, got: ${JSON.stringify(patchRes.artifacts)}`);
+      assert.equal(uiArt.install_rel, 'SubMV/www/img/titles1/Title.rpgmvp');
+      assert.equal(uiArt.action, 'replace');
+
+      const patchedEncPath = path.join(patchRes.patch_dir, ...uiArt.patch_rel.split('/'));
+      assert.ok(fs.existsSync(patchedEncPath), `Expected re-encrypted .rpgmvp at ${patchedEncPath}`);
+      const patchedEncBuf = fs.readFileSync(patchedEncPath);
+      assert.ok(patchedEncBuf.subarray(0, 16).equals(RPGMV_HEADER), 'Re-encrypted .rpgmvp must start with 16-byte RPGMV header');
+      assert.ok(
+        decryptRpgMakerAssetBuffer(patchedEncBuf, SECRET_KEY).equals(localizedTitlePng),
+        'Re-encrypted .rpgmvp must decrypt back to the exact localized PNG bytes'
+      );
+
+      // No plaintext Title.png may remain in patchDir
+      const allPatchFiles = listFilesRecursivePosix(patchRes.patch_dir);
+      assert.equal(
+        allPatchFiles.some((f) => f.toLowerCase().endsWith('.png')),
+        false,
+        `Plaintext .png must not remain in patchDir, found: ${allPatchFiles.join(', ')}`
+      );
+
+      // Secret encryptionKey must NEVER leak into patch_manifest.json or PATCH_GUIDE.md
+      const manifestRaw = fs.readFileSync(patchRes.manifest_path, 'utf8');
+      const guideRaw = fs.readFileSync(patchRes.patch_guide_path, 'utf8');
+      assert.ok(!manifestRaw.includes(SECRET_KEY), 'patch_manifest.json must NEVER contain encryptionKey');
+      assert.ok(!guideRaw.includes(SECRET_KEY), 'PATCH_GUIDE.md must NEVER contain encryptionKey');
+
+      // Original game encrypted asset must remain untouched
+      assert.ok(fs.readFileSync(origRpgmvpPath).equals(origTitleEnc));
+    });
+
+    // 3) Integration test on MZ workspace (.png_ re-encryption)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const MZ_KEY = '0f1e2d3c4b5a69788796a5b4c3d2e1f0';
+      seedMinimalMzTree(ws, {
+        hasEncryptedImages: true,
+        encryptionKey: MZ_KEY,
+        dialogueLine: 'MZ暗号化画像のテストです。',
+      });
+      const origTitlePng = makeSyntheticPng('mz-original-title');
+      const origPngUnderscore = encryptRpgMakerAssetBuffer(origTitlePng, MZ_KEY);
+      const origImgPath = path.join(ws, 'img', 'titles1', 'Title.png_');
+      fs.mkdirSync(path.dirname(origImgPath), { recursive: true });
+      fs.writeFileSync(origImgPath, origPngUnderscore);
+
+      const unpackOut = await unpackVnArchives(ws, { homeDir });
+      assert.ok(!unpackOut.includes(MZ_KEY), 'MZ unpackVnArchives output must NEVER leak encryptionKey');
+      const unpackedPngPath = path.join(ws, '.papercup', 'tmp', 'unpacked', 'rpgmaker_img', 'img', 'titles1', 'Title.png');
+      assert.ok(fs.existsSync(unpackedPngPath));
+      assert.ok(fs.readFileSync(unpackedPngPath).equals(origTitlePng));
+
+      const localizedTitlePng = makeSyntheticPng('mz-localized-zh-title');
+      const stagedAssetRel = '.papercup/data/vn/ui-localize/assets/Title.png';
+      const stagedAssetAbs = path.join(ws, ...stagedAssetRel.split('/'));
+      fs.mkdirSync(path.dirname(stagedAssetAbs), { recursive: true });
+      fs.writeFileSync(stagedAssetAbs, localizedTitlePng);
+      writeJsonFile(path.join(ws, '.papercup', 'data', 'vn', 'ui-localize', 'manifest.json'), {
+        schema: 1,
+        updated_at: '2026-12-03T00:00:00Z',
+        entries: [
+          {
+            rel: 'img/titles1/Title.png',
+            install_rel: 'img/titles1/Title.png',
+            staged_rel: stagedAssetRel,
+            sha256: sha256Hex(localizedTitlePng),
+            bytes: localizedTitlePng.length,
+          },
+        ],
+      });
+
+      const extracted = extractRpgMakerCorpus(ws);
+      const msgRow = extracted.scenarioRows.find((r) => r.source === 'MZ暗号化画像のテストです。');
+      assert.ok(msgRow);
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(path.dirname(wsPaths.resultsTrackFile('scenario')), { recursive: true });
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        JSON.stringify({ ...msgRow, target: '这是MZ加密图片测试。', ok: true }) + '\n',
+        'utf8'
+      );
+
+      const patchRes = buildRpgMakerPatchBundle(
+        ws,
+        makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' }),
+        makeMemory()
+      );
+      const uiArt = patchRes.artifacts.find((a) => a.kind === 'ui_asset');
+      assert.ok(uiArt, 'Expected MZ ui_asset artifact');
+      assert.equal(uiArt.install_rel, 'img/titles1/Title.png_');
+      assert.equal(uiArt.action, 'replace');
+
+      const patchedEncBuf = fs.readFileSync(path.join(patchRes.patch_dir, ...uiArt.patch_rel.split('/')));
+      assert.ok(patchedEncBuf.subarray(0, 16).equals(RPGMV_HEADER));
+      assert.ok(decryptRpgMakerAssetBuffer(patchedEncBuf, MZ_KEY).equals(localizedTitlePng));
+
+      const allPatchFiles = listFilesRecursivePosix(patchRes.patch_dir);
+      assert.equal(
+        allPatchFiles.some((f) => f.toLowerCase().endsWith('.png')),
+        false,
+        `Plaintext .png must not remain in MZ patchDir, found: ${allPatchFiles.join(', ')}`
+      );
+      assert.ok(!fs.readFileSync(patchRes.manifest_path, 'utf8').includes(MZ_KEY));
+      assert.ok(!fs.readFileSync(patchRes.patch_guide_path, 'utf8').includes(MZ_KEY));
+    });
+  });
+
+  it('44.5 smoke.ts slow cold-boot uniform-black grace window invariants & PS5.1 AST syntax', async () => {
+    const smokePs1 = getWindowsSmokeDriverSource();
+
+    // Structural invariants for slow cold-boot uniform-black grace ceiling
+    assert.ok(
+      smokePs1.includes('$stabBlackGraceSec') &&
+        smokePs1.includes('[Math]::Min(45,'),
+      'smoke.ts PS1 driver must bound $stabBlackGraceSec with [Math]::Min(45, ...)'
+    );
+    assert.ok(
+      /\$stabBlackGraceSec\s*=\s*\[Math\]::Min\(\s*45\s*,/.test(smokePs1),
+      'Expected $stabBlackGraceSec = [Math]::Min(45, ...) ceiling assignment'
+    );
+    assert.ok(
+      smokePs1.includes('$stabBlackDeadline') &&
+        smokePs1.includes('$stabStartUtc.AddSeconds($stabBlackGraceSec)'),
+      'smoke.ts PS1 driver must derive $stabBlackDeadline from $stabStartUtc.AddSeconds($stabBlackGraceSec)'
+    );
+    assert.ok(
+      smokePs1.includes('-not $hasNonUniformTitle') &&
+        smokePs1.includes('$stabBlackDeadline'),
+      'Stabilization loop must extend only while -not $hasNonUniformTitle and before $stabBlackDeadline'
+    );
+    assert.ok(
+      /while\s*\(\s*\(\[DateTime\]::UtcNow\s+-lt\s+\$stabDeadline\)\s+-or\s+\(\(-not \$hasNonUniformTitle\)\s+-and\s+\(\[DateTime\]::UtcNow\s+-lt\s+\$stabBlackDeadline\)\)\)/.test(
+        smokePs1
+      ),
+      'Stabilization while-condition must gate black-grace extension strictly on -not $hasNonUniformTitle'
+    );
+    assert.ok(
+      smokePs1.includes('$settleTail') &&
+        smokePs1.includes('$hasNonUniformTitle = $true'),
+      'First non-uniform frame must set $hasNonUniformTitle = $true and grant a short $settleTail'
+    );
+
+    // Windows PowerShell 5.1 AST parser syntax verification (0 errors)
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const smokePs1Path = path.join(root, '_smoke_44_5.ps1');
+        writeWindowsSmokeDriverScript(smokePs1Path);
+
+        const checkerPath = path.join(root, 'check_44_5.ps1');
+        fs.writeFileSync(
+          checkerPath,
+          [
+            'param([string]$SmokePath)',
+            '$ErrorActionPreference = "Stop"',
+            '$raw = Get-Content -LiteralPath $SmokePath -Raw -Encoding UTF8',
+            '$tokens = $null; $errors = $null',
+            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
+            'if ($errors -and $errors.Count -gt 0) {',
+            '  throw ("PS51_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String))',
+            '}',
+            'Write-Output "PS51_AST_ZERO_ERRORS"',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+        const psOut = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            checkerPath,
+            '-SmokePath',
+            smokePs1Path,
+          ],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        ).trim();
+        assert.equal(psOut, 'PS51_AST_ZERO_ERRORS');
+      });
+    }
+  });
+
+  it('44.6 built-in RPG Maker MV/MZ preTranslateProbe=true bundles mutated JSON + patched font + short-prefix re-encrypted UI asset cleanly', async () => {
+    const SECRET_KEY = '11223344556677889900aabbccddeeff';
+    const profile = makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' });
+
+    // 1-3) Nested MV workspace with encrypted Title.rpgmvp, staged patched font & short-prefix localized UI PNG
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      const subMv = path.join(ws, 'SubMV');
+      const dialogueLine = 'おはようございます。冒険の始まりです！';
+      seedMinimalMvTree(subMv, {
+        fontFilename: 'game-NewRodin-M.ttf',
+        hasEncryptedImages: true,
+        encryptionKey: SECRET_KEY,
+        dialogueLine,
+      });
+
+      // Replace stub font with valid minimal TTF bytes so bundled font scanning & comparison are deterministic
+      const origFontAbs = path.join(subMv, 'www', 'fonts', 'game-NewRodin-M.ttf');
+      const baseFontBytes = buildMinimalTrueTypeFont({
+        familyName: 'NewRodin',
+        hasShiftJisCodePage: true,
+      });
+      fs.writeFileSync(origFontAbs, baseFontBytes);
+
+      // Seed encrypted SubMV/www/img/titles1/Title.rpgmvp
+      const origTitlePng = makeSyntheticPng('mv-probe-orig-title');
+      const origTitleEnc = encryptRpgMakerAssetBuffer(origTitlePng, SECRET_KEY);
+      const origTitleEncAbs = path.join(subMv, 'www', 'img', 'titles1', 'Title.rpgmvp');
+      fs.mkdirSync(path.dirname(origTitleEncAbs), { recursive: true });
+      fs.writeFileSync(origTitleEncAbs, origTitleEnc);
+
+      const origMapAbs = path.join(subMv, 'www', 'data', 'Map001.json');
+      const origMapRaw = fs.readFileSync(origMapAbs, 'utf8');
+
+      // Stage patched font in .papercup/data/vn/fonts/manifest.json
+      const patchedFontBytes = buildMinimalTrueTypeFont({
+        familyName: 'NewRodin',
+        hasShiftJisCodePage: true,
+        hasGb2312CodePage: true,
+      });
+      const patchedFontAbs = path.join(wsPaths.fontsDataDir, 'files', 'SubMV', 'www', 'fonts', 'game-NewRodin-M.ttf');
+      fs.mkdirSync(path.dirname(patchedFontAbs), { recursive: true });
+      fs.writeFileSync(patchedFontAbs, patchedFontBytes);
+      writeJsonFile(wsPaths.fontsManifestFile, {
+        schema: 1,
+        updated_at: '2026-12-03T00:00:00Z',
+        entries: [
+          {
+            install_rel: 'SubMV/www/fonts/game-NewRodin-M.ttf',
+            patched_rel: 'files/SubMV/www/fonts/game-NewRodin-M.ttf',
+            base_sha256: sha256Hex(baseFontBytes),
+            sha256: sha256Hex(patchedFontBytes),
+            bytes: patchedFontBytes.length,
+            base_family: 'NewRodin',
+            fallback_font: 'simhei.ttf',
+            added_glyphs: 12,
+            still_missing_count: 0,
+            created_at: '2026-12-03T00:00:00Z',
+          },
+        ],
+      });
+
+      // Stage localized UI PNG in .papercup/data/vn/ui-localize/manifest.json with short prefix install_rel
+      const localizedTitlePng = makeSyntheticPng('mv-probe-localized-zh-title');
+      const stagedUiRel = '.papercup/data/vn/ui-localize/assets/Title.png';
+      const stagedUiAbs = path.join(ws, ...stagedUiRel.split('/'));
+      fs.mkdirSync(path.dirname(stagedUiAbs), { recursive: true });
+      fs.writeFileSync(stagedUiAbs, localizedTitlePng);
+      writeJsonFile(path.join(ws, WORKSPACE_UI_LOCALIZE_MANIFEST_REL), {
+        schema: 1,
+        updated_at: '2026-12-03T00:00:00Z',
+        entries: [
+          {
+            rel: 'titles1/Title.png',
+            install_rel: 'titles1/Title.png',
+            staged_rel: stagedUiRel,
+            sha256: sha256Hex(localizedTitlePng),
+            bytes: localizedTitlePng.length,
+          },
+        ],
+      });
+
+      // Verify clean precondition: NO results/, NO last_patch.json, NO custom skill
+      const lastPatchAbs = path.join(ws, LAST_PATCH_META_REL);
+      assert.equal(fs.existsSync(wsPaths.resultsDir), false);
+      assert.equal(fs.existsSync(lastPatchAbs), false);
+      assert.equal(resolveActiveCustomSkillForPreTranslateSmoke(ws, homeDir), null);
+
+      // 2) Direct prepareBuiltinRpgMakerPreTranslateProbe(ws, profile) verification
+      const probe = prepareBuiltinRpgMakerPreTranslateProbe(ws, profile);
+      assert.ok(probe, 'prepareBuiltinRpgMakerPreTranslateProbe must return non-null for nested MV workspace');
+      assert.equal(
+        isPreTranslateProbeManifestPath(ws, probe.manifestPath),
+        true,
+        `probe.manifestPath must lie under .papercup/tmp/: ${probe.manifestPath}`
+      );
+
+      const mapArt = probe.artifacts.find((a) => a.install_rel === 'SubMV/www/data/Map001.json');
+      assert.ok(mapArt, `Expected mutated Map001.json artifact, got: ${JSON.stringify(probe.artifacts)}`);
+      const probeMapJson = fs.readFileSync(path.join(probe.patchDir, ...mapArt.patch_rel.split('/')), 'utf8');
+      assert.notEqual(probeMapJson, origMapRaw, 'Probe Map001.json must be mutated');
+      assert.ok(
+        probeMapJson.includes(probe.probeInfo.target),
+        `Probe Map001.json must contain probe target "${probe.probeInfo.target}"`
+      );
+
+      const fontArt = probe.artifacts.find(
+        (a) => a.kind === 'font_patch' && a.install_rel === 'SubMV/www/fonts/game-NewRodin-M.ttf'
+      );
+      assert.ok(fontArt, `Expected font_patch artifact for SubMV/www/fonts/game-NewRodin-M.ttf, got: ${JSON.stringify(probe.artifacts)}`);
+      assert.ok(
+        fs.readFileSync(path.join(probe.patchDir, ...fontArt.patch_rel.split('/'))).equals(patchedFontBytes),
+        'Probe font_patch artifact must match staged patched font bytes'
+      );
+
+      const uiArt = probe.artifacts.find(
+        (a) => a.kind === 'ui_asset' && a.install_rel === 'SubMV/www/img/titles1/Title.rpgmvp'
+      );
+      assert.ok(
+        uiArt,
+        `Expected re-encrypted ui_asset artifact at SubMV/www/img/titles1/Title.rpgmvp, got: ${JSON.stringify(probe.artifacts)}`
+      );
+      const probeUiEncBuf = fs.readFileSync(path.join(probe.patchDir, ...uiArt.patch_rel.split('/')));
+      assert.ok(
+        probeUiEncBuf.subarray(0, 16).equals(RPGMV_HEADER),
+        'Re-encrypted ui_asset in probe bundle must start with 16-byte RPGMV header'
+      );
+      assert.ok(
+        decryptRpgMakerAssetBuffer(probeUiEncBuf, SECRET_KEY).equals(localizedTitlePng),
+        'Re-encrypted ui_asset in probe bundle must decrypt back to exact localized PNG bytes'
+      );
+
+      // prepareBuiltinRpgMakerPreTranslateProbe must NOT touch results/ or last_patch.json
+      assert.equal(fs.existsSync(wsPaths.resultsDir), false, 'results/ must NOT be created by probe prep');
+      assert.equal(fs.existsSync(lastPatchAbs), false, 'last_patch.json must NOT be created by probe prep');
+
+      const probePatchDir = probe.patchDir;
+      const probeRootDir = path.dirname(probePatchDir);
+      probe.cleanup();
+      assert.equal(fs.existsSync(probePatchDir), false, 'probe.cleanup() must remove temp probe patch dir');
+      assert.equal(fs.existsSync(probeRootDir), false, 'probe.cleanup() must remove temp probe root dir');
+
+      // 3) End-to-end runSmokeTest with preTranslateProbe=true + deterministic mock SmokeExecutionDriver
+      let driverInvoked = false;
+      let sandboxFontOk = false;
+      let sandboxUiReencryptedOk = false;
+      let sandboxMapText = '';
+
+      const driver: SmokeExecutionDriver = {
+        run: async (input) => {
+          driverInvoked = true;
+
+          const sbFontAbs = path.join(input.sandboxDir, 'SubMV', 'www', 'fonts', 'game-NewRodin-M.ttf');
+          sandboxFontOk = fs.existsSync(sbFontAbs) && fs.readFileSync(sbFontAbs).equals(patchedFontBytes);
+
+          const sbUiAbs = path.join(input.sandboxDir, 'SubMV', 'www', 'img', 'titles1', 'Title.rpgmvp');
+          if (fs.existsSync(sbUiAbs)) {
+            const sbUiBuf = fs.readFileSync(sbUiAbs);
+            sandboxUiReencryptedOk =
+              sbUiBuf.subarray(0, 16).equals(RPGMV_HEADER) &&
+              decryptRpgMakerAssetBuffer(sbUiBuf, SECRET_KEY).equals(localizedTitlePng);
+          }
+
+          const sbMapAbs = path.join(input.sandboxDir, 'SubMV', 'www', 'data', 'Map001.json');
+          if (fs.existsSync(sbMapAbs)) {
+            sandboxMapText = fs.readFileSync(sbMapAbs, 'utf8');
+          }
+
+          // Write a valid non-uniform PNG frame so smoke evaluation succeeds cleanly
+          const framePng = buildTestPng(32, 32, 2, (x, y) => [(x * 7) & 0xff, (y * 7) & 0xff, ((x + y) * 3) & 0xff]);
+          const framePath = path.join(input.framesDir, 'title.png');
+          fs.mkdirSync(path.dirname(framePath), { recursive: true });
+          fs.writeFileSync(framePath, framePng);
+
+          return makeBaseDriverResult({
+            stepsAdvanced: 3,
+            frames: [
+              {
+                label: 'title',
+                step: 0,
+                path: framePath,
+                hash: sha256Hex(framePng),
+                width: 32,
+                height: 32,
+              },
+            ],
+          });
+        },
+      };
+
+      const smokeRes = await runSmokeTest(ws, profile, {
+        homeDir,
+        preTranslateProbe: true,
+        smokeMode: 'boot',
+        skipVision: true,
+        driver,
+      });
+
+      assert.equal(driverInvoked, true, 'Mock SmokeExecutionDriver must be invoked');
+      assert.equal(
+        smokeRes.report.ok,
+        true,
+        `runSmokeTest(preTranslateProbe=true) must succeed, findings: ${JSON.stringify(smokeRes.report.findings)}`
+      );
+      assert.equal(smokeRes.report.phase, 'pre_translate');
+      assert.ok(smokeRes.report.preTranslateProbe, 'report.preTranslateProbe must be populated');
+      assert.equal(smokeRes.report.preTranslateProbe.file, 'SubMV/www/data/Map001.json');
+      assert.ok(smokeRes.report.preTranslateProbe.target.length > 0);
+      assert.equal(smokeRes.report.targetExe, 'SubMV/Game.exe');
+
+      assert.equal(sandboxFontOk, true, 'Sandbox must contain the staged patched font bytes');
+      assert.equal(
+        sandboxUiReencryptedOk,
+        true,
+        'Sandbox must contain re-encrypted SubMV/www/img/titles1/Title.rpgmvp decrypting to localized PNG'
+      );
+      assert.notEqual(sandboxMapText, '', 'Sandbox must contain SubMV/www/data/Map001.json');
+      assert.notEqual(sandboxMapText, origMapRaw, 'Sandbox Map001.json must be mutated relative to original');
+      assert.ok(
+        sandboxMapText.includes(smokeRes.report.preTranslateProbe.target),
+        `Sandbox Map001.json must contain probe target "${smokeRes.report.preTranslateProbe.target}"`
+      );
+
+      // Post-conditions: no results/, no last_patch.json, no leftover probe-rpgm-* dirs, originals untouched
+      assert.equal(fs.existsSync(lastPatchAbs), false, 'last_patch.json must STILL not exist after runSmokeTest');
+      assert.equal(fs.existsSync(wsPaths.resultsDir), false, 'results/ must STILL not exist after runSmokeTest');
+      const leftoverProbeDirs = fs.existsSync(wsPaths.smokeTmpDir)
+        ? fs.readdirSync(wsPaths.smokeTmpDir).filter((name) => name.startsWith('probe-rpgm-'))
+        : [];
+      assert.deepEqual(
+        leftoverProbeDirs,
+        [],
+        `No leftover probe-rpgm-* directories may remain under .papercup/tmp/smoke/, found: ${leftoverProbeDirs.join(', ')}`
+      );
+      assert.equal(fs.readFileSync(origMapAbs, 'utf8'), origMapRaw, 'Original Map001.json must remain untouched');
+      assert.ok(fs.readFileSync(origFontAbs).equals(baseFontBytes), 'Original font file must remain untouched');
+      assert.ok(fs.readFileSync(origTitleEncAbs).equals(origTitleEnc), 'Original Title.rpgmvp must remain untouched');
+    });
+
+    // 4) Negative invariant: plain empty workspace without custom skill or RPG Maker project rejects with SmokeError
+    await withTempWorkspace(async ({ ws: emptyWs, homeDir }) => {
+      await assert.rejects(
+        () =>
+          runSmokeTest(emptyWs, profile, {
+            homeDir,
+            preTranslateProbe: true,
+            smokeMode: 'boot',
+            skipVision: true,
+          }),
+        (err: unknown) => err instanceof SmokeError,
+        'Empty workspace without custom skill or RPG Maker project must reject with SmokeError'
+      );
+    });
+  });
+});
+
+/* ========================= 45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguards ========================= */
+
+describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguards', () => {
+  function makeLiveJpegBytes(tag: string): Buffer {
+    return Buffer.concat([
+      Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]),
+      Buffer.from(tag, 'utf8'),
+      Buffer.from([0xff, 0xd9]),
+    ]);
+  }
+
+  function seedMinimalMvWorkspaceForLiveSmoke(ws: string): void {
+    const writeJson = (p: string, data: unknown) => {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    };
+    const contentRoot = path.join(ws, 'www');
+    const dataDir = path.join(contentRoot, 'data');
+    const jsDir = path.join(contentRoot, 'js');
+    const fontsDir = path.join(contentRoot, 'fonts');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(jsDir, { recursive: true });
+    fs.mkdirSync(fontsDir, { recursive: true });
+
+    fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+    writeJson(path.join(ws, 'package.json'), { name: 'live-smoke-mv', main: 'www/index.html' });
+    fs.writeFileSync(path.join(contentRoot, 'index.html'), '<!doctype html><html></html>\n', 'utf8');
+    fs.writeFileSync(path.join(jsDir, 'rpg_core.js'), '// stub\n', 'utf8');
+    fs.writeFileSync(
+      path.join(fontsDir, 'gamefont.css'),
+      '@font-face { font-family: GameFont; src: url("mplus-1m-regular.ttf"); }\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(fontsDir, 'mplus-1m-regular.ttf'),
+      buildMinimalTrueTypeFont({ familyName: 'MPlus', hasShiftJisCodePage: true, hasGb2312CodePage: true })
+    );
+    writeJson(path.join(dataDir, 'System.json'), {
+      gameTitle: 'ライブスモークテスト',
+      currencyUnit: 'G',
+      startMapId: 1,
+      hasEncryptedImages: false,
+      hasEncryptedAudio: false,
+      terms: {
+        basic: ['レベル', 'Lv'],
+        commands: ['戦う', '逃げる'],
+        params: ['最大ＨＰ'],
+        messages: { alwaysDash: '常時ダッシュ' },
+      },
+    });
+    writeJson(path.join(dataDir, 'MapInfos.json'), [null, { id: 1, name: 'Map001', parentId: 0, order: 1 }]);
+    writeJson(path.join(dataDir, 'Map001.json'), {
+      displayName: '始まりの部屋',
+      events: [
+        null,
+        {
+          id: 1,
+          name: 'EV001',
+          pages: [
+            {
+              list: [
+                { code: 101, indent: 0, parameters: ['', 0, 0, 2] },
+                { code: 401, indent: 0, parameters: ['おはようございます。冒険の始まりです！'] },
+                { code: 0, indent: 0, parameters: [] },
+              ],
+            },
+          ],
+        },
+      ],
+    });
+  }
+
+  it('45.1 LiveSmokeController Auto-Settle state machine, pixel diffRatio/changed/settled, JPEG inline + lossless PNG ledger, and crash/exit/errorDialog diagnostics', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+
+      const blackPng = buildTestPng(32, 24, 2, () => [0, 0, 0]);
+      const transPng = buildTestPng(32, 24, 2, (x, y) => [(x * 4) & 0xff, (y * 3) & 0xff, 40]);
+      const titlePng = buildTestPng(32, 24, 2, (x, y) => [20 + ((x * 6) & 0xff), 60 + ((y * 5) & 0xff), 180]);
+      const dlgFadePng = buildTestPng(32, 24, 2, (x, y) => [90 + ((x * 3) & 0xff), 40, 120 + ((y * 4) & 0xff)]);
+      const dialoguePng = buildTestPng(32, 24, 2, (x, y) => [210, 160 - (y * 3), 50 + (x * 4)]);
+
+      const blackJpg = makeLiveJpegBytes('black');
+      const transJpg = makeLiveJpegBytes('transition');
+      const titleJpg = makeLiveJpegBytes('title-steady');
+      const dlgFadeJpg = makeLiveJpegBytes('dialogue-fade');
+      const dialogueJpg = makeLiveJpegBytes('dialogue-steady');
+
+      assert.equal(titlePng.equals(titleJpg), false, 'PNG and JPEG buffers must be distinct');
+      assert.equal(dialoguePng.equals(dialogueJpg), false, 'Dialogue PNG and JPEG buffers must be distinct');
+
+      let phase: 'boot' | 'post_click' = 'boot';
+      let bootCaptureIdx = 0;
+      let postClickCaptureIdx = 0;
+      let totalCaptureCalls = 0;
+      const alsoJpegFlags: Array<boolean | undefined> = [];
+      const sentInputs: Array<Exclude<LiveSmokeInputAction, { type: 'capture' }>> = [];
+      const exitListeners = new Set<(info: LiveSmokeDriverExitInfo) => void>();
+
+      const bootFrames = [
+        { hash: 'hash_black_1', uniform: true, diffRatio: 0.0, buffer: blackPng, jpegBuffer: blackJpg },
+        { hash: 'hash_black_2', uniform: true, diffRatio: 0.0, buffer: blackPng, jpegBuffer: blackJpg },
+        { hash: 'hash_transition', uniform: false, diffRatio: 0.42, buffer: transPng, jpegBuffer: transJpg },
+        { hash: 'hash_title', uniform: false, diffRatio: 0.18, buffer: titlePng, jpegBuffer: titleJpg },
+        { hash: 'hash_title', uniform: false, diffRatio: 0.004, buffer: titlePng, jpegBuffer: titleJpg },
+      ];
+      const postClickFrames = [
+        { hash: 'hash_dlg_fade', uniform: false, diffRatio: 0.36, buffer: dlgFadePng, jpegBuffer: dlgFadeJpg },
+        { hash: 'hash_dialogue', uniform: false, diffRatio: 0.14, buffer: dialoguePng, jpegBuffer: dialogueJpg },
+        { hash: 'hash_dialogue', uniform: false, diffRatio: 0.003, buffer: dialoguePng, jpegBuffer: dialogueJpg },
+      ];
+
+      const mockDriverFactory: LiveSmokeDriverFactory = () => ({
+        ready: Promise.resolve({
+          pid: 7745,
+          windowTitle: 'Auto-Settle VN',
+          width: 1280,
+          height: 720,
+        }),
+        async capture(format, captureOpts) {
+          totalCaptureCalls += 1;
+          alsoJpegFlags.push(captureOpts?.alsoJpeg);
+          const list = phase === 'boot' ? bootFrames : postClickFrames;
+          const idx = phase === 'boot' ? bootCaptureIdx++ : postClickCaptureIdx++;
+          const sample = list[Math.min(idx, list.length - 1)];
+          return {
+            buffer: format === 'jpeg' ? sample.jpegBuffer : sample.buffer,
+            ...(captureOpts?.alsoJpeg ? { jpegBuffer: sample.jpegBuffer } : {}),
+            mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+            width: 1280,
+            height: 720,
+            captureMethod: 'wgc',
+            uniform: sample.uniform,
+            hash: sample.hash,
+            diffRatio: sample.diffRatio,
+            windowTitle: 'Auto-Settle VN',
+          };
+        },
+        async sendInput(action) {
+          sentInputs.push(action);
+          phase = 'post_click';
+          postClickCaptureIdx = 0;
+          return {
+            inputMode: 'foreground_fallback',
+            inputIgnoredBackground: false,
+          };
+        },
+        async stop() {},
+        onExit(listener) {
+          exitListeners.add(listener);
+          return () => exitListeners.delete(listener);
+        },
+      });
+
+      const controller = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        driverFactory: mockDriverFactory,
+      });
+
+      try {
+        // 1) start({ mode: 'raw', waitForSettle: true }) waits past uniform-black + transition frames without blind inputs
+        const started = await controller.start({
+          mode: 'raw',
+          waitForSettle: true,
+          settleTimeoutMs: 3000,
+          settlePollMs: 10,
+        });
+        assert.equal(started.status, 'running');
+        assert.equal(started.mode, 'raw');
+        assert.equal(sentInputs.length, 0, 'Auto-settle must NOT issue blind inputs during cold boot');
+        assert.equal(bootCaptureIdx, 5, 'Must poll past 2 black + 1 transition + 1st title and settle on 2nd steady title frame');
+        assert.ok(alsoJpegFlags.every((flag) => flag === true), 'waitForFrame must request alsoJpeg=true for lightweight inline transport');
+
+        const titleFrame = controller.getLatestFrame();
+        assert.ok(titleFrame, 'Expected latestFrame populated after waitForSettle');
+        assert.equal(titleFrame.hash, 'hash_title');
+        assert.equal(titleFrame.uniform, false);
+        assert.equal(titleFrame.settled, true);
+        assert.equal(titleFrame.diffRatio, 0.004);
+        assert.equal(titleFrame.mimeType, 'image/png');
+        assert.ok(titleFrame.jpegBuffer && titleFrame.jpegBuffer.equals(titleJpg), 'latestFrame.jpegBuffer must carry distinct JPEG bytes');
+        assert.ok(
+          titleFrame.savedPath && /^\.papercup\/tmp\/smoke\/live-snaps\/live_\d{4}\.png$/.test(titleFrame.savedPath),
+          `Expected lossless PNG ledger path under .papercup/tmp/smoke/live-snaps/, got: ${titleFrame.savedPath}`
+        );
+        const titleDiskAbs = path.join(ws, ...titleFrame.savedPath!.split('/'));
+        assert.equal(fs.existsSync(titleDiskAbs), true);
+        assert.equal(
+          fs.readFileSync(titleDiskAbs).equals(titlePng),
+          true,
+          'Disk ledger frame must store lossless PNG bytes (not JPEG)'
+        );
+
+        const titleHash = titleFrame.hash;
+        const capturesBeforeClick = totalCaptureCalls;
+
+        // 2) sendInput({ skipPostCapture: true }) -> returns foreground_fallback state without redundant post-capture
+        const afterClickState = await controller.sendInput({
+          type: 'click',
+          xNorm: 0.5,
+          yNorm: 0.5,
+          skipPostCapture: true,
+        });
+        assert.equal(sentInputs.length, 1);
+        assert.equal(
+          totalCaptureCalls,
+          capturesBeforeClick,
+          'skipPostCapture=true must defer frame capture to caller waitForFrame'
+        );
+        assert.equal(afterClickState.lastInputMode, 'foreground_fallback');
+        assert.equal(afterClickState.inputIgnoredBackground, false);
+
+        // 3) waitForFrame({ waitUntil: 'settled', baselineHash: titleHash, ... })
+        const dialogueFrame = await controller.waitForFrame({
+          waitUntil: 'settled',
+          baselineHash: titleHash,
+          timeoutMs: 2000,
+          pollIntervalMs: 10,
+          inputMode: afterClickState.lastInputMode,
+          inputIgnoredBackground: afterClickState.inputIgnoredBackground,
+        });
+        assert.equal(dialogueFrame.hash, 'hash_dialogue');
+        assert.equal(dialogueFrame.changed, true);
+        assert.equal(dialogueFrame.settled, true);
+        assert.equal(dialogueFrame.diffRatio, 0.003);
+        assert.equal(dialogueFrame.inputMode, 'foreground_fallback');
+        assert.equal(dialogueFrame.inputIgnoredBackground, false);
+        assert.ok(dialogueFrame.jpegBuffer && dialogueFrame.jpegBuffer.equals(dialogueJpg));
+        assert.ok(
+          dialogueFrame.savedPath && /^\.papercup\/tmp\/smoke\/live-snaps\/live_\d{4}\.png$/.test(dialogueFrame.savedPath),
+          `Expected dialogue PNG persisted in .papercup/tmp/smoke/live-snaps/, got: ${dialogueFrame.savedPath}`
+        );
+        const dialogueDiskAbs = path.join(ws, ...dialogueFrame.savedPath!.split('/'));
+        assert.equal(fs.existsSync(dialogueDiskAbs), true);
+        assert.equal(fs.readFileSync(dialogueDiskAbs).equals(dialoguePng), true);
+
+        // 4) Trigger driver onExit crash diagnostics (exitCode + errorDialog)
+        const crashInfo: LiveSmokeDriverExitInfo = {
+          error: 'Crash dialog',
+          exitCode: -1073741819,
+          errorDialog: { title: 'NW.js Error', text: 'Failed to load GameFont' },
+        };
+        for (const listener of exitListeners) {
+          listener(crashInfo);
+        }
+        const crashedState = controller.getState();
+        assert.equal(crashedState.status, 'error');
+        assert.equal(crashedState.error, 'Crash dialog');
+        assert.equal(crashedState.exitCode, -1073741819);
+        assert.deepEqual(crashedState.errorDialog, {
+          title: 'NW.js Error',
+          text: 'Failed to load GameFont',
+        });
+        assert.equal(crashedState.pausedStream, true);
+      } finally {
+        await controller.stop();
+      }
+    });
+  });
+
+  it('45.2 Tamper-proof commitReport & vn_smoke_live tool integration (raw rejection, forged seq rejection, preTranslateProbe, cloud vision -> report.json, JPEG inline transport)', async () => {
+    const profile = makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' });
+    const titlePng = buildTestPng(32, 24, 2, (x, y) => [(x * 7) & 0xff, 80 + (y * 5), 190]);
+    const dialoguePng = buildTestPng(32, 24, 2, (x, y) => [220, 120 + (x * 3), (y * 9) & 0xff]);
+    const titleJpg = makeLiveJpegBytes('mv-title-jpg');
+    const dialogueJpg = makeLiveJpegBytes('mv-dialogue-jpg');
+
+    // Part A: Raw session MUST reject commitReport with SmokeError
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      const rawController = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        driverFactory: () => ({
+          ready: Promise.resolve({ pid: 3101, windowTitle: 'Raw VN', width: 800, height: 600 }),
+          async capture(format, opts) {
+            return {
+              buffer: format === 'jpeg' ? titleJpg : titlePng,
+              ...(opts?.alsoJpeg ? { jpegBuffer: titleJpg } : {}),
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              width: 800,
+              height: 600,
+              captureMethod: 'printwindow',
+              uniform: false,
+              hash: 'hash_raw_title',
+              diffRatio: 0.002,
+              windowTitle: 'Raw VN',
+            };
+          },
+          async sendInput() {},
+          async stop() {},
+          onExit() {
+            return () => {};
+          },
+        }),
+      });
+      try {
+        await rawController.start({ mode: 'raw', waitForSettle: true, settleTimeoutMs: 2000, settlePollMs: 10 });
+        const rawSeq = rawController.getLatestFrame()!.seq;
+        await assert.rejects(
+          () => rawController.commitReport({ frames: [{ seq: rawSeq, label: 'title' }], profile }),
+          (err: unknown) => err instanceof SmokeError,
+          'commitReport must reject raw (unpatched) sessions with SmokeError'
+        );
+      } finally {
+        await rawController.stop();
+      }
+    });
+
+    // Part B: Minimal RPG Maker MV workspace with preTranslateProbe + tamper-proof commitReport + clean/defect vision paths
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      seedMinimalMvWorkspaceForLiveSmoke(ws);
+
+      let scene: 'title' | 'dialogue' = 'title';
+      let titlePolls = 0;
+      let dlgPolls = 0;
+
+      const mvController = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        driverFactory: () => ({
+          ready: Promise.resolve({ pid: 3202, windowTitle: 'RPGMV Probe', width: 816, height: 624 }),
+          async capture(format, opts) {
+            if (scene === 'title') {
+              const p = titlePolls++;
+              return {
+                buffer: format === 'jpeg' ? titleJpg : titlePng,
+                ...(opts?.alsoJpeg ? { jpegBuffer: titleJpg } : {}),
+                mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+                width: 816,
+                height: 624,
+                captureMethod: 'wgc',
+                uniform: false,
+                hash: 'hash_mv_title',
+                diffRatio: p === 0 ? 0.25 : 0.002,
+                windowTitle: 'RPGMV Probe',
+              };
+            }
+            const p = dlgPolls++;
+            return {
+              buffer: format === 'jpeg' ? dialogueJpg : dialoguePng,
+              ...(opts?.alsoJpeg ? { jpegBuffer: dialogueJpg } : {}),
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              width: 816,
+              height: 624,
+              captureMethod: 'wgc',
+              uniform: false,
+              hash: 'hash_mv_dialogue',
+              diffRatio: p === 0 ? 0.44 : 0.001,
+              windowTitle: 'RPGMV Probe',
+            };
+          },
+          async sendInput() {
+            scene = 'dialogue';
+            dlgPolls = 0;
+            return { inputMode: 'background', inputIgnoredBackground: false };
+          },
+          async stop() {},
+          onExit() {
+            return () => {};
+          },
+        }),
+      });
+
+      try {
+        const started = await mvController.start({
+          preTranslateProbe: true,
+          profile,
+          waitForSettle: true,
+          settleTimeoutMs: 3000,
+          settlePollMs: 10,
+        });
+        assert.equal(started.status, 'running');
+        assert.equal(started.mode, 'patched');
+        assert.equal(started.isPreTranslateProbe, true);
+        assert.ok(started.patchManifestSha256 && /^[a-f0-9]{64}$/.test(started.patchManifestSha256));
+
+        const titleFrame = mvController.getLatestFrame()!;
+        assert.equal(titleFrame.hash, 'hash_mv_title');
+        assert.equal(titleFrame.settled, true);
+
+        await mvController.sendInput({ type: 'click', xNorm: 0.5, yNorm: 0.65, skipPostCapture: true });
+        const dialogueFrame = await mvController.waitForFrame({
+          waitUntil: 'settled',
+          baselineHash: titleFrame.hash,
+          timeoutMs: 2000,
+          pollIntervalMs: 10,
+        });
+        assert.equal(dialogueFrame.hash, 'hash_mv_dialogue');
+        assert.equal(dialogueFrame.changed, true);
+
+        // 1) Forged / unknown seq MUST reject with SmokeError
+        await assert.rejects(
+          () =>
+            mvController.commitReport({
+              frames: [{ seq: 9999, label: 'title' }],
+              profile,
+            }),
+          (err: unknown) => err instanceof SmokeError,
+          'commitReport must reject forged/unknown seq=9999 with SmokeError'
+        );
+
+        // 2) Clean cloud vision inspection -> formal .papercup/data/vn/smoke/report.json with ok=true & merged stages
+        const inspectedCalls: Array<{ frames: Array<{ label: string; path: string }>; probeMode?: string; smokeMode?: string }> = [];
+        const cleanVision: SmokeVisionBridge = {
+          async inspectFrames(frames, ctx) {
+            inspectedCalls.push({
+              frames: frames.map((f) => ({ ...f })),
+              probeMode: ctx.probeMode,
+              smokeMode: ctx.smokeMode,
+            });
+            return { status: 'checked', defects: [] };
+          },
+        };
+
+        // 2a) Title-only commit infers smokeMode='boot' and records stages.boot
+        const committedBoot = await mvController.commitReport({
+          frames: [{ seq: titleFrame.seq, label: 'title' }],
+          profile,
+          vision: cleanVision,
+        });
+        assert.equal(committedBoot.report.ok, true, JSON.stringify(committedBoot.report.findings));
+        assert.equal(committedBoot.report.smokeMode, 'boot');
+        assert.equal(committedBoot.report.stages?.boot?.ok, true);
+        assert.equal(committedBoot.report.patchManifestSha256, started.patchManifestSha256);
+
+        // 2b) Multi-frame commit with smokeMode='direct_scene' passes exact lossless .png paths + labels and preserves stages.boot alongside stages.direct_scene
+        const committedClean = await mvController.commitReport({
+          frames: [
+            { seq: titleFrame.seq, label: 'title' },
+            { seq: dialogueFrame.seq, label: 'dialogue_start' },
+          ],
+          profile,
+          smokeMode: 'direct_scene',
+          vision: cleanVision,
+        });
+        assert.equal(inspectedCalls.length, 2);
+        const multiCall = inspectedCalls[1];
+        assert.equal(multiCall.probeMode, 'pre_translate');
+        assert.equal(multiCall.smokeMode, 'direct_scene');
+        assert.deepEqual(
+          multiCall.frames.map((f) => f.label),
+          ['title', 'dialogue_start']
+        );
+        for (const inspected of multiCall.frames) {
+          assert.ok(inspected.path.endsWith('.png'), `Vision bridge must receive lossless .png path, got ${inspected.path}`);
+          assert.equal(fs.existsSync(inspected.path), true);
+        }
+        assert.equal(fs.readFileSync(multiCall.frames[0].path).equals(titlePng), true);
+        assert.equal(fs.readFileSync(multiCall.frames[1].path).equals(dialoguePng), true);
+
+        assert.equal(committedClean.report.ok, true, JSON.stringify(committedClean.report.findings));
+        assert.equal(committedClean.report.errorCount, 0);
+        assert.equal(committedClean.report.vision?.status, 'checked');
+        assert.equal(committedClean.report.patchManifestSha256, started.patchManifestSha256);
+        assert.equal(committedClean.report.stages?.boot?.ok, true);
+        assert.equal(committedClean.report.stages?.direct_scene?.ok, true);
+        assert.ok(
+          committedClean.reportPath.replace(/\\/g, '/').endsWith('.papercup/data/vn/smoke/report.json'),
+          `Unexpected reportPath: ${committedClean.reportPath}`
+        );
+        const persistedClean = readSmokeReport(ws);
+        assert.ok(persistedClean);
+        assert.equal(persistedClean.ok, true);
+        assert.equal(persistedClean.patchManifestSha256, started.patchManifestSha256);
+        assert.equal(persistedClean.vision?.status, 'checked');
+        assert.equal(persistedClean.stages?.boot?.ok, true);
+        assert.equal(persistedClean.stages?.direct_scene?.ok, true);
+
+        // 3) Vision defect (untranslated_ui_title error) -> report.ok === false, errorCount >= 1, defect persisted
+        const defectVision: SmokeVisionBridge = {
+          async inspectFrames() {
+            return {
+              status: 'checked',
+              defects: [
+                {
+                  severity: 'error',
+                  kind: 'untranslated_ui_title',
+                  description: '标题画面菜单按钮仍为日文',
+                  frame: 'title',
+                },
+              ],
+            };
+          },
+        };
+        const committedDefect = await mvController.commitReport({
+          frames: [
+            { seq: titleFrame.seq, label: 'title' },
+            { seq: dialogueFrame.seq, label: 'dialogue_start' },
+          ],
+          profile,
+          vision: defectVision,
+        });
+        assert.equal(committedDefect.report.ok, false);
+        assert.ok(committedDefect.report.errorCount >= 1);
+        assert.equal(committedDefect.report.vision?.status, 'checked');
+        assert.ok(
+          committedDefect.report.vision?.defects.some(
+            (d) => d.kind === 'untranslated_ui_title' && d.severity === 'error'
+          ),
+          `Expected untranslated_ui_title defect in report.vision.defects, got: ${JSON.stringify(committedDefect.report.vision)}`
+        );
+        const persistedDefect = readSmokeReport(ws);
+        assert.ok(persistedDefect);
+        assert.equal(persistedDefect.ok, false);
+        assert.ok(
+          persistedDefect.vision?.defects.some((d) => d.kind === 'untranslated_ui_title' && d.severity === 'error')
+        );
+      } finally {
+        await mvController.stop();
+      }
+    });
+
+    // Part C: createVnTools vn_smoke_live tool integration (start, wait, click, commit_report, stop) with vision model
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      seedMinimalMvWorkspaceForLiveSmoke(ws);
+
+      let scene: 'title' | 'dialogue' = 'title';
+      let titlePolls = 0;
+      let dlgPolls = 0;
+
+      const toolController = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        driverFactory: () => ({
+          ready: Promise.resolve({ pid: 3303, windowTitle: 'Tool Live MV', width: 816, height: 624 }),
+          async capture(format, opts) {
+            if (scene === 'title') {
+              const p = titlePolls++;
+              return {
+                buffer: format === 'jpeg' ? titleJpg : titlePng,
+                ...(opts?.alsoJpeg ? { jpegBuffer: titleJpg } : {}),
+                mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+                width: 816,
+                height: 624,
+                captureMethod: 'wgc',
+                uniform: false,
+                hash: 'hash_tool_title',
+                diffRatio: p === 0 ? 0.28 : 0.002,
+                windowTitle: 'Tool Live MV',
+              };
+            }
+            const p = dlgPolls++;
+            return {
+              buffer: format === 'jpeg' ? dialogueJpg : dialoguePng,
+              ...(opts?.alsoJpeg ? { jpegBuffer: dialogueJpg } : {}),
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              width: 816,
+              height: 624,
+              captureMethod: 'wgc',
+              uniform: false,
+              hash: 'hash_tool_dialogue',
+              diffRatio: p === 0 ? 0.41 : 0.001,
+              windowTitle: 'Tool Live MV',
+            };
+          },
+          async sendInput() {
+            scene = 'dialogue';
+            dlgPolls = 0;
+            return { inputMode: 'background', inputIgnoredBackground: false };
+          },
+          async stop() {},
+          onExit() {
+            return () => {};
+          },
+        }),
+      });
+
+      const visionModel = {
+        id: 'mock-vision-v1',
+        provider: 'mock-provider',
+        input: ['text', 'image'],
+      };
+      const visionImageMimes: string[] = [];
+      const mockModelRuntime = {
+        async completeSimple(_model: unknown, context: { messages: Array<{ content: unknown }> }) {
+          for (const msg of context.messages) {
+            if (Array.isArray(msg.content)) {
+              for (const part of msg.content) {
+                if (part && typeof part === 'object' && (part as any).type === 'image') {
+                  visionImageMimes.push(String((part as any).mimeType));
+                }
+              }
+            }
+          }
+          return fauxAssistantMessage('{"defects": []}');
+        },
+      };
+
+      const tools = createVnTools(() => ws, {
+        getHomeDir: () => homeDir,
+        getModel: () => visionModel,
+        getModelRuntime: () => mockModelRuntime,
+        liveSmoke: toolController,
+      });
+      const liveTool = tools.find((t) => t.name === 'vn_smoke_live')!;
+      assert.ok(liveTool, 'createVnTools must expose vn_smoke_live tool');
+
+      const assertObservationPayload = (res: any, expectedPng: Buffer, expectedJpg: Buffer) => {
+        assert.notEqual(res.isError, true, res.content?.[0]?.text);
+        const textBlock = res.content.find((c: any) => c.type === 'text');
+        const imgBlock = res.content.find((c: any) => c.type === 'image');
+        assert.ok(textBlock && typeof textBlock.text === 'string');
+        assert.ok(imgBlock, 'Vision-capable model must receive inline image block');
+        assert.equal(imgBlock.mimeType, 'image/jpeg', 'Inline observation frame must use lightweight image/jpeg when jpegBuffer exists');
+        assert.equal(Buffer.from(imgBlock.data, 'base64').equals(expectedJpg), true);
+
+        const payload = JSON.parse(textBlock.text) as {
+          ok: boolean;
+          observation: {
+            seq: number;
+            diffRatio: number | null;
+            changed: boolean | null;
+            settled: boolean | null;
+            processAlive: boolean;
+            exitCode: number | null;
+            errorDialog: unknown;
+            savedPath: string;
+            inlineImageAttached: boolean;
+            inlineMimeType: string | null;
+          };
+        };
+        assert.equal(payload.ok, true);
+        assert.equal(typeof payload.observation.seq, 'number');
+        assert.ok(payload.observation.seq >= 1);
+        assert.equal(typeof payload.observation.diffRatio, 'number');
+        assert.equal(typeof payload.observation.changed, 'boolean');
+        assert.equal(payload.observation.settled, true);
+        assert.equal(payload.observation.processAlive, true);
+        assert.equal(payload.observation.exitCode, null);
+        assert.equal(payload.observation.errorDialog, null);
+        assert.equal(payload.observation.inlineImageAttached, true);
+        assert.equal(payload.observation.inlineMimeType, 'image/jpeg');
+        assert.ok(payload.observation.savedPath.endsWith('.png'), `Disk ledger file must be lossless .png: ${payload.observation.savedPath}`);
+        const absDisk = path.join(ws, ...payload.observation.savedPath.split('/'));
+        assert.equal(fs.existsSync(absDisk), true);
+        assert.equal(fs.readFileSync(absDisk).equals(expectedPng), true, 'Disk file must be exact lossless PNG');
+        return payload;
+      };
+
+      try {
+        // 1) start
+        const startRes = (await liveTool.execute(
+          's45-start',
+          { action: 'start', preTranslateProbe: true, settleTimeoutMs: 3000 },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        const startPayload = assertObservationPayload(startRes, titlePng, titleJpg);
+        const titleSeq = startPayload.observation.seq;
+
+        // 2) wait
+        const waitRes = (await liveTool.execute(
+          's45-wait',
+          { action: 'wait', waitUntil: 'non_uniform', waitMs: 2000 },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assertObservationPayload(waitRes, titlePng, titleJpg);
+
+        // 3) click
+        const clickRes = (await liveTool.execute(
+          's45-click',
+          { action: 'click', xNorm: 0.5, yNorm: 0.65, settleTimeoutMs: 3000 },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        const clickPayload = assertObservationPayload(clickRes, dialoguePng, dialogueJpg);
+        assert.equal(clickPayload.observation.changed, true);
+        const dialogueSeq = clickPayload.observation.seq;
+
+        // 4) commit_report
+        const commitRes = (await liveTool.execute(
+          's45-commit',
+          {
+            action: 'commit_report',
+            frames: [
+              { seq: titleSeq, label: 'title' },
+              { seq: dialogueSeq, label: 'dialogue_start' },
+            ],
+          },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.notEqual(commitRes.isError, true, commitRes.content?.[0]?.text);
+        const commitPayload = JSON.parse(String(commitRes.content?.[0]?.text ?? '{}')) as {
+          ok: boolean;
+          action: string;
+          reportPath: string;
+          errorCount: number;
+          vision: { status: string };
+        };
+        assert.equal(commitPayload.ok, true);
+        assert.equal(commitPayload.action, 'commit_report');
+        assert.equal(commitPayload.errorCount, 0);
+        assert.equal(commitPayload.vision.status, 'checked');
+        assert.ok(
+          commitPayload.reportPath.replace(/\\/g, '/').endsWith('.papercup/data/vn/smoke/report.json'),
+          `Expected formal reportPath, got: ${commitPayload.reportPath}`
+        );
+        assert.equal(fs.existsSync(commitPayload.reportPath), true);
+        assert.deepEqual(
+          visionImageMimes,
+          ['image/png', 'image/png'],
+          'commit_report cloud vision review must send lossless PNG frames from ledger'
+        );
+
+        // 5) stop
+        const stopRes = (await liveTool.execute(
+          's45-stop',
+          { action: 'stop' },
+          undefined,
+          undefined,
+          {} as any
+        )) as any;
+        assert.notEqual(stopRes.isError, true, stopRes.content?.[0]?.text);
+        const stopPayload = JSON.parse(String(stopRes.content?.[0]?.text ?? '{}')) as {
+          ok: boolean;
+          state: LiveSmokeState;
+        };
+        assert.equal(stopPayload.ok, true);
+        assert.equal(stopPayload.state.status, 'idle');
+      } finally {
+        await toolController.stop();
+      }
+    });
+  });
+
+  it('45.3 Win32 Live Driver PS5.1 AST + Save-BoundedJpeg / CompareBitmapDiffRatio / Get-TrackedExitCode contracts', async () => {
+    const livePs1 = buildWin32LiveSmokeDriverScript();
+
+    for (const token of [
+      'Save-BoundedJpeg',
+      'CompareBitmapDiffRatio',
+      'Get-TrackedExitCode',
+      'alsoJpeg',
+      'diffRatio',
+      'foreground_forced',
+      'exitCode',
+    ]) {
+      assert.ok(
+        livePs1.includes(token),
+        `buildWin32LiveSmokeDriverScript() must contain "${token}"`
+      );
+    }
+
+    assert.ok(
+      livePs1.includes('function Save-BoundedJpeg(') &&
+        livePs1.includes('[PaperCupSmoke.Native]::CompareBitmapDiffRatio(') &&
+        livePs1.includes('function Get-TrackedExitCode'),
+      'Win32 live driver must define Save-BoundedJpeg, Get-TrackedExitCode, and invoke CompareBitmapDiffRatio'
+    );
+
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const livePs1Path = path.join(root, '_live_smoke_45_3.ps1');
+        fs.writeFileSync(livePs1Path, '\uFEFF' + livePs1, 'utf8');
+
+        const checkerPath = path.join(root, 'check_45_3.ps1');
+        fs.writeFileSync(
+          checkerPath,
+          [
+            'param([string]$LivePath)',
+            '$ErrorActionPreference = "Stop"',
+            '$raw = Get-Content -LiteralPath $LivePath -Raw -Encoding UTF8',
+            '$tokens = $null; $errors = $null',
+            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
+            'if ($errors -and $errors.Count -gt 0) {',
+            '  throw ("PS51_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String))',
+            '}',
+            'Write-Output "PS51_LIVE_AST_ZERO_ERRORS"',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+
+        const psOut = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            checkerPath,
+            '-LivePath',
+            livePs1Path,
+          ],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        ).trim();
+        assert.equal(psOut, 'PS51_LIVE_AST_ZERO_ERRORS');
+      });
+    }
+  });
+
+  it('45.4 Companion safeguards: smoke.ts boot $hasInitialStep0 title labeling & vn-ui-localize/SKILL.md transparent white-text guardrail', async () => {
+    // 1) smoke.ts boot $hasInitialStep0 title labeling contract + PS5.1 AST
+    const smokePs1 = getWindowsSmokeDriverSource();
+    assert.ok(
+      smokePs1.includes('$hasInitialStep0 = ([int]$bootKept[0].step -eq 0)'),
+      'smoke.ts PS1 driver must compute $hasInitialStep0 from $bootKept[0].step -eq 0'
+    );
+    assert.ok(
+      /if\s*\(\$hasInitialStep0\)\s*\{[\s\S]*?\$bi\s*-eq\s*0[\s\S]*?'01_title\.png'[\s\S]*?\}\s*else\s*\{[\s\S]*?\$isLast[\s\S]*?'03_title\.png'/.test(
+        smokePs1
+      ),
+      'smoke.ts boot labeling must keep 01_title.png for initial step 0 while preserving 03_title.png when earlier splash screens were evicted'
+    );
+
+    if (process.platform === 'win32') {
+      await withTempWorkspace(({ root }) => {
+        const smokePs1Path = path.join(root, '_smoke_45_4.ps1');
+        writeWindowsSmokeDriverScript(smokePs1Path);
+
+        const checkerPath = path.join(root, 'check_45_4.ps1');
+        fs.writeFileSync(
+          checkerPath,
+          [
+            'param([string]$SmokePath)',
+            '$ErrorActionPreference = "Stop"',
+            '$raw = Get-Content -LiteralPath $SmokePath -Raw -Encoding UTF8',
+            '$tokens = $null; $errors = $null',
+            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
+            'if ($errors -and $errors.Count -gt 0) {',
+            '  throw ("PS51_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String))',
+            '}',
+            'Write-Output "PS51_SMOKE_AST_ZERO_ERRORS"',
+          ].join('\r\n') + '\r\n',
+          'utf8'
+        );
+
+        const psOut = execFileSync(
+          'powershell.exe',
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            checkerPath,
+            '-SmokePath',
+            smokePs1Path,
+          ],
+          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
+        ).trim();
+        assert.equal(psOut, 'PS51_SMOKE_AST_ZERO_ERRORS');
+      });
+    }
+
+    // 2) vn-ui-localize/SKILL.md transparent white-text guardrail
+    const skillDir = resolveBuiltinUiLocalizeSkillDir();
+    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must resolve vn-ui-localize');
+    const skillMdPath = path.join(skillDir, 'SKILL.md');
+    assert.equal(fs.existsSync(skillMdPath), true, `Missing ${skillMdPath}`);
+    const skillMd = fs.readFileSync(skillMdPath, 'utf8');
+
+    assert.ok(
+      /Never inspect raw transparent RGBA PNGs directly/i.test(skillMd),
+      'vn-ui-localize/SKILL.md must explicitly prohibit inspecting raw transparent RGBA PNGs directly'
+    );
+    assert.ok(
+      /custom preview scripts/i.test(skillMd),
+      'vn-ui-localize/SKILL.md must explicitly prohibit writing custom preview scripts'
+    );
+    assert.ok(
+      skillMd.includes('som_sheets/*.png') &&
+        /ALWAYS run `ui_localize\.py scan` first and inspect[\s\S]*?som_sheets\/\*\.png/i.test(skillMd),
+      'vn-ui-localize/SKILL.md must mandate running ui_localize.py scan first and inspecting som_sheets/*.png'
+    );
+  });
+});
+
+/* ========================= Suite 46 ========================= */
+
+function buildSyntheticPfsBuffer(
+  entries: ReadonlyArray<readonly [string, Buffer]>,
+  version: 6 | 8 = 8
+): Buffer {
+  const prepared = entries
+    .map(([rawName, payload]) => {
+      const norm = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+      const winName = norm.replace(/\//g, '\\');
+      return {
+        norm,
+        nameBytes: Buffer.from(winName, 'utf8'),
+        payload,
+      };
+    })
+    .sort((a, b) => a.norm.toLowerCase().localeCompare(b.norm.toLowerCase()));
+
+  const fileCount = prepared.length;
+  let cursor = 4;
+  const tailIndices: number[] = [];
+  for (const item of prepared) {
+    cursor += 4 + item.nameBytes.length;
+    tailIndices.push(cursor);
+    cursor += 12;
+  }
+  const tablePos = cursor;
+  const indexSize = tablePos + 4 + fileCount * 8 + 8 + 4;
+
+  const indexParts: Buffer[] = [];
+  const countBuf = Buffer.alloc(4);
+  countBuf.writeUInt32LE(fileCount, 0);
+  indexParts.push(countBuf);
+
+  let dataOffset = 7 + indexSize;
+  for (const item of prepared) {
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32LE(item.nameBytes.length, 0);
+    const metaBuf = Buffer.alloc(12);
+    metaBuf.writeUInt32LE(0, 0);
+    metaBuf.writeUInt32LE(dataOffset, 4);
+    metaBuf.writeUInt32LE(item.payload.length, 8);
+    indexParts.push(lenBuf, item.nameBytes, metaBuf);
+    dataOffset += item.payload.length;
+  }
+
+  const tailCountBuf = Buffer.alloc(4);
+  tailCountBuf.writeUInt32LE(fileCount + 1, 0);
+  indexParts.push(tailCountBuf);
+  for (const tailIdx of tailIndices) {
+    const tBuf = Buffer.alloc(8);
+    tBuf.writeUInt32LE(tailIdx, 0);
+    tBuf.writeUInt32LE(0, 4);
+    indexParts.push(tBuf);
+  }
+  const sentinelAndPos = Buffer.alloc(12);
+  sentinelAndPos.writeBigUInt64LE(0n, 0);
+  sentinelAndPos.writeUInt32LE(tablePos, 8);
+  indexParts.push(sentinelAndPos);
+
+  const indexBytes = Buffer.concat(indexParts);
+  assert.equal(indexBytes.length, indexSize, 'Synthetic PFS index_size calculation mismatch');
+
+  const key = version === 8 ? crypto.createHash('sha1').update(indexBytes).digest() : Buffer.alloc(0);
+  const header = Buffer.alloc(7);
+  header.write('pf', 0, 'ascii');
+  header[2] = version === 8 ? 0x38 : 0x36;
+  header.writeUInt32LE(indexSize, 3);
+
+  const payloadParts = prepared.map((item) => {
+    const low = item.norm.toLowerCase();
+    if (key.length > 0 && !low.endsWith('.mp4') && !low.endsWith('.flv')) {
+      const out = Buffer.allocUnsafe(item.payload.length);
+      for (let i = 0; i < item.payload.length; i += 1) {
+        out[i] = item.payload[i] ^ key[i % key.length];
+      }
+      return out;
+    }
+    return item.payload;
+  });
+
+  return Buffer.concat([header, indexBytes, ...payloadParts]);
+}
+
+function parseSyntheticPfsBuffer(buf: Buffer): {
+  version: number;
+  encrypted: boolean;
+  entries: Array<{ name: string; offset: number; size: number; rawPayload: Buffer; decodedPayload: Buffer }>;
+} {
+  assert.ok(buf.length >= 11, 'PFS buffer too small');
+  assert.equal(buf.subarray(0, 2).toString('ascii'), 'pf', 'Invalid PFS magic');
+  const version = buf[2] - 0x30;
+  const indexSize = buf.readUInt32LE(3);
+  assert.ok(indexSize >= 4 && 7 + indexSize <= buf.length, `Invalid PFS index_size=${indexSize}`);
+  const indexBytes = buf.subarray(7, 7 + indexSize);
+  const encrypted = version === 4 || version === 5 || version === 8 || version === 9;
+  const key = encrypted ? crypto.createHash('sha1').update(indexBytes).digest() : Buffer.alloc(0);
+
+  const count = indexBytes.readUInt32LE(0);
+  let pos = 4;
+  const entries: Array<{ name: string; offset: number; size: number; rawPayload: Buffer; decodedPayload: Buffer }> = [];
+  for (let i = 0; i < count; i += 1) {
+    const nameLen = indexBytes.readUInt32LE(pos);
+    pos += 4;
+    const rawName = indexBytes.subarray(pos, pos + nameLen).toString('utf8');
+    pos += nameLen + 4; // skip reserved uint32
+    const offset = indexBytes.readUInt32LE(pos);
+    const size = indexBytes.readUInt32LE(pos + 4);
+    pos += 8;
+    const normName = rawName.replace(/\0/g, '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const rawPayload = buf.subarray(offset, offset + size);
+    let decodedPayload = rawPayload;
+    const low = normName.toLowerCase();
+    if (key.length > 0 && !low.endsWith('.mp4') && !low.endsWith('.flv')) {
+      const dec = Buffer.allocUnsafe(rawPayload.length);
+      for (let j = 0; j < rawPayload.length; j += 1) {
+        dec[j] = rawPayload[j] ^ key[j % key.length];
+      }
+      decodedPayload = dec;
+    }
+    entries.push({ name: normName, offset, size, rawPayload, decodedPayload });
+  }
+  return { version, encrypted, entries };
+}
+
+function copyDirRecursiveSync(src: string, dst: string): void {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, ent.name);
+    const d = path.join(dst, ent.name);
+    if (ent.isDirectory()) {
+      copyDirRecursiveSync(s, d);
+    } else if (ent.isFile()) {
+      fs.copyFileSync(s, d);
+    }
+  }
+}
+
+describe('46. Community v2 adapter (artemis-pfs), validate-skills v2 audit, and curated OSS tools', () => {
+  const REPO_ROOT = path.resolve(TEST_DIR, '..', '..');
+  const REPO_ADAPTERS_DIR = path.join(REPO_ROOT, 'adapters');
+  const REPO_ARTEMIS_DIR = path.join(REPO_ADAPTERS_DIR, 'artemis-pfs');
+
+  const AST_V2_BASE = [
+    'astver = 2.0',
+    'astname = "ast"',
+    'ast = {',
+    '\tblock_00000 = {',
+    '\t\t{"savetitle", text = "第一章・旧版"},',
+    '\t\t{"bg", file = "bg01"},',
+    '\t\ttext = {',
+    '\t\t\tja = {',
+    '\t\t\t\t{',
+    '\t\t\t\t\tname = {"美咲"},',
+    '\t\t\t\t\t"古いテキストです。",',
+    '\t\t\t\t},',
+    '\t\t\t},',
+    '\t\t},',
+    '\t},',
+    '}',
+    '',
+  ].join('\n');
+
+  const AST_V2_OVERLAY = [
+    'astver = 2.0',
+    'astname = "ast"',
+    'ast = {',
+    '\tblock_00000 = {',
+    '\t\t{"savetitle", text = "第一章・夜明け"},',
+    '\t\t{"bg", file = "bg01"},',
+    '\t\ttext = {',
+    '\t\t\tja = {',
+    '\t\t\t\t{',
+    '\t\t\t\t\tname = {"美咲"},',
+    '\t\t\t\t\t"おはようございます。",',
+    '\t\t\t\t\t{"rt2"},',
+    '\t\t\t\t\t{"ruby", text = "あさ"},',
+    '\t\t\t\t\t"朝",',
+    '\t\t\t\t\t{"/ruby"},',
+    '\t\t\t\t\t"の風が心地よいですね。",',
+    '\t\t\t\t},',
+    '\t\t\t},',
+    '\t\t},',
+    '\t},',
+    '\tblock_00001 = {',
+    '\t\ttext = {',
+    '\t\t\tja = {',
+    '\t\t\t\t{',
+    '\t\t\t\t\tname = {"美咲"},',
+    '\t\t\t\t\t"今日はどこへ行きますか？",',
+    '\t\t\t\t},',
+    '\t\t\t},',
+    '\t\t},',
+    '\t\tselect = {',
+    '\t\t\tja = {',
+    '\t\t\t\t"商店街へ向かう",',
+    '\t\t\t\t"学校で待つ",',
+    '\t\t\t},',
+    '\t\t},',
+    '\t},',
+    '}',
+    '',
+  ].join('\n');
+
+  const AST_V1_LOOSE = [
+    'ast = {',
+    '\ttext = {',
+    '\t\t[1] = {',
+    '\t\t\tname = { name = "健太" },',
+    '\t\t\t{',
+    '\t\t\t\t"放課後にまた話そう。",',
+    '\t\t\t},',
+    '\t\t},',
+    '\t},',
+    '}',
+    '',
+  ].join('\n');
+
+  it('46.1 Repo-tier artemis-pfs auto-discovery, detectVnEngineSummary surfacing, __pycache__ tolerance & SHA-256 tamper rejection', async () => {
+    await withTempWorkspace(({ root, ws, homeDir }) => {
+      const pfsBuf = buildSyntheticPfsBuffer([['script/001.ast', Buffer.from(AST_V2_OVERLAY, 'utf8')]], 8);
+      fs.writeFileSync(path.join(ws, 'root.pfs'), pfsBuf);
+
+      // 1) Repo-tier auto-discovery
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(resolved, 'resolveWorkspaceGameAdapter must auto-discover repo-tier artemis-pfs');
+      assert.equal(resolved.kind, 'v2');
+      assert.equal(resolved.tier, 'repo');
+      assert.equal(resolved.name, 'artemis-pfs');
+      assert.equal(resolved.engine, 'artemis');
+      assert.equal(resolved.verified, true);
+
+      // 2) detectVnEngineSummary surfaces matched v2 GameAdapter while preserving engineKnown & engineHints
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('已匹配 v2 GameAdapter'),
+        `detectVnEngineSummary must surface "已匹配 v2 GameAdapter", got:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('artemis-pfs') && summary.text.includes('engine=artemis'),
+        `detectVnEngineSummary must reference artemis-pfs & engine=artemis, got:\n${summary.text}`
+      );
+      assert.equal(typeof summary.engineKnown, 'boolean');
+      assert.equal(summary.engineKnown, false, 'engineKnown must remain backwards-compatible for non-builtin archives');
+      assert.ok(
+        Array.isArray(summary.engineHints) && summary.engineHints.some((h) => h.engine === 'artemis'),
+        `engineHints must still include artemis fingerprint, got: ${JSON.stringify(summary.engineHints)}`
+      );
+
+      // 3) __pycache__ tolerance under custom repoAdaptersDir
+      const customRepoAdapters = path.join(root, 'custom-repo-adapters');
+      const copiedArtemis = path.join(customRepoAdapters, 'artemis-pfs');
+      copyDirRecursiveSync(REPO_ARTEMIS_DIR, copiedArtemis);
+      const pycacheDir = path.join(copiedArtemis, '__pycache__');
+      fs.mkdirSync(pycacheDir, { recursive: true });
+      fs.writeFileSync(path.join(pycacheDir, 'pfs_codec.cpython-312.pyc'), Buffer.from([0x55, 0x0d, 0x0d, 0x0a, 0x00]));
+
+      const withPycache = resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: customRepoAdapters });
+      assert.ok(withPycache, 'Adapter with __pycache__ must still resolve');
+      assert.equal(withPycache.kind, 'v2');
+      assert.equal(withPycache.tier, 'repo');
+      assert.equal(withPycache.verified, true, 'verifyAdapterDirectoryIntegrity must ignore __pycache__');
+
+      // 4) Strict SHA-256 tamper rejection when 1 byte of extract.py is altered
+      const extractPyPath = path.join(copiedArtemis, 'extract.py');
+      const origExtractBuf = fs.readFileSync(extractPyPath);
+      fs.writeFileSync(extractPyPath, Buffer.concat([origExtractBuf, Buffer.from(' ')]));
+
+      const inspected = inspectGameAdapters(ws, { homeDir, repoAdaptersDir: customRepoAdapters });
+      const tampered = inspected.adapters.find((a) => a.name === 'artemis-pfs');
+      assert.ok(tampered, 'Tampered adapter should appear in inspectGameAdapters');
+      assert.equal(tampered.verified, false, 'Tampered extract.py must fail SHA-256 verification');
+      assert.ok(
+        tampered.verificationErrors?.some((e) => e.includes('extract.py') && e.includes('SHA-256')),
+        `Expected extract.py SHA-256 error, got: ${JSON.stringify(tampered.verificationErrors)}`
+      );
+
+      assert.throws(
+        () => resolveWorkspaceGameAdapter(ws, { homeDir, repoAdaptersDir: customRepoAdapters }),
+        (err: unknown) => err instanceof AdapterError && /SHA-256/.test(err.message),
+        'resolveWorkspaceGameAdapter must throw AdapterError on SHA-256 tamper'
+      );
+    });
+  });
+
+  it('46.2 End-to-end synthetic Artemis pf8 multi-volume overlay + loose v1 + pf6 roundtrip via Oracle 1, extract & build_patch', async () => {
+    // Part A: pf8 multi-volume overlay (root.pfs < root.pfs.000 < loose script/002.ast)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      // root.pfs has outdated script/001.ast + dummy binary media cg/bg01.bin
+      fs.writeFileSync(
+        path.join(ws, 'root.pfs'),
+        buildSyntheticPfsBuffer(
+          [
+            ['script/001.ast', Buffer.from(AST_V2_BASE, 'utf8')],
+            ['cg/bg01.bin', Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(64, 0x5a)])],
+          ],
+          8
+        )
+      );
+      // root.pfs.000 overrides script/001.ast
+      fs.writeFileSync(
+        path.join(ws, 'root.pfs.000'),
+        buildSyntheticPfsBuffer([['script/001.ast', Buffer.from(AST_V2_OVERLAY, 'utf8')]], 8)
+      );
+      // loose script/002.ast in v1 format
+      const looseDir = path.join(ws, 'script');
+      fs.mkdirSync(looseDir, { recursive: true });
+      fs.writeFileSync(path.join(looseDir, '002.ast'), AST_V1_LOOSE, 'utf8');
+
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(adapter && adapter.kind === 'v2' && adapter.name === 'artemis-pfs');
+
+      // 1) Oracle 1 static verification
+      const verifyRes = await verifyAdapterStatic(ws, adapter, { homeDir });
+      assert.equal(verifyRes.ok, true, 'Oracle 1 verifyAdapterStatic must pass on synthetic pf8 overlay workspace');
+      assert.ok(verifyRes.probes.length >= 1, 'Oracle 1 must verify at least one variable-length Chinese probe');
+      for (const p of verifyRes.probes) {
+        assert.equal(p.readbackSource, p.expectedTarget, `Probe readback mismatch for ${p.id}`);
+      }
+      assert.equal(verifyRes.encodingWarnings?.length ?? 0, 0, `Unexpected encoding warnings: ${JSON.stringify(verifyRes.encodingWarnings)}`);
+      assert.equal(verifyRes.structureWarnings?.length ?? 0, 0, `Unexpected structure warnings: ${JSON.stringify(verifyRes.structureWarnings)}`);
+
+      // 2) Full extract to workspace
+      const extracted = await runAdapterExtractToWorkspace(ws, adapter, { homeDir });
+      assert.ok(extracted.scenarioCount >= 3, `Expected >= 3 scenario rows, got ${extracted.scenarioCount}`);
+      assert.ok(extracted.uiCount >= 5, `Expected >= 5 ui rows (savetitle, deduplicated names, choices), got ${extracted.uiCount}`);
+
+      const readJsonl = (p: string) =>
+        fs
+          .readFileSync(p, 'utf8')
+          .split(/\r?\n/)
+          .filter((l) => l.trim())
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+      const scenRows = readJsonl(extracted.scenarioPath);
+      const uiRows = readJsonl(extracted.uiPath);
+      const allRows = [...scenRows, ...uiRows];
+
+      // Confirm root.pfs.000 overrode root.pfs and speaker "美咲" deduplicated globally to 1 name row
+      assert.equal(
+        allRows.some((r) => String(r.source).includes('古いテキスト')),
+        false,
+        'Outdated root.pfs text must be shadowed by root.pfs.000'
+      );
+      const nameRows = uiRows.filter((r) => r.kind === 'name');
+      assert.deepEqual(
+        nameRows.map((r) => r.source),
+        ['美咲', '健太'],
+        'Repeated speaker "美咲" must be deduplicated globally to 1 name row'
+      );
+      assert.ok(
+        scenRows.some((r) => String(r.source).includes('\\n') && String(r.source).includes('[ruby text="あさ"]')),
+        'Extracted dialogue must serialize {"rt2"} -> \\n and {"ruby", text="あさ"} -> [ruby text="あさ"]'
+      );
+
+      // 3) Stage Chinese translations in canonical workspace results/*.jsonl (using `target` + `ok: true`)
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+
+      const translateRow = (r: Record<string, unknown>) => {
+        const src = String(r.source ?? '');
+        let target = src;
+        if (r.kind === 'name' && src === '美咲') {
+          target = '美咲（中文）';
+        } else if (r.kind === 'say' && src.includes('おはようございます')) {
+          target = '早上好。\\n[ruby text="清晨"]朝[/ruby]风真是舒爽呢。';
+        } else if (r.kind === 'choice' && src === '商店街へ向かう') {
+          target = '前往商店街';
+        } else if (r.kind === 'system' && src === '第一章・夜明け') {
+          target = '第一章·黎明';
+        } else if (r.kind === 'say' && src.includes('放課後')) {
+          target = '放学后再接着聊吧。';
+        }
+        return { ...r, target, ok: true };
+      };
+
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenRows.map((r) => JSON.stringify(translateRow(r))).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('ui'),
+        uiRows.map((r) => JSON.stringify(translateRow(r))).join('\n') + '\n',
+        'utf8'
+      );
+
+      // 4) Run build_patch and verify incremental pf8 overlay + loose replace_file
+      const patchRes = await runAdapterBuildPatchForWorkspace(ws, adapter, { homeDir });
+      const overlayArt = patchRes.artifacts.find((a) => a.install_rel === 'root.pfs.001');
+      const looseArt = patchRes.artifacts.find((a) => a.install_rel === 'script/002.ast');
+      assert.ok(overlayArt, `Expected incremental root.pfs.001 artifact, got: ${JSON.stringify(patchRes.artifacts)}`);
+      assert.equal(overlayArt.action, 'add');
+      assert.ok(looseArt, `Expected loose script/002.ast artifact, got: ${JSON.stringify(patchRes.artifacts)}`);
+      assert.equal(looseArt.kind, 'replace_file');
+      assert.equal(looseArt.action, 'replace');
+
+      // Inspect emitted root.pfs.001 binary directly in TypeScript
+      const overlayBuf = fs.readFileSync(path.join(patchRes.patchDir, overlayArt.patch_rel));
+      const parsedOverlay = parseSyntheticPfsBuffer(overlayBuf);
+      assert.equal(parsedOverlay.version, 8, 'Overlay archive must match base pf8 version');
+      assert.equal(parsedOverlay.encrypted, true, 'pf8 overlay archive must be SHA-1 XOR encrypted');
+      assert.deepEqual(
+        parsedOverlay.entries.map((e) => e.name),
+        ['script/001.ast'],
+        'Incremental overlay must contain ONLY modified script/001.ast (NEVER untouched cg/bg01.bin)'
+      );
+      const patchedAst001 = parsedOverlay.entries[0].decodedPayload.toString('utf8');
+      assert.ok(patchedAst001.includes('美咲（中文）'), 'Speaker rename must be written into patched script/001.ast');
+      assert.ok(
+        patchedAst001.includes('{"rt2"}') &&
+          /\{"ruby",\s*text\s*=\s*"清晨"\}/.test(patchedAst001) &&
+          patchedAst001.includes('{"/ruby"}'),
+        'Patched script/001.ast must deserialize \\n and [ruby ...] tags back to Lua tables'
+      );
+      assert.ok(patchedAst001.includes('前往商店街'), 'Translated choice must be written into script/001.ast');
+
+      // Inspect emitted loose script/002.ast
+      const patchedAst002 = fs.readFileSync(path.join(patchRes.patchDir, looseArt.patch_rel), 'utf8');
+      assert.ok(patchedAst002.includes('放学后再接着聊吧。'), 'Loose v1 script/002.ast must contain Chinese translation');
+    });
+
+    // Part B: pf6 unencrypted root.pfs -> Oracle 1 + root.pfs.000 (pf6 unencrypted)
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      fs.writeFileSync(
+        path.join(ws, 'root.pfs'),
+        buildSyntheticPfsBuffer([['script/intro.ast', Buffer.from(AST_V2_OVERLAY, 'utf8')]], 6)
+      );
+
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(adapter && adapter.kind === 'v2' && adapter.name === 'artemis-pfs');
+
+      const verifyRes = await verifyAdapterStatic(ws, adapter, { homeDir });
+      assert.equal(verifyRes.ok, true, 'Oracle 1 verifyAdapterStatic must pass on synthetic pf6 archive');
+
+      const extracted = await runAdapterExtractToWorkspace(ws, adapter, { homeDir });
+      const readJsonl = (p: string) =>
+        fs
+          .readFileSync(p, 'utf8')
+          .split(/\r?\n/)
+          .filter((l) => l.trim())
+          .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+      const scenRows = readJsonl(extracted.scenarioPath);
+      const uiRows = readJsonl(extracted.uiPath);
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('scenario'),
+        scenRows.map((r) => JSON.stringify({ ...r, target: String(r.source), ok: true })).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        wsPaths.resultsTrackFile('ui'),
+        uiRows
+          .map((r) =>
+            JSON.stringify({
+              ...r,
+              target: r.kind === 'system' ? '第一章·拂晓' : String(r.source),
+              ok: true,
+            })
+          )
+          .join('\n') + '\n',
+        'utf8'
+      );
+
+      const patchRes = await runAdapterBuildPatchForWorkspace(ws, adapter, { homeDir });
+      const overlayArt = patchRes.artifacts.find((a) => a.install_rel === 'root.pfs.000');
+      assert.ok(overlayArt, `Expected root.pfs.000 for pf6 archive, got: ${JSON.stringify(patchRes.artifacts)}`);
+      assert.equal(overlayArt.action, 'add');
+
+      const overlayBuf = fs.readFileSync(path.join(patchRes.patchDir, overlayArt.patch_rel));
+      const parsedOverlay = parseSyntheticPfsBuffer(overlayBuf);
+      assert.equal(parsedOverlay.version, 6, 'Overlay archive must preserve pf6 version');
+      assert.equal(parsedOverlay.encrypted, false, 'pf6 overlay archive must remain unencrypted');
+      assert.deepEqual(parsedOverlay.entries.map((e) => e.name), ['script/intro.ast']);
+      // Verify raw bytes at offset are directly readable plaintext UTF-8 (no XOR)
+      assert.ok(
+        parsedOverlay.entries[0].rawPayload.toString('utf8').includes('第一章·拂晓'),
+        'pf6 entry payload must be stored unencrypted with translated UTF-8 text'
+      );
+    });
+  });
+
+  it('46.3 validateAdaptersRoot / validateAdapterDirectory v2 security audit & export-public adapters allowlist', async () => {
+    // 1) Repo <repo>/adapters/ must pass validateAdaptersRoot()
+    const repoReport = validateAdaptersRoot(REPO_ADAPTERS_DIR) as {
+      ok: boolean;
+      errors: string[];
+      results: Array<{ ok: boolean; adapterName: string; errors: string[] }>;
+    };
+    assert.equal(
+      repoReport.ok,
+      true,
+      `validateAdaptersRoot() failed on repo adapters/: errors=${JSON.stringify(repoReport.errors)} results=${JSON.stringify(repoReport.results)}`
+    );
+    const artemisRes = repoReport.results.find((r) => r.adapterName === 'artemis-pfs');
+    assert.ok(artemisRes && artemisRes.ok, 'artemis-pfs must appear and pass in validateAdaptersRoot()');
+
+    // 2) Negative gates on temp copies of artemis-pfs
+    await withTempWorkspace(({ root }) => {
+      // 2a) Tampered .py without updating sha256_files
+      const tamperDir = path.join(root, 'tamper', 'artemis-pfs');
+      copyDirRecursiveSync(REPO_ARTEMIS_DIR, tamperDir);
+      fs.appendFileSync(path.join(tamperDir, 'extract.py'), '\n# tampered\n', 'utf8');
+      const tamperRes = validateAdapterDirectory(tamperDir) as { ok: boolean; errors: string[] };
+      assert.equal(tamperRes.ok, false, 'Tampered .py without sha256_files update must fail');
+      assert.ok(
+        tamperRes.errors.some((e) => /extract\.py/i.test(e) && /SHA-256/i.test(e)),
+        `Expected SHA-256 mismatch error, got: ${JSON.stringify(tamperRes.errors)}`
+      );
+
+      // 2b) Unsafe Python AST (`import subprocess`) even when sha256_files IS updated
+      const astDir = path.join(root, 'unsafe-ast', 'artemis-pfs');
+      copyDirRecursiveSync(REPO_ARTEMIS_DIR, astDir);
+      const extractPy = path.join(astDir, 'extract.py');
+      fs.writeFileSync(extractPy, `import subprocess\n${fs.readFileSync(extractPy, 'utf8')}`, 'utf8');
+      const astManifestPath = path.join(astDir, 'adapter.json');
+      const astManifest = JSON.parse(fs.readFileSync(astManifestPath, 'utf8')) as {
+        sha256_files: Record<string, string>;
+      };
+      astManifest.sha256_files['extract.py'] = hashRawFileBytes(extractPy) as string;
+      fs.writeFileSync(astManifestPath, JSON.stringify(astManifest, null, 2) + '\n', 'utf8');
+
+      const astRes = validateAdapterDirectory(astDir) as { ok: boolean; errors: string[] };
+      assert.equal(astRes.ok, false, 'Unsafe Python AST (import subprocess) must fail even with valid sha256_files');
+      assert.ok(
+        astRes.errors.some((e) => /AST security violation/i.test(e) && /subprocess/i.test(e)),
+        `Expected AST security violation for subprocess, got: ${JSON.stringify(astRes.errors)}`
+      );
+
+      // 2c) Forbidden machine-local `workspace` key & hardcoded local path in adapter.json
+      const forbiddenDir = path.join(root, 'forbidden-field', 'artemis-pfs');
+      copyDirRecursiveSync(REPO_ARTEMIS_DIR, forbiddenDir);
+      const forbManifestPath = path.join(forbiddenDir, 'adapter.json');
+      const forbManifest = JSON.parse(fs.readFileSync(forbManifestPath, 'utf8')) as Record<string, unknown>;
+      forbManifest.workspace = 'C:\\Users\\alice\\games\\my_vn';
+      fs.writeFileSync(forbManifestPath, JSON.stringify(forbManifest, null, 2) + '\n', 'utf8');
+
+      const forbRes = validateAdapterDirectory(forbiddenDir) as { ok: boolean; errors: string[] };
+      assert.equal(forbRes.ok, false, 'Forbidden workspace key & local path in adapter.json must fail');
+      assert.ok(
+        forbRes.errors.some((e) => /forbidden machine-local field/i.test(e) && /workspace/i.test(e)),
+        `Expected forbidden workspace field error, got: ${JSON.stringify(forbRes.errors)}`
+      );
+      assert.ok(
+        forbRes.errors.some((e) => /local.*path|windows_drive_path/i.test(e)),
+        `Expected hardcoded local path error, got: ${JSON.stringify(forbRes.errors)}`
+      );
+    });
+
+    // 3) export-public allowlist includes adapters/
+    assert.equal(PUBLIC_TOP_LEVEL_ALLOWLIST.has('adapters'), true, 'PUBLIC_TOP_LEVEL_ALLOWLIST must include adapters');
+    const expRes = validateExportEntries([
+      'adapters/README.md',
+      'adapters/artemis-pfs/adapter.json',
+      'adapters/artemis-pfs/extract.py',
+    ]) as { ok: boolean; disallowedTopLevel: string[]; sensitiveMatched: string[] };
+    assert.equal(
+      expRes.ok,
+      true,
+      `validateExportEntries must allow adapters/* entries, got: ${JSON.stringify(expRes)}`
+    );
+  });
+
+  it('46.4 CURATED_VN_TOOLS includes alice-tools and sc3tools with valid release asset patterns', () => {
+    const alice = CURATED_VN_TOOLS.find((t) => t.id === 'alice-tools');
+    assert.ok(alice, 'CURATED_VN_TOOLS must contain alice-tools');
+    assert.equal(alice.repo, 'nunuhara/alice-tools');
+    assert.ok(alice.releaseAssetPattern, 'alice-tools must declare releaseAssetPattern');
+    assert.equal(
+      new RegExp(alice.releaseAssetPattern).test('alice-tools-0.13.0.zip'),
+      true,
+      `alice-tools releaseAssetPattern (${alice.releaseAssetPattern}) must match "alice-tools-0.13.0.zip"`
+    );
+
+    const sc3 = CURATED_VN_TOOLS.find((t) => t.id === 'sc3tools');
+    assert.ok(sc3, 'CURATED_VN_TOOLS must contain sc3tools');
+    assert.equal(sc3.repo, 'CommitteeOfZero/sc3tools');
+    assert.ok(sc3.releaseAssetPattern, 'sc3tools must declare releaseAssetPattern');
+    assert.equal(
+      new RegExp(sc3.releaseAssetPattern).test('sc3tools.exe'),
+      true,
+      `sc3tools releaseAssetPattern (${sc3.releaseAssetPattern}) must match "sc3tools.exe"`
+    );
+    assert.equal(
+      new RegExp(sc3.releaseAssetPattern).test('sc3tools-win64.zip'),
+      true,
+      `sc3tools releaseAssetPattern (${sc3.releaseAssetPattern}) must match "sc3tools-win64.zip"`
+    );
+  });
+});
+
+describe('47. Unity VN deep triage, pure-Node loose scripts, UnityPy bridge & curated OSS tools', () => {
+  const writeFileEnsured = (base: string, rel: string, data: string | Buffer): string => {
+    const abs = path.join(base, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    if (typeof data === 'string') {
+      fs.writeFileSync(abs, data, 'utf8');
+    } else {
+      fs.writeFileSync(abs, data);
+    }
+    return abs;
+  };
+
+  it('47.1 Unity deep fingerprint triage (Mono/Utage/Legacy, IL2CPP+TMP+Addressables, encrypted metadata/bundle, multi-root ambiguity) & detectVnEngineSummary integration', async () => {
+    // 1) Mono + Utage + Legacy .ttf + UnityFS bundle (2021.3.16f1) in nested subdir game_sub/MyNovel_Data/
+    await withTempWorkspace(({ ws }) => {
+      writeFileEnsured(ws, 'game_sub/UnityPlayer.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'game_sub/UnityCrashHandler64.exe', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'game_sub/MyNovel.exe', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(
+        ws,
+        'game_sub/MyNovel_Data/globalgamemanagers',
+        Buffer.concat([Buffer.alloc(32, 0), Buffer.from('2021.3.16f1\0', 'ascii')])
+      );
+      writeFileEnsured(ws, 'game_sub/MyNovel_Data/Managed/Assembly-CSharp.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'game_sub/MyNovel_Data/Managed/Utage.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(
+        ws,
+        'game_sub/MyNovel_Data/StreamingAssets/Fonts/jp_main.ttf',
+        Buffer.from([0x00, 0x01, 0x00, 0x00, 0x00, 0x04])
+      );
+      writeFileEnsured(
+        ws,
+        'game_sub/MyNovel_Data/StreamingAssets/Bundles/ch01.bundle',
+        Buffer.from('UnityFS\x00\x00\x00\x00\x065.x.x\x002021.3.16f1\x00payload', 'latin1')
+      );
+
+      const det = detectUnityProject(ws);
+      assert.ok(det, 'detectUnityProject must detect nested Mono + Utage Unity project');
+      assert.equal(det.engine, 'unity');
+      assert.equal(det.backend, 'mono');
+      assert.equal(det.unityVersion, '2021.3.16f1');
+      assert.equal(det.unityMajor, 2021);
+      assert.ok(det.frameworks.includes('utage'), `Expected utage framework, got: ${JSON.stringify(det.frameworks)}`);
+      assert.equal(det.fontTier, 'legacy_font');
+      assert.equal(det.hasTextMeshPro, false);
+      assert.deepEqual(det.bundledLooseFonts, ['game_sub/MyNovel_Data/StreamingAssets/Fonts/jp_main.ttf']);
+      assert.deepEqual(det.plainUnityFsBundles, ['game_sub/MyNovel_Data/StreamingAssets/Bundles/ch01.bundle']);
+      assert.equal(det.gameRootRel, 'game_sub');
+      assert.equal(det.dataDirRel, 'game_sub/MyNovel_Data');
+      assert.equal(
+        det.defaultExe,
+        'game_sub/MyNovel.exe',
+        'defaultExe must exclude UnityCrashHandler64.exe and pick matching game exe'
+      );
+      assert.equal(det.tier, 'assetbundle_unitypy');
+
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('unity_meta') &&
+          summary.text.includes('gameRoot=game_sub') &&
+          summary.text.includes('backend=mono') &&
+          summary.text.includes('version=2021.3.16f1') &&
+          summary.text.includes('exe=game_sub/MyNovel.exe'),
+        `detectVnEngineSummary must surface unity_meta details, got:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('unity_framework') && summary.text.includes('utage'),
+        `detectVnEngineSummary must surface unity_framework, got:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('unity_font_triage') && summary.text.includes('tier=legacy_font'),
+        `detectVnEngineSummary must surface unity_font_triage, got:\n${summary.text}`
+      );
+      assert.ok(
+        summary.text.includes('unity_tier') && summary.text.includes('assetbundle_unitypy'),
+        `detectVnEngineSummary must surface unity_tier, got:\n${summary.text}`
+      );
+    });
+
+    // 2) IL2CPP + plaintext global-metadata.dat (0xFAB11BAF) + ScriptingAssemblies.json (TMP + Naninovel) + Addressables (2022.3.40f1)
+    await withTempWorkspace(({ ws }) => {
+      writeFileEnsured(ws, 'UnityPlayer.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'GameAssembly.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'StarStory.exe', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(
+        ws,
+        'StarStory_Data/globalgamemanagers',
+        Buffer.concat([Buffer.alloc(24, 0), Buffer.from('2022.3.40f1\0', 'ascii')])
+      );
+      writeFileEnsured(
+        ws,
+        'StarStory_Data/il2cpp_data/Metadata/global-metadata.dat',
+        Buffer.from([0xaf, 0x1b, 0xb1, 0xfa, 0x1d, 0x00, 0x00, 0x00])
+      );
+      writeFileEnsured(
+        ws,
+        'StarStory_Data/ScriptingAssemblies.json',
+        JSON.stringify({
+          names: ['Assembly-CSharp.dll', 'Unity.TextMeshPro.dll', 'Elringus.Naninovel.Runtime.dll'],
+        })
+      );
+      writeFileEnsured(
+        ws,
+        'StarStory_Data/StreamingAssets/aa/catalog.json',
+        JSON.stringify({ m_LocatorId: 'AddressablesMainContentCatalog' })
+      );
+
+      const det = detectUnityProject(ws);
+      assert.ok(det, 'detectUnityProject must detect IL2CPP + Naninovel + TMP project');
+      assert.equal(det.backend, 'il2cpp');
+      assert.equal(det.il2cppMetadataRel, 'StarStory_Data/il2cpp_data/Metadata/global-metadata.dat');
+      assert.equal(det.il2cppMetadataEncrypted, false);
+      assert.equal(det.unityVersion, '2022.3.40f1');
+      assert.equal(det.unityMajor, 2022);
+      assert.ok(
+        det.frameworks.includes('naninovel'),
+        `Expected naninovel framework from ScriptingAssemblies.json, got: ${JSON.stringify(det.frameworks)}`
+      );
+      assert.equal(det.hasAddressables, true);
+      assert.equal(det.hasTextMeshPro, true);
+      assert.equal(det.fontTier, 'tmp_sdf_static');
+      assert.ok(
+        det.fontGuidance.includes('2022.3.40f1') && det.fontGuidance.includes('BepInEx 6 (IL2CPP)'),
+        `fontGuidance must mention 2022.3.40f1 and BepInEx 6 (IL2CPP), got: ${det.fontGuidance}`
+      );
+
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('backend=il2cpp') &&
+          summary.text.includes('addressables=true') &&
+          summary.text.includes('tier=tmp_sdf_static') &&
+          summary.text.includes('hasTMP=true') &&
+          summary.text.includes('BepInEx 6 (IL2CPP)'),
+        `detectVnEngineSummary must surface IL2CPP/TMP/Addressables details, got:\n${summary.text}`
+      );
+    });
+
+    // 3) IL2CPP encrypted global-metadata.dat (non-0xFAB11BAF) + non-UnityFS .bundle
+    await withTempWorkspace(({ ws }) => {
+      writeFileEnsured(ws, 'UnityPlayer.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'GameAssembly.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'LockedGame.exe', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(
+        ws,
+        'LockedGame_Data/globalgamemanagers',
+        Buffer.concat([Buffer.alloc(16, 0), Buffer.from('2021.3.30f1\0', 'ascii')])
+      );
+      writeFileEnsured(
+        ws,
+        'LockedGame_Data/il2cpp_data/Metadata/global-metadata.dat',
+        Buffer.from([0xde, 0xad, 0xbe, 0xef, 0x11, 0x22, 0x33, 0x44])
+      );
+      writeFileEnsured(
+        ws,
+        'LockedGame_Data/StreamingAssets/encrypted.bundle',
+        Buffer.from('XENC\x01\x02\x03\x04\x05\x06\x07\x08', 'latin1')
+      );
+
+      const det = detectUnityProject(ws);
+      assert.ok(det, 'detectUnityProject must detect encrypted IL2CPP project');
+      assert.equal(det.backend, 'il2cpp');
+      assert.equal(det.il2cppMetadataEncrypted, true);
+      assert.ok(
+        det.suspiciousEncryptedBundles.length >= 1 &&
+          det.suspiciousEncryptedBundles.includes('LockedGame_Data/StreamingAssets/encrypted.bundle'),
+        `Expected suspiciousEncryptedBundles to include encrypted.bundle, got: ${JSON.stringify(det.suspiciousEncryptedBundles)}`
+      );
+      assert.equal(det.tier, 'encrypted_manual_triage');
+
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('il2cppMetadata=ENCRYPTED') && summary.text.includes('encrypted_manual_triage'),
+        `detectVnEngineSummary must surface encrypted metadata & manual triage tier, got:\n${summary.text}`
+      );
+    });
+
+    // 4) Multi-root ambiguity: two sibling Unity dirs throw UnityAmbiguousRootError & detectVnEngineSummary emits unity_ambiguous_roots
+    await withTempWorkspace(({ ws }) => {
+      writeFileEnsured(ws, 'game_a/UnityPlayer.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'game_a/GameA_Data/globalgamemanagers', Buffer.from('2021.3.16f1\0', 'ascii'));
+      writeFileEnsured(ws, 'game_b/UnityPlayer.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'game_b/GameB_Data/globalgamemanagers', Buffer.from('2022.3.40f1\0', 'ascii'));
+
+      assert.throws(
+        () => detectUnityProject(ws),
+        (err: unknown) => {
+          assert.ok(err instanceof UnityAmbiguousRootError, 'Must throw UnityAmbiguousRootError on sibling Unity roots');
+          assert.deepEqual(err.candidates, ['game_a', 'game_b']);
+          return true;
+        }
+      );
+
+      const summary = detectVnEngineSummary(ws);
+      assert.ok(
+        summary.text.includes('unity_ambiguous_roots') &&
+          summary.text.includes('game_a') &&
+          summary.text.includes('game_b'),
+        `detectVnEngineSummary must emit unity_ambiguous_roots listing candidates, got:\n${summary.text}`
+      );
+    });
+  });
+
+  it('47.2 Pure-Node loose script extraction & lossless delta writeback roundtrip (Naninovel .nani, Utage CSV/TSV, Ink .ink.json)', async () => {
+    await withTempWorkspace(({ root, ws }) => {
+      const dataRel = 'MyLooseVN_Data';
+      const naniRel = `${dataRel}/StreamingAssets/Scripts/intro.nani`;
+      const csvRel = `${dataRel}/StreamingAssets/Scenario/ch01.csv`;
+      const tsvRel = `${dataRel}/StreamingAssets/Scenario/untouched.tsv`;
+      const inkRel = `${dataRel}/StreamingAssets/Ink/side.ink.json`;
+
+      const naniOrig = [
+        '; Opening chapter comment',
+        '# Start',
+        '@back School',
+        'Misaki: おはようございます[wait i1.0]{playerName}さん！',
+        '朝の教室に柔らかな光が差し込んでいる。',
+        '@choice "商店街へ向かう" goto:.Shop',
+        '@print "システム通知"',
+        '',
+      ].join('\n');
+
+      const csvOrig = [
+        '// header comment',
+        'Command,Arg1,Arg2,Text',
+        'Bg,SchoolGate,,bg_ignored_text',
+        ',美咲,,"おはよう, ""{playerName}""さん！\n今日もいい天気だね。"',
+        ',美咲,,放課後は一緒に帰ろうね。',
+        'Selection,RouteShop,,商店街へ向かう',
+        '',
+      ].join('\n');
+
+      const tsvOrig = [
+        'Command\tArg1\tText',
+        '\t健太\tこれは変更しない行です。',
+        '',
+      ].join('\n');
+
+      const inkObjOrig = {
+        inkVersion: 21,
+        root: [
+          [
+            '^放課後にまた話そう。\n',
+            { '->': 'next' },
+            ['done', { '#f': 5, '#n': 'g-0' }],
+            null,
+          ],
+          'done',
+          {
+            next: ['^了解！\n', '^また明日ね。\n', { 'VAR?': 'flag_met' }, 'end', { '#f': 1 }],
+            '#f': 1,
+          },
+        ],
+        listDefs: {},
+      };
+      const inkOrig = JSON.stringify(inkObjOrig, null, 2) + '\n';
+
+      writeFileEnsured(ws, 'UnityPlayer.dll', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, 'MyLooseVN.exe', Buffer.from('MZ\x00\x00', 'latin1'));
+      writeFileEnsured(ws, `${dataRel}/globalgamemanagers`, Buffer.from('2022.3.20f1\0', 'ascii'));
+      writeFileEnsured(ws, `${dataRel}/Managed/Assembly-CSharp.dll`, Buffer.from('MZ\x00\x00', 'latin1'));
+      const naniAbs = writeFileEnsured(ws, naniRel, naniOrig);
+      const csvAbs = writeFileEnsured(ws, csvRel, csvOrig);
+      const tsvAbs = writeFileEnsured(ws, tsvRel, tsvOrig);
+      const inkAbs = writeFileEnsured(ws, inkRel, inkOrig);
+
+      // Snapshot raw original bytes to verify original workspace is NEVER mutated
+      const origSnapshots = new Map<string, Buffer>([
+        [naniAbs, fs.readFileSync(naniAbs)],
+        [csvAbs, fs.readFileSync(csvAbs)],
+        [tsvAbs, fs.readFileSync(tsvAbs)],
+        [inkAbs, fs.readFileSync(inkAbs)],
+      ]);
+
+      // 1) Detection reports tier === 'direct_loose' and all 3 formats
+      const det = detectUnityProject(ws);
+      assert.ok(det, 'detectUnityProject must detect loose-script Unity workspace');
+      assert.equal(det.tier, 'direct_loose');
+      const detectedFormats = new Set(det.looseScripts.map((s) => s.format));
+      assert.deepEqual(
+        [...detectedFormats].sort(),
+        ['ink_json', 'naninovel', 'utage_table'],
+        `Expected all 3 loose formats detected, got: ${JSON.stringify(det.looseScripts)}`
+      );
+
+      // 2) Full pure-Node loose extraction
+      const extracted = extractUnityLooseCorpus(ws);
+      const { rows } = extracted;
+      assert.equal(extracted.scenarioCount + extracted.uiCount, rows.length);
+
+      const naniRows = rows.filter((r) => r.file === naniRel);
+      const csvRows = rows.filter((r) => r.file === csvRel);
+      const tsvRows = rows.filter((r) => r.file === tsvRel);
+      const inkRows = rows.filter((r) => r.file === inkRel);
+
+      // Naninovel assertions: 4 slots (Misaki dialogue, narration, @choice, @print); preserves tags/exprs, skips comments/labels/@back
+      assert.equal(naniRows.length, 4, `Expected 4 .nani rows, got: ${JSON.stringify(naniRows)}`);
+      const naniSay = naniRows.find((r) => r.speaker === 'Misaki');
+      assert.ok(naniSay, 'Expected Misaki dialogue row');
+      assert.equal(naniSay.scene, 'Start');
+      assert.equal(naniSay.source, 'おはようございます[wait i1.0]{playerName}さん！');
+      const naniNarration = naniRows.find((r) => r.kind === 'say' && r.speaker === '' && r.source.includes('朝の教室'));
+      assert.ok(naniNarration, 'Expected narration row in .nani');
+      const naniChoice = naniRows.find((r) => r.kind === 'choice');
+      assert.ok(naniChoice && naniChoice.track === 'ui' && naniChoice.source === '商店街へ向かう');
+      const naniPrint = naniRows.find((r) => r.id.endsWith('::print'));
+      assert.ok(naniPrint && naniPrint.source === 'システム通知');
+      assert.equal(
+        naniRows.some((r) => r.source.includes('@back') || r.source.includes('Opening chapter')),
+        false,
+        'Comments and @back commands must not be extracted as text rows'
+      );
+
+      // Utage CSV assertions: skips Bg non-text command, deduplicates speaker "美咲" to 1 name row, parses RFC-4180 quotes/comma/newline
+      const csvNames = csvRows.filter((r) => r.kind === 'name');
+      assert.deepEqual(
+        csvNames.map((r) => r.source),
+        ['美咲'],
+        'Repeated Utage speaker "美咲" must deduplicate to a single name row'
+      );
+      assert.equal(
+        csvRows.some((r) => r.source.includes('bg_ignored_text')),
+        false,
+        'Bg non-text command row must be skipped even when Text column is non-empty'
+      );
+      const csvMultiLineSay = csvRows.find((r) => r.kind === 'say' && r.source.includes('"{playerName}"'));
+      assert.ok(csvMultiLineSay, `Expected RFC-4180 quoted/multiline row, got: ${JSON.stringify(csvRows)}`);
+      assert.equal(csvMultiLineSay.source, 'おはよう, "{playerName}"さん！\\n今日もいい天気だね。');
+      const csvNeighborSay = csvRows.find((r) => r.kind === 'say' && r.source === '放課後は一緒に帰ろうね。');
+      assert.ok(csvNeighborSay && csvNeighborSay.speaker === '美咲');
+      const csvChoice = csvRows.find((r) => r.kind === 'choice');
+      assert.ok(csvChoice && csvChoice.track === 'ui' && csvChoice.source === '商店街へ向かう');
+
+      // Utage TSV assertions (left untouched during patch)
+      assert.equal(tsvRows.length, 2, `Expected 1 name + 1 say row from untouched.tsv, got: ${JSON.stringify(tsvRows)}`);
+
+      // Ink assertions: 3 ^text nodes extracted, structural keys (-> / VAR? / #f / #n) skipped
+      assert.equal(inkRows.length, 3, `Expected 3 Ink text rows, got: ${JSON.stringify(inkRows)}`);
+      assert.deepEqual(
+        inkRows.map((r) => r.source),
+        ['放課後にまた話そう。', '了解！', 'また明日ね。']
+      );
+      assert.equal(
+        inkRows.some((r) => r.source.includes('next') || r.source.includes('flag_met')),
+        false,
+        'Structural Ink directive keys (->, VAR?) must never be extracted'
+      );
+
+      // 3) Build delta patch with variable-length Chinese translations (leaving untouched neighbors in every file + untouched.tsv)
+      const targetById = new Map<string, string>([
+        [naniSay.id, '早上好呀，[wait i1.0]{playerName}同学！欢迎来到新学期！'],
+        [naniChoice.id, '立刻前往商店街看看'],
+        [naniPrint.id, '系统提示：存档已完成'],
+        [csvNames[0].id, '美咲（中）'],
+        [csvMultiLineSay.id, '早上好, "{playerName}"同学！\\n今天也是格外晴朗的好天气呢。'],
+        [csvChoice.id, '前往热闹的商店街'],
+        [inkRows[0].id, '放学后再一起好好聊聊吧，老地方见。'],
+        [inkRows[1].id, '收到，完全没问题！'],
+      ]);
+
+      const translatedRows: UnityTranslatedRow[] = rows.map((r) => ({
+        ...r,
+        target: targetById.get(r.id) ?? r.source,
+      }));
+
+      const patchDir = path.join(root, 'out-patch');
+      const patchRes = buildUnityLoosePatch(ws, translatedRows, patchDir);
+
+      // 3a) Original workspace files are 100% unchanged byte-for-byte
+      for (const [absPath, beforeBuf] of origSnapshots.entries()) {
+        const afterBuf = fs.readFileSync(absPath);
+        assert.equal(
+          Buffer.compare(afterBuf, beforeBuf),
+          0,
+          `buildUnityLoosePatch must NEVER mutate original file: ${absPath}`
+        );
+      }
+
+      // 3b) Patch manifest, install/uninstall scripts, and only modified files emitted
+      assert.ok(fs.existsSync(patchRes.manifestPath), 'patch_manifest.json must be emitted');
+      const manifest = JSON.parse(fs.readFileSync(patchRes.manifestPath, 'utf8')) as {
+        schema: number;
+        format: string;
+        engine: string;
+        strategy: string;
+        changed_files: string[];
+        artifacts: Array<{ patch_rel: string; install_rel: string; sha256: string; bytes: number }>;
+      };
+      assert.equal(manifest.schema, 1);
+      assert.equal(manifest.format, 'papercup-delta-patch');
+      assert.equal(manifest.engine, 'unity');
+      assert.equal(manifest.strategy, 'loose_override');
+      assert.deepEqual(
+        [...manifest.changed_files].sort(),
+        [inkRel, csvRel, naniRel].sort(),
+        'Only modified files must be emitted (untouched.tsv must be excluded)'
+      );
+      assert.equal(
+        fs.existsSync(path.join(patchDir, 'files', tsvRel)),
+        false,
+        'Untouched file untouched.tsv must not be copied into patchDir/files/'
+      );
+      assert.ok(
+        fs.existsSync(patchRes.installScript) && fs.readFileSync(patchRes.installScript, 'utf8').trim().length > 0,
+        'install_patch.bat must be emitted'
+      );
+      assert.ok(
+        fs.existsSync(patchRes.uninstallScript) && fs.readFileSync(patchRes.uninstallScript, 'utf8').trim().length > 0,
+        'uninstall_patch.bat must be emitted'
+      );
+      for (const art of manifest.artifacts) {
+        const emittedBuf = fs.readFileSync(path.join(patchDir, art.patch_rel));
+        assert.equal(emittedBuf.length, art.bytes);
+        assert.equal(sha256Hex(emittedBuf), art.sha256);
+      }
+
+      // 4) Apply patch onto clean sandbox copy of ws & re-extract for 100% roundtrip verification
+      const sandbox = path.join(root, 'sandbox-ws');
+      copyDirRecursiveSync(ws, sandbox);
+      copyDirRecursiveSync(path.join(patchDir, 'files'), sandbox);
+
+      const roundtrip = extractUnityLooseCorpus(sandbox);
+      assert.equal(
+        roundtrip.rows.length,
+        rows.length,
+        `Roundtrip row count changed: expected ${rows.length}, got ${roundtrip.rows.length}`
+      );
+      const rtById = new Map(roundtrip.rows.map((r) => [r.id, r]));
+      for (const origRow of rows) {
+        const rtRow = rtById.get(origRow.id);
+        assert.ok(rtRow, `Missing row after roundtrip: ${origRow.id}`);
+        const expectedText = targetById.get(origRow.id) ?? origRow.source;
+        assert.equal(
+          rtRow.source,
+          expectedText,
+          `Roundtrip text mismatch for ${origRow.id}: expected ${JSON.stringify(expectedText)}, got ${JSON.stringify(rtRow.source)}`
+        );
+      }
+
+      // Verify Utage CSV preserves Bg row AND fanned out speaker rename "美咲" -> "美咲（中）" to BOTH dialogue blocks
+      const patchedCsvText = fs.readFileSync(path.join(sandbox, csvRel), 'utf8');
+      assert.ok(patchedCsvText.includes('// header comment'), 'Utage CSV must preserve comment row');
+      assert.ok(patchedCsvText.includes('Bg,SchoolGate,,bg_ignored_text'), 'Utage CSV must preserve Bg command row');
+      const rtCsvSays = roundtrip.rows.filter((r) => r.file === csvRel && r.kind === 'say');
+      assert.equal(rtCsvSays.length, 2);
+      assert.deepEqual(
+        rtCsvSays.map((r) => r.speaker),
+        ['美咲（中）', '美咲（中）'],
+        'Utage speaker rename must fan out to ALL dialogue rows referencing that speaker'
+      );
+
+      // Verify .nani preserves @back School, goto:.Shop, [wait i1.0]{playerName}, comments & label
+      const patchedNaniText = fs.readFileSync(path.join(sandbox, naniRel), 'utf8');
+      assert.ok(patchedNaniText.includes('; Opening chapter comment'), '.nani must preserve ; comment');
+      assert.ok(patchedNaniText.includes('# Start'), '.nani must preserve # label');
+      assert.ok(patchedNaniText.includes('@back School'), '.nani must preserve @back School command');
+      assert.ok(
+        patchedNaniText.includes('Misaki: 早上好呀，[wait i1.0]{playerName}同学！欢迎来到新学期！'),
+        '.nani must preserve speaker ID and [wait i1.0]{playerName} tags'
+      );
+      assert.ok(
+        patchedNaniText.includes('@choice "立刻前往商店街看看" goto:.Shop'),
+        '.nani must preserve @choice goto:.Shop suffix'
+      );
+
+      // Verify .ink.json preserves {"->": "next"}, {"VAR?": "flag_met"}, #f, and ^...\n framing
+      const patchedInkRaw = fs.readFileSync(path.join(sandbox, inkRel), 'utf8');
+      const patchedInk = JSON.parse(patchedInkRaw) as {
+        inkVersion: number;
+        root: [unknown[], string, { next: unknown[]; '#f': number }];
+      };
+      assert.equal(patchedInk.inkVersion, 21);
+      assert.equal(patchedInk.root[0][0], '^放学后再一起好好聊聊吧，老地方见。\n');
+      assert.deepEqual(patchedInk.root[0][1], { '->': 'next' });
+      assert.equal(patchedInk.root[2].next[0], '^收到，完全没问题！\n');
+      assert.equal(patchedInk.root[2].next[1], '^また明日ね。\n');
+      assert.deepEqual(patchedInk.root[2].next[2], { 'VAR?': 'flag_met' });
+      assert.equal(patchedInk.root[2]['#f'], 1);
+    });
+  });
+
+  it('47.3 CURATED_VN_TOOLS (assetripper, il2cppdumper, unitypy), probeHostTooling / probeUnityPyHost contract & runUnityAssetsHelper graceful fallback', async () => {
+    // 1) Curated Unity OSS tools catalog assertions
+    const assetRipper = CURATED_VN_TOOLS.find((t) => t.id === 'assetripper');
+    assert.ok(assetRipper, 'CURATED_VN_TOOLS must include assetripper');
+    assert.equal(assetRipper.kind, 'downloadable');
+    assert.equal(assetRipper.repo, 'AssetRipper/AssetRipper');
+    assert.ok(assetRipper.releaseAssetPattern, 'assetripper must declare releaseAssetPattern');
+    assert.equal(
+      new RegExp(assetRipper.releaseAssetPattern).test('AssetRipper_win_x64.zip'),
+      true,
+      `assetripper releaseAssetPattern (${assetRipper.releaseAssetPattern}) must match "AssetRipper_win_x64.zip"`
+    );
+
+    const il2cppDumper = CURATED_VN_TOOLS.find((t) => t.id === 'il2cppdumper');
+    assert.ok(il2cppDumper, 'CURATED_VN_TOOLS must include il2cppdumper');
+    assert.equal(il2cppDumper.kind, 'downloadable');
+    assert.equal(il2cppDumper.repo, 'Perfare/Il2CppDumper');
+    assert.ok(il2cppDumper.releaseAssetPattern, 'il2cppdumper must declare releaseAssetPattern');
+    assert.equal(
+      new RegExp(il2cppDumper.releaseAssetPattern).test('Il2CppDumper-win-v6.7.46.zip'),
+      true,
+      `il2cppdumper releaseAssetPattern (${il2cppDumper.releaseAssetPattern}) must match "Il2CppDumper-win-v6.7.46.zip"`
+    );
+
+    const unityPyTool = CURATED_VN_TOOLS.find((t) => t.id === 'unitypy');
+    assert.ok(unityPyTool, 'CURATED_VN_TOOLS must include unitypy');
+    assert.equal(unityPyTool.kind, 'host_probe');
+
+    // 2) probeHostTooling preserves existing probes[] contract and exposes optionalProbes with unitypy
+    const report = probeHostTooling();
+    assert.deepEqual(
+      report.probes.map((p) => p.id),
+      ['python', 'fonttools', 'mingw-x86', 'mingw-x64'],
+      'probeHostTooling().probes must preserve exact backward-compatible IDs'
+    );
+    assert.ok(Array.isArray(report.optionalProbes), 'probeHostTooling() must expose optionalProbes');
+    const optUnityPy = report.optionalProbes.find((p) => p.id === 'unitypy');
+    assert.ok(optUnityPy, 'optionalProbes must contain unitypy probe');
+    assert.equal(typeof optUnityPy.available, 'boolean');
+
+    const directProbe = probeUnityPyHost();
+    assert.equal(directProbe.id, 'unitypy');
+    assert.equal(typeof directProbe.available, 'boolean');
+    if (directProbe.available) {
+      assert.ok(typeof directProbe.version === 'string' && directProbe.version.length > 0);
+    } else {
+      assert.ok(typeof directProbe.detail === 'string' && directProbe.detail.length > 0);
+    }
+
+    // 3) runUnityAssetsHelper graceful fallback (or structured response if UnityPy is installed)
+    await withTempWorkspace(async ({ ws }) => {
+      const dummyFile = path.join(ws, 'dummy.bundle');
+      fs.writeFileSync(dummyFile, Buffer.from('not-a-real-unity-bundle', 'ascii'));
+
+      const helperRes = await runUnityAssetsHelper('inspect', [dummyFile]);
+      if (!directProbe.available) {
+        assert.equal(helperRes.ok, false, 'runUnityAssetsHelper must return ok=false when UnityPy is absent');
+        assert.equal(
+          helperRes.code,
+          'UNITYPY_NOT_INSTALLED',
+          `Expected UNITYPY_NOT_INSTALLED code, got: ${JSON.stringify(helperRes)}`
+        );
+        assert.ok(
+          typeof helperRes.message === 'string' && helperRes.message.includes('pip install UnityPy'),
+          `Expected install hint in message, got: ${JSON.stringify(helperRes)}`
+        );
+      } else {
+        assert.equal(typeof helperRes.ok, 'boolean');
+        if (helperRes.ok) {
+          assert.ok(helperRes.data && typeof helperRes.data === 'object');
+        } else {
+          assert.ok(typeof helperRes.code === 'string' && helperRes.code.length > 0);
+        }
+        // Also verify in-place overwrite refusal when UnityPy IS installed
+        const patchMapPath = path.join(ws, 'patch.json');
+        fs.writeFileSync(patchMapPath, JSON.stringify({ '1': 'patched' }), 'utf8');
+        const inPlaceRes = await runUnityAssetsHelper('patch-text', [dummyFile, patchMapPath, dummyFile]);
+        assert.equal(inPlaceRes.ok, false, 'patch-text must refuse in-place overwrite');
+        assert.equal(inPlaceRes.code, 'IN_PLACE_FORBIDDEN');
+      }
     });
   });
 });

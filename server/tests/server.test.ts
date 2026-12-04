@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import { serve } from '@hono/node-server';
-import { createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, getSystemMessageText } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, getSystemMessageText } from '@earendil-works/pi-ai';
 import { AgentService } from '../src/agent/agent-service.js';
 import { computeCompactionThresholds } from '../src/agent/compaction.js';
 import { buildRestoredDraft } from '../src/agent/message-queue.js';
@@ -81,9 +81,14 @@ import {
   writeWindowsSmokeDriverScript,
   type SmokeExecutionDriver,
 } from '../src/vn/smoke.js';
+import type {
+  LiveSmokeDriverFactory,
+  LiveSmokeDriverLaunchParams,
+  LiveSmokeInputAction,
+} from '../src/vn/smoke-live.js';
 import { DEFAULT_SMOKE_CONFIG, findLocaleEmulatorProfileGuid, inspectSmokeTools, saveGlobalSmokeConfig } from '../src/vn/smoke-config.js';
 import { decodeBytes, encodeText, loadProfile, projectHarnessDir } from '../src/vn/profile.js';
-import { detectModelFamily } from '../src/vn/tokens.js';
+import { detectModelFamily, estimateTextTokens } from '../src/vn/tokens.js';
 import { parseExtractOutputJsonl } from '../src/vn/workflow.js';
 import {
   cleanLocalModelOutput,
@@ -12624,6 +12629,983 @@ async function runTests() {
         await new Promise<void>((resolve) => httpServer40!.close(() => resolve()));
       }
       svc40.disposeAllRuntimes();
+    }
+  });
+
+  // 41. Token 统计与上下文估算全链路回归测试：sessionId 隔离、toolcall_delta 实时估算、零用量 calls 防膨胀、totalTokens 不变量、手动 /compact currentTurn 隔离、统一 reasoning 扣除与 CJK 精度
+  console.log('41. Verifying token ledger invariants: sessionId isolation, toolcall_delta live estimation, zero-usage calls guard, totalTokens >= component sum, manual /compact currentTurn isolation, and unified reasoning-deducted CJK contextUsage...');
+  await withIsolatedHomeAndEnv('papercup-token-ledger-41-', async ({ ws: ws41 }) => {
+    const svc41 = new AgentService(ws41, { sessionMode: 'persist' });
+    let localServer41: http.Server | null = null;
+    let releaseLocalGate41: (() => void) | null = null;
+    try {
+      await svc41.initSession();
+      const sess41 = (svc41 as any).currentSession;
+      const faux41 = createFauxCore({
+        provider: 'deepseek',
+        models: [{ id: 'deepseek-reasoner', reasoning: true, contextWindow: 128_000 }],
+        tokensPerSecond: 1_000_000,
+      });
+      const subFaux41 = createFauxCore({
+        provider: 'deepseek',
+        models: [{ id: 'deepseek-reasoner', reasoning: true, contextWindow: 128_000 }],
+        tokensPerSecond: 10000,
+      });
+      const model41 = faux41.getModel();
+      sess41.agent.state.model = model41;
+      sess41.agent.streamFunction = faux41.streamSimple;
+      sess41._modelRuntime.hasConfiguredAuth = () => true;
+
+      const subMgr41 = (svc41 as any).subagentManager as SubagentManager;
+      const origCreateSub41 = subMgr41.createSubagentSession.bind(subMgr41);
+      subMgr41.createSubagentSession = async (roleName, opts) => {
+        const res = await origCreateSub41(roleName, opts);
+        (res.session as any).agent.state.model = subFaux41.getModel();
+        (res.session as any).agent.streamFunction = subFaux41.streamSimple;
+        return res;
+      };
+
+      const app41 = createApiRouter(svc41);
+      const usageEvents41: any[] = [];
+      const eventOrder41: Array<{ type: string; data: any }> = [];
+      svc41.on('agent_event', (ev: any) => {
+        if (ev?.type === 'token_usage') {
+          usageEvents41.push(ev.data);
+          eventOrder41.push({ type: 'token_usage', data: ev.data });
+        } else if (ev?.type === 'tool_start') {
+          eventOrder41.push({ type: 'tool_start', data: ev.data });
+        }
+      });
+
+      const zeroCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+      // --- 41b: toolcall_delta live estimation + tool_execution_start step-boundary refresh ---
+      let streamStep = 0;
+      const toolCallStreamFn = (reqModel: any) => {
+        streamStep += 1;
+        const s = createAssistantMessageEventStream();
+        if (streamStep === 1) {
+          // Step 1: ONLY toolcall_delta (no text_delta / thinking_delta!) -> triggers vn_status
+          const argStr = JSON.stringify({ note: '日本語ツール引数テスト'.repeat(12) });
+          const partialToolCall = { type: 'toolCall', id: 'tc-live-41', name: 'vn_status', arguments: {} };
+          const finalMsg: any = {
+            role: 'assistant',
+            content: [{ type: 'toolCall', id: 'tc-live-41', name: 'vn_status', arguments: {} }],
+            api: reqModel.api,
+            provider: reqModel.provider,
+            model: reqModel.id,
+            usage: { input: 1_200, output: 180, cacheRead: 300, cacheWrite: 0, totalTokens: 1_680, cost: zeroCost },
+            stopReason: 'toolUse',
+            timestamp: Date.now(),
+          };
+          queueMicrotask(() => {
+            s.push({ type: 'start', partial: { ...finalMsg, content: [] } } as any);
+            s.push({ type: 'toolcall_start', contentIndex: 0, partial: { ...finalMsg, content: [partialToolCall] } } as any);
+            s.push({ type: 'toolcall_delta', contentIndex: 0, delta: argStr.slice(0, 80), partial: { ...finalMsg, content: [partialToolCall] } } as any);
+            s.push({ type: 'toolcall_delta', contentIndex: 0, delta: argStr.slice(80), partial: { ...finalMsg, content: [partialToolCall] } } as any);
+            s.push({ type: 'toolcall_end', contentIndex: 0, toolCall: finalMsg.content[0], partial: finalMsg } as any);
+            s.push({ type: 'done', reason: 'toolUse', message: finalMsg } as any);
+            s.end();
+          });
+        } else {
+          // Step 2: Final reply with underreported totalTokens (41d) AND reasoning tokens (41f)
+          const finalMsg: any = {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'ステータスを確認しました。' }],
+            api: reqModel.api,
+            provider: reqModel.provider,
+            model: reqModel.id,
+            // Underreported totalTokens: raw 500 < component sum (20_000 + 5_000 + 0 + 12_000 = 37_000)
+            usage: {
+              input: 20_000,
+              output: 12_000,
+              cacheRead: 5_000,
+              cacheWrite: 0,
+              reasoning: 10_000,
+              totalTokens: 500,
+              cost: zeroCost,
+            },
+            stopReason: 'stop',
+            timestamp: Date.now(),
+          };
+          queueMicrotask(() => {
+            s.push({ type: 'start', partial: { ...finalMsg, content: [] } } as any);
+            s.push({ type: 'text_delta', contentIndex: 0, delta: 'ステータスを確認しました。', partial: finalMsg } as any);
+            s.push({ type: 'done', reason: 'stop', message: finalMsg } as any);
+            s.end();
+          });
+        }
+        return s;
+      };
+
+      sess41.agent.streamFunction = toolCallStreamFn;
+      await svc41.executeTurn('現在のワークスペース状態を確認してください。');
+
+      // 41b assertions: live token_usage fired during toolcall_delta AND step-boundary token_usage fired right after tool_start
+      assert(
+        usageEvents41.some((u) => u?.currentTurn?.live === true && (u?.currentTurn?.cloud?.output ?? 0) > 0),
+        `Expected live token_usage event with currentTurn.live=true during toolcall_delta, got: ${JSON.stringify(usageEvents41.map((u) => u.currentTurn))}`
+      );
+      const toolStartIdx = eventOrder41.findIndex((e) => e.type === 'tool_start');
+      assert(toolStartIdx >= 0, 'Expected tool_start event during vn_status step');
+      const postToolStartUsage = eventOrder41.slice(toolStartIdx + 1).find((e) => e.type === 'token_usage');
+      assert(
+        postToolStartUsage && postToolStartUsage.data.breakdown.main.totalTokens >= 1_680,
+        `Expected immediate token_usage refresh on tool_execution_start reflecting persisted step-1 usage (>=1680), got: ${JSON.stringify(postToolStartUsage?.data?.breakdown?.main)}`
+      );
+
+      // --- 41d (agent-service): totalTokens >= input + output + cacheRead + cacheWrite ---
+      // Step 1 = 1_680; Step 2 components = 20_000 + 12_000 + 5_000 + 0 = 37_000 (overrides raw 500!) -> total = 38_680
+      const usageAfterTurn1 = svc41.getSessionTokenUsage();
+      assert(
+        usageAfterTurn1.breakdown.main.totalTokens === 38_680 &&
+          usageAfterTurn1.breakdown.main.calls === 2 &&
+          usageAfterTurn1.cloud.totalTokens === 38_680,
+        `Expected main totalTokens=38680 (1680 + max(500, 37000)) & calls=2, got: ${JSON.stringify(usageAfterTurn1.breakdown.main)}`
+      );
+
+      // --- 41c: Zero-usage assistant message MUST NOT increment calls ---
+      (svc41 as any).sessionManager.appendMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: '' }],
+        api: model41.api,
+        provider: model41.provider,
+        model: model41.id,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: zeroCost },
+        stopReason: 'error',
+        errorMessage: 'transient 502',
+        timestamp: Date.now(),
+      });
+      const usageAfterZero = svc41.getSessionTokenUsage();
+      assert(
+        usageAfterZero.breakdown.main.calls === 2 && usageAfterZero.cloud.calls === 2,
+        `Zero-usage assistant message must NOT increment calls (expected 2), got main=${usageAfterZero.breakdown.main.calls}, cloud=${usageAfterZero.cloud.calls}`
+      );
+
+      // --- 41f (main): unified contextUsage deducts 10K reasoning + CJK trailing WITHOUT context_edit ---
+      // Append a trailing Japanese user message after the assistant usage entry (no context_edit!)
+      const trailingJp41 = '次の章のスクリプト構造と文字エンコーディングを確認してください。'.repeat(20);
+      (svc41 as any).sessionManager.appendMessage({
+        role: 'user',
+        content: trailingJp41,
+        timestamp: Date.now(),
+      });
+      const ctxMain41 = svc41.getSessionTokenUsage().contextUsage;
+      // Step 2 assistant had input=20K, cacheRead=5K, output=12K, reasoning=10K -> componentFallback=37K (rawTotal=500 -> calculateContextTokens=500, wait: let's also check realistic totalTokens=37_000!)
+      // Replace with a clean realistic reasoning-bearing assistant message (totalTokens=37_000, reasoning=10_000) + trailing Japanese message
+      (svc41 as any).sessionManager.appendMessage({
+        role: 'assistant',
+        content: [{ type: 'text', text: '了解しました。' }],
+        api: model41.api,
+        provider: model41.provider,
+        model: model41.id,
+        usage: {
+          input: 20_000,
+          cacheRead: 5_000,
+          cacheWrite: 0,
+          output: 12_000,
+          reasoning: 10_000,
+          totalTokens: 37_000,
+          cost: zeroCost,
+        },
+        stopReason: 'stop',
+        timestamp: Date.now() + 1,
+      });
+      (svc41 as any).sessionManager.appendMessage({
+        role: 'user',
+        content: trailingJp41,
+        timestamp: Date.now() + 2,
+      });
+      const ctxMainReal = svc41.getSessionTokenUsage().contextUsage;
+      const expectedTrailing41 = estimateTextTokens(trailingJp41, 'deepseek');
+      assert(
+        ctxMainReal !== null &&
+          ctxMainReal.tokens === 27_000 + expectedTrailing41 &&
+          expectedTrailing41 > trailingJp41.length * 0.8,
+        `Main contextUsage must deduct 10K reasoning (37K->27K) & add CJK-accurate trailing (${expectedTrailing41}) without context_edit, got: ${JSON.stringify(ctxMainReal)} (prev=${JSON.stringify(ctxMain41)})`
+      );
+
+      // --- 41d & 41f (subagent-manager): normalizeUsageRecord totalTokens invariant & reverser reasoning-deducted contextUsage ---
+      subMgr41.createSubagentSession = async (roleName, opts) => {
+        const res = await origCreateSub41(roleName, opts);
+        const subModel = subFaux41.getModel();
+        (res.session as any).agent.state.model = subModel;
+        (res.session as any).agent.streamFunction = () => {
+          const s = createAssistantMessageEventStream();
+          const msg: any = {
+            role: 'assistant',
+            content: [{ type: 'text', text: 'ヘッダー解析完了。' }],
+            api: subModel.api,
+            provider: subModel.provider,
+            model: subModel.id,
+            // Underreported totalTokens (100 < 15_000 + 9_000 = 24_000) + reasoning 8_000
+            usage: {
+              input: 15_000,
+              cacheRead: 0,
+              cacheWrite: 0,
+              output: 9_000,
+              reasoning: 8_000,
+              totalTokens: 24_000,
+              cost: zeroCost,
+            },
+            stopReason: 'stop',
+            timestamp: Date.now(),
+          };
+          queueMicrotask(() => {
+            s.push({ type: 'start', partial: { ...msg, content: [] } } as any);
+            s.push({ type: 'text_delta', contentIndex: 0, delta: 'ヘッダー解析完了。', partial: msg } as any);
+            s.push({ type: 'done', reason: 'stop', message: msg } as any);
+            s.end();
+          });
+          return s;
+        };
+        return res;
+      };
+      const revRun41 = await subMgr41.runSubagentWithMetrics('reverser', 'Header check', {
+        cwd: ws41,
+        model: model41,
+        modelRuntime: sess41._modelRuntime,
+        sessionId: (svc41 as any).sessionManager.getSessionId(),
+        recordDiagnostics: true,
+      });
+      const revSnap41 = subMgr41.getTask(ws41, revRun41.taskId);
+      assert(
+        revSnap41?.contextUsage &&
+          revSnap41.contextUsage.tokens === 16_000 &&
+          revSnap41.contextUsage.triggerTokens === computeCompactionThresholds(revSnap41.contextUsage.contextWindow, 'reverser').triggerTokens,
+        `Reverser contextUsage must deduct 8K reasoning (24K->16K) without context_edit & expose reverser triggerTokens, got: ${JSON.stringify(revSnap41?.contextUsage)}`
+      );
+
+      // Verify subagent normalizeUsageRecord enforces totalTokens >= componentTotal
+      subMgr41.createSubagentSession = async (roleName, opts) => {
+        const res = await origCreateSub41(roleName, opts);
+        const subModel = subFaux41.getModel();
+        (res.session as any).agent.state.model = subModel;
+        (res.session as any).agent.streamFunction = () => {
+          const s = createAssistantMessageEventStream();
+          const msg: any = {
+            role: 'assistant',
+            content: [{ type: 'text', text: '{"id":"x#1","target":"测试"}' }],
+            api: subModel.api,
+            provider: subModel.provider,
+            model: subModel.id,
+            usage: { input: 80, output: 20, cacheRead: 50, cacheWrite: 0, totalTokens: 30, cost: zeroCost },
+            stopReason: 'stop',
+            timestamp: Date.now(),
+          };
+          queueMicrotask(() => {
+            s.push({ type: 'start', partial: { ...msg, content: [] } } as any);
+            s.push({ type: 'text_delta', contentIndex: 0, delta: '{"id":"x#1","target":"测试"}', partial: msg } as any);
+            s.push({ type: 'done', reason: 'stop', message: msg } as any);
+            s.end();
+          });
+          return s;
+        };
+        return res;
+      };
+      const transRun41 = await subMgr41.runSubagentWithMetrics('translator', 'Translate 1 line', {
+        cwd: ws41,
+        model: model41,
+        modelRuntime: sess41._modelRuntime,
+        sessionId: (svc41 as any).sessionManager.getSessionId(),
+        recordDiagnostics: false,
+      });
+      assert(
+        transRun41.metrics.usage.totalTokens === 150 &&
+          transRun41.snapshot.usage.totalTokens === 150 &&
+          transRun41.snapshot.contextUsage?.tokens === 150,
+        `Subagent normalizeUsageRecord & contextUsage must enforce totalTokens >= componentTotal (expected 150, not 30), got: metrics=${JSON.stringify(transRun41.metrics.usage)} ctx=${JSON.stringify(transRun41.snapshot.contextUsage)}`
+      );
+
+      // --- 41d (local-translator): LocalTranslatorClient enforces totalTokens >= input + output ---
+      let localReqCount41 = 0;
+      let notifyLocalHit41: (() => void) | null = null;
+      let localHitPromise41 = new Promise<void>((r) => (notifyLocalHit41 = r));
+      let gateLocal41 = false;
+      localServer41 = http.createServer((req, res) => {
+        if (req.method === 'GET' && req.url?.endsWith('/models')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'sakura-7b-v1.0.gguf', object: 'model' }] }));
+          return;
+        }
+        if (req.method === 'POST' && req.url?.endsWith('/chat/completions')) {
+          localReqCount41 += 1;
+          const chunks: Buffer[] = [];
+          req.on('data', (c) => chunks.push(Buffer.from(c)));
+          req.on('end', async () => {
+            if (gateLocal41) {
+              notifyLocalHit41?.();
+              await new Promise<void>((r) => (releaseLocalGate41 = r));
+            }
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                id: `chatcmpl-41-${localReqCount41}`,
+                object: 'chat.completion',
+                choices: [{ index: 0, message: { role: 'assistant', content: '1: 早上好。' }, finish_reason: 'stop' }],
+                // Underreported total_tokens (120 < 100 + 60 = 160)
+                usage: { prompt_tokens: 100, completion_tokens: 60, total_tokens: 120 },
+              })
+            );
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      await new Promise<void>((resolve) => localServer41!.listen(0, '127.0.0.1', () => resolve()));
+      const localUrl41 = `http://127.0.0.1:${(localServer41.address() as any).port}/v1`;
+      const localUsageDeltas41: any[] = [];
+      const localClient41 = new LocalTranslatorClient(
+        {
+          ...DEFAULT_LOCAL_TRANSLATOR_CONFIG,
+          mode: 'local_mt',
+          baseUrl: localUrl41,
+          model: 'sakura-7b-v1.0.gguf',
+          preset: 'sakura',
+        },
+        undefined,
+        (d) => localUsageDeltas41.push(d)
+      );
+      const localRes41 = await localClient41.translatePacketWithBinarySplit({
+        packetId: 'pkt-41',
+        units: [
+          {
+            id: 'u#1',
+            source: 'おはようございます。',
+            cleanSource: 'おはようございます。',
+            prefix: '',
+            suffix: '',
+            tokens: [],
+            speaker: '',
+            scene: 's1',
+            track: 'scenario',
+          } as any,
+        ],
+        context: {
+          sourceLang: 'ja',
+          targetLang: 'zh-CN',
+          glossarySlice: {},
+          speakerHints: {},
+          prevContext: [],
+        } as any,
+      });
+      assert(
+        localRes41.usage.totalTokens === 160 &&
+          localUsageDeltas41.length === 1 &&
+          localUsageDeltas41[0].totalTokens === 160,
+        `LocalTranslatorClient must enforce totalTokens >= input+output (expected 160, not 120), got: res=${JSON.stringify(localRes41.usage)} deltas=${JSON.stringify(localUsageDeltas41)}`
+      );
+
+      // --- 41e: currentTurn isolation on standalone manual /compact (and restore on noop) ---
+      // Use a small keepRecentTokens (2048) on 128K window so manual /compact summarizes cleanly without auto-compacting
+      const prevKeepRecentEnv41 = process.env.PAPERCUP_COMPACT_KEEP_RECENT_TOKENS;
+      process.env.PAPERCUP_COMPACT_KEEP_RECENT_TOKENS = '2048';
+      try {
+        const pad41 = (tag: string) => `${tag}: ` + '这是一段用于填充上下文以触发手动压缩测试的记录内容。'.repeat(220);
+        faux41.setResponses([
+          () => fauxAssistantMessage(pad41('Reply-A')),
+          () => fauxAssistantMessage(pad41('Reply-B')),
+        ]);
+        sess41.agent.streamFunction = faux41.streamSimple;
+        await svc41.executeTurn(pad41('Turn-A'));
+        await svc41.executeTurn(pad41('Turn-B'));
+        const beforeCompactTot41 = svc41.getSessionTokenUsage();
+        assert(beforeCompactTot41.currentTurn.cloud.totalTokens > 0, 'Precondition: currentTurn has prior turn tokens');
+
+        faux41.setResponses([
+          () => fauxAssistantMessage('## Manual Compaction Summary 41\n- Preserved state cleanly'),
+        ]);
+        const manualCompactRes41 = await app41.request('/api/session/compact', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ focus: 'isolation-check' }),
+        });
+        const manualCompactJson41 = await manualCompactRes41.json();
+        assert(
+          manualCompactRes41.status === 200 && manualCompactJson41.status === 'compacted',
+          `Expected 200 compacted manual compact, got ${manualCompactRes41.status}: ${JSON.stringify(manualCompactJson41)}`
+        );
+        assert(
+          manualCompactJson41.tokenUsage.breakdown.compaction.totalTokens > 0 &&
+            manualCompactJson41.tokenUsage.currentTurn.cloud.totalTokens ===
+              manualCompactJson41.tokenUsage.breakdown.compaction.totalTokens &&
+            manualCompactJson41.tokenUsage.cloud.totalTokens >
+              manualCompactJson41.tokenUsage.currentTurn.cloud.totalTokens,
+          `Standalone manual /compact must isolate currentTurn to ONLY compaction usage (not prior turn): ${JSON.stringify({ currentTurn: manualCompactJson41.tokenUsage?.currentTurn, compaction: manualCompactJson41.tokenUsage?.breakdown?.compaction, cloud: manualCompactJson41.tokenUsage?.cloud })}`
+        );
+
+        // Immediate repeat /compact -> noop; turnUsageStartEntryIndex must be restored so currentTurn stays intact!
+        const noopCompactRes41 = await app41.request('/api/session/compact', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
+        });
+        const noopCompactJson41 = await noopCompactRes41.json();
+        assert(
+          noopCompactJson41.status === 'noop' &&
+            noopCompactJson41.tokenUsage.currentTurn.cloud.totalTokens ===
+              manualCompactJson41.tokenUsage.currentTurn.cloud.totalTokens,
+          `Noop manual /compact must restore turnUsageStartEntryIndex: expected=${manualCompactJson41.tokenUsage.currentTurn.cloud.totalTokens}, got=${noopCompactJson41.tokenUsage?.currentTurn?.cloud?.totalTokens}`
+        );
+      } finally {
+        if (prevKeepRecentEnv41 === undefined) {
+          delete process.env.PAPERCUP_COMPACT_KEEP_RECENT_TOKENS;
+        } else {
+          process.env.PAPERCUP_COMPACT_KEEP_RECENT_TOKENS = prevKeepRecentEnv41;
+        }
+      }
+
+      // --- 41a: Origin sessionId locking on session switch for local_mt & smoke-vision ---
+      // Prepare a minimal batch so startWorkbenchBatchTranslation runs in local_mt mode
+      fs.mkdirSync(path.join(ws41, '.papercup', 'data', 'build'), { recursive: true });
+      fs.mkdirSync(path.join(ws41, '.papercup', 'tmp', 'work', 'batches'), { recursive: true });
+      const row41 = { id: 's41.ks#1', file: 's41.ks', line: 1, scene: 's1', speaker: '', kind: 'say', source: 'おはようございます。', track: 'scenario' };
+      fs.writeFileSync(path.join(ws41, '.papercup', 'data', 'build', 'scenario.jsonl'), JSON.stringify(row41) + '\n', 'utf8');
+      fs.writeFileSync(path.join(ws41, '.papercup', 'tmp', 'work', 'batches', 'batch_000.jsonl'), JSON.stringify(row41) + '\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws41, '.papercup', 'tmp', 'work', 'batches', 'manifest.json'),
+        JSON.stringify({
+          schema: 1,
+          batches: [{ batch_id: 'batch_000', file: '.papercup/tmp/work/batches/batch_000.jsonl', track: 'scenario', rows: 1, estimated_source_tokens: 15, estimated_tokens_with_margin: 18, ids: ['s41.ks#1'] }],
+        }),
+        'utf8'
+      );
+      await app41.request('/api/translator/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'local_mt',
+          baseUrl: localUrl41,
+          model: 'sakura-7b-v1.0.gguf',
+          preset: 'sakura',
+          concurrency: 1,
+          escalateFailedRows: false,
+          useTmCache: false,
+        }),
+      });
+
+      const sessionAId = (svc41 as any).sessionManager.getSessionId();
+      gateLocal41 = true;
+      localHitPromise41 = new Promise<void>((r) => (notifyLocalHit41 = r));
+      const startWbRes = svc41.startWorkbenchBatchTranslation({ batchIds: ['batch_000'], force: true, checkpointInterval: 0 });
+      assert(startWbRes.started === true, 'Expected workbench local_mt job to start');
+      await Promise.race([
+        localHitPromise41,
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error(`Timed out waiting for local_mt hit; job=${JSON.stringify(svc41.getWorkbenchTranslateJobState())}`)), 5_000)
+        ),
+      ]);
+
+      // Abort the workbench job and switch to Session B BEFORE the gated local HTTP response finishes,
+      // verifying originSessionId locking prevents late local_mt callbacks from contaminating Session B.
+      svc41.abortWorkbenchBatchTranslation();
+      for (let i = 0; i < 60 && svc41.getWorkbenchTranslateJobState().status === 'running'; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const newSessRes41 = await (await app41.request('/api/session/new', { method: 'POST' })).json();
+      const sessionBId = newSessRes41.sessionId;
+      assert(sessionBId && sessionBId !== sessionAId, `Expected switched sessionB != sessionA (${sessionAId})`);
+      assert(newSessRes41.tokenUsage.total.totalTokens === 0, 'Fresh Session B must start with 0 tokens');
+      releaseLocalGate41?.();
+      await new Promise((r) => setTimeout(r, 50));
+
+      // Also verify real mid-flight session switch during runWorkbenchSmoke (smoke-vision originSessionId locking):
+      // Seed minimal valid Game.exe + patch_manifest.json so runWorkbenchSmoke reaches smokeDriver,
+      // start smoke in Session B, switch to Session C while smokeDriver is in flight, then fire vision onUsage!
+      const dummyExe41 = Buffer.alloc(128, 0);
+      dummyExe41.write('MZ', 0, 'ascii');
+      dummyExe41.writeUInt32LE(0x40, 0x3c);
+      dummyExe41.write('PE\0\0', 0x40, 'ascii');
+      dummyExe41.writeUInt16LE(0x014c, 0x44);
+      fs.writeFileSync(path.join(ws41, 'Game.exe'), dummyExe41);
+      const patchDir41 = path.join(ws41, '.papercup', 'data', 'patch');
+      fs.mkdirSync(path.join(patchDir41, 'files'), { recursive: true });
+      const patchFile41 = Buffer.from('PATCH41', 'utf8');
+      fs.writeFileSync(path.join(patchDir41, 'files', 'patch41.dat'), patchFile41);
+      const manifestPath41 = path.join(patchDir41, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath41,
+        JSON.stringify({
+          schema: 1,
+          format: 'papercup-delta-patch',
+          artifacts: [
+            {
+              kind: 'overlay_file',
+              patch_rel: 'files/patch41.dat',
+              install_rel: 'patch41.dat',
+              action: 'add',
+              bytes: patchFile41.length,
+            },
+          ],
+        }),
+        'utf8'
+      );
+      fs.mkdirSync(path.join(ws41, '.papercup', 'data', 'vn'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ws41, '.papercup', 'data', 'vn', 'last-patch.json'),
+        JSON.stringify({ manifest_path: manifestPath41, patch_dir: patchDir41 }),
+        'utf8'
+      );
+
+      let notifySmokeHit41!: () => void;
+      const smokeHitPromise41 = new Promise<void>((r) => (notifySmokeHit41 = r));
+      let releaseSmokeGate41!: () => void;
+      const smokeGatePromise41 = new Promise<void>((r) => (releaseSmokeGate41 = r));
+      const fakePng41 = path.join(ws41, '.papercup', 'tmp', 'smoke', 'frames', 'title_41.png');
+      fs.mkdirSync(path.dirname(fakePng41), { recursive: true });
+      fs.writeFileSync(fakePng41, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64'));
+      const fakeVisionFaux41 = createFauxCore({
+        provider: 'google',
+        models: [{ id: 'gemini-2.5-flash', input: ['text', 'image'], contextWindow: 128_000 }],
+        tokensPerSecond: 1_000_000,
+      });
+      fakeVisionFaux41.setResponses([
+        () => fauxAssistantMessage(JSON.stringify({ rendered_ok: true, legible: true, mojibake: false, notes: 'ok' })),
+      ]);
+      const sessB41 = (svc41 as any).currentSession;
+      sessB41.agent.state.model = fakeVisionFaux41.getModel();
+      sessB41.agent.streamFunction = fakeVisionFaux41.streamSimple;
+      sessB41._modelRuntime.hasConfiguredAuth = () => true;
+      (svc41 as any).getActiveRuntime().smokeDriver = {
+        async run() {
+          notifySmokeHit41();
+          await smokeGatePromise41;
+          return {
+            launched: true,
+            windowFound: true,
+            inputMode: 'none',
+            stepsAdvanced: 0,
+            durationMs: 50,
+            processExitedEarly: false,
+            hungDetected: false,
+            frozenScreen: false,
+            frames: [{ label: 'title', path: fakePng41 }],
+            textractorLines: ['测试文本'],
+            driverLog: { stdout: '', stderr: '', exitCode: 0 },
+          };
+        },
+      } as SmokeExecutionDriver;
+      let smokeErr41: unknown = null;
+      const smokePromise41 = svc41.runWorkbenchSmoke({ smokeMode: 'boot', skipVision: false }).catch((err) => {
+        smokeErr41 = err;
+        return null;
+      });
+      await Promise.race([
+        smokeHitPromise41,
+        new Promise<never>((_, rej) =>
+          setTimeout(() => rej(new Error(`Timed out waiting for smokeDriver hit; err=${String(smokeErr41)}`)), 5_000)
+        ),
+      ]);
+      const newSessC41 = await (await app41.request('/api/session/new', { method: 'POST' })).json();
+      const sessionCId = newSessC41.sessionId;
+      assert(sessionCId && sessionCId !== sessionBId, `Expected switched sessionC != sessionB (${sessionBId})`);
+      releaseSmokeGate41();
+      await smokePromise41;
+
+      // Also directly verify origin sessionId guard on recordSessionUsage & recordLocalTranslatorUsage
+      const rt41 = (svc41 as any).getActiveRuntime();
+      rt41.recordSessionUsage(
+        'cloud:smoke-vision',
+        'google',
+        'gemini-2.5-flash',
+        { input: 900, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 1000, cost: zeroCost },
+        { sessionId: sessionAId }
+      );
+      rt41.recordLocalTranslatorUsage(
+        { input: 500, output: 200, totalTokens: 700, model: 'sakura-7b', estimated: false },
+        sessionAId
+      );
+
+      const sessionCUsage = svc41.getSessionTokenUsage();
+      assert(
+        sessionCUsage.sessionId === sessionCId &&
+          sessionCUsage.local.totalTokens === 0 &&
+          sessionCUsage.breakdown.localMt.totalTokens === 0 &&
+          sessionCUsage.breakdown.smokeVision.totalTokens === 0 &&
+          sessionCUsage.total.totalTokens === 0,
+        `Session A/B local_mt & smoke-vision usage MUST NOT contaminate Session C: ${JSON.stringify(sessionCUsage)}`
+      );
+
+      console.log('Step 41 passed (sessionId isolation for local_mt & smoke-vision, toolcall_delta live estimation + step-boundary refresh, zero-usage calls guard, totalTokens >= componentTotal across main/subagent/local, manual /compact currentTurn isolation & noop restore, unified reasoning-deducted CJK contextUsage).');
+    } finally {
+      releaseLocalGate41?.();
+      if (localServer41) {
+        await new Promise<void>((resolve) => localServer41!.close(() => resolve()));
+      }
+      (svc41 as any).disposeCurrentSessionState?.(true);
+    }
+  });
+
+  console.log('\n42. Verifying Live Smoke Viewport REST endpoints (/api/workbench/smoke/live/*) & vn_smoke_live tool (offline mock driver)...');
+  await withIsolatedHomeAndEnv('papercup-live-smoke-step42-', async ({ ws: ws42 }) => {
+    // Seed a valid minimal x86 PE Game.exe in the isolated workspace
+    const dummyExe42 = Buffer.alloc(128, 0);
+    dummyExe42.write('MZ', 0, 'ascii');
+    dummyExe42.writeUInt32LE(0x40, 0x3c);
+    dummyExe42.write('PE\0\0', 0x40, 'ascii');
+    dummyExe42.writeUInt16LE(0x014c, 0x44);
+    fs.writeFileSync(path.join(ws42, 'Game.exe'), dummyExe42);
+
+    const pngBytes42 = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64'
+    );
+    const jpegBytes42 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+
+    const launchLog42: LiveSmokeDriverLaunchParams[] = [];
+    const inputLog42: Array<Exclude<LiveSmokeInputAction, { type: 'capture' }>> = [];
+    let captureCount42 = 0;
+    let stopCount42 = 0;
+
+    const mockLiveFactory42: LiveSmokeDriverFactory = (params) => {
+      launchLog42.push(params);
+      const exitListeners = new Set<(info: { reason?: string; error?: string }) => void>();
+      return {
+        ready: Promise.resolve({
+          pid: 5150,
+          windowTitle: 'Step42 VN Live Window',
+          width: 1280,
+          height: 720,
+        }),
+        async capture(format) {
+          captureCount42++;
+          const isJpeg = format === 'jpeg';
+          return {
+            buffer: isJpeg ? jpegBytes42 : pngBytes42,
+            mimeType: isJpeg ? 'image/jpeg' : 'image/png',
+            width: 1280,
+            height: 720,
+            captureMethod: 'printwindow',
+            uniform: false,
+            hash: `step42-hash-${captureCount42}`,
+            windowTitle: 'Step42 VN Live Window',
+          };
+        },
+        async sendInput(action) {
+          inputLog42.push(action);
+        },
+        async stop() {
+          stopCount42++;
+        },
+        onExit(listener) {
+          exitListeners.add(listener);
+          return () => exitListeners.delete(listener);
+        },
+      };
+    };
+
+    const svc42 = new AgentService(ws42, {
+      sessionMode: 'memory',
+      liveSmokeDriverFactory: mockLiveFactory42,
+    });
+    const liveStateEvents42: any[] = [];
+    const onLiveEvent42 = (evt: any) => {
+      if (evt.type === 'smoke_live_state') liveStateEvents42.push(evt.data);
+    };
+    svc42.on('agent_event', onLiveEvent42);
+
+    try {
+      await svc42.initSession();
+      const app42 = createApiRouter(svc42);
+
+      // 42a. GET /api/workbench/smoke/live/state (initial idle)
+      const st0Res = await app42.request('/api/workbench/smoke/live/state');
+      assert(st0Res.status === 200, `Expected 200 from live/state, got ${st0Res.status}`);
+      const st0 = await st0Res.json();
+      assert(
+        st0.ok === true &&
+          st0.state.status === 'idle' &&
+          st0.state.viewerCount === 0 &&
+          st0.state.pausedStream === true,
+        `Unexpected initial live smoke state: ${JSON.stringify(st0)}`
+      );
+
+      // 42b. POST /api/workbench/smoke/live/start (raw mode)
+      const startRes = await app42.request('/api/workbench/smoke/live/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'raw' }),
+      });
+      assert(startRes.status === 200, `Expected 200 from live/start, got ${startRes.status}`);
+      const startJson = await startRes.json();
+      assert(
+        startJson.ok === true &&
+          startJson.state.status === 'running' &&
+          startJson.state.mode === 'raw' &&
+          startJson.state.exeRel === 'Game.exe' &&
+          startJson.state.pid === 5150 &&
+          startJson.state.frameSeq === 1 &&
+          startJson.state.viewerCount === 0 &&
+          startJson.state.pausedStream === true,
+        `Unexpected live/start response: ${JSON.stringify(startJson)}`
+      );
+      assert(
+        liveStateEvents42.some((e) => e.status === 'running' && e.pid === 5150),
+        `Expected smoke_live_state SSE event for running state, got ${JSON.stringify(liveStateEvents42)}`
+      );
+      const restSandboxDir42 = path.dirname(launchLog42[0].framesDir);
+      assert(fs.existsSync(restSandboxDir42), 'Expected raw live sandbox dir to exist while running');
+
+      // 42c. POST /api/workbench/smoke/live/input (click, key, and invalid rejections)
+      const clickRes = await app42.request('/api/workbench/smoke/live/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'click', xNorm: 0.42, yNorm: 0.78, button: 'right', foreground: true }),
+      });
+      assert(clickRes.status === 200, `Expected 200 from live/input click, got ${clickRes.status}`);
+      const keyRes = await app42.request('/api/workbench/smoke/live/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'key', key: 'Return', foreground: false }),
+      });
+      assert(keyRes.status === 200, `Expected 200 from live/input key, got ${keyRes.status}`);
+      assert(
+        inputLog42.length === 2 &&
+          inputLog42[0].type === 'click' &&
+          inputLog42[0].xNorm === 0.42 &&
+          inputLog42[0].yNorm === 0.78 &&
+          inputLog42[0].button === 'right' &&
+          inputLog42[0].foreground === true &&
+          inputLog42[1].type === 'key' &&
+          inputLog42[1].key === 'enter' &&
+          inputLog42[1].foreground === false,
+        `Unexpected recorded live inputs: ${JSON.stringify(inputLog42)}`
+      );
+
+      const badKeyRes = await app42.request('/api/workbench/smoke/live/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'key', key: 'f99' }),
+      });
+      assert(badKeyRes.status === 400, `Expected 400 for unsupported live key, got ${badKeyRes.status}`);
+      const badClickRes = await app42.request('/api/workbench/smoke/live/input', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'click', xNorm: 'bad', yNorm: 0.5 }),
+      });
+      assert(badClickRes.status === 400, `Expected 400 for invalid click coords, got ${badClickRes.status}`);
+
+      // 42d. GET /api/workbench/smoke/live/frame?fresh=1 with 0 viewers -> lossless PNG + metadata headers
+      const preFrameState = (await (await app42.request('/api/workbench/smoke/live/state')).json()).state;
+      assert(preFrameState.viewerCount === 0 && preFrameState.pausedStream === true, 'Precondition: 0 viewers & pausedStream=true');
+      const frameRes = await app42.request('/api/workbench/smoke/live/frame?fresh=1');
+      assert(frameRes.status === 200, `Expected 200 from live/frame?fresh=1, got ${frameRes.status}`);
+      assert(
+        frameRes.headers.get('Content-Type') === 'image/png' &&
+          Number(frameRes.headers.get('X-Frame-Seq')) === preFrameState.frameSeq + 1 &&
+          frameRes.headers.get('X-Frame-Width') === '1280' &&
+          frameRes.headers.get('X-Frame-Height') === '720' &&
+          frameRes.headers.get('X-Capture-Method') === 'printwindow' &&
+          frameRes.headers.get('X-Frame-Uniform') === '0',
+        `Unexpected live/frame headers: ct=${frameRes.headers.get('Content-Type')} seq=${frameRes.headers.get('X-Frame-Seq')} w=${frameRes.headers.get('X-Frame-Width')} h=${frameRes.headers.get('X-Frame-Height')} method=${frameRes.headers.get('X-Capture-Method')}`
+      );
+      const frameBytes = Buffer.from(await frameRes.arrayBuffer());
+      assert(frameBytes.equals(pngBytes42), 'live/frame?fresh=1 must return exact PNG bytes');
+
+      // 42e. GET /api/workbench/smoke/live/stream (MJPEG multipart/x-mixed-replace + abort releases viewer)
+      const streamAc42 = new AbortController();
+      const streamRes = await app42.request('/api/workbench/smoke/live/stream', { signal: streamAc42.signal });
+      assert(streamRes.status === 200, `Expected 200 from live/stream, got ${streamRes.status}`);
+      assert(
+        streamRes.headers.get('Content-Type') === 'multipart/x-mixed-replace; boundary=papercupframe',
+        `Unexpected live/stream Content-Type: ${streamRes.headers.get('Content-Type')}`
+      );
+      const reader42 = streamRes.body!.getReader();
+      let streamBuf42 = Buffer.alloc(0);
+      for (let i = 0; i < 6; i++) {
+        const chunk = await reader42.read();
+        if (chunk.done) break;
+        streamBuf42 = Buffer.concat([streamBuf42, Buffer.from(chunk.value)]);
+        if (streamBuf42.includes(Buffer.from('--papercupframe\r\n')) && streamBuf42.includes(pngBytes42)) {
+          break;
+        }
+      }
+      const streamText42 = streamBuf42.toString('latin1');
+      assert(
+        streamText42.includes('--papercupframe\r\n') &&
+          streamText42.includes('Content-Type: image/') &&
+          streamText42.includes('X-Frame-Seq: '),
+        `Expected multipart MJPEG frame header in live/stream, got: ${streamText42.slice(0, 200)}`
+      );
+      const midStreamState = (await (await app42.request('/api/workbench/smoke/live/state')).json()).state;
+      assert(
+        midStreamState.viewerCount === 1 && midStreamState.pausedStream === false,
+        `Expected active viewer while MJPEG stream is open, got ${JSON.stringify(midStreamState)}`
+      );
+
+      // Abort stream & cancel reader -> viewerCount MUST drop back to 0 and pausedStream MUST return to true
+      streamAc42.abort();
+      await reader42.cancel().catch(() => {});
+      const afterAbortState = (await (await app42.request('/api/workbench/smoke/live/state')).json()).state;
+      assert(
+        afterAbortState.viewerCount === 0 &&
+          afterAbortState.pausedStream === true &&
+          afterAbortState.status === 'running',
+        `Expected viewerCount=0 & pausedStream=true & status=running after stream abort, got ${JSON.stringify(afterAbortState)}`
+      );
+
+      // 42f. POST /api/workbench/smoke/live/stop
+      const stopRes = await app42.request('/api/workbench/smoke/live/stop', { method: 'POST' });
+      assert(stopRes.status === 200, `Expected 200 from live/stop, got ${stopRes.status}`);
+      const stopJson = await stopRes.json();
+      assert(
+        stopJson.ok === true &&
+          stopJson.state.status === 'idle' &&
+          stopJson.state.sessionId === null &&
+          stopJson.state.pausedStream === true,
+        `Unexpected live/stop response: ${JSON.stringify(stopJson)}`
+      );
+      assert(stopCount42 === 1, `Expected mock driver stop() called once, got ${stopCount42}`);
+      assert(!fs.existsSync(restSandboxDir42), 'live/stop must clean up sandbox directory on disk');
+
+      // 42g. vn_smoke_live Agent tool (status -> start -> screenshot inline image -> click -> key -> stop)
+      const visionFaux42 = createFauxCore({
+        provider: 'google',
+        models: [{ id: 'gemini-2.5-flash', input: ['text', 'image'], contextWindow: 128_000 }],
+        tokensPerSecond: 1_000_000,
+      });
+      const sess42 = (svc42 as any).currentSession;
+      sess42.agent.state.model = visionFaux42.getModel();
+      sess42.agent.streamFunction = visionFaux42.streamSimple;
+      sess42._modelRuntime.hasConfiguredAuth = () => true;
+
+      const capturedToolResults42: Record<string, any> = {};
+      visionFaux42.setResponses([
+        () => fauxAssistantMessage([fauxToolCall('vn_smoke_live', { action: 'status' }, { id: 'tc-live-status' })]),
+        (ctx) => {
+          capturedToolResults42.status = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-status');
+          return fauxAssistantMessage([
+            fauxToolCall('vn_smoke_live', { action: 'start', mode: 'raw', includeScreenshot: false }, { id: 'tc-live-start' }),
+          ]);
+        },
+        (ctx) => {
+          capturedToolResults42.start = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-start');
+          return fauxAssistantMessage([
+            fauxToolCall('vn_smoke_live', { action: 'screenshot' }, { id: 'tc-live-shot' }),
+          ]);
+        },
+        (ctx) => {
+          capturedToolResults42.screenshot = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-shot');
+          return fauxAssistantMessage([
+            fauxToolCall('vn_smoke_live', { action: 'click', xNorm: 0.5, yNorm: 0.5, button: 'left', includeScreenshot: true }, { id: 'tc-live-click' }),
+          ]);
+        },
+        (ctx) => {
+          capturedToolResults42.click = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-click');
+          return fauxAssistantMessage([
+            fauxToolCall('vn_smoke_live', { action: 'key', key: 'space', includeScreenshot: false }, { id: 'tc-live-key' }),
+          ]);
+        },
+        (ctx) => {
+          capturedToolResults42.key = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-key');
+          return fauxAssistantMessage([
+            fauxToolCall('vn_smoke_live', { action: 'stop' }, { id: 'tc-live-stop' }),
+          ]);
+        },
+        (ctx) => {
+          capturedToolResults42.stop = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-stop');
+          return fauxAssistantMessage('vn_smoke_live 全流程验证完成。');
+        },
+      ]);
+
+      await svc42.executeTurn('测试 vn_smoke_live 完整工具链');
+
+      const parseToolText = (tr: any) => JSON.parse(tr?.content?.find((b: any) => b.type === 'text')?.text || '{}');
+
+      const statusPayload42 = parseToolText(capturedToolResults42.status);
+      assert(
+        capturedToolResults42.status?.isError !== true && statusPayload42.ok === true && statusPayload42.state.status === 'idle',
+        `Unexpected vn_smoke_live(status) result: ${JSON.stringify(capturedToolResults42.status)}`
+      );
+
+      const startPayload42 = parseToolText(capturedToolResults42.start);
+      assert(
+        capturedToolResults42.start?.isError !== true &&
+          startPayload42.ok === true &&
+          startPayload42.action === 'start' &&
+          startPayload42.state.status === 'running',
+        `Unexpected vn_smoke_live(start) result: ${JSON.stringify(capturedToolResults42.start)}`
+      );
+
+      const shotTr42 = capturedToolResults42.screenshot;
+      const shotPayload42 = parseToolText(shotTr42);
+      const shotImgBlock42 = shotTr42?.content?.find((b: any) => b.type === 'image');
+      assert(
+        shotTr42?.isError !== true &&
+          shotPayload42.ok === true &&
+          shotPayload42.action === 'screenshot' &&
+          shotPayload42.frame?.inlineImageAttached === true &&
+          typeof shotPayload42.frame?.savedPath === 'string' &&
+          shotPayload42.frame.savedPath.startsWith('.papercup/tmp/smoke/live-snaps/') &&
+          shotImgBlock42?.mimeType === 'image/png' &&
+          shotImgBlock42?.data === pngBytes42.toString('base64'),
+        `Expected vn_smoke_live(screenshot) to attach inline image block for vision model and save PNG, got: ${JSON.stringify(shotTr42)}`
+      );
+      assert(
+        fs.existsSync(path.join(ws42, ...shotPayload42.frame.savedPath.split('/'))),
+        'Expected vn_smoke_live(screenshot) savedPath to exist on disk'
+      );
+
+      const clickTr42 = capturedToolResults42.click;
+      const clickPayload42 = parseToolText(clickTr42);
+      const clickImgBlock42 = clickTr42?.content?.find((b: any) => b.type === 'image');
+      assert(
+        clickTr42?.isError !== true &&
+          clickPayload42.ok === true &&
+          clickPayload42.action === 'click' &&
+          clickImgBlock42?.type === 'image',
+        `Unexpected vn_smoke_live(click) result: ${JSON.stringify(clickTr42)}`
+      );
+
+      const keyPayload42 = parseToolText(capturedToolResults42.key);
+      assert(
+        capturedToolResults42.key?.isError !== true &&
+          keyPayload42.ok === true &&
+          keyPayload42.action === 'key' &&
+          keyPayload42.state.status === 'running',
+        `Unexpected vn_smoke_live(key) result: ${JSON.stringify(capturedToolResults42.key)}`
+      );
+
+      const stopPayload42 = parseToolText(capturedToolResults42.stop);
+      assert(
+        capturedToolResults42.stop?.isError !== true &&
+          stopPayload42.ok === true &&
+          stopPayload42.state.status === 'idle',
+        `Unexpected vn_smoke_live(stop) result: ${JSON.stringify(capturedToolResults42.stop)}`
+      );
+
+      // Verify text-only model does NOT receive inline type='image' block on screenshot
+      const textOnlyFaux42 = createFauxCore({
+        provider: 'deepseek',
+        models: [{ id: 'deepseek-chat', input: ['text'], contextWindow: 128_000 }],
+        tokensPerSecond: 1_000_000,
+      });
+      sess42.agent.state.model = textOnlyFaux42.getModel();
+      sess42.agent.streamFunction = textOnlyFaux42.streamSimple;
+      let textOnlyShotTr42: any = null;
+      textOnlyFaux42.setResponses([
+        () => fauxAssistantMessage([fauxToolCall('vn_smoke_live', { action: 'start', mode: 'raw', includeScreenshot: true }, { id: 'tc-live-textonly' })]),
+        (ctx) => {
+          textOnlyShotTr42 = ctx.messages.find((m: any) => m.role === 'toolResult' && m.toolCallId === 'tc-live-textonly');
+          return fauxAssistantMessage([fauxToolCall('vn_smoke_live', { action: 'stop' }, { id: 'tc-live-textonly-stop' })]);
+        },
+        () => fauxAssistantMessage('text-only 完成。'),
+      ]);
+      await svc42.executeTurn('测试纯文本模型调用 vn_smoke_live');
+      const textOnlyPayload42 = parseToolText(textOnlyShotTr42);
+      assert(
+        textOnlyShotTr42?.isError !== true &&
+          textOnlyPayload42.frame?.inlineImageAttached === false &&
+          !textOnlyShotTr42?.content?.some((b: any) => b.type === 'image'),
+        `Text-only model must omit inline image block: ${JSON.stringify(textOnlyShotTr42)}`
+      );
+
+      console.log('Step 42 passed (Live Smoke REST endpoints state/start/input/frame/MJPEG stream abort release/stop + vn_smoke_live tool with inline vision image & text-only fallback).');
+    } finally {
+      svc42.off('agent_event', onLiveEvent42);
+      await svc42.stopLiveSmoke().catch(() => {});
+      (svc42 as any).disposeCurrentSessionState?.(true);
     }
   });
 

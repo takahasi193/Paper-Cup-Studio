@@ -15,7 +15,6 @@ import type { ImageContent, Model, TextContent, Usage } from '@earendil-works/pi
 import {
   calculateContextTokens,
   compact,
-  estimateTokens,
   sessionEntryToContextMessages,
   type CompactionEntry,
   type ContextEditEntry,
@@ -27,6 +26,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { redactSecrets } from '../security/secrets.js';
 import { getVnStatus } from '../vn/core.js';
+import { detectModelFamily, estimateTextTokens } from '../vn/tokens.js';
 import {
   PAPERCUP_RESEARCH_REL,
   PAPERCUP_SKILLS_REL,
@@ -88,6 +88,7 @@ export interface ToolResultPruneOptions {
   pruneMinReclaimTokens?: number;
   minCharsToPrune?: number;
   maxSnippetChars?: number;
+  modelFamily?: string;
   getKnownSecrets?: () => Iterable<string>;
 }
 
@@ -512,6 +513,7 @@ export function planToolResultPruneEdits(
   const pruneMinReclaimTokens = Math.max(0, opts.pruneMinReclaimTokens ?? defaults.pruneMinReclaimTokens);
   const minCharsToPrune = Math.max(200, opts.minCharsToPrune ?? DEFAULT_MIN_CHARS_TO_PRUNE);
   const maxSnippetChars = Math.max(80, opts.maxSnippetChars ?? DEFAULT_MAX_SNIPPET_CHARS);
+  const modelFamily = opts.modelFamily ?? 'generic';
   const knownSecrets = opts.getKnownSecrets?.();
 
   let lastCompactionIdx = -1;
@@ -592,7 +594,7 @@ export function planToolResultPruneEdits(
     if (alreadyEditedIds.has(entry.id)) continue;
 
     const msg = entry.message;
-    const msgTokens = estimateTokens(msg);
+    const msgTokens = estimatePromptMessageTokens(msg, modelFamily);
 
     const inMostRecentToolTurn = newestToolTurnAssistantIdx === -1 || i > newestToolTurnAssistantIdx;
     if (inMostRecentToolTurn || protectedToolTokens < pruneProtectTokens) {
@@ -626,7 +628,7 @@ export function planToolResultPruneEdits(
       { type: 'text', text: compactText },
       ...nonTextBlocks,
     ];
-    const editedTokens = estimateTokens({ ...msg, content: replacementContent });
+    const editedTokens = estimatePromptMessageTokens({ ...msg, content: replacementContent }, modelFamily);
     const reclaimedTokens = Math.max(0, msgTokens - editedTokens);
     if (reclaimedTokens <= 0) continue;
 
@@ -916,7 +918,8 @@ export function archiveCompactionCheckpoint(
  */
 export function extractCompactionSummaryInfo(
   entry: CompactionEntry,
-  fallbackTokensAfter?: number
+  fallbackTokensAfter?: number,
+  modelFamily = 'generic'
 ): CompactionSummaryInfo {
   const details =
     entry.details && typeof entry.details === 'object'
@@ -938,7 +941,7 @@ export function extractCompactionSummaryInfo(
   const fallback =
     typeof fallbackTokensAfter === 'number' && Number.isFinite(fallbackTokensAfter)
       ? Math.max(0, Math.floor(fallbackTokensAfter))
-      : Math.ceil(summary.length / 4);
+      : estimateTextTokens(summary, modelFamily);
   const tokensAfter = detailsTokensAfter ?? fallback;
   const focus = typeof details?.focus === 'string' && details.focus.trim() ? details.focus.trim() : undefined;
   const checkpointPath =
@@ -964,51 +967,85 @@ export function extractCompactionSummaryInfo(
 }
 
 // ============================================================================
-// Accurate Prompt-Token Estimation (Excluding Historical Thinking Blocks)
+// Accurate Prompt-Token Estimation (Model/CJK-Aware, Excluding Thinking)
 // ============================================================================
 
-const ESTIMATED_IMAGE_CHARS = 4800;
+const ESTIMATED_IMAGE_TOKENS = 1200;
 
-function safeJsonLength(value: unknown): number {
+function toNonNegativeFinite(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function safeJsonTokens(value: unknown, modelFamily = 'generic'): number {
   try {
     const serialized = JSON.stringify(value);
-    return typeof serialized === 'string' ? serialized.length : 0;
+    return typeof serialized === 'string' ? estimateTextTokens(serialized, modelFamily) : 0;
   } catch {
     return 0;
   }
 }
 
-function estimateTextAndImageContentChars(content: unknown): number {
+function estimateTextAndImageContentTokens(content: unknown, modelFamily = 'generic'): number {
   if (typeof content === 'string') {
-    return content.length;
+    return estimateTextTokens(content, modelFamily);
   }
   if (!Array.isArray(content)) {
     return 0;
   }
-  let chars = 0;
+  let tokens = 0;
   for (const block of content) {
     if (!block || typeof block !== 'object') continue;
     const typed = block as { type?: string; text?: unknown };
     if (typed.type === 'text' && typeof typed.text === 'string') {
-      chars += typed.text.length;
+      tokens += estimateTextTokens(typed.text, modelFamily);
     } else if (typed.type === 'image') {
-      chars += ESTIMATED_IMAGE_CHARS;
+      tokens += ESTIMATED_IMAGE_TOKENS;
     }
   }
-  return chars;
+  return tokens;
 }
 
 /**
- * Estimate actual prompt-contributing tokens for a single `AgentMessage`,
- * intentionally EXCLUDING historical `thinking` blocks.
+ * Calculate effective context-contributing tokens from a provider `Usage` record.
+ *
+ * In Pi SDK, `usage.output` and `usage.totalTokens` include `usage.reasoning`
+ * (thinking tokens), which LLM providers do NOT re-feed across turns.
+ * Deducts `reasoning` safely while clamping at `promptTokens` (`input + cacheRead + cacheWrite`)
+ * so effective context never drops below actual prompt size, and equals
+ * `calculateContextTokens(usage)` when `reasoning` is 0 or absent.
+ */
+export function calculateEffectiveContextTokens(usage: Usage): number {
+  if (!usage || typeof usage !== 'object') return 0;
+  const promptTokens =
+    toNonNegativeFinite(usage.input) +
+    toNonNegativeFinite(usage.cacheRead) +
+    toNonNegativeFinite(usage.cacheWrite);
+  const componentFallback = promptTokens + toNonNegativeFinite(usage.output);
+  const rawTotal = Math.max(
+    toNonNegativeFinite(calculateContextTokens(usage)),
+    componentFallback
+  );
+  if (rawTotal <= 0) return 0;
+  const reasoning = toNonNegativeFinite(usage.reasoning);
+  if (reasoning <= 0) return rawTotal;
+  return Math.max(promptTokens, rawTotal - reasoning);
+}
+
+/**
+ * Estimate actual prompt-contributing tokens for a single `AgentMessage` using
+ * model-family-aware text estimation (avoiding 3-4x CJK/Japanese underestimation),
+ * while intentionally EXCLUDING historical `thinking` blocks.
  *
  * LLM providers do not accumulate historical reasoning/thinking blocks across
  * turns; summing them via Pi SDK's `estimateTokens()` after an L1 `context_edit`
  * invalidates `lastUsage` creates 100K+ phantom tokens and falsely triggers L2.
  */
-export function estimatePromptMessageTokens(message: AgentMessage): number {
+export function estimatePromptMessageTokens(
+  message: AgentMessage,
+  modelFamily = 'generic'
+): number {
   if (!message || typeof message !== 'object') return 0;
-  let chars = 0;
+  let tokens = 0;
   switch (message.role) {
     case 'system': {
       const system = message as {
@@ -1016,28 +1053,31 @@ export function estimatePromptMessageTokens(message: AgentMessage): number {
         sections?: Record<string, string | undefined>;
         toolsAdded?: unknown;
       };
-      chars = estimateTextAndImageContentChars(system.content);
+      tokens = estimateTextAndImageContentTokens(system.content, modelFamily);
       if (system.sections && typeof system.sections === 'object') {
         for (const section of Object.values(system.sections)) {
           if (typeof section === 'string') {
-            chars += section.length;
+            tokens += estimateTextTokens(section, modelFamily);
           }
         }
       }
       if (system.toolsAdded) {
-        chars += safeJsonLength(system.toolsAdded);
+        tokens += safeJsonTokens(system.toolsAdded, modelFamily);
       }
-      return Math.ceil(chars / 4);
+      return tokens;
     }
     case 'user': {
-      chars = estimateTextAndImageContentChars((message as { content?: unknown }).content);
-      return Math.ceil(chars / 4);
+      return estimateTextAndImageContentTokens(
+        (message as { content?: unknown }).content,
+        modelFamily
+      );
     }
     case 'assistant': {
       const content = (message as { content?: unknown }).content;
       if (typeof content === 'string') {
-        chars += content.length;
-      } else if (Array.isArray(content)) {
+        return estimateTextTokens(content, modelFamily);
+      }
+      if (Array.isArray(content)) {
         for (const block of content) {
           if (!block || typeof block !== 'object') continue;
           const typed = block as {
@@ -1047,53 +1087,57 @@ export function estimatePromptMessageTokens(message: AgentMessage): number {
             arguments?: unknown;
           };
           if (typed.type === 'text' && typeof typed.text === 'string') {
-            chars += typed.text.length;
+            tokens += estimateTextTokens(typed.text, modelFamily);
           } else if (typed.type === 'toolCall') {
             if (typeof typed.name === 'string') {
-              chars += typed.name.length;
+              tokens += estimateTextTokens(typed.name, modelFamily);
             }
             if (typed.arguments !== undefined) {
-              chars += safeJsonLength(typed.arguments);
+              tokens += safeJsonTokens(typed.arguments, modelFamily);
             }
           }
         }
       }
-      return Math.ceil(chars / 4);
+      return tokens;
     }
     case 'custom':
     case 'toolResult': {
-      chars = estimateTextAndImageContentChars((message as { content?: unknown }).content);
-      return Math.ceil(chars / 4);
+      return estimateTextAndImageContentTokens(
+        (message as { content?: unknown }).content,
+        modelFamily
+      );
     }
     case 'bashExecution': {
       const bash = message as { command?: unknown; output?: unknown };
-      chars =
-        (typeof bash.command === 'string' ? bash.command.length : 0) +
-        (typeof bash.output === 'string' ? bash.output.length : 0);
-      return Math.ceil(chars / 4);
+      return (
+        (typeof bash.command === 'string' ? estimateTextTokens(bash.command, modelFamily) : 0) +
+        (typeof bash.output === 'string' ? estimateTextTokens(bash.output, modelFamily) : 0)
+      );
     }
     case 'branchSummary':
     case 'compactionSummary': {
       const summary = (message as { summary?: unknown }).summary;
-      chars = typeof summary === 'string' ? summary.length : 0;
-      return Math.ceil(chars / 4);
+      return typeof summary === 'string' ? estimateTextTokens(summary, modelFamily) : 0;
     }
     default:
       return 0;
   }
 }
 
-function estimateAllPromptMessagesExcludingThinking(messages: readonly AgentMessage[]): number {
+function estimateAllPromptMessagesExcludingThinking(
+  messages: readonly AgentMessage[],
+  modelFamily = 'generic'
+): number {
   let latestSystem: AgentMessage | undefined;
   let nonSystemTokens = 0;
   for (const msg of messages) {
     if (msg.role === 'system') {
       latestSystem = msg;
     } else {
-      nonSystemTokens += estimatePromptMessageTokens(msg);
+      nonSystemTokens += estimatePromptMessageTokens(msg, modelFamily);
     }
   }
-  return (latestSystem ? estimatePromptMessageTokens(latestSystem) : 0) + nonSystemTokens;
+  return (latestSystem ? estimatePromptMessageTokens(latestSystem, modelFamily) : 0) + nonSystemTokens;
 }
 
 function getValidAssistantUsage(msg: AgentMessage | undefined): Usage | undefined {
@@ -1106,7 +1150,7 @@ function getValidAssistantUsage(msg: AgentMessage | undefined): Usage | undefine
   ) {
     return undefined;
   }
-  return calculateContextTokens(assistant.usage) > 0 ? assistant.usage : undefined;
+  return calculateEffectiveContextTokens(assistant.usage) > 0 ? assistant.usage : undefined;
 }
 
 function findLastCompactionIndex(branchEntries: readonly SessionEntry[]): number {
@@ -1180,21 +1224,23 @@ export function hasPostUsageContextEdit(branchEntries: readonly SessionEntry[]):
 }
 
 /**
- * Estimate real projected context tokens without historical `thinking` inflation,
- * preserving provider-measured `usage` across L1 `context_edit` pruning.
+ * Estimate real projected context tokens without historical `thinking`/reasoning inflation,
+ * preserving provider-measured `usage` across L1 `context_edit` pruning and using
+ * model-family/CJK-aware estimation for trailing and edited messages.
  *
  * - Finds the latest valid assistant `usage` entry on `branchEntries` after the latest `compaction`.
  * - If no `context_edit` occurred after that `usage` entry: returns
- *   `calculateContextTokens(usage) + trailingPromptTokensExcludingThinking`.
+ *   `calculateEffectiveContextTokens(usage) + trailingPromptTokensExcludingThinking`.
  * - If `context_edit` entries occurred after that `usage` entry: subtracts deterministically
- *   reclaimed pre-usage tokens (or `recentL1ReclaimedTokens` when larger) from `calculateContextTokens(usage)`
- *   and adds `trailingPromptTokensExcludingThinking`, respecting provider tokenization (e.g. CJK).
+ *   reclaimed pre-usage tokens (or `recentL1ReclaimedTokens` when larger) from
+ *   `calculateEffectiveContextTokens(usage)` and adds `trailingPromptTokensExcludingThinking`.
  * - If no valid post-compaction `usage` exists: sums `estimatePromptMessageTokens` over `projection.messages`.
  */
 export function estimateRealProjectedContextTokens(
   projection: Pick<SessionProjection, 'entries' | 'messages'>,
   branchEntries: readonly SessionEntry[],
-  recentL1ReclaimedTokens?: number
+  recentL1ReclaimedTokens?: number,
+  modelFamily = 'generic'
 ): number {
   const projectedEntries = Array.isArray(projection?.entries) ? projection.entries : [];
   const projectedMessages = Array.isArray(projection?.messages) ? projection.messages : [];
@@ -1213,10 +1259,10 @@ export function estimateRealProjectedContextTokens(
   );
 
   if (!usageInfo) {
-    return estimateAllPromptMessagesExcludingThinking(projectedMessages);
+    return estimateAllPromptMessagesExcludingThinking(projectedMessages, modelFamily);
   }
 
-  const usageTokens = calculateContextTokens(usageInfo.usage);
+  const usageTokens = calculateEffectiveContextTokens(usageInfo.usage);
 
   let trailingTokens = 0;
   if (projectedEntries.length > 0) {
@@ -1227,7 +1273,7 @@ export function estimateRealProjectedContextTokens(
         if (!Array.isArray(msgs)) continue;
         for (const msg of msgs) {
           if (msg.role !== 'system') {
-            trailingTokens += estimatePromptMessageTokens(msg);
+            trailingTokens += estimatePromptMessageTokens(msg, modelFamily);
           }
         }
       }
@@ -1244,7 +1290,7 @@ export function estimateRealProjectedContextTokens(
       for (let i = lastUsageMsgIdx + 1; i < projectedMessages.length; i++) {
         const msg = projectedMessages[i];
         if (msg && msg.role !== 'system') {
-          trailingTokens += estimatePromptMessageTokens(msg);
+          trailingTokens += estimatePromptMessageTokens(msg, modelFamily);
         }
       }
     }
@@ -1302,8 +1348,14 @@ export function estimateRealProjectedContextTokens(
     if (!targetEntry) continue;
     const beforeMsgs = applyContextEditToEntryMessages(targetEntry, preUsageEdits.get(targetId));
     const afterMsgs = applyContextEditToEntryMessages(targetEntry, afterEdit);
-    const beforeTokens = beforeMsgs.reduce((sum, msg) => sum + estimatePromptMessageTokens(msg), 0);
-    const afterTokens = afterMsgs.reduce((sum, msg) => sum + estimatePromptMessageTokens(msg), 0);
+    const beforeTokens = beforeMsgs.reduce(
+      (sum, msg) => sum + estimatePromptMessageTokens(msg, modelFamily),
+      0
+    );
+    const afterTokens = afterMsgs.reduce(
+      (sum, msg) => sum + estimatePromptMessageTokens(msg, modelFamily),
+      0
+    );
     deterministicReclaimed += beforeTokens - afterTokens;
   }
 
@@ -1316,6 +1368,133 @@ export function estimateRealProjectedContextTokens(
   const reclaimedTokens = Math.max(0, deterministicReclaimed, passedReclaimed);
 
   return Math.max(0, usageTokens - reclaimedTokens) + trailingTokens;
+}
+
+export interface SessionContextUsageSource {
+  getContextUsage?: () =>
+    | {
+        tokens?: number | null;
+        contextWindow?: number;
+        percent?: number | null;
+      }
+    | undefined
+    | null;
+  sessionManager?: {
+    getBranch?: () => readonly SessionEntry[];
+    buildSessionProjection?: () => Pick<SessionProjection, 'entries' | 'messages'>;
+  } | null;
+  model?: { id?: string; provider?: string; contextWindow?: number } | null;
+  state?: {
+    model?: { id?: string; provider?: string; contextWindow?: number } | null;
+  } | null;
+}
+
+export interface ResolvedSessionContextUsage {
+  tokens: number | null;
+  contextWindow: number;
+  percent: number | null;
+  triggerTokens?: number;
+}
+
+export interface ResolveSessionContextUsageOptions {
+  /** Override SessionManager when not attached to `session.sessionManager`. */
+  sessionManager?: SessionContextUsageSource['sessionManager'];
+  /** Optional explicit compaction config (defaults to `readPaperCupCompactionConfig()`). */
+  config?: PaperCupCompactionConfig;
+  /** Optional explicit model identifier for model-family token estimation. */
+  modelId?: string;
+  /** Optional already-tracked L1 reclaimed tokens since the latest assistant usage entry. */
+  recentL1ReclaimedTokens?: number;
+}
+
+/**
+ * Unified single source of truth for resolving live session context usage across main
+ * sessions, subagents, and compaction hooks.
+ *
+ * Whenever `session.getContextUsage()` returns a non-null `tokens` count (not only after
+ * `context_edit`), recomputes real projected tokens with reasoning deduction and
+ * model-family/CJK-aware estimation while preserving Pi SDK's `tokens: null, percent: null`
+ * contract right after compaction before the next assistant response arrives.
+ */
+export function resolveSessionContextUsage(
+  session: SessionContextUsageSource | null | undefined,
+  role?: CompactionRole | null,
+  options: ResolveSessionContextUsageOptions = {}
+): ResolvedSessionContextUsage | null {
+  try {
+    const raw = session?.getContextUsage?.();
+    if (
+      !raw ||
+      typeof raw.contextWindow !== 'number' ||
+      !Number.isFinite(raw.contextWindow) ||
+      raw.contextWindow <= 0
+    ) {
+      return null;
+    }
+
+    const contextWindow = raw.contextWindow;
+    let tokens: number | null =
+      typeof raw.tokens === 'number' && Number.isFinite(raw.tokens) ? raw.tokens : null;
+    let percent: number | null =
+      typeof raw.percent === 'number' && Number.isFinite(raw.percent) ? raw.percent : null;
+
+    const sm = options.sessionManager ?? session?.sessionManager;
+    if (
+      tokens !== null &&
+      sm &&
+      typeof sm.getBranch === 'function' &&
+      typeof sm.buildSessionProjection === 'function'
+    ) {
+      const branch = sm.getBranch();
+      const projection = sm.buildSessionProjection();
+      const hasEntries =
+        branch.length > 0 ||
+        (Array.isArray(projection?.messages) && projection.messages.length > 0) ||
+        (Array.isArray(projection?.entries) && projection.entries.length > 0);
+      if (hasEntries) {
+        let modelId =
+          options.modelId ??
+          session?.model?.id ??
+          session?.state?.model?.id ??
+          '';
+        if (!modelId) {
+          const latestUsage = findLatestPostCompactionUsageEntry(branch);
+          if (latestUsage?.entry.type === 'message' && latestUsage.entry.message.role === 'assistant') {
+            const msgModel = (latestUsage.entry.message as { model?: unknown }).model;
+            if (typeof msgModel === 'string') {
+              modelId = msgModel;
+            }
+          }
+        }
+        const modelFamily = detectModelFamily(modelId);
+        const realTokens = estimateRealProjectedContextTokens(
+          projection,
+          branch,
+          options.recentL1ReclaimedTokens,
+          modelFamily
+        );
+        tokens = realTokens;
+        percent = (realTokens / contextWindow) * 100;
+      }
+    }
+
+    let triggerTokens: number | undefined;
+    if (role) {
+      const compactionCfg = options.config ?? readPaperCupCompactionConfig();
+      if (compactionCfg.enabled) {
+        triggerTokens = computeCompactionThresholds(contextWindow, role, compactionCfg).triggerTokens;
+      }
+    }
+
+    return {
+      tokens,
+      contextWindow,
+      percent,
+      ...(triggerTokens !== undefined ? { triggerTokens } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 // ============================================================================
@@ -1368,28 +1547,40 @@ export function createPaperCupCompactionExtension(
         if (!cfg.enabled) return undefined;
         if (event.outcome === 'aborted') return undefined;
 
-        const model = opts.getModel?.() ?? ctx.model;
-        const usage = ctx.getContextUsage();
-        const contextWindow = model?.contextWindow ?? usage?.contextWindow ?? 0;
-        if (contextWindow <= 0) return undefined;
-
         const branch = ctx.sessionManager.getBranch();
         syncAssistantUsageTracking(branch);
 
+        const model = opts.getModel?.() ?? ctx.model;
+        const modelId = model?.id ?? '';
+        const modelFamily = detectModelFamily(modelId);
+        const resolvedUsage = resolveSessionContextUsage(
+          {
+            getContextUsage: () => ctx.getContextUsage(),
+            sessionManager: ctx.sessionManager,
+            model,
+          },
+          opts.role,
+          {
+            config: cfg,
+            modelId,
+            recentL1ReclaimedTokens: reclaimedSinceLastAssistantUsage,
+          }
+        );
+        const contextWindow = model?.contextWindow ?? resolvedUsage?.contextWindow ?? 0;
+        if (contextWindow <= 0) return undefined;
+
         const thresholds = computeCompactionThresholds(contextWindow, opts.role, cfg);
-        const hasValidUsageTokens =
-          typeof usage?.tokens === 'number' && Number.isFinite(usage.tokens) && usage.tokens > 0;
-        const usageInvalidatedByEdit = hasPostUsageContextEdit(branch);
         const projectedTokens =
-          hasValidUsageTokens && !usageInvalidatedByEdit
-            ? usage.tokens!
+          typeof resolvedUsage?.tokens === 'number'
+            ? resolvedUsage.tokens
             : typeof ctx.sessionManager.buildSessionProjection === 'function'
               ? estimateRealProjectedContextTokens(
                   ctx.sessionManager.buildSessionProjection(),
                   branch,
-                  reclaimedSinceLastAssistantUsage
+                  reclaimedSinceLastAssistantUsage,
+                  modelFamily
                 )
-              : estimateAllPromptMessagesExcludingThinking(event.context.contextMessages);
+              : estimateAllPromptMessagesExcludingThinking(event.context.contextMessages, modelFamily);
 
         if (projectedTokens < thresholds.triggerTokens) {
           return undefined;
@@ -1398,6 +1589,7 @@ export function createPaperCupCompactionExtension(
         const plan = planToolResultPruneEdits(branch, {
           pruneProtectTokens: cfg.pruneProtectTokens,
           pruneMinReclaimTokens: cfg.pruneMinReclaimTokens,
+          modelFamily,
           getKnownSecrets: opts.getKnownSecrets,
         });
 
@@ -1437,12 +1629,13 @@ export function createPaperCupCompactionExtension(
         syncAssistantUsageTracking(branch);
 
         const model = opts.getModel?.() ?? ctx.model;
+        const modelFamily = detectModelFamily(model?.id);
         const projection = ctx.sessionManager.buildSessionProjection();
-        const postUsageEdited = hasPostUsageContextEdit(branch);
         const realTokensBefore = estimateRealProjectedContextTokens(
           projection,
           branch,
-          reclaimedSinceLastAssistantUsage
+          reclaimedSinceLastAssistantUsage,
+          modelFamily
         );
 
         // Guard against Pi SDK false-triggering threshold compaction due to phantom historical
@@ -1543,17 +1736,17 @@ export function createPaperCupCompactionExtension(
             if (msg.role === 'system') {
               latestSystem = msg;
             } else if (keeping) {
-              keptTokens += estimatePromptMessageTokens(msg);
+              keptTokens += estimatePromptMessageTokens(msg, modelFamily);
             }
           }
         }
         const estimatedTokensAfter =
-          (latestSystem ? estimatePromptMessageTokens(latestSystem) : 0) +
-          Math.ceil(finalSummary.length / 4) +
+          (latestSystem ? estimatePromptMessageTokens(latestSystem, modelFamily) : 0) +
+          estimateTextTokens(finalSummary, modelFamily) +
           keptTokens;
 
         const effectiveTokensBefore =
-          postUsageEdited && realTokensBefore > 0 ? realTokensBefore : result.tokensBefore;
+          realTokensBefore > 0 ? realTokensBefore : result.tokensBefore;
 
         const prunedCount = pendingPrunedCount;
         pendingPrunedCount = 0;

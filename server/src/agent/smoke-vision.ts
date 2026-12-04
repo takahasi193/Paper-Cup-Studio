@@ -234,6 +234,93 @@ export function createSmokeVisionBridge(options: {
       }
     },
 
+    async locateConfigButton(framePath, signal) {
+      const runtime = options.getModelRuntime();
+      if (!runtime) {
+        return {
+          found: false,
+          skippedReason: '当前会话无可用模型运行时，跳过设置（Config）按钮识别。',
+        };
+      }
+      const resolved = resolveVisionModel();
+      if (!resolved.model) {
+        return { found: false, skippedReason: resolved.skipReason };
+      }
+      const model = resolved.model;
+      const img = loadPngImageContent(framePath);
+      if (!img) {
+        return { found: false, skippedReason: '标题截图不可读，跳过设置（Config）按钮识别。' };
+      }
+
+      const context: Context = {
+        systemPrompt:
+          'You inspect a visual novel Title screen screenshot to locate the Settings / Config / Options / CONFIG / 環境設定 / コンフィグ / 设置 / 环境设置 menu button. If this is a title menu with a visible Config/Settings button, return {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} where xNorm and yNorm are normalized [0.05..0.95] coordinates of the Config/Settings button center. Otherwise return {"found": false, "screenType": "splash"|"title"|"dialogue"}. Reply ONLY with a single JSON object.',
+        messages: [
+          {
+            role: 'user',
+            content: [
+              {
+                type: 'text',
+                text: 'Locate the Config / Settings / Options / CONFIG / 環境設定 / コンフィグ / 设置 / 环境设置 button on this visual novel Title screen. Return ONLY JSON: {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} or {"found": false, "screenType": "splash"|"title"|"dialogue"}.',
+              },
+              img,
+            ],
+            timestamp: Date.now(),
+          },
+        ],
+      };
+
+      try {
+        const res = await runtime.completeSimple(model, context, { signal });
+        if (res.usage) options.onUsage?.(model.provider, model.id, res.usage);
+        if (res.stopReason === 'error') {
+          const errMsg = res.errorMessage || '视觉模型调用失败';
+          return {
+            found: false,
+            skippedReason: REFUSAL_RE.test(errMsg)
+              ? '设置按钮识别触发内容审查/拒答，已降级跳过。'
+              : `设置按钮识别失败已降级：${errMsg}`,
+          };
+        }
+        const text = extractAssistantText(res);
+        const obj = parseLooseJsonObject(text);
+        if (obj && typeof obj.found === 'boolean') {
+          const rawScreenType = typeof obj.screenType === 'string' ? obj.screenType.trim().toLowerCase() : '';
+          const screenType: 'splash' | 'title' | 'dialogue' | undefined =
+            rawScreenType === 'splash' || rawScreenType === 'title' || rawScreenType === 'dialogue'
+              ? rawScreenType
+              : undefined;
+          if (obj.found !== true) {
+            return { found: false, ...(screenType ? { screenType } : {}) };
+          }
+          const x = Number(obj.xNorm);
+          const y = Number(obj.yNorm);
+          if (!Number.isFinite(x) || !Number.isFinite(y)) {
+            return { found: false, ...(screenType ? { screenType } : {}) };
+          }
+          return {
+            found: true,
+            screenType: screenType ?? 'title',
+            xNorm: Math.max(0.05, Math.min(0.95, x)),
+            yNorm: Math.max(0.05, Math.min(0.95, y)),
+            label: typeof obj.label === 'string' ? obj.label : undefined,
+          };
+        }
+        if (REFUSAL_RE.test(text)) {
+          return { found: false, skippedReason: '设置按钮识别触发模型拒答，已降级跳过。' };
+        }
+        return { found: false };
+      } catch (err: any) {
+        const msg = String(err?.message || err);
+        return {
+          found: false,
+          skippedReason: REFUSAL_RE.test(msg)
+            ? '设置按钮识别触发内容审查/拒答，已降级跳过。'
+            : `设置按钮识别异常已降级：${msg}`,
+        };
+      }
+    },
+
     async inspectFrames(frames, ctx, signal) {
       const runtime = options.getModelRuntime();
       if (!runtime) {
@@ -258,11 +345,12 @@ export function createSmokeVisionBridge(options: {
       const smokeMode = ctx.smokeMode ?? 'auto';
       const isBootMode = smokeMode === 'boot';
       const isDirectSceneMode = smokeMode === 'direct_scene';
+      const verifyUiLocalization = Boolean(ctx.verifyUiLocalization) && !isDirectSceneMode;
       const contentParts: Array<TextContent | ImageContent> = [
         {
           type: 'text',
           text: [
-            `Inspect these ${sampledFrames.length} visual novel patch smoke-test screenshot(s) (target language: ${ctx.targetLang}, smokeMode: ${smokeMode}).`,
+            `Inspect these ${sampledFrames.length} visual novel patch smoke-test screenshot(s) (target language: ${ctx.targetLang}, smokeMode: ${smokeMode}${verifyUiLocalization ? ', verifyUiLocalization: true' : ''}).`,
             ...(frames.length > sampledFrames.length
               ? [
                   `Sampling note: showing ${sampledFrames.length} evenly sampled frames out of ${frames.length} captured frames (keeping first and last).`,
@@ -275,13 +363,19 @@ export function createSmokeVisionBridge(options: {
               : []),
             ...(isBootMode
               ? [
-                  'BOOT MODE CHECK: Focus on boot health & Main Title screen rendering — verify a real title/boot screen rendered (no crash popup, not stuck on black screen) and inspect visible Title/UI text for mojibake, tofu_boxes, or text_overflow. Do NOT flag the absence of in-game dialogue or baked image title/menu buttons.',
+                  verifyUiLocalization
+                    ? 'BOOT + UI LOCALIZATION CHECK: Verify boot health (no crash popup, not stuck on black screen) AND strictly verify that BOTH Title menu buttons ("title" frame) AND Config/Settings screen UI labels/tabs/buttons ("config" frame, if present) have been localized into the target language without mojibake, tofu_boxes, clipped text, or broken transparent cutouts. Do NOT flag stylized/hand-drawn game title logos, pure numbers (0%/100%), standard English decorative headers accompanied by localized Chinese text (e.g. START + 开始游戏, CONFIG, BGM, MUTE, ON/OFF, Space/Ctrl/Esc/F1-F12), or text embedded inside complex character portrait cards.'
+                    : 'BOOT MODE CHECK: Focus on boot health & Main Title screen rendering — verify a real title/boot screen rendered (no crash popup, not stuck on black screen) and inspect visible Title/UI text for mojibake, tofu_boxes, or text_overflow. Do NOT flag the absence of in-game dialogue or baked image title/menu buttons.',
                 ]
               : isDirectSceneMode
                 ? [
                     'DIRECT SCENE MODE CHECK: Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog, and untranslated_dialogue only in post-translate mode).',
                   ]
-                : []),
+                : verifyUiLocalization
+                  ? [
+                      'UI LOCALIZATION CHECK ENABLED: In addition to dialogue rendering, verify that visible Title menu buttons ("title" frame) and Config/Settings screen UI ("config" frame, if present) have been localized into the target language (ignore stylized title logos, pure numbers, standard English decorative headers paired with Chinese labels, and complex character portrait cards).',
+                    ]
+                  : []),
             'Inspect ONLY the in-game canvas / client area; IGNORE OS non-client chrome (Windows window title bar, window borders, or native Win32 top menu bars if visible).',
             'Check ONLY for in-game localization/rendering defects:',
             '1. "error_dialog" (severity: "error"): engine crash popup or error dialog visible.',
@@ -291,9 +385,15 @@ export function createSmokeVisionBridge(options: {
                   '3. "untranslated_dialogue" (severity: "error"): applies ONLY to in-game dialogue boxes or interactive choice prompts that clearly still display untranslated Japanese sentences (explicitly IGNORE brand/engine splash logos, copyright/disclaimer/age-rating/trial notice screens, and baked image title/menu buttons).',
                 ]
               : []),
+            ...(verifyUiLocalization
+              ? [
+                  '- "untranslated_ui_title" (severity: "error"): on the Title screen ("title" frame), interactive menu buttons (Start/Continue/Load/Config/Extra/Exit etc.) still display untranslated Japanese text (kanji/kana) instead of the target language. IGNORE stylized title logos and purely English decorative headers when accompanied by localized Chinese text.',
+                  '- "untranslated_ui_config" (severity: "error"): on the Config/Settings screen ("config" frame), option labels, tabs, or buttons still display untranslated Japanese text instead of the target language. IGNORE pure numbers (0%/100%), English/key labels (CONFIG/BGM/MUTE/ON/OFF/Space/Ctrl/Esc/F1-F12), and text overlaid on complex illustrated character portrait cards.',
+                ]
+              : []),
             `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "warning"): missing font glyphs shown as empty boxes/squares/question marks/missing-glyph middots ("·"), OR horizontally overlapping/colliding glyphs caused by GDI font fallback metrics mismatch (check carefully in both pre_translate and post_translate modes). IMPORTANT: IGNORE valid CJK fullwidth punctuation and corner brackets (「」「」『』【】[]（）) — never misflag closing brackets like 』 as missing-glyph boxes.`,
             `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (severity: "warning"): text clipping or overflowing outside the textbox.`,
-            `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error"): ONLY when all or nearly all captured frames are solid black, solid white, or completely blank/unrendered (game stuck on black screen or failed to render title/dialogue). Do NOT flag a dark or black intro "title" frame as "blank_or_black_screen" when subsequent frames successfully render logos, menus, or dialogue.`,
+            `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error"): ONLY when all or nearly all captured frames are solid black, solid white, or completely blank/unrendered (game stuck on black screen or failed to render title/dialogue). Do NOT flag a dark/black intro frame OR a gameplay/dialogue scene with a bright/white CG background or fade-in transition as "blank_or_black_screen" when visible UI chrome, textboxes, buttons, or logos are rendered around it.`,
             ctx.sampleTranslations.length
               ? `Sample expected translated lines: ${ctx.sampleTranslations.slice(0, 4).join(' | ')}`
               : '',

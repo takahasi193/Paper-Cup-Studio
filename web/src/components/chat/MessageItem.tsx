@@ -1,7 +1,5 @@
 import * as React from 'react';
 import { CircleAlert } from 'lucide-react';
-import { CupMark } from '@/components/brand/CupMark.js';
-import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
 import { CopyButton } from '@/components/ui/CopyButton.js';
 import { CharacterRosterFormCard } from './CharacterRosterFormCard.js';
 import { CompactionDividerCard } from './CompactionDividerCard.js';
@@ -48,7 +46,6 @@ export const MessageItem = React.memo(function MessageItem({
   assistantLabel = 'Paper Cup',
   userBadge,
   userBadgeTone,
-  motionAllowed = true,
   subagentTasks = [],
   onOpenSubagentTask,
   chatForms,
@@ -56,7 +53,6 @@ export const MessageItem = React.memo(function MessageItem({
   onCancelChatForm,
 }: MessageItemProps) {
   const articleRef = React.useRef<HTMLElement>(null);
-  const avatarRingRef = React.useRef<HTMLSpanElement>(null);
   const cursorRef = React.useRef<HTMLSpanElement>(null);
   const [previewImageIdx, setPreviewImageIdx] = React.useState<number | null>(null);
 
@@ -68,9 +64,9 @@ export const MessageItem = React.memo(function MessageItem({
     const mm = gsap.matchMedia();
     mm.add('(prefers-reduced-motion: no-preference)', () => {
       gsap.from(el, {
-        y: 8,
+        y: 6,
         opacity: 0,
-        duration: 0.26,
+        duration: 0.22,
         ease: 'power2.out',
         clearProps: 'transform,opacity',
       });
@@ -84,25 +80,6 @@ export const MessageItem = React.memo(function MessageItem({
     });
     return () => mm.revert();
   }, []);
-
-  // Acoustic halo ripple around CupMark while streaming
-  React.useLayoutEffect(() => {
-    if (!isStreaming || !motionAllowed || !avatarRingRef.current) return undefined;
-    const ctx = gsap.context(() => {
-      gsap.fromTo(
-        avatarRingRef.current,
-        { scale: 0.94, opacity: 0.72 },
-        {
-          scale: 1.24,
-          opacity: 0,
-          duration: 1.5,
-          repeat: -1,
-          ease: 'power2.out',
-        }
-      );
-    });
-    return () => ctx.revert();
-  }, [isStreaming, motionAllowed]);
 
   // Streaming cursor pulse
   const hasContent = Boolean(message.content);
@@ -159,7 +136,7 @@ export const MessageItem = React.memo(function MessageItem({
             {resolvedBadge}
           </span>
         )}
-        <div className="max-w-[min(86%,38rem)] rounded-2xl rounded-br-sm border border-line-strong bg-surface-raised px-4 py-2.5 text-[0.9375rem] leading-7 text-ink whitespace-pre-wrap break-words shadow-[var(--shadow-card)]">
+        <div className="max-w-[min(82%,36rem)] rounded-[18px] bg-well/85 px-4 py-2.5 text-[0.9375rem] leading-6 text-ink whitespace-pre-wrap break-words">
           {userImages.length > 0 && (
             <div className={cn('flex flex-wrap gap-2', message.content ? 'mb-2' : '')}>
               {userImages.map((img, idx) => {
@@ -170,7 +147,7 @@ export const MessageItem = React.memo(function MessageItem({
                     type="button"
                     onClick={() => setPreviewImageIdx(idx)}
                     aria-label={`放大查看图片 ${idx + 1}${img.name ? `：${img.name}` : ''}`}
-                    className="overflow-hidden rounded-xl border border-line bg-well/60 transition-colors hover:border-string focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-string cursor-pointer"
+                    className="overflow-hidden rounded-xl border border-line bg-sheet/60 transition-colors hover:border-string focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-string cursor-pointer"
                   >
                     {src ? (
                       <img
@@ -247,104 +224,81 @@ export const MessageItem = React.memo(function MessageItem({
   return (
     <article
       ref={articleRef}
-      className="pc-reveal-row flex items-start gap-3.5"
+      className="pc-reveal-row flex flex-col gap-2"
       aria-label={`${assistantLabel} 的回复`}
       aria-busy={isStreaming || undefined}
     >
-      <div
-        className={cn(
-          'relative mt-0.5 flex size-8 shrink-0 items-center justify-center rounded-xl border bg-surface-raised shadow-[var(--shadow-card)]',
-          isStreaming ? 'border-string' : 'border-line-strong'
-        )}
-        aria-hidden="true"
-      >
-        <CupMark className="size-5" />
-        {isStreaming && motionAllowed && (
-          <span
-            ref={avatarRingRef}
-            className="pointer-events-none absolute -inset-1 rounded-2xl border border-string/60"
-          />
-        )}
-      </div>
+      {message.thinking && (
+        <ThinkingBlock thinking={message.thinking} isStreaming={isStreaming && isThinking} />
+      )}
 
-      <div className="min-w-0 flex-1 space-y-2.5">
-        <header className="flex min-h-7 flex-wrap items-center gap-2 text-xs">
-          <span className="font-semibold text-ink">{assistantLabel}</span>
-          {isStreaming ? (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-string/35 bg-string-soft px-2 py-0.5 font-medium text-string-ink">
-              <PixelCupLoader className="text-string" />
-              <span>{statusLabel}</span>
-            </span>
-          ) : (
-            <>
-              {message.timestamp && (
-                <time className="pc-reveal-action font-mono text-[11px] text-ink-3">
-                  {message.timestamp}
-                </time>
-              )}
-              {message.content && (
-                <CopyButton
-                  getText={() => message.content}
-                  ariaLabel="复制助手回复"
-                  compact
-                  className="pc-reveal-action"
-                />
-              )}
-            </>
+      {hasTools && (
+        <ToolCallGroup
+          tools={message.tools!}
+          subagentTasks={subagentTasks}
+          onOpenSubagentTask={onOpenSubagentTask}
+        />
+      )}
+
+      {message.error && message.content ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-xl border border-danger/35 bg-danger-soft px-3.5 py-2.5 text-sm leading-6 text-danger"
+        >
+          <CircleAlert className="mt-1 size-4 shrink-0" aria-hidden="true" />
+          <span className="whitespace-pre-wrap break-words">{message.content}</span>
+        </div>
+      ) : message.content ? (
+        <div className="min-w-0 text-[0.9375rem] leading-7 text-ink">
+          <MarkdownContent content={message.content} isStreaming={isStreaming} />
+          {isStreaming && !isThinking && (
+            <span ref={cursorRef} className="pc-stream-cursor mt-1" aria-hidden="true" />
           )}
-        </header>
-
-        {message.thinking && (
-          <ThinkingBlock thinking={message.thinking} isStreaming={isStreaming && isThinking} />
-        )}
-
-        {hasTools && (
-          <ToolCallGroup
-            tools={message.tools!}
-            subagentTasks={subagentTasks}
-            onOpenSubagentTask={onOpenSubagentTask}
-          />
-        )}
-
-        {message.error && message.content ? (
-          <div
-            role="alert"
-            className="flex items-start gap-2.5 rounded-xl border border-danger/35 bg-danger-soft px-3.5 py-2.5 text-sm leading-6 text-danger"
-          >
-            <CircleAlert className="mt-1 size-4 shrink-0" aria-hidden="true" />
-            <span className="whitespace-pre-wrap break-words">{message.content}</span>
+        </div>
+      ) : (
+        isStreaming &&
+        isEmpty && (
+          <div className="inline-flex h-7 items-center gap-2.5 pl-0.5 text-[0.8125rem] text-ink-3">
+            <span className="pc-think-dots" aria-hidden="true">
+              <span />
+              <span />
+            </span>
+            <span>{statusLabel || '思考中…'}</span>
           </div>
-        ) : message.content ? (
-          <div className="max-w-[70ch] text-[0.9375rem] leading-7 text-ink">
-            <MarkdownContent content={message.content} isStreaming={isStreaming} />
-            {isStreaming && !isThinking && (
-              <span ref={cursorRef} className="pc-stream-cursor mt-1" aria-hidden="true" />
-            )}
-          </div>
-        ) : (
-          isStreaming &&
-          isEmpty && (
-            <div className="flex h-7 items-center gap-2 text-xs text-ink-3">
-              <PixelCupLoader className="text-string" label="等待回复" />
-              <span>{statusLabel || '连接网关中…'}</span>
-            </div>
-          )
-        )}
+        )
+      )}
 
-        {linkedChatForms.length > 0 && onSubmitChatForm && (
-          <div className="space-y-3">
-            {linkedChatForms.map((form) => (
-              <CharacterRosterFormCard
-                key={form.formId}
-                form={form}
-                isTurnBusy={isTurnBusy}
-                onSubmitForm={onSubmitChatForm}
-                onCancelForm={onCancelChatForm}
-              />
-            ))}
-          </div>
-        )}
-      </div>
+      {linkedChatForms.length > 0 && onSubmitChatForm && (
+        <div className="space-y-3 pt-1">
+          {linkedChatForms.map((form) => (
+            <CharacterRosterFormCard
+              key={form.formId}
+              form={form}
+              isTurnBusy={isTurnBusy}
+              onSubmitForm={onSubmitChatForm}
+              onCancelForm={onCancelChatForm}
+            />
+          ))}
+        </div>
+      )}
+
+      {!isStreaming && (message.content || message.timestamp) && (
+        <footer className="flex min-h-5 items-center gap-2 pt-0.5 text-ink-3">
+          {message.content && (
+            <CopyButton
+              getText={() => message.content}
+              ariaLabel="复制助手回复"
+              compact
+              className="pc-reveal-action"
+            />
+          )}
+          {message.timestamp && (
+            <time className="pc-reveal-action font-mono text-[11px] text-ink-3">
+              {message.timestamp}
+            </time>
+          )}
+        </footer>
+      )}
     </article>
   );
 });

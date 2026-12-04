@@ -9,9 +9,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { Classification, TextLine } from './classify.js';
 import { decodeBytes, isSymlinkPath, realpathSafe } from './profile.js';
+import { parseRvpackerTxtFile } from './rgss.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
-export type StructuredSourceKind = 'vntextpatch_json' | 'psb_json' | 'artemis_ast';
+export type StructuredSourceKind = 'vntextpatch_json' | 'psb_json' | 'artemis_ast' | 'rvpacker_txt';
 
 const MAX_STRUCTURED_FILES = 4096;
 const MAX_STRUCTURED_FILE_BYTES = 2 * 1024 * 1024;
@@ -753,12 +754,14 @@ export function extractStructuredUnpackedCorpus(
   const warnings: string[] = [];
   const tryCollect = (
     candidates: WalkedFile[],
-    parser: (rel: string, text: string) => TextLine[],
+    parser: (rel: string, text: string) => Array<TextLine & { track?: 'scenario' | 'ui' }>,
     sourceKind: StructuredSourceKind,
     profile: string,
     defaultEngine: string
   ) => {
     const lines: TextLine[] = [];
+    const scenario: TextLine[] = [];
+    const ui: TextLine[] = [];
     const matchedFiles: string[] = [];
     for (const f of candidates) {
       const raw = readDecodedTextSafe(f.abs);
@@ -769,12 +772,18 @@ export function extractStructuredUnpackedCorpus(
       const rows = parser(f.rel, raw);
       if (rows.length > 0) {
         matchedFiles.push(f.rel);
-        lines.push(...rows);
+        for (const r of rows) {
+          const { track, ...baseLine } = r;
+          lines.push(baseLine);
+          if (track === 'scenario' || (!track && baseLine.kind === 'say')) {
+            scenario.push(baseLine);
+          } else {
+            ui.push(baseLine);
+          }
+        }
       }
     }
     if (lines.length === 0) return null;
-    const scenario = lines.filter((l) => l.kind === 'say');
-    const ui = lines.filter((l) => l.kind !== 'say');
     const classification: Classification = {
       engine: (options.engine || defaultEngine).trim().toLowerCase(),
       profile,
@@ -829,6 +838,19 @@ export function extractStructuredUnpackedCorpus(
   const astCandidates = files.filter((f) => path.posix.extname(f.rel).toLowerCase() === '.ast');
   if (astCandidates.length > 0) {
     const res = tryCollect(astCandidates, parseArtemisAst, 'artemis_ast', 'artemis', 'artemis');
+    if (res) return res;
+  }
+
+  // Priority 4: rvpacker-txt-rs `.txt` files (`rvpacker_txt/` or `<#>` delimited RPG Maker text)
+  const rvCandidates = files.filter((f) => {
+    const relLower = f.rel.toLowerCase();
+    if (path.posix.extname(relLower) !== '.txt') return false;
+    if (relLower.startsWith('rvpacker_txt/')) return true;
+    const raw = readDecodedTextSafe(f.abs);
+    return raw !== null && raw.includes('<#>') && (raw.includes('<!--') || raw.includes('<!>'));
+  });
+  if (rvCandidates.length > 0) {
+    const res = tryCollect(rvCandidates, parseRvpackerTxtFile, 'rvpacker_txt', 'rvpacker', 'rpgmaker-vxace');
     if (res) return res;
   }
 

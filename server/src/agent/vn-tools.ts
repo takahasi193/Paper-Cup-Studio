@@ -48,11 +48,13 @@ import {
   installWorkbenchCuratedTool,
   listCandidateArchivesForGarbro,
   listWorkbenchToolProviders,
+  runRvpackerTxtInsert,
   runVnTextPatchInsert,
   runWorkbenchHeadlessTool,
 } from '../vn/workbench.js';
 import type { ChatFormRecord } from '../vn/roster.js';
 import type { SmokeExecutionDriver } from '../vn/smoke.js';
+import { getUiLocalizeConfigState, hasPopulatedUiLocalizeManifest } from '../vn/ui-localize-config.js';
 import { getSmokeConfigState } from '../vn/smoke-config.js';
 import {
   QA_ENHANCE_MAX_MAP_CHUNK_LINES,
@@ -72,6 +74,20 @@ import {
   runPostQaParallel,
   runTranslateBatches,
 } from './batch-orchestrator.js';
+import {
+  type LiveSmokeCommitFrameInput,
+  type LiveSmokeCommitReportOptions,
+  type LiveSmokeCommitReportResult,
+  type LiveSmokeFrame,
+  type LiveSmokeInputAction,
+  type LiveSmokeSourceMode,
+  type LiveSmokeStartOptions,
+  type LiveSmokeState,
+  type LiveSmokeWaitCondition,
+  type LiveSmokeWaitOptions,
+  clampNormCoord,
+  normalizeLiveSmokeKey,
+} from '../vn/smoke-live.js';
 import { createSmokeVisionBridge } from './smoke-vision.js';
 import type {
   LocalTranslatorConfig,
@@ -181,6 +197,16 @@ export interface VnToolOptions {
   onLocalUsage?: (delta: LocalUsageDelta) => void;
   ensureLocalEndpointReady?: (cfg: LocalTranslatorConfig) => Promise<void>;
   smokeDriver?: SmokeExecutionDriver;
+  liveSmoke?: {
+    getState: () => LiveSmokeState;
+    getLatestFrame?: () => LiveSmokeFrame | null;
+    start: (opts?: LiveSmokeStartOptions) => Promise<LiveSmokeState>;
+    stop: () => Promise<LiveSmokeState>;
+    captureFrame: (opts?: { format?: 'png' | 'jpeg'; saveToDisk?: boolean; alsoJpeg?: boolean }) => Promise<LiveSmokeFrame>;
+    waitForFrame?: (opts?: LiveSmokeWaitOptions) => Promise<LiveSmokeFrame>;
+    sendInput: (action: LiveSmokeInputAction) => Promise<LiveSmokeState>;
+    commitReport?: (opts: LiveSmokeCommitReportOptions) => Promise<LiveSmokeCommitReportResult>;
+  };
   onVisionUsage?: (provider: string, modelId: string, usage: Usage) => void;
   onChatFormUpdated?: (form: ChatFormRecord) => void;
 }
@@ -409,7 +435,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_oss_tool',
     label: 'VN OSS Unpack & Script Toolbox',
     description:
-      'Unified headless OSS unpack and script-codec toolbox (`list`, `install`, `unpack` via GARbro CLI, `decode` via FreeMote PSB / VNTextPatch / unrpyc, `insert` via VNTextPatch insertlocal, and `import_dir`). Never launches GUI windows.',
+      'Unified headless OSS unpack and script-codec toolbox (`list`, `install`, `unpack` via GARbro CLI, `decode` via FreeMote PSB / VNTextPatch / unrpyc / rvpacker-txt-rs, `insert` via VNTextPatch insertlocal or rvpacker-txt-rs write, and `import_dir`). Never launches GUI windows.',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal('list'),
@@ -428,10 +454,12 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             Type.Literal('freemote'),
             Type.Literal('vntextpatch'),
             Type.Literal('unrpyc'),
+            Type.Literal('rvpacker-txt-rs'),
+            Type.Literal('rvpacker'),
           ],
           {
             description:
-              'Target OSS tool: garbro-cli / garbro-mod, freemote-psb / freemote, vntextpatch, or unrpyc.',
+              'Target OSS tool: garbro-cli / garbro-mod, freemote-psb / freemote, vntextpatch, unrpyc, or rvpacker-txt-rs (RPG Maker XP/VX/VX Ace).',
           }
         )
       ),
@@ -446,21 +474,27 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           description: 'Include media-named archives (voice/bgm/cg/movie) during action="unpack" (default false).',
         })
       ),
+      includeScripts: Type.Optional(
+        Type.Boolean({
+          description:
+            'Include Ruby Scripts.* during rvpacker-txt-rs decode/insert (default false to prevent mutating Ruby code).',
+        })
+      ),
       sourceDir: Type.Optional(
         Type.String({
           description:
-            'Source directory path: workspace-relative original scripts dir for action="insert", or external unpacked dir for action="import_dir".',
+            'Source directory path: workspace-relative original scripts/game dir for action="insert", or external unpacked dir for action="import_dir".',
         })
       ),
       jsonDir: Type.Optional(
         Type.String({
-          description: 'Workspace-relative VNTextPatch JSON directory for action="insert".',
+          description: 'Workspace-relative VNTextPatch JSON directory or rvpacker_txt directory for action="insert".',
         })
       ),
       outDir: Type.Optional(
         Type.String({
           description:
-            'Optional workspace-relative output directory inside .papercup/tmp/ for action="insert" (default ".papercup/tmp/vntextpatch_rebuilt").',
+            'Optional workspace-relative output directory inside .papercup/tmp/ for action="insert" (default ".papercup/tmp/vntextpatch_rebuilt" or ".papercup/tmp/rvpacker_rebuilt").',
         })
       ),
     }),
@@ -530,11 +564,13 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           freemote: 'freemote',
           vntextpatch: 'vntextpatch',
           unrpyc: 'unrpyc',
+          'rvpacker-txt-rs': 'rvpacker-txt-rs',
+          rvpacker: 'rvpacker-txt-rs',
         };
         const curatedId = installAliasMap[rawTool];
         if (!curatedId) {
           return validationError(
-            'vn_oss_tool(action="install") requires `tool` to be one of: garbro-mod (or garbro-cli), freemote (or freemote-psb), vntextpatch, unrpyc.'
+            'vn_oss_tool(action="install") requires `tool` to be one of: garbro-mod (or garbro-cli), freemote (or freemote-psb), vntextpatch, unrpyc, rvpacker-txt-rs.'
           );
         }
         return runAction(
@@ -619,22 +655,24 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       }
 
       if (params.action === 'decode') {
-        const decodeAliasMap: Record<string, 'freemote-psb' | 'vntextpatch' | 'unrpyc'> = {
+        const decodeAliasMap: Record<string, 'freemote-psb' | 'vntextpatch' | 'unrpyc' | 'rvpacker-txt-rs'> = {
           'freemote-psb': 'freemote-psb',
           freemote: 'freemote-psb',
           vntextpatch: 'vntextpatch',
           unrpyc: 'unrpyc',
+          'rvpacker-txt-rs': 'rvpacker-txt-rs',
+          rvpacker: 'rvpacker-txt-rs',
         };
         if (rawTool && !decodeAliasMap[rawTool]) {
           return validationError(
-            `vn_oss_tool(action="decode") supports freemote-psb (or freemote), vntextpatch, or unrpyc; got "${rawTool}".`
+            `vn_oss_tool(action="decode") supports freemote-psb (or freemote), vntextpatch, unrpyc, or rvpacker-txt-rs; got "${rawTool}".`
           );
         }
         return runAction(
           'OSS secondary script decode completed.',
           async (ws, abortSig) => {
             const homeDir = options?.getHomeDir?.();
-            let targetTool: 'freemote-psb' | 'vntextpatch' | 'unrpyc' | null = rawTool
+            let targetTool: 'freemote-psb' | 'vntextpatch' | 'unrpyc' | 'rvpacker-txt-rs' | null = rawTool
               ? decodeAliasMap[rawTool]
               : null;
             if (!targetTool) {
@@ -644,7 +682,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                 return {
                   ok: false,
                   error:
-                    'Could not auto-detect an unambiguous secondary decode tool from .papercup/tmp/unpacked/. Specify `tool` ("freemote-psb" | "vntextpatch" | "unrpyc") or inspect vn_oss_tool(action="list").',
+                    'Could not auto-detect an unambiguous secondary decode tool from .papercup/tmp/unpacked/. Specify `tool` ("freemote-psb" | "vntextpatch" | "unrpyc" | "rvpacker-txt-rs") or inspect vn_oss_tool(action="list").',
                   payload: detection.payload,
                 };
               }
@@ -662,12 +700,14 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             const res = await runWorkbenchHeadlessTool({
               workspace: ws,
               toolId: targetTool,
+              includeScripts: Boolean(params.includeScripts),
               homeDir,
               signal: abortSig,
             });
             const canClassifyDirectly =
               res.payload.readyForBuiltinClassify ||
               res.payload.counts.json_scripts > 0 ||
+              res.payload.counts.rvpacker_txt > 0 ||
               res.payload.counts.renpy_rpy > 0 ||
               res.payload.counts.artemis_ast > 0 ||
               res.payload.counts.kag_ks > 0 ||
@@ -693,42 +733,60 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       }
 
       if (params.action === 'insert') {
-        if (rawTool && rawTool !== 'vntextpatch') {
+        const insertTarget =
+          rawTool === 'rvpacker-txt-rs' || rawTool === 'rvpacker'
+            ? 'rvpacker-txt-rs'
+            : !rawTool || rawTool === 'vntextpatch'
+              ? 'vntextpatch'
+              : null;
+        if (!insertTarget) {
           return validationError(
-            `vn_oss_tool(action="insert") currently supports only tool="vntextpatch", got "${rawTool}".`
+            `vn_oss_tool(action="insert") supports tool="vntextpatch" or tool="rvpacker-txt-rs", got "${rawTool}".`
           );
         }
         const sourceDir = params.sourceDir?.trim() || '';
         const jsonDir = params.jsonDir?.trim() || '';
-        const outDir = params.outDir?.trim() || '.papercup/tmp/vntextpatch_rebuilt';
+        const outDir =
+          params.outDir?.trim() ||
+          (insertTarget === 'rvpacker-txt-rs' ? '.papercup/tmp/rvpacker_rebuilt' : '.papercup/tmp/vntextpatch_rebuilt');
         if (!sourceDir || !jsonDir) {
           return validationError('vn_oss_tool(action="insert") requires both `sourceDir` and `jsonDir`.');
         }
         return runAction(
-          'VNTextPatch insertlocal completed.',
+          insertTarget === 'rvpacker-txt-rs' ? 'rvpacker-txt-rs write completed.' : 'VNTextPatch insertlocal completed.',
           async (ws, abortSig) => {
             const homeDir = options?.getHomeDir?.();
-            const provider = listWorkbenchToolProviders(ws, { homeDir }).find((p) => p.id === 'vntextpatch');
+            const provider = listWorkbenchToolProviders(ws, { homeDir }).find((p) => p.id === insertTarget);
             if (!provider?.installed || !provider.executablePath) {
               return {
                 ok: false,
-                toolId: 'vntextpatch',
+                toolId: insertTarget,
                 installed: false,
                 ...(provider?.installWarning ? { installWarning: provider.installWarning } : {}),
-                error:
-                  'vntextpatch is not installed. Call vn_oss_tool(action="install", tool="vntextpatch") or ask the user to bind a local VNTextPatch directory in Settings.',
+                error: `${insertTarget} is not installed. Call vn_oss_tool(action="install", tool="${insertTarget}") or ask the user to bind a local tool directory in Settings.`,
               };
             }
-            const res = await runVnTextPatchInsert({
-              workspace: ws,
-              sourceDir,
-              jsonDir,
-              outDir,
-              homeDir,
-              signal: abortSig,
-            });
+            const res =
+              insertTarget === 'rvpacker-txt-rs'
+                ? await runRvpackerTxtInsert({
+                    workspace: ws,
+                    sourceDir,
+                    txtDir: jsonDir,
+                    outDir,
+                    includeScripts: Boolean(params.includeScripts),
+                    homeDir,
+                    signal: abortSig,
+                  })
+                : await runVnTextPatchInsert({
+                    workspace: ws,
+                    sourceDir,
+                    jsonDir,
+                    outDir,
+                    homeDir,
+                    signal: abortSig,
+                  });
             return {
-              toolId: 'vntextpatch',
+              toolId: insertTarget,
               ...res,
             };
           },
@@ -1381,6 +1439,18 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             'Skip cloud multimodal vision inspection for this run. MUST NOT pass skipVision=true when a vision-capable model is available; only omit or leave false unless explicitly requested by the user or no vision model exists.',
         })
       ),
+      verifyUiLocalization: Type.Optional(
+        Type.Boolean({
+          description:
+            'Optional override for Title & Config UI art localization verification during boot/auto smoke tests (defaults to ui_localize.enabled && ui_localize.verifyInSmoke). When true, boot smoke automatically locates & clicks the Config button to capture both Title and Config screens and checks for untranslated Japanese UI.',
+        })
+      ),
+      strictSilent: Type.Optional(
+        Type.Boolean({
+          description:
+            'Optional override for strict background-only mode (defaults to smoke.json strictSilent=false). When true, disables brief foreground SendInput fallback completely and reports input.ignored_background if the engine ignores background messages.',
+        })
+      ),
     }),
     execute: async (_toolCallId, params, signal) => {
       const visionBridge = buildVisionBridge(params.skipVision);
@@ -1402,6 +1472,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               maxScreenshots: params.maxScreenshots,
               useLocaleEmulator: params.useLocaleEmulator,
               skipVision: params.skipVision,
+              verifyUiLocalization: params.verifyUiLocalization,
+              strictSilent: params.strictSilent,
               driver: options?.smokeDriver,
               vision: visionBridge,
             },
@@ -1418,6 +1490,403 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         });
       }
       return res;
+    },
+  });
+
+  const vnSmokeLiveTool = defineTool({
+    name: 'vn_smoke_live',
+    label: 'VN Built-in Live Smoke Viewport',
+    description:
+      'Interactive Antigravity/Codex-style observation-frame controller for Paper Cup\'s persistent sandboxed game window. Works identically whether the UI panel is expanded or collapsed: `start` launches a patched/probe/raw sandbox and auto-settles past cold-boot black screens without blind key presses; `click`/`key` send input and auto-settle transitions returning diffRatio/changed/settled/inputMode + inline JPEG frame (lossless PNG saved to disk ledger); `wait` waits for non_uniform/changed/settled; `screenshot` grabs a fresh frame; `commit_report` verifies selected real session frame seqs through cloud smoke-vision and writes formal .papercup/data/vn/smoke/report.json for vn_accept.',
+    parameters: Type.Object({
+      action: Type.Union(
+        [
+          Type.Literal('status'),
+          Type.Literal('start'),
+          Type.Literal('screenshot'),
+          Type.Literal('click'),
+          Type.Literal('key'),
+          Type.Literal('wait'),
+          Type.Literal('commit_report'),
+          Type.Literal('stop'),
+        ],
+        { description: 'Live viewport action: status | start | screenshot | click | key | wait | commit_report | stop' }
+      ),
+      mode: Type.Optional(
+        Type.Union([Type.Literal('auto'), Type.Literal('patched'), Type.Literal('raw')], {
+          description: 'For action="start": patched (default when patch manifest exists), raw (unpatched sandbox), or auto',
+        })
+      ),
+      patchManifest: Type.Optional(
+        Type.String({ description: 'For action="start": optional explicit path to patch_manifest.json to mount in the sandbox' })
+      ),
+      preTranslateProbe: Type.Optional(
+        Type.Boolean({ description: 'For action="start": auto-build an isolated pre-translation probe patch for supported built-in engines (e.g. RPG Maker MV/MZ)' })
+      ),
+      exe: Type.Optional(
+        Type.String({ description: 'For action="start": optional relative .exe path inside the workspace' })
+      ),
+      xNorm: Type.Optional(
+        Type.Number({ minimum: 0, maximum: 1, description: 'For action="click": normalized X coordinate [0..1]' })
+      ),
+      yNorm: Type.Optional(
+        Type.Number({ minimum: 0, maximum: 1, description: 'For action="click": normalized Y coordinate [0..1]' })
+      ),
+      button: Type.Optional(
+        Type.Union([Type.Literal('left'), Type.Literal('right')], {
+          description: 'For action="click": mouse button (default left)',
+        })
+      ),
+      key: Type.Optional(
+        Type.String({
+          description: 'For action="key": enter | space | escape | ctrl | up | down | left | right | tab | backspace',
+        })
+      ),
+      foreground: Type.Optional(
+        Type.Boolean({ description: 'Force brief foreground SendInput directly instead of background-first auto-fallback (default false)' })
+      ),
+      strictSilent: Type.Optional(
+        Type.Boolean({ description: 'For action="click"|"key": disable brief foreground fallback completely (defaults to smoke.json strictSilent)' })
+      ),
+      settleTimeoutMs: Type.Optional(
+        Type.Number({ minimum: 200, maximum: 30000, description: 'For action="start"|"click"|"key"|"wait": max ms to wait for visual settle (defaults: start=30000, click/key=4000, wait=10000)' })
+      ),
+      waitUntil: Type.Optional(
+        Type.Union([Type.Literal('settled'), Type.Literal('changed'), Type.Literal('non_uniform')], {
+          description: 'For action="wait": condition to wait for (default "settled")',
+        })
+      ),
+      waitMs: Type.Optional(
+        Type.Number({ minimum: 200, maximum: 30000, description: 'Alias of settleTimeoutMs for action="wait"' })
+      ),
+      includeScreenshot: Type.Optional(
+        Type.Boolean({ description: 'For action="click"|"key"|"start": also capture and return a settled observation frame (default true)' })
+      ),
+      frames: Type.Optional(
+        Type.Array(
+          Type.Object({
+            seq: Type.Number({ minimum: 1, description: 'Real frame seq returned by an earlier vn_smoke_live action in this session' }),
+            label: Type.Union([
+              Type.Literal('title'),
+              Type.Literal('config'),
+              Type.Literal('dialogue_start'),
+              Type.Literal('dialogue_mid'),
+              Type.Literal('dialogue_end'),
+              Type.Literal('error'),
+            ]),
+          }),
+          { description: 'For action="commit_report": list of captured session frame seqs and semantic labels to verify and persist as formal smoke/report.json' }
+        )
+      ),
+      smokeMode: Type.Optional(
+        Type.Union([Type.Literal('boot'), Type.Literal('direct_scene'), Type.Literal('auto')], {
+          description: 'For action="commit_report": optional smokeMode override (auto-inferred from labels when omitted)',
+        })
+      ),
+      verifyUiLocalization: Type.Optional(
+        Type.Boolean({ description: 'For action="commit_report": override whether cloud vision checks Title/Config UI localization' })
+      ),
+      skipVision: Type.Optional(
+        Type.Boolean({ description: 'For action="commit_report": explicitly skip cloud vision review (never pass when a vision model is available)' })
+      ),
+    }),
+    execute: async (_toolCallId, params, signal) => {
+      const bridge = options?.liveSmoke;
+      if (!bridge) {
+        return validationError('Live Smoke Viewport bridge is unavailable in this runtime.');
+      }
+      const model = options?.getModel?.();
+      const supportsImage = Array.isArray(model?.input) && model.input.includes('image');
+
+      const formatFrameResult = (frame: LiveSmokeFrame, state: LiveSmokeState, extra: Record<string, unknown> = {}) => {
+        const inlineBuf = frame.jpegBuffer ?? frame.buffer;
+        const inlineMime = frame.jpegBuffer ? 'image/jpeg' : frame.mimeType;
+        const summary = {
+          ok: true,
+          ...extra,
+          state,
+          observation: {
+            seq: frame.seq,
+            width: frame.width,
+            height: frame.height,
+            captureMethod: frame.captureMethod,
+            uniform: frame.uniform,
+            diffRatio: frame.diffRatio ?? null,
+            changed: frame.changed ?? null,
+            settled: frame.settled ?? null,
+            settleWaitMs: frame.settleWaitMs ?? null,
+            inputMode: frame.inputMode ?? state.lastInputMode ?? null,
+            inputIgnoredBackground: Boolean(frame.inputIgnoredBackground ?? state.inputIgnoredBackground),
+            processAlive: state.status === 'running',
+            exitCode: state.exitCode ?? null,
+            errorDialog: state.errorDialog ?? null,
+            capturedAt: frame.capturedAt,
+            windowTitle: frame.windowTitle ?? state.windowTitle,
+            savedPath: frame.savedPath,
+            inlineImageAttached: supportsImage,
+            inlineMimeType: supportsImage ? inlineMime : null,
+          },
+          frame: {
+            seq: frame.seq,
+            width: frame.width,
+            height: frame.height,
+            captureMethod: frame.captureMethod,
+            uniform: frame.uniform,
+            diffRatio: frame.diffRatio ?? null,
+            changed: frame.changed ?? null,
+            settled: frame.settled ?? null,
+            capturedAt: frame.capturedAt,
+            windowTitle: frame.windowTitle ?? state.windowTitle,
+            savedPath: frame.savedPath,
+            inlineImageAttached: supportsImage,
+          },
+        };
+        const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+          {
+            type: 'text',
+            text: redactSecrets(JSON.stringify(summary, null, 2), options?.getKnownSecrets?.()),
+          },
+        ];
+        if (supportsImage) {
+          content.push({
+            type: 'image',
+            data: inlineBuf.toString('base64'),
+            mimeType: inlineMime,
+          });
+        }
+        return {
+          content,
+          details: { exitCode: 0, frameSeq: frame.seq, savedPath: frame.savedPath },
+        };
+      };
+
+      const buildScreenshotResponse = async (state: LiveSmokeState, extra: Record<string, unknown> = {}) => {
+        const frame = await bridge.captureFrame({ format: 'png', saveToDisk: true, alsoJpeg: supportsImage });
+        return formatFrameResult(frame, bridge.getState(), extra);
+      };
+
+      try {
+        if (params.action === 'status') {
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, state: bridge.getState() }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'stop') {
+          const state = await bridge.stop();
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, state }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'start') {
+          const loadedProf = loadProfile(cwdProvider());
+          const shouldSettle = params.includeScreenshot !== false;
+          const state = await bridge.start({
+            mode: params.mode,
+            exe: params.exe?.trim() || undefined,
+            patchManifest: params.patchManifest?.trim() || undefined,
+            preTranslateProbe: Boolean(params.preTranslateProbe),
+            ...(loadedProf.profile ? { profile: loadedProf.profile } : {}),
+            waitForSettle: shouldSettle,
+            ...(typeof params.settleTimeoutMs === 'number' ? { settleTimeoutMs: params.settleTimeoutMs } : {}),
+          });
+          if (shouldSettle && state.status === 'running') {
+            const latest = bridge.getLatestFrame?.();
+            if (latest && latest.savedPath) {
+              return formatFrameResult(latest, bridge.getState(), { action: 'start' });
+            }
+            return await buildScreenshotResponse(state, { action: 'start' });
+          }
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'start', state }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'screenshot') {
+          const cur = bridge.getState();
+          if (cur.status !== 'running') {
+            return validationError('实时冒烟窗口当前未运行，请先让用户在右侧视口启动或调用 vn_smoke_live(action="start")。');
+          }
+          return await buildScreenshotResponse(cur, { action: 'screenshot' });
+        }
+        if (params.action === 'wait') {
+          const cur = bridge.getState();
+          if (cur.status !== 'running') {
+            return validationError('实时冒烟窗口当前未运行，请先调用 vn_smoke_live(action="start")。');
+          }
+          const baselineHash = bridge.getLatestFrame?.()?.hash ?? '';
+          const waitUntil: LiveSmokeWaitCondition = params.waitUntil ?? 'settled';
+          const timeoutMs = params.waitMs ?? params.settleTimeoutMs ?? 10_000;
+          if (bridge.waitForFrame) {
+            const frame = await bridge.waitForFrame({
+              waitUntil,
+              timeoutMs,
+              baselineHash,
+              saveToDisk: true,
+              alsoJpeg: supportsImage,
+            });
+            return formatFrameResult(frame, bridge.getState(), { action: 'wait', waitUntil });
+          }
+          return await buildScreenshotResponse(cur, { action: 'wait', waitUntil });
+        }
+        if (params.action === 'click') {
+          const xNorm = clampNormCoord(params.xNorm);
+          const yNorm = clampNormCoord(params.yNorm);
+          if (xNorm === null || yNorm === null) {
+            return validationError('vn_smoke_live(action="click") requires numeric xNorm and yNorm in [0..1].');
+          }
+          const baselineHash = bridge.getLatestFrame?.()?.hash ?? '';
+          const shouldSettle = params.includeScreenshot !== false;
+          const state = await bridge.sendInput({
+            type: 'click',
+            xNorm,
+            yNorm,
+            button: params.button === 'right' ? 'right' : 'left',
+            foreground: Boolean(params.foreground),
+            ...(typeof params.strictSilent === 'boolean' ? { strictSilent: params.strictSilent } : {}),
+            skipPostCapture: shouldSettle && Boolean(bridge.waitForFrame),
+          });
+          if (shouldSettle && state.status === 'running') {
+            if (bridge.waitForFrame) {
+              const frame = await bridge.waitForFrame({
+                waitUntil: 'settled',
+                timeoutMs: params.settleTimeoutMs ?? 4_000,
+                baselineHash,
+                saveToDisk: true,
+                alsoJpeg: supportsImage,
+                inputMode: state.lastInputMode ?? null,
+                inputIgnoredBackground: Boolean(state.inputIgnoredBackground),
+              });
+              return formatFrameResult(frame, bridge.getState(), {
+                action: 'click',
+                xNorm,
+                yNorm,
+                button: params.button ?? 'left',
+              });
+            }
+            return await buildScreenshotResponse(state, { action: 'click', xNorm, yNorm, button: params.button ?? 'left' });
+          }
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'click', state }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'key') {
+          const key = normalizeLiveSmokeKey(params.key);
+          if (!key) {
+            return validationError('vn_smoke_live(action="key") requires a valid key (enter|space|escape|ctrl|up|down|left|right|tab|backspace).');
+          }
+          const baselineHash = bridge.getLatestFrame?.()?.hash ?? '';
+          const shouldSettle = params.includeScreenshot !== false;
+          const state = await bridge.sendInput({
+            type: 'key',
+            key,
+            foreground: Boolean(params.foreground),
+            ...(typeof params.strictSilent === 'boolean' ? { strictSilent: params.strictSilent } : {}),
+            skipPostCapture: shouldSettle && Boolean(bridge.waitForFrame),
+          });
+          if (shouldSettle && state.status === 'running') {
+            if (bridge.waitForFrame) {
+              const frame = await bridge.waitForFrame({
+                waitUntil: 'settled',
+                timeoutMs: params.settleTimeoutMs ?? 4_000,
+                baselineHash,
+                saveToDisk: true,
+                alsoJpeg: supportsImage,
+                inputMode: state.lastInputMode ?? null,
+                inputIgnoredBackground: Boolean(state.inputIgnoredBackground),
+              });
+              return formatFrameResult(frame, bridge.getState(), { action: 'key', key });
+            }
+            return await buildScreenshotResponse(state, { action: 'key', key });
+          }
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'key', state }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'commit_report') {
+          if (!bridge.commitReport) {
+            return validationError('Live Smoke Viewport bridge does not support commit_report in this runtime.');
+          }
+          if (!Array.isArray(params.frames) || params.frames.length === 0) {
+            return validationError('vn_smoke_live(action="commit_report") requires non-empty frames: [{ seq, label }].');
+          }
+          const loadedProf = loadProfile(cwdProvider());
+          const profile = loadedProf.profile ?? {
+            sourceLang: 'ja',
+            targetLang: 'zh-CN',
+            narrativePov: 'first',
+            playerAddress: '',
+            mixedRules: '',
+            glossaryFile: '',
+            personaFile: '',
+            maxLenRatio: 2.0,
+            maxLenAbs: 0,
+            requireGlossary: false,
+            residueCheck: true,
+          };
+          const visionBridge =
+            options?.getModelRuntime && options?.getModel
+              ? createSmokeVisionBridge({
+                  getModelRuntime: options.getModelRuntime,
+                  getModel: options.getModel,
+                  getVisionFallbackModel: options.getVisionFallbackModel,
+                  onUsage: options.onVisionUsage,
+                })
+              : undefined;
+          const committed = await bridge.commitReport({
+            frames: params.frames as LiveSmokeCommitFrameInput[],
+            profile,
+            vision: visionBridge,
+            verifyUiLocalization: params.verifyUiLocalization,
+            skipVision: params.skipVision,
+            smokeMode: params.smokeMode,
+            signal,
+          });
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: redactSecrets(
+                  JSON.stringify(
+                    {
+                      ok: committed.report.ok,
+                      action: 'commit_report',
+                      reportPath: committed.reportPath,
+                      summary: committed.report.summary,
+                      errorCount: committed.report.errorCount,
+                      warningCount: committed.report.warningCount,
+                      vision: committed.report.vision,
+                      findings: committed.report.findings,
+                      screenshots: committed.report.screenshots.map((s) => ({
+                        label: s.label,
+                        relPath: s.relPath,
+                        width: s.width,
+                        height: s.height,
+                      })),
+                    },
+                    null,
+                    2
+                  ),
+                  options?.getKnownSecrets?.()
+                ),
+              },
+            ],
+            details: { exitCode: committed.report.ok ? 0 : 1, reportPath: committed.reportPath },
+            ...(committed.report.ok ? {} : { isError: true }),
+          };
+        }
+        return validationError(`Unsupported vn_smoke_live action: ${String(params.action)}`);
+      } catch (err: any) {
+        const msg = redactSecrets(String(err?.message || err), options?.getKnownSecrets?.());
+        return {
+          content: [{ type: 'text' as const, text: msg }],
+          details: { exitCode: 1 },
+          isError: true,
+        };
+      }
     },
   });
 
@@ -1868,6 +2337,18 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             'Skip cloud multimodal vision inspection during Oracle 2 smoke test. MUST NOT pass skipVision=true when a vision-capable model is available.',
         })
       ),
+      verifyUiLocalization: Type.Optional(
+        Type.Boolean({
+          description:
+            'Optional override for Title & Config UI art localization verification during Oracle 2 boot/auto smoke test (defaults to ui_localize.enabled && ui_localize.verifyInSmoke).',
+        })
+      ),
+      strictSilent: Type.Optional(
+        Type.Boolean({
+          description:
+            'Optional override for strict background-only smoke mode (defaults to smoke.json strictSilent=false).',
+        })
+      ),
     }),
     execute: async (_toolCallId, params, signal) =>
       runAction(
@@ -1928,6 +2409,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               exeOverride: params.exeOverride?.trim() || undefined,
               homeDir,
               skipVision: params.skipVision,
+              verifyUiLocalization: params.verifyUiLocalization,
+              strictSilent: params.strictSilent,
               driver: options?.smokeDriver,
               vision: visionBridge,
               signal: abortSig,
@@ -1938,6 +2421,13 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           if (staticRes.ok && staticRes.fontWarnings && staticRes.fontWarnings.length > 0) {
             hints.push(
               '检测到 fontWarnings：请在发送角色确认表单（vn_request_character_confirmation）或批译前先调用 vn_patch_font 补字，确保 build_patch 按 data["entries"][].install_rel 与 patched_rel（相对 .papercup/data/vn/fonts/）打包字体并重跑 vn_adapter_verify。'
+            );
+          }
+          const uiLocalizeCfg = getUiLocalizeConfigState(ws, homeDir).effective;
+          const uiLocalizeReady = hasPopulatedUiLocalizeManifest(ws);
+          if (staticRes.ok && uiLocalizeCfg.enabled && !uiLocalizeReady.ready) {
+            hints.push(
+              'UI 美术汉化（ui_localize）已启用但尚未生成 .papercup/data/vn/ui-localize/manifest.json：请在执行冒烟测试（runSmoke / vn_smoke_test）前先使用内置技能 vn-ui-localize 汉化标题与设置界面 UI 资源并 stage 写入清单，构包与冒烟将自动合并并核验 Title 与 Config 界面。'
             );
           }
           if (staticRes.ok && !params.runSmoke && process.platform === 'win32') {
@@ -2172,6 +2662,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     vnCheckpointTool,
     vnWritebackTool,
     vnSmokeTestTool,
+    vnSmokeLiveTool,
     vnQaTool,
     vnApplyTool,
     vnRepackTool,

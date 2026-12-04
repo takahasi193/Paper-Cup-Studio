@@ -46,9 +46,14 @@ import {
 } from './roster.js';
 import { extractStructuredUnpackedCorpus } from './structured-extract.js';
 import {
+  detectRgssProject,
+  stageTranslatedRvpackerTxtDir,
+} from './rgss.js';
+import {
   CURATED_VN_TOOLS,
   CUSTOM_BINDINGS_FILENAME,
   GROUP_REQUIRED_EXECUTABLES,
+  RGSS_MARSHAL_EXTS,
   TOOL_PROVIDER_EXECUTABLES,
   VNTEXTPATCH_SCRIPT_EXTS,
   collectTargetArchivePaths,
@@ -645,6 +650,12 @@ export function listWorkbenchToolProviders(
     [unrpycLoc],
     TOOL_PROVIDER_EXECUTABLES.unrpyc
   );
+  const rvpackerLoc = locateTool('rvpacker-txt-rs', effectiveHome);
+  const rvpackerRes = resolveExecutableWithBinding(
+    'rvpacker-txt-rs',
+    [rvpackerLoc],
+    TOOL_PROVIDER_EXECUTABLES['rvpacker-txt-rs']
+  );
   const pythonReady = detection.hostTooling.probes.some((p) => p.id === 'python' && p.available);
 
   const garbroConsoleExe = garbroConsoleRes.exe;
@@ -652,15 +663,22 @@ export function listWorkbenchToolProviders(
   const freemoteExe = freemoteRes.exe;
   const vntextpatchExe = vntextpatchRes.exe;
   const unrpycScript = unrpycRes.exe;
+  const rvpackerExe = rvpackerRes.exe;
+  let rgssLooseDetected = false;
+  try {
+    rgssLooseDetected = Boolean(detectRgssProject(workspace));
+  } catch {
+    rgssLooseDetected = false;
+  }
 
   const providers: WorkbenchToolProvider[] = [
     {
       id: 'builtin-node-unpack',
-      name: 'Paper Cup 内置解包器 (XP3 / RPA / NSA / PE+ZIP)',
+      name: 'Paper Cup 内置解包器 (XP3 / RPA / NSA / PE+ZIP / RGSS)',
       stage: 'unpack_archive',
       executionMode: 'headless',
       description: '零外部依赖的纯 Node 确定性解包器，直接输出到工作台隔离解包区。',
-      supportedEngines: ['kirikiri', 'renpy', 'nscripter', 'pe-zip'],
+      supportedEngines: ['kirikiri', 'renpy', 'nscripter', 'pe-zip', 'rpgmaker-xp', 'rpgmaker-vx', 'rpgmaker-vxace'],
       priority: hasBuiltinArchiveHit ? 100 : 40,
       recommended: hasBuiltinArchiveHit,
       ...(hasBuiltinArchiveHit ? { recommendedReason: '命中内置支持封包，静默一键解包最快最稳' } : {}),
@@ -807,6 +825,41 @@ export function listWorkbenchToolProviders(
       ...(unrpycRes.customBoundDir ? { customBoundDir: unrpycRes.customBoundDir } : {}),
       ...(unrpycRes.installWarning ? { installWarning: unrpycRes.installWarning } : {}),
       ...(unrpycScript ? { executablePath: unrpycScript } : {}),
+    },
+    {
+      id: 'rvpacker-txt-rs',
+      name: 'rvpacker-txt-rs (RPG Maker XP / VX / VX Ace 文本读写)',
+      stage: 'decode_script',
+      executionMode: 'headless',
+      description:
+        '无头 Rust CLI，负责将 RPG Maker XP/VX/VX Ace 的 Ruby Marshal 二进制数据（.rxdata/.rvdata/.rvdata2）双向提取/写回为结构化 <#> .txt（默认跳过 Scripts.* 避免破坏 Ruby 脚本）。',
+      supportedEngines: ['rpgmaker-xp', 'rpgmaker-vx', 'rpgmaker-vxace'],
+      priority:
+        detection.payload.needsSecondaryDecode === 'rvpacker-txt-rs' ||
+        detection.payload.counts.rgss_marshal > 0 ||
+        rgssLooseDetected
+          ? 100
+          : 50,
+      recommended:
+        detection.payload.needsSecondaryDecode === 'rvpacker-txt-rs' ||
+        detection.payload.counts.rgss_marshal > 0 ||
+        rgssLooseDetected,
+      ...(detection.payload.counts.rgss_marshal > 0 || rgssLooseDetected
+        ? {
+            recommendedReason:
+              detection.payload.counts.rgss_marshal > 0
+                ? `检测到 ${detection.payload.counts.rgss_marshal} 个 Ruby Marshal (.rxdata/.rvdata/.rvdata2) 文件，可直接无头提取为 .txt`
+                : '检测到 RPG Maker XP/VX/VX Ace 工程，可直接无头提取 Ruby Marshal 文本',
+          }
+        : {}),
+      curatedToolId: 'rvpacker-txt-rs',
+      installed: Boolean(rvpackerExe),
+      installable: true,
+      bindable: true,
+      ...(rvpackerRes.source ? { source: rvpackerRes.source } : {}),
+      ...(rvpackerRes.customBoundDir ? { customBoundDir: rvpackerRes.customBoundDir } : {}),
+      ...(rvpackerRes.installWarning ? { installWarning: rvpackerRes.installWarning } : {}),
+      ...(rvpackerExe ? { executablePath: rvpackerExe } : {}),
     },
   ];
 
@@ -967,6 +1020,7 @@ export async function runWorkbenchHeadlessTool(params: {
   pythonPath?: string;
   archives?: string[];
   includeMedia?: boolean;
+  includeScripts?: boolean;
   maxArchives?: number;
   signal?: AbortSignal;
 }): Promise<{
@@ -1298,6 +1352,81 @@ export async function runWorkbenchHeadlessTool(params: {
     };
   }
 
+  if (params.toolId === 'rvpacker-txt-rs') {
+    let inputRoot: string | null = null;
+    if (!isSymlinkPath(wsPaths.unpackedDir) && fs.existsSync(wsPaths.unpackedDir)) {
+      const unpackedFiles = walkBoundedFiles(wsPaths.unpackedDir, { skipNames: new Set(['.git', 'rvpacker_txt']) });
+      const firstMarshal = unpackedFiles.find((f) => RGSS_MARSHAL_EXTS.has(path.posix.extname(f.rel).toLowerCase()));
+      if (firstMarshal) {
+        const parentDir = path.dirname(firstMarshal.abs);
+        inputRoot = path.basename(parentDir).toLowerCase() === 'data' ? path.dirname(parentDir) : parentDir;
+      }
+    }
+    if (!inputRoot) {
+      const rgssDet = detectRgssProject(params.workspace);
+      if (rgssDet?.layout === 'loose') {
+        const wsReal = realpathSafe(params.workspace);
+        inputRoot =
+          rgssDet.gameRootRel && rgssDet.gameRootRel !== '.'
+            ? path.join(wsReal, ...rgssDet.gameRootRel.split('/'))
+            : wsReal;
+      } else if (rgssDet?.layout === 'archive') {
+        throw new WorkbenchError(
+          `检测到未解包的 RGSS 封包（${rgssDet.archiveRel}），请先执行 vn_unpack 解包后再运行 rvpacker-txt-rs。`,
+          400
+        );
+      }
+    }
+    if (!inputRoot) {
+      throw new WorkbenchError(
+        `在 ${WORKSPACE_UNPACKED_REL}/ 与工作区根目录均未找到 Ruby Marshal 数据文件（.rxdata / .rvdata / .rvdata2）。`,
+        400
+      );
+    }
+
+    const outDir = path.join(wsPaths.unpackedDir, 'rvpacker_txt');
+    fs.mkdirSync(outDir, { recursive: true });
+    const args = ['read', '-i', inputRoot, '-o', outDir, '-d', 'allow'];
+    if (!params.includeScripts) {
+      args.push('--skip-files', 'scripts');
+    }
+
+    const logs: string[] = [];
+    try {
+      const { stdout, stderr } = await execFileAsync(exeReal, args, {
+        cwd: path.dirname(exeReal),
+        timeout: MAX_TOOL_RUN_TIMEOUT_MS,
+        signal: params.signal,
+        windowsHide: true,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const outText = `${stdout || ''}\n${stderr || ''}`.trim();
+      if (outText) logs.push(outText.slice(0, 1200));
+    } catch (err) {
+      const e = err as { message?: string; stdout?: string; stderr?: string };
+      const detail = `${e.stderr || ''}\n${e.stdout || ''}\n${e.message || ''}`.trim().slice(0, 1200);
+      throw new WorkbenchError(`rvpacker-txt-rs read 执行失败：${detail}`, 500);
+    }
+
+    const txtFiles = walkBoundedFiles(outDir, { skipNames: new Set(['.git']) }).filter((f) =>
+      f.rel.toLowerCase().endsWith('.txt')
+    );
+    if (txtFiles.length === 0) {
+      throw new WorkbenchError(
+        `rvpacker-txt-rs read 未提取出任何 .txt 文件。\n${logs.join('\n') || '（无输出）'}`,
+        500
+      );
+    }
+
+    return {
+      ok: true,
+      toolId: params.toolId,
+      summary: `rvpacker-txt-rs 已提取 ${txtFiles.length} 个 .txt 文本文件到 ${WORKSPACE_UNPACKED_REL}/rvpacker_txt（${params.includeScripts ? '含 Scripts' : '已安全跳过 Scripts'}）。\n${logs.join('\n')}`.trim(),
+      outputDir: outDir,
+      payload: detectStage2Payload(params.workspace),
+    };
+  }
+
   throw new WorkbenchError(`暂不支持直接执行工具 ${params.toolId}。`, 400);
 }
 
@@ -1318,6 +1447,7 @@ export async function runWorkbenchStructuredOrBuiltinExtract(
         vntextpatch_json: 'VNTextPatch 结构化 JSON',
         psb_json: 'FreeMote PSB 反编译 JSON',
         artemis_ast: 'Artemis (.ast) 脚本 AST',
+        rvpacker_txt: 'rvpacker-txt-rs 结构化 .txt',
       };
       return [
         `已完成结构化文本分轨提取（来源：${sourceLabels[structured.sourceKind]}，引擎：${structured.classification.engine}）`,
@@ -1544,6 +1674,130 @@ export async function runVnTextPatchInsert(params: {
     outputRel,
     insertedFiles: writtenFiles.length,
     summary,
+  };
+}
+
+/**
+ * Run `rvpacker-txt-rs write` safely against workspace directories, staging translated `.txt`
+ * into `<outDir>/translation/` and writing rebuilt `.rxdata`/`.rvdata`/`.rvdata2` ONLY inside `.papercup/tmp/`.
+ */
+export async function runRvpackerTxtInsert(params: {
+  workspace: string;
+  sourceDir: string;
+  txtDir: string;
+  outDir?: string;
+  includeScripts?: boolean;
+  translatedById?: ReadonlyMap<string, string>;
+  homeDir?: string | null;
+  signal?: AbortSignal;
+}): Promise<{
+  ok: boolean;
+  outputDir: string;
+  outputRel: string;
+  insertedFiles: number;
+  summary: string;
+}> {
+  const effectiveHome = params.homeDir === undefined ? resolveHomeDir() : params.homeDir;
+  const providers = listWorkbenchToolProviders(params.workspace, { homeDir: effectiveHome });
+  const provider = providers.find((p) => p.id === 'rvpacker-txt-rs');
+  if (!provider || !provider.installed || !provider.executablePath) {
+    throw new WorkbenchError(
+      '工具 rvpacker-txt-rs 尚未安装或未绑定本机目录，请先安装或绑定 rvpacker-txt-rs.exe。',
+      400
+    );
+  }
+  const exeReal = assertToolExecutableAllowed(
+    'rvpacker-txt-rs',
+    provider.executablePath,
+    effectiveHome,
+    provider.customBoundDir
+  );
+
+  const wsPaths = resolveWorkspacePaths(params.workspace);
+  if (isSymlinkPath(wsPaths.papercupDir) || isSymlinkPath(wsPaths.tmpDir)) {
+    throw new WorkbenchError('安全拦截：.papercup/tmp 目录包含符号链接，拒绝写入。', 403);
+  }
+
+  const sourceDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.sourceDir, 'sourceDir', {
+    mustExist: true,
+  });
+  const txtDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.txtDir, 'txtDir', {
+    mustExist: true,
+  });
+  const rawOutDir = (params.outDir ?? '').trim() || '.papercup/tmp/rvpacker_rebuilt';
+  const outDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, rawOutDir, 'outDir', {
+    mustExist: false,
+  });
+
+  const tmpBaseResolved = insideWorkspace(params.workspace, '.papercup/tmp') ?? path.resolve(wsPaths.tmpDir);
+  const relToTmp = path.relative(tmpBaseResolved, outDirResolved);
+  if (!relToTmp || relToTmp.startsWith('..') || path.isAbsolute(relToTmp)) {
+    throw new WorkbenchError(
+      `安全拦截：outDir 必须严格位于 .papercup/tmp/ 子目录下，禁止写入原游戏目录或 .papercup/data/results/（收到：${rawOutDir}）。`,
+      403
+    );
+  }
+
+  fs.mkdirSync(outDirResolved, { recursive: true });
+  const translationStageDir = path.join(outDirResolved, 'translation');
+  const srcTranslationSubdir = path.join(txtDirResolved, 'translation');
+  const effectiveSrcTxtDir =
+    !isSymlinkPath(srcTranslationSubdir) &&
+    fs.existsSync(srcTranslationSubdir) &&
+    fs.statSync(srcTranslationSubdir).isDirectory()
+      ? srcTranslationSubdir
+      : txtDirResolved;
+
+  stageTranslatedRvpackerTxtDir(
+    effectiveSrcTxtDir,
+    translationStageDir,
+    params.translatedById ?? new Map<string, string>()
+  );
+
+  const args = ['write', '-i', sourceDirResolved, '-o', outDirResolved];
+  if (!params.includeScripts) {
+    args.push('--skip-files', 'scripts');
+  }
+
+  const logs: string[] = [];
+  try {
+    const { stdout, stderr } = await execFileAsync(exeReal, args, {
+      cwd: path.dirname(exeReal),
+      timeout: MAX_TOOL_RUN_TIMEOUT_MS,
+      signal: params.signal,
+      windowsHide: true,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const outText = `${stdout || ''}\n${stderr || ''}`.trim();
+    if (outText) logs.push(outText.slice(0, 1200));
+  } catch (err) {
+    const e = err as { message?: string; stdout?: string; stderr?: string };
+    const detail = `${e.stderr || ''}\n${e.stdout || ''}\n${e.message || ''}`.trim().slice(0, 1200);
+    throw new WorkbenchError(`rvpacker-txt-rs write 执行失败：${detail}`, 500);
+  }
+
+  const compiledOutDir = path.join(outDirResolved, 'output');
+  const scanDir =
+    !isSymlinkPath(compiledOutDir) && fs.existsSync(compiledOutDir) && fs.statSync(compiledOutDir).isDirectory()
+      ? compiledOutDir
+      : outDirResolved;
+  const writtenFiles = walkBoundedFiles(scanDir, { skipNames: new Set(['.git', 'translation']) });
+  if (writtenFiles.length === 0) {
+    throw new WorkbenchError(
+      `rvpacker-txt-rs write 未写出任何数据文件，请检查输入目录与 .txt 译文格式。\n${logs.join('\n') || '（无输出）'}`,
+      500
+    );
+  }
+
+  const wsReal = realpathSafe(params.workspace);
+  const outputRel = path.relative(wsReal, scanDir).replace(/\\/g, '/');
+  const summary = `rvpacker-txt-rs write 已写出 ${writtenFiles.length} 个编译数据文件到 ${outputRel}。\n${logs.join('\n')}`.trim();
+  return {
+    ok: true,
+    outputDir: scanDir,
+    outputRel,
+    insertedFiles: writtenFiles.length,
+    summary: summary.length > 2000 ? `${summary.slice(0, 1997)}...` : summary,
   };
 }
 

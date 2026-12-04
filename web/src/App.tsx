@@ -10,6 +10,7 @@ import { ConfirmDialog } from '@/components/dialogs/ConfirmDialog.js';
 import { SettingsDialog } from '@/components/dialogs/SettingsDialog.js';
 import { WorkspaceDialog } from '@/components/dialogs/WorkspaceDialog.js';
 import { EngineeringPanel } from '@/components/engineering/EngineeringPanel.js';
+import { SmokeViewportPanel } from '@/components/smoke/SmokeViewportPanel.js';
 import {
   OtherWorkspaceSessionsState,
   Sidebar,
@@ -33,6 +34,7 @@ import {
   compactSession,
   deleteSession,
   EngineeringStatus,
+  fetchLiveSmokeState,
   enqueueTurnMessage,
   fetchEngineeringStatus,
   fetchModels,
@@ -153,6 +155,7 @@ export function App() {
   const [translatorConfig, setTranslatorConfig] = React.useState<TranslatorConfigState | null>(null);
 
   const [isEngineeringPinned, setIsEngineeringPinned] = React.useState(readEngineeringPinned);
+  const [isSmokeViewportOpen, setIsSmokeViewportOpen] = React.useState(false);
   const [isEngineeringDrawerOpen, setIsEngineeringDrawerOpen] = React.useState(false);
   const [isSidebarPinned, setIsSidebarPinned] = React.useState(readSidebarPinned);
   const [isSidebarDrawerOpen, setIsSidebarDrawerOpen] = React.useState(false);
@@ -194,6 +197,7 @@ export function App() {
 
   const sidebarDrawerId = React.useId();
   const engineeringDrawerId = React.useId();
+  const smokeDrawerId = React.useId();
 
   const {
     preference: schemePreference,
@@ -443,6 +447,8 @@ export function App() {
     latestSessionsList,
     tokenUsage,
     applyTokenUsage,
+    liveSmokeState,
+    setLiveSmokeState,
     chatForms,
     upsertChatForm,
     appendCompactionResult,
@@ -1338,6 +1344,7 @@ export function App() {
     if (isDesktopEngineering) {
       setIsEngineeringPinned((prev) => {
         const next = !prev;
+        if (next) setIsSmokeViewportOpen(false);
         try {
           window.localStorage.setItem(ENGINEERING_PANEL_KEY, next ? 'open' : 'closed');
         } catch {
@@ -1346,9 +1353,61 @@ export function App() {
         return next;
       });
     } else {
-      setIsEngineeringDrawerOpen((prev) => !prev);
+      setIsEngineeringDrawerOpen((prev) => {
+        const next = !prev;
+        if (next) setIsSmokeViewportOpen(false);
+        return next;
+      });
     }
   }, [isDesktopEngineering]);
+
+  const toggleSmokeViewport = React.useCallback(() => {
+    setIsSmokeViewportOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        if (isDesktopEngineering) {
+          setIsEngineeringPinned(false);
+          try {
+            window.localStorage.setItem(ENGINEERING_PANEL_KEY, 'closed');
+          } catch {
+            // Ignore storage error
+          }
+        } else {
+          setIsEngineeringDrawerOpen(false);
+        }
+      }
+      return next;
+    });
+  }, [isDesktopEngineering]);
+
+  React.useEffect(() => {
+    if (!activeWorkspace) return;
+    let cancelled = false;
+    void fetchLiveSmokeState()
+      .then((res) => {
+        if (!cancelled && res.state) {
+          setLiveSmokeState(res.state);
+        }
+      })
+      .catch(() => {
+        // Ignore initial live smoke probe failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkspace, setLiveSmokeState]);
+
+  const handleAttachLiveSmokeScreenshot = React.useCallback(
+    (attachment: ChatImageAttachment, suggestedPrompt?: string) => {
+      setActiveSubagentView(null);
+      setMainDraftInjection({
+        id: `smoke-snap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        text: suggestedPrompt ?? '',
+        images: [attachment],
+      });
+    },
+    []
+  );
 
   const toggleSidebar = React.useCallback(() => {
     if (isDesktopSidebar) {
@@ -1619,7 +1678,7 @@ export function App() {
         className={cn(
           'pc-stage-frame relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden lg:my-2.5 lg:rounded-[22px]',
           isDesktopSidebar && isSidebarPinned ? 'lg:ml-1' : 'lg:ml-2.5',
-          isDesktopEngineering && isEngineeringPinned ? 'xl:mr-1.5' : 'lg:mr-2.5'
+          isDesktopEngineering && (isEngineeringPinned || isSmokeViewportOpen) ? 'xl:mr-1.5' : 'lg:mr-2.5'
         )}
       >
         <TopBar
@@ -1643,6 +1702,10 @@ export function App() {
           hasEngineeringAlert={hasEngineeringAlert}
           onToggleEngineering={toggleEngineeringPanel}
           engineeringDrawerId={engineeringDrawerId}
+          isSmokeViewportOpen={isSmokeViewportOpen}
+          isLiveSmokeRunning={liveSmokeState?.status === 'running' || liveSmokeState?.status === 'starting'}
+          onToggleSmokeViewport={toggleSmokeViewport}
+          smokeDrawerId={smokeDrawerId}
         />
 
         {subagentViewProps ? (
@@ -1668,7 +1731,7 @@ export function App() {
                   onOpenWorkspaceSwitcher={() => setIsSwitcherOpen(true)}
                 />
               ) : (
-                <div className="mx-auto w-full max-w-[52rem] px-4 pt-6 pb-16 sm:px-6">
+                <div className="mx-auto w-full max-w-[48rem] px-4 pt-6 pb-16 sm:px-6">
                   <div role="log" aria-label="对话记录" className="space-y-6">
                     {messages.map((m) => (
                       <MessageItem
@@ -1744,7 +1807,7 @@ export function App() {
       </main>
 
       {isDesktopEngineering ? (
-        isEngineeringPinned && (
+        isEngineeringPinned ? (
           <aside
             className="pc-stage-frame relative z-10 w-[22.5rem] shrink-0 overflow-hidden xl:my-2.5 xl:mr-2.5 xl:ml-1 xl:rounded-[22px] 2xl:w-[24.5rem]"
             aria-label="工程状态"
@@ -1759,27 +1822,61 @@ export function App() {
               busy={isAnyTurnBusy}
             />
           </aside>
-        )
+        ) : isSmokeViewportOpen ? (
+          <aside
+            className="pc-stage-frame relative z-10 w-[26rem] shrink-0 overflow-hidden xl:my-2.5 xl:mr-2.5 xl:ml-1 xl:rounded-[22px] 2xl:w-[29rem]"
+            aria-label="实时游戏视口"
+          >
+            <SmokeViewportPanel
+              activeWorkspace={activeWorkspace}
+              liveState={liveSmokeState}
+              onStateChange={setLiveSmokeState}
+              onClose={() => setIsSmokeViewportOpen(false)}
+              onAttachScreenshot={handleAttachLiveSmokeScreenshot}
+              onShowToast={pushToast}
+            />
+          </aside>
+        ) : null
       ) : (
-        <Drawer
-          id={engineeringDrawerId}
-          side="end"
-          isOpen={isEngineeringDrawerOpen}
-          onClose={() => setIsEngineeringDrawerOpen(false)}
-          ariaLabel="工程状态"
-        >
-          <EngineeringPanel
-            status={engineeringStatus}
-            workbenchState={workbenchState}
-            onRefresh={() => refreshEngineeringStatus(true)}
+        <>
+          <Drawer
+            id={engineeringDrawerId}
+            side="end"
+            isOpen={isEngineeringDrawerOpen}
             onClose={() => setIsEngineeringDrawerOpen(false)}
-            closeDataAutofocus
-            onSendPrompt={(prompt) => void handleSend(prompt)}
-            onShowToast={pushToast}
-            busy={isAnyTurnBusy}
-            inDrawer
-          />
-        </Drawer>
+            ariaLabel="工程状态"
+          >
+            <EngineeringPanel
+              status={engineeringStatus}
+              workbenchState={workbenchState}
+              onRefresh={() => refreshEngineeringStatus(true)}
+              onClose={() => setIsEngineeringDrawerOpen(false)}
+              closeDataAutofocus
+              onSendPrompt={(prompt) => void handleSend(prompt)}
+              onShowToast={pushToast}
+              busy={isAnyTurnBusy}
+              inDrawer
+            />
+          </Drawer>
+          <Drawer
+            id={smokeDrawerId}
+            side="end"
+            isOpen={isSmokeViewportOpen}
+            onClose={() => setIsSmokeViewportOpen(false)}
+            ariaLabel="实时游戏视口"
+          >
+            <SmokeViewportPanel
+              activeWorkspace={activeWorkspace}
+              liveState={liveSmokeState}
+              onStateChange={setLiveSmokeState}
+              onClose={() => setIsSmokeViewportOpen(false)}
+              onAttachScreenshot={handleAttachLiveSmokeScreenshot}
+              onShowToast={pushToast}
+              closeDataAutofocus
+              inDrawer
+            />
+          </Drawer>
+        </>
       )}
 
       <WorkspaceDialog

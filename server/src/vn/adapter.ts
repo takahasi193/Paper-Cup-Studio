@@ -36,6 +36,7 @@ import { classifyVnScripts, unpackVnArchives, writebackVnCopy } from './core.js'
 import { resolveFontPatchScriptPath } from './fonts.js';
 import {
   buildInstallBatchScripts,
+  mergeLocalizedUiAssetsIntoPatchDir,
   type PatchArtifactEntry,
   type PatchManifest,
 } from './patch.js';
@@ -49,6 +50,11 @@ import {
   resolveWorkspaceControlPattern,
 } from './profile.js';
 import { qaReport } from './qa.js';
+import {
+  RPGMAKER_ARCHIVE_KIND,
+  detectRpgMakerProject,
+  extractRpgMakerToWorkspace,
+} from './rpgmaker.js';
 import {
   auditExportDirectorySafety,
   discoverSkillPackages,
@@ -449,6 +455,7 @@ function verifyAdapterDirectoryIntegrity(
         continue;
       }
       if (ent.isDirectory()) {
+        if (ent.name === '__pycache__') continue;
         walk(full);
         continue;
       }
@@ -781,6 +788,7 @@ const PROTECTED_ADAPTER_ENV_KEYS = new Set([
   'PAPERCUP_PYTHON',
   'PAPERCUP_WIN32_PROXY_DIR',
   'PAPERCUP_FONT_PATCH_SCRIPT',
+  'PAPERCUP_UI_LOCALIZE_MANIFEST',
 ]);
 const SENSITIVE_ENV_KEY_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH|COOKIE)/i;
 const VALID_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -819,6 +827,7 @@ function buildSanitizedAdapterEnv(params: {
     PAPERCUP_PYTHON: config.pythonPath,
     PAPERCUP_WIN32_PROXY_DIR: resolveWin32ProxyBinDir(),
     PAPERCUP_FONT_PATCH_SCRIPT: resolveFontPatchScriptSafe(),
+    PAPERCUP_UI_LOCALIZE_MANIFEST: resolveWorkspacePaths(params.workspace).uiLocalizeManifestFile,
   };
   for (const k of allowKeys) {
     if (process.env[k]) env[k] = process.env[k]!;
@@ -1166,6 +1175,21 @@ export async function runAdapterExtractToWorkspace(
   };
 
   if (adapter.kind === 'legacy_skill' || adapter.kind === 'builtin') {
+    if (adapter.kind === 'builtin' && adapter.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND) {
+      const extracted = extractRpgMakerToWorkspace(ws, { gameDir: options.gameDir });
+      return {
+        adapter,
+        engine: extracted.engine,
+        scenarioCount: extracted.scenarioRows.length,
+        uiCount: extracted.uiRows.length,
+        totalCount: extracted.rows.length,
+        files: extracted.files,
+        digest: extracted.digest,
+        scenarioPath: extracted.scenarioPath,
+        uiPath: extracted.uiPath,
+        manifestPath: extracted.manifestPath,
+      };
+    }
     const needsUnpack =
       adapter.kind === 'builtin' || adapter.legacySkill?.pipeline === 'skill';
     if (needsUnpack) {
@@ -1452,18 +1476,25 @@ export async function runAdapterBuildPatchForWorkspace(
   }
 
   const validated = validatePatchManifestBundle(outPatchDir);
+  const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, outPatchDir, validated.artifacts);
+  if (addedUiAssets.length > 0) {
+    validated.artifacts.push(...addedUiAssets);
+    validated.manifest.artifacts = validated.artifacts;
+    atomicWriteFile(validated.manifestPath, JSON.stringify(validated.manifest, null, 2) + '\n');
+  }
+
   const installPath = path.join(outPatchDir, 'install_patch.bat');
   const uninstallPath = path.join(outPatchDir, 'uninstall_patch.bat');
 
   if (isSymlinkPath(installPath) || isSymlinkPath(uninstallPath)) {
     throw new AdapterError('install_patch.bat / uninstall_patch.bat 不能是符号链接');
   }
-  if (!fs.existsSync(installPath) || !fs.existsSync(uninstallPath)) {
+  if (addedUiAssets.length > 0 || !fs.existsSync(installPath) || !fs.existsSync(uninstallPath)) {
     const { installBat, uninstallBat } = buildInstallBatchScripts(validated.artifacts);
-    if (!fs.existsSync(installPath)) {
+    if (addedUiAssets.length > 0 || !fs.existsSync(installPath)) {
       atomicWriteFile(installPath, installBat, 'ascii');
     }
-    if (!fs.existsSync(uninstallPath)) {
+    if (addedUiAssets.length > 0 || !fs.existsSync(uninstallPath)) {
       atomicWriteFile(uninstallPath, uninstallBat, 'ascii');
     }
   }
@@ -1732,6 +1763,31 @@ export function resolveWorkspaceGameAdapter(
         archivePaths: builtinHits.filter((h) => h.engine === primary.engine).map((h) => h.path),
       },
     };
+  }
+
+  // 4) Builtin direct-JSON engines (RPG Maker MV / MZ)
+  const rpgm = detectRpgMakerProject(ws, { scanPluginClues: false });
+  if (rpgm) {
+    const matchesWanted =
+      !wanted ||
+      wanted === rpgm.engine ||
+      wanted === 'rpgmaker' ||
+      wanted === RPGMAKER_ARCHIVE_KIND;
+    if (matchesWanted) {
+      return {
+        kind: 'builtin',
+        tier: 'builtin',
+        name: rpgm.engine,
+        engine: rpgm.engine,
+        directory: ws,
+        verified: true,
+        builtinEngine: {
+          engine: rpgm.engine,
+          archiveKind: RPGMAKER_ARCHIVE_KIND,
+          archivePaths: [rpgm.systemJsonRel],
+        },
+      };
+    }
   }
 
   if (wanted) {

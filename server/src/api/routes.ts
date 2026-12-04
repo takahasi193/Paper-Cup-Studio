@@ -563,6 +563,32 @@ export function createApiRouter(agentService: AgentService): Hono {
     }
   });
 
+  app.get('/api/ui-localize/config', (c) => {
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getUiLocalizeConfigState());
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 500);
+    }
+  });
+
+  app.post('/api/ui-localize/config', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return c.json({ error: 'Invalid UI localize configuration payload.' }, 400);
+    }
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot update UI localize configuration while a turn is in progress.' }, 409);
+      }
+      const state = runtime.updateUiLocalizeConfig(body);
+      return c.json({ ok: true, ...state });
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
+  });
+
   app.get('/api/turns/status', (c) => {
     try {
       const runtime = resolveRequestRuntime(c, agentService);
@@ -888,6 +914,12 @@ export function createApiRouter(agentService: AgentService): Hono {
         if (event.type === 'global_qa_enhance_config_updated') {
           if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
             safeWrite('qa_enhance_config_updated', JSON.stringify(targetRuntime.getQaEnhanceConfigState()));
+          }
+          return;
+        }
+        if (event.type === 'global_ui_localize_config_updated') {
+          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
+            safeWrite('ui_localize_config_updated', JSON.stringify(targetRuntime.getUiLocalizeConfigState()));
           }
         }
       };

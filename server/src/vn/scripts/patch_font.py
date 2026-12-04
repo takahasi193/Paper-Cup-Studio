@@ -132,6 +132,51 @@ def resolve_ref_cjk_advance(base: TTFont, base_cmap: Dict[int, str], base_upm: i
     return int(base_upm)
 
 
+def resolve_ref_cjk_vmetrics(base: TTFont, base_cmap: Dict[int, str], base_upm: int) -> Tuple[int, int]:
+    if "vmtx" not in base:
+        return int(base_upm), 0
+    vmtx = base["vmtx"]
+    for ref_cp in (0x4E2D, 0x6F22):  # '中', '漢'
+        gname = base_cmap.get(ref_cp)
+        if gname and gname in vmtx.metrics:
+            adv, tsb = vmtx.metrics[gname]
+            if int(adv) > 0:
+                return int(adv), int(tsb)
+    return int(base_upm), 0
+
+
+def verify_patched_ttfont(tt: TTFont, label: str = "patched font") -> None:
+    if not (tt.getBestCmap() or {}):
+        raise ValueError(f"Verification failed: {label} has empty cmap.")
+    num_glyphs = int(tt["maxp"].numGlyphs)
+    glyph_order = tt.getGlyphOrder()
+    if len(glyph_order) != num_glyphs:
+        raise ValueError(
+            f"Verification failed: {label} glyphOrder ({len(glyph_order)}) != maxp.numGlyphs ({num_glyphs})."
+        )
+    hmtx = tt["hmtx"]
+    if len(hmtx.metrics) != num_glyphs:
+        raise ValueError(
+            f"Verification failed: {label} hmtx ({len(hmtx.metrics)}) != maxp.numGlyphs ({num_glyphs})."
+        )
+    if "vmtx" in tt:
+        vmtx = tt["vmtx"]
+        if len(vmtx.metrics) != num_glyphs:
+            raise ValueError(
+                f"Verification failed: {label} vmtx ({len(vmtx.metrics)}) != maxp.numGlyphs ({num_glyphs})."
+            )
+    if "vhea" in tt:
+        _ = tt["vhea"].numberOfVMetrics
+    if "hhea" in tt:
+        _ = tt["hhea"].numberOfHMetrics
+    if "post" in tt:
+        _ = tt["post"].formatType
+    if "glyf" in tt:
+        _ = len(tt["glyf"].glyphs)
+    elif "CFF " in tt:
+        _ = len(tt["CFF "].cff.topDictIndex[0].CharStrings.charStrings)
+
+
 def can_encode_cp932(ch: str) -> bool:
     if len(ch) != 1:
         return False
@@ -358,6 +403,9 @@ def patch_single_ttfont(
     glyph_order = list(base.getGlyphOrder())
     existing_names = set(glyph_order)
     hmtx = base["hmtx"]
+    vmtx = base["vmtx"] if "vmtx" in base else None
+    fb_vmtx = fb["vmtx"] if "vmtx" in fb else None
+    ref_v_advance, ref_tsb = resolve_ref_cjk_vmetrics(base, base_cmap, base_upm)
 
     added_map: Dict[int, str] = {}
     still_missing_count = 0
@@ -468,6 +516,15 @@ def patch_single_ttfont(
                 cff_charstrings[new_gname] = cs
                 hmtx[new_gname] = (ref_advance, lsb)
 
+            if vmtx is not None:
+                if fb_vmtx is not None and fb_gname in fb_vmtx.metrics:
+                    fb_vadv, fb_tsb = fb_vmtx.metrics[fb_gname]
+                    v_adv = int(round(fb_vadv * scale)) if int(fb_vadv) > 0 else ref_v_advance
+                    tsb = int(round(fb_tsb * scale))
+                    vmtx[new_gname] = (v_adv, tsb)
+                else:
+                    vmtx[new_gname] = (ref_v_advance, ref_tsb)
+
             glyph_order.append(new_gname)
             added_map[cp] = new_gname
             target_gname = new_gname
@@ -485,6 +542,10 @@ def patch_single_ttfont(
 
     base.setGlyphOrder(glyph_order)
     base["maxp"].numGlyphs = len(glyph_order)
+    if vmtx is not None:
+        for gname in glyph_order:
+            if gname not in vmtx.metrics:
+                vmtx[gname] = (ref_v_advance, ref_tsb)
     if base_has_cff:
         base["CFF "].cff.topDictIndex[0].charset = glyph_order
     ensure_unicode_cmap_tables(base, added_map, slot_remap)
@@ -561,13 +622,12 @@ def main() -> int:
                 chosen_face.save(tmp_out)
             finally:
                 base_ttc.close()
-            os.replace(tmp_out, args.out_font)
-            verify_font = TTFont(args.out_font)
+            verify_font = TTFont(tmp_out)
             try:
-                if not (verify_font.getBestCmap() or {}):
-                    raise ValueError("Verification failed: patched private TTF has empty cmap.")
+                verify_patched_ttfont(verify_font, "patched private TTF")
             finally:
                 verify_font.close()
+            os.replace(tmp_out, args.out_font)
         elif is_base_ttc:
             base_ttc = TTCollection(args.base_font)
             total_added = 0
@@ -587,13 +647,15 @@ def main() -> int:
                 base_ttc.save(tmp_out)
             finally:
                 base_ttc.close()
-            os.replace(tmp_out, args.out_font)
-            verify_ttc = TTCollection(args.out_font)
+            verify_ttc = TTCollection(tmp_out)
             try:
-                if not verify_ttc.fonts or not (verify_ttc.fonts[0].getBestCmap() or {}):
-                    raise ValueError("Verification failed: patched TTC has empty cmap.")
+                if not verify_ttc.fonts:
+                    raise ValueError("Verification failed: patched TTC has no faces.")
+                for idx, face in enumerate(verify_ttc.fonts):
+                    verify_patched_ttfont(face, f"patched TTC face[{idx}]")
             finally:
                 verify_ttc.close()
+            os.replace(tmp_out, args.out_font)
         else:
             base_font = TTFont(args.base_font)
             try:
@@ -607,13 +669,12 @@ def main() -> int:
                 base_font.save(tmp_out)
             finally:
                 base_font.close()
-            os.replace(tmp_out, args.out_font)
-            verify_font = TTFont(args.out_font)
+            verify_font = TTFont(tmp_out)
             try:
-                if not (verify_font.getBestCmap() or {}):
-                    raise ValueError("Verification failed: patched font has empty cmap.")
+                verify_patched_ttfont(verify_font, "patched font")
             finally:
                 verify_font.close()
+            os.replace(tmp_out, args.out_font)
     except Exception:
         if os.path.exists(tmp_out):
             try:

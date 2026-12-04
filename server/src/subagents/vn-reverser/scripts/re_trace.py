@@ -917,12 +917,26 @@ def parse_exports(h_proc, mod_info, wanted_names):
 
 
 class Win32Tracer:
+    PROBE_APIS = (
+        "GetFileAttributesW",
+        "GetFileAttributesA",
+        "GetFileAttributesExW",
+        "GetFileAttributesExA",
+        "FindFirstFileW",
+        "FindFirstFileExW",
+        "FindFirstFileA",
+    )
+
     TARGET_APIS = {
         "CreateFileW",
         "CreateFileA",
         "GetFileAttributesW",
         "GetFileAttributesA",
+        "GetFileAttributesExW",
+        "GetFileAttributesExA",
         "FindFirstFileW",
+        "FindFirstFileExW",
+        "FindFirstFileA",
         "ReadFile",
         "SetFilePointer",
         "SetFilePointerEx",
@@ -1142,7 +1156,7 @@ class Win32Tracer:
                 cached_callers = self.capture_main_callers(ctx)
             return cached_callers
 
-        if kind in ("GetFileAttributesW", "GetFileAttributesA", "FindFirstFileW"):
+        if kind in self.PROBE_APIS:
             low = path_str.lower()
             sandbox_or_rel = is_relative_or_sandbox_probe_path(path_str, self.cwd)
             if is_overlay or (sandbox_or_rel and not low.endswith((".dll", ".mui", ".nls", ".exe"))):
@@ -1174,7 +1188,7 @@ class Win32Tracer:
             else:
                 if len(self.events) >= self.args.max_events:
                     return None
-                if not matched and len(self.events) > 40 and kind in ("GetFileAttributesW", "GetFileAttributesA"):
+                if not matched and len(self.events) > 40 and kind in self.PROBE_APIS:
                     return None
         elif len(self.events) >= self.args.max_events + 40:
             return None
@@ -1238,9 +1252,16 @@ class Win32Tracer:
                     _, callers_static = self.capture_main_callers(ctx)
                     self._record_overlay_callers(ov_key, callers_static)
                 ev = self.record_io_event(api_name, p, ctx)
-                if ret_addr and (self.match_target(p) or ov_key is not None or (self.args.mode == "io_trace" and ev is not None)):
-                    self.add_bp(ret_addr, "ret", ("CreateFile_ret", tid, p, ev, ov_key))
-        elif api_name in ("GetFileAttributesW", "GetFileAttributesA", "FindFirstFileW"):
+                track_loose_miss = (
+                    self.args.mode == "io_trace"
+                    and p.lower() not in self.seen_loose
+                    and len(self.seen_loose) < self.LOOSE_PROBES_CAP * 2
+                    and is_relative_or_sandbox_probe_path(p, self.cwd)
+                    and not p.lower().endswith((".dll", ".mui", ".nls", ".exe"))
+                )
+                if ret_addr and (self.match_target(p) or ov_key is not None or (self.args.mode == "io_trace" and ev is not None) or track_loose_miss):
+                    self.add_bp(ret_addr, "ret", ("CreateFile_ret", tid, p, ev, ov_key, api_name))
+        elif api_name in self.PROBE_APIS:
             p = read_wstr(self.h_proc, args[0]) if api_name.endswith("W") else read_cstr(self.h_proc, args[0])
             if p:
                 self.record_io_event(api_name, p, ctx)
@@ -1285,7 +1306,7 @@ class Win32Tracer:
     def handle_ret_bp(self, tid: int, h_thread, ctx, meta):
         kind = meta[0]
         if kind == "CreateFile_ret":
-            _, orig_tid, p, ev, ov_key = meta
+            _, orig_tid, p, ev, ov_key, create_api = meta
             if tid != orig_tid:
                 return
             handle_val = ctx.Eax if self.is_wow64 else ctx.Rax
@@ -1297,6 +1318,24 @@ class Win32Tracer:
                 self.open_handles[handle_val] = {"path": p, "offset": 0, "ov_key": ov_key}
                 if ov_key and ov_key in self.overlay_watch_map:
                     self.overlay_watch_map[ov_key]["opened"] += 1
+            else:
+                low = (p or "").lower()
+                is_overlay = ov_key is not None
+                if is_overlay or (is_relative_or_sandbox_probe_path(p, self.cwd) and not low.endswith((".dll", ".mui", ".nls", ".exe"))):
+                    c_va = ev.get("callers_va", []) if isinstance(ev, dict) else []
+                    c_static = ev.get("callers_static_va", []) if isinstance(ev, dict) else []
+                    if not c_va and not c_static:
+                        c_va, c_static = self.capture_main_callers(ctx)
+                    has_filter = bool((self.args.target_filter or "").strip())
+                    self.record_loose_probe_bucket(
+                        f"{create_api}:miss",
+                        p,
+                        self.match_target(p),
+                        has_filter,
+                        is_overlay,
+                        c_va,
+                        c_static,
+                    )
         elif kind == "ReadFile_ret":
             _, orig_tid, h, p, cur_off, buf_ptr, to_read, nread_ptr, ov_key = meta
             if tid != orig_tid:

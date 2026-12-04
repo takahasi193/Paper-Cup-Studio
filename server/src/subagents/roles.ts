@@ -35,6 +35,17 @@ export function resolveBuiltinOssToolboxSkillDir(): string | undefined {
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
 }
 
+export function resolveBuiltinUiLocalizeSkillDir(): string | undefined {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.join(here, 'vn-ui-localize'),
+    path.resolve(here, '../../src/subagents/vn-ui-localize'),
+    path.resolve(process.cwd(), 'src/subagents/vn-ui-localize'),
+    path.resolve(process.cwd(), 'server/src/subagents/vn-ui-localize'),
+  ];
+  return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
+}
+
 const REVERSER_SKILL_DIR = resolveBuiltinReverserSkillDir();
 const OSS_TOOLBOX_SKILL_DIR = resolveBuiltinOssToolboxSkillDir();
 const REVERSER_SKILL_PATHS = [REVERSER_SKILL_DIR, OSS_TOOLBOX_SKILL_DIR].filter(

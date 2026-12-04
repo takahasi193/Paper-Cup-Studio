@@ -33,6 +33,14 @@ import {
 import { TRACKS, applyResults, readManifest, readResultsJsonl } from './classify.js';
 import { loadPatchedFontManifest, resolvePatchedFontFile, scanWorkspaceBundledFonts } from './fonts.js';
 import {
+  RPGMAKER_CONTROL_PATTERN,
+  buildRpgMakerPatchBundle,
+  detectRpgMakerProject,
+  extractRpgMakerCorpus,
+  type RpgMakerOverrideRow,
+} from './rpgmaker.js';
+import { getUiLocalizeConfigState } from './ui-localize-config.js';
+import {
   LAST_PATCH_META_REL,
   assertNoDestructiveShrinkReplace,
   buildApplyPythonEnv,
@@ -131,7 +139,8 @@ export type SmokeRuleId =
   | 'dialogue.not_advanced'
   | 'runtime.locale_emulator_fallback'
   | 'runtime.unexpected_exit'
-  | 'capture.env_black_screen';
+  | 'capture.env_black_screen'
+  | 'ui_localize.config_not_captured';
 
 export {
   LAST_PATCH_META_REL,
@@ -179,6 +188,10 @@ export interface SmokeVisionBridge {
     framePath: string,
     signal?: AbortSignal
   ) => Promise<SmokeStartButtonLocation>;
+  locateConfigButton?: (
+    framePath: string,
+    signal?: AbortSignal
+  ) => Promise<SmokeStartButtonLocation>;
   inspectFrames?: (
     frames: Array<{ label: string; path: string }>,
     context: {
@@ -186,6 +199,7 @@ export interface SmokeVisionBridge {
       sampleTranslations: string[];
       probeMode?: 'post_translate' | 'pre_translate';
       smokeMode?: SmokeMode;
+      verifyUiLocalization?: boolean;
     },
     signal?: AbortSignal
   ) => Promise<{
@@ -202,6 +216,7 @@ export interface SmokeDriverInput {
   framesDir: string;
   config: SmokeTestConfig;
   smokeMode?: SmokeMode;
+  verifyUiLocalization?: boolean;
   useLocaleEmulator: boolean;
   leProcPath: string | null;
   leProfileGuid?: string | null;
@@ -227,6 +242,7 @@ export interface SmokeDriverRunResult {
   mainProcessName?: string;
   observedProcessNames?: string[];
   inputMode: 'background' | 'foreground_fallback' | 'none';
+  inputIgnoredBackground?: boolean;
   stepsAdvanced: number;
   durationMs: number;
   processExitedEarly: boolean;
@@ -244,7 +260,7 @@ export interface SmokeDriverRunResult {
   errorDialog?: { title: string; text: string } | null;
   crashEvent?: SmokeCrashInfo | null;
   frames: Array<{
-    label: 'title' | 'dialogue_start' | 'dialogue_mid' | 'dialogue_end' | 'error';
+    label: 'title' | 'config' | 'dialogue_start' | 'dialogue_mid' | 'dialogue_end' | 'error';
     step: number;
     path: string;
     hash: string;
@@ -252,6 +268,7 @@ export interface SmokeDriverRunResult {
     height: number;
     dialogueRegionHash?: string;
   }>;
+  configButtonClicked?: boolean;
   dialogueTransitions?: number;
   textractorLines: string[];
   visionClickAttempted?: boolean;
@@ -394,7 +411,7 @@ function stageFileToSandbox(src: string, dst: string): void {
   fs.copyFileSync(src, dst);
 }
 
-function writeSmokeReport(workspace: string, report: SmokeReport): string {
+export function writeSmokeReport(workspace: string, report: SmokeReport): string {
   const ws = realpathSafe(workspace);
   const p = path.join(ws, SMOKE_REPORT_REL);
   if (isSymlinkPath(p)) throw new SmokeError(`冒烟报告路径不能是符号链接：${p}`);
@@ -502,7 +519,7 @@ export function computeProbeFuseKey(
   return sha256Hex(Buffer.from(`${patchManifestSha256}|${jumpDigest}`, 'utf8'));
 }
 
-function readAdapterVerifyDigest(workspace: string): string | undefined {
+export function readAdapterVerifyDigest(workspace: string): string | undefined {
   const p = resolveWorkspacePaths(workspace).adapterVerifyFile;
   if (isSymlinkPath(p) || !fs.existsSync(p)) return undefined;
   try {
@@ -1633,6 +1650,61 @@ export function prepareSmokeSandboxFromOverlay(
   }
 }
 
+export function prepareRawSmokeSandbox(
+  workspace: string,
+  options: {
+    exeOverride?: string;
+    homeDir?: string | null;
+  } = {}
+): {
+  mode: 'raw';
+  runId: string;
+  sandboxDir: string;
+  exeRel: string;
+  exePath: string;
+  exeArch: 'x86' | 'x64' | 'unknown';
+  cleanup: () => void;
+} {
+  const ws = realpathSafe(workspace);
+  const wsPaths = resolveWorkspacePaths(ws);
+  const exeInfo = inspectPrimaryGameExe(ws, { homeDir: options.homeDir ?? null });
+  const chosenExeRel = toPosix(options.exeOverride?.trim() || exeInfo.exeRel || '');
+  if (!chosenExeRel) {
+    throw new SmokeError('工作区中未找到游戏主程序 (.exe)，无法启动实时冒烟窗口；可通过 exe 参数显式指定。');
+  }
+
+  const runId = `live-${Date.now()}-${String(++smokeRunSeq).padStart(3, '0')}-${process.pid}`;
+  const sandboxDir = wsPaths.smokeSandboxDir(runId);
+  fs.mkdirSync(sandboxDir, { recursive: true });
+
+  const cleanup = () => {
+    try {
+      fs.rmSync(sandboxDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup on Windows file lock release
+    }
+  };
+
+  try {
+    hardlinkWorkspaceToSandbox(ws, sandboxDir, chosenExeRel);
+    const exePath = resolveSandboxExeAndSave(sandboxDir, chosenExeRel);
+    const detectedArch = readPeArchitecture(exePath);
+    const exeArch = detectedArch !== 'unknown' ? detectedArch : exeInfo.arch;
+    return {
+      mode: 'raw',
+      runId,
+      sandboxDir,
+      exeRel: chosenExeRel,
+      exePath,
+      exeArch,
+      cleanup,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
 /**
  * Create an isolated hardlink sandbox under `.papercup/tmp/re-trace/<runId>/`
  * for read-only Win32 API / hardware-breakpoint tracing without touching original files.
@@ -2188,6 +2260,7 @@ export function evaluateSmokeRules(params: {
   visionSkippedByParam?: boolean;
   probeMode?: 'post_translate' | 'pre_translate';
   smokeMode?: SmokeMode;
+  verifyUiLocalization?: boolean;
   extraSampleTargets?: readonly string[];
   envBlackScreen?: {
     isEnvBlack: boolean;
@@ -2542,6 +2615,34 @@ export function evaluateSmokeRules(params: {
     }
   }
 
+  if (driverResult.inputIgnoredBackground) {
+    add(
+      'input.ignored_background',
+      'warning',
+      '严格静默模式（strictSilent=true）禁止了前台回退，但目标引擎未响应后台输入（画面无变化）；可关闭 strictSilent 允许短暂前台回退，或使用内置实时冒烟窗口（vn_smoke_live）交互验证。',
+      { smokeMode, inputMode: driverResult.inputMode }
+    );
+  }
+
+  const hasConfigFrame = existingLiveFrames.some((f) => f.label === 'config');
+  if (
+    params.verifyUiLocalization &&
+    (smokeMode === 'boot' || smokeMode === 'auto') &&
+    visionEnabled &&
+    driverResult.windowFound &&
+    !driverResult.harnessFailed &&
+    !driverResult.processExitedEarly &&
+    !resolvedEnvBlack?.isEnvBlack &&
+    !hasConfigFrame
+  ) {
+    add(
+      'ui_localize.config_not_captured',
+      'warning',
+      '已开启 UI 汉化冒烟核验，但本次未能自动点击进入 Config/设置界面截屏（仅核验了标题界面）；请确认标题页存在可见的设置按钮或通过实时视口（vn_smoke_live）点开设置页复核。',
+      { smokeMode, configButtonClicked: Boolean(driverResult.configButtonClicked) }
+    );
+  }
+
   const hasMeaningfulTextractorHit = trStats.matchedTranslated > 0 || trStats.matchedSource > 0;
   const unverifiedRender = Boolean(
     driverResult.windowFound &&
@@ -2646,6 +2747,25 @@ export function evaluateSmokeRules(params: {
 
 export const evaluateSmokeFindings = evaluateSmokeRules;
 
+/**
+ * Extract the embedded Win32 C# `[PaperCupSmoke.Native]` implementation shared by
+ * both automated `vn_smoke_test` and interactive `LiveSmokeController` (`smoke-live.ts`).
+ */
+export function extractWin32SmokeNativeCSharp(): string {
+  const startMarker = "$cs = @'\n";
+  const endMarker = "\n'@\n";
+  const startIdx = WINDOWS_SMOKE_DRIVER_PS1.indexOf(startMarker);
+  if (startIdx < 0) {
+    throw new SmokeError('Internal error: missing Win32 C# start marker in smoke driver.');
+  }
+  const bodyStart = startIdx + startMarker.length;
+  const endIdx = WINDOWS_SMOKE_DRIVER_PS1.indexOf(endMarker, bodyStart);
+  if (endIdx < 0) {
+    throw new SmokeError('Internal error: missing Win32 C# end marker in smoke driver.');
+  }
+  return WINDOWS_SMOKE_DRIVER_PS1.slice(bodyStart, endIdx);
+}
+
 /* ========================= Windows Win32 Native Driver ========================= */
 
 const WINDOWS_SMOKE_DRIVER_PS1 = String.raw`
@@ -2659,7 +2779,9 @@ param(
   [string]$LeProcPath = '',
   [string]$LeProfileGuid = '',
   [string]$SmokeMode = 'auto',
-  [int]$SkipVision = 0
+  [int]$SkipVision = 0,
+  [int]$VerifyUiLocalization = 0,
+  [int]$StrictSilent = 0
 )
 $ErrorActionPreference = 'Stop'
 if ($SmokeMode -ne 'boot' -and $SmokeMode -ne 'direct_scene') { $SmokeMode = 'auto' }
@@ -2703,19 +2825,28 @@ namespace PaperCupSmoke {
     public const uint WM_MOUSEMOVE = 0x0200;
     public const uint WM_LBUTTONDOWN = 0x0201;
     public const uint WM_LBUTTONUP = 0x0202;
+    public const uint WM_RBUTTONDOWN = 0x0204;
+    public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_MOUSEWHEEL = 0x020A;
     public const uint MK_LBUTTON = 0x0001;
+    public const uint MK_RBUTTON = 0x0002;
     public const uint PW_CLIENTONLY = 0x00000001;
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
+    public static readonly IntPtr HWND_TOP = IntPtr.Zero;
     public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
     public const uint SWP_NOSIZE = 0x0001;
     public const uint SWP_NOMOVE = 0x0002;
     public const uint SWP_NOACTIVATE = 0x0010;
+    public const uint SWP_SHOWWINDOW = 0x0040;
+    public const int SW_RESTORE = 9;
+    public const uint GA_ROOT = 2;
     public const uint INPUT_MOUSE = 0;
     public const uint INPUT_KEYBOARD = 1;
     public const uint KEYEVENTF_KEYUP = 0x0002;
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+    public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+    public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
     public const int GWL_STYLE = -16;
     public const int BS_TYPEMASK = 0x0F;
     public const int BS_PUSHBUTTON = 0x00;
@@ -2856,6 +2987,13 @@ namespace PaperCupSmoke {
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool CloseHandle(IntPtr hObject);
 
+    public const uint ES_SYSTEM_REQUIRED = 0x00000001;
+    public const uint ES_DISPLAY_REQUIRED = 0x00000002;
+    public const uint ES_CONTINUOUS = 0x80000000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern uint SetThreadExecutionState(uint esFlags);
+
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiFlag);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
@@ -2880,6 +3018,10 @@ namespace PaperCupSmoke {
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+    [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT point);
+    [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
@@ -3300,6 +3442,22 @@ namespace PaperCupSmoke {
       }
     }
 
+    public static uint PreventSystemSleep() {
+      try {
+        return SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+      } catch {
+        return 0;
+      }
+    }
+
+    public static uint RestoreSystemSleep() {
+      try {
+        return SetThreadExecutionState(ES_CONTINUOUS);
+      } catch {
+        return 0;
+      }
+    }
+
     public static IntPtr CreateKillOnCloseJob() {
       IntPtr job = CreateJobObjectW(IntPtr.Zero, null);
       if (job == IntPtr.Zero) return IntPtr.Zero;
@@ -3697,17 +3855,28 @@ namespace PaperCupSmoke {
       IntPtr lParamDown = (IntPtr)((int)(1u | (scan << 16)));
       IntPtr lParamUp = (IntPtr)(unchecked((int)(0xC0000001u | (scan << 16))));
       PostMessageW(hwnd, WM_KEYDOWN, (IntPtr)vk, lParamDown);
-      System.Threading.Thread.Sleep(40);
+      System.Threading.Thread.Sleep(60);
       PostMessageW(hwnd, WM_KEYUP, (IntPtr)vk, lParamUp);
     }
 
     public static void PostClick(IntPtr hwnd, int x, int y) {
       IntPtr lp = (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+      PostMessageW(hwnd, WM_ACTIVATE, (IntPtr)WA_ACTIVE, IntPtr.Zero);
       PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
-      System.Threading.Thread.Sleep(10);
+      System.Threading.Thread.Sleep(60);
       PostMessageW(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
-      System.Threading.Thread.Sleep(50);
+      System.Threading.Thread.Sleep(65);
       PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lp);
+    }
+
+    public static void PostRightClick(IntPtr hwnd, int x, int y) {
+      IntPtr lp = (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
+      PostMessageW(hwnd, WM_ACTIVATE, (IntPtr)WA_ACTIVE, IntPtr.Zero);
+      PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
+      System.Threading.Thread.Sleep(60);
+      PostMessageW(hwnd, WM_RBUTTONDOWN, (IntPtr)MK_RBUTTON, lp);
+      System.Threading.Thread.Sleep(65);
+      PostMessageW(hwnd, WM_RBUTTONUP, IntPtr.Zero, lp);
     }
 
     public static void PostClickWithCursorPos(IntPtr hwnd, int x, int y) {
@@ -3717,15 +3886,15 @@ namespace PaperCupSmoke {
         POINT screenPt = new POINT { X = x, Y = y };
         if (ClientToScreen(hwnd, ref screenPt)) {
           SetCursorPos(screenPt.X, screenPt.Y);
-          System.Threading.Thread.Sleep(15);
+          System.Threading.Thread.Sleep(35);
         }
         IntPtr lp = (IntPtr)(((y & 0xFFFF) << 16) | (x & 0xFFFF));
         PostMessageW(hwnd, WM_ACTIVATE, (IntPtr)WA_ACTIVE, IntPtr.Zero);
         PostMessageW(hwnd, WM_SETFOCUS, IntPtr.Zero, IntPtr.Zero);
         PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
-        System.Threading.Thread.Sleep(15);
+        System.Threading.Thread.Sleep(60);
         PostMessageW(hwnd, WM_LBUTTONDOWN, (IntPtr)MK_LBUTTON, lp);
-        System.Threading.Thread.Sleep(40);
+        System.Threading.Thread.Sleep(65);
         PostMessageW(hwnd, WM_LBUTTONUP, IntPtr.Zero, lp);
       } finally {
         if (hadPrev) {
@@ -3744,25 +3913,100 @@ namespace PaperCupSmoke {
       } catch {}
     }
 
+    private static bool TryBringToForeground(IntPtr hwnd, out IntPtr prevFg) {
+      prevFg = GetForegroundWindow();
+      if (hwnd == IntPtr.Zero) return false;
+      if (prevFg == hwnd) return true;
+      uint curTid = GetCurrentThreadId();
+      uint fgPid = 0;
+      uint fgTid = prevFg != IntPtr.Zero ? GetWindowThreadProcessId(prevFg, out fgPid) : 0;
+      uint tgtPid = 0;
+      uint tgtTid = GetWindowThreadProcessId(hwnd, out tgtPid);
+      bool attachedFg = false;
+      bool attachedTgt = false;
+      try {
+        if (IsIconic(hwnd)) {
+          ShowWindow(hwnd, SW_RESTORE);
+        }
+        if (fgTid != 0 && fgTid != curTid) {
+          attachedFg = AttachThreadInput(curTid, fgTid, true);
+        }
+        if (tgtTid != 0 && tgtTid != curTid && tgtTid != fgTid) {
+          attachedTgt = AttachThreadInput(curTid, tgtTid, true);
+        }
+        SetWindowPos(hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        System.Threading.Thread.Sleep(45);
+        return GetForegroundWindow() == hwnd;
+      } catch {
+        return GetForegroundWindow() == hwnd;
+      } finally {
+        if (attachedTgt) {
+          try { AttachThreadInput(curTid, tgtTid, false); } catch {}
+        }
+        if (attachedFg) {
+          try { AttachThreadInput(curTid, fgTid, false); } catch {}
+        }
+      }
+    }
+
+    private static bool IsPointOnTargetWindow(IntPtr hwnd, POINT screenPt) {
+      IntPtr hit = WindowFromPoint(screenPt);
+      if (hit == IntPtr.Zero) return false;
+      if (hit == hwnd) return true;
+      IntPtr rootHit = GetAncestor(hit, GA_ROOT);
+      IntPtr rootTarget = GetAncestor(hwnd, GA_ROOT);
+      return rootHit != IntPtr.Zero && (rootHit == hwnd || (rootTarget != IntPtr.Zero && rootHit == rootTarget));
+    }
+
     public static void SendForegroundKey(IntPtr hwnd, ushort vk) {
       IntPtr prevFg = GetForegroundWindow();
       try {
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
-        System.Threading.Thread.Sleep(80);
-        var inputs = new INPUT[2];
-        inputs[0].type = INPUT_KEYBOARD;
-        inputs[0].U.ki.wVk = vk;
-        inputs[1].type = INPUT_KEYBOARD;
-        inputs[1].U.ki.wVk = vk;
-        inputs[1].U.ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
-        System.Threading.Thread.Sleep(50);
+        if (!TryBringToForeground(hwnd, out prevFg)) {
+          PostKey(hwnd, vk);
+          return;
+        }
+        var down = new INPUT[1];
+        down[0].type = INPUT_KEYBOARD;
+        down[0].U.ki.wVk = vk;
+        down[0].U.ki.wScan = (ushort)MapVirtualKeyW(vk, 0);
+        SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep(65);
+        var up = new INPUT[1];
+        up[0].type = INPUT_KEYBOARD;
+        up[0].U.ki.wVk = vk;
+        up[0].U.ki.wScan = (ushort)MapVirtualKeyW(vk, 0);
+        up[0].U.ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+        System.Threading.Thread.Sleep(35);
       } finally {
         if (prevFg != IntPtr.Zero && prevFg != hwnd) {
           SetForegroundWindow(prevFg);
         }
+        SendWindowToBackground(hwnd, prevFg);
       }
+    }
+
+    public static void ForegroundKey(IntPtr hwnd, ushort vk) {
+      SendForegroundKey(hwnd, vk);
+    }
+
+    public static void ForegroundClick(IntPtr hwnd, int clientX, int clientY) {
+      SendForegroundClick(hwnd, clientX, clientY);
+    }
+
+    private static void SendMouseClickInputs(bool rightButton) {
+      var down = new INPUT[1];
+      down[0].type = INPUT_MOUSE;
+      down[0].U.mi.dwFlags = rightButton ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN;
+      SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+      System.Threading.Thread.Sleep(80);
+      var up = new INPUT[1];
+      up[0].type = INPUT_MOUSE;
+      up[0].U.mi.dwFlags = rightButton ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP;
+      SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+      System.Threading.Thread.Sleep(40);
     }
 
     public static void SendForegroundClick(IntPtr hwnd, int clientX, int clientY) {
@@ -3770,20 +4014,52 @@ namespace PaperCupSmoke {
       POINT prevPt;
       bool hadPrevPt = GetCursorPos(out prevPt);
       try {
-        BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd);
-        System.Threading.Thread.Sleep(80);
+        if (!TryBringToForeground(hwnd, out prevFg)) {
+          PostClick(hwnd, clientX, clientY);
+          return;
+        }
         POINT pt = new POINT { X = clientX, Y = clientY };
         if (!ClientToScreen(hwnd, ref pt)) return;
+        if (!IsPointOnTargetWindow(hwnd, pt)) {
+          PostClick(hwnd, clientX, clientY);
+          return;
+        }
         SetCursorPos(pt.X, pt.Y);
-        System.Threading.Thread.Sleep(40);
-        var inputs = new INPUT[2];
-        inputs[0].type = INPUT_MOUSE;
-        inputs[0].U.mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-        inputs[1].type = INPUT_MOUSE;
-        inputs[1].U.mi.dwFlags = MOUSEEVENTF_LEFTUP;
-        SendInput(2, inputs, Marshal.SizeOf(typeof(INPUT)));
-        System.Threading.Thread.Sleep(50);
+        IntPtr lp = (IntPtr)(((clientY & 0xFFFF) << 16) | (clientX & 0xFFFF));
+        PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
+        System.Threading.Thread.Sleep(120);
+        SendMouseClickInputs(false);
+      } finally {
+        if (hadPrevPt) {
+          SetCursorPos(prevPt.X, prevPt.Y);
+        }
+        if (prevFg != IntPtr.Zero && prevFg != hwnd) {
+          SetForegroundWindow(prevFg);
+        }
+        SendWindowToBackground(hwnd, prevFg);
+      }
+    }
+
+    public static void SendForegroundRightClick(IntPtr hwnd, int clientX, int clientY) {
+      IntPtr prevFg = GetForegroundWindow();
+      POINT prevPt;
+      bool hadPrevPt = GetCursorPos(out prevPt);
+      try {
+        if (!TryBringToForeground(hwnd, out prevFg)) {
+          PostRightClick(hwnd, clientX, clientY);
+          return;
+        }
+        POINT pt = new POINT { X = clientX, Y = clientY };
+        if (!ClientToScreen(hwnd, ref pt)) return;
+        if (!IsPointOnTargetWindow(hwnd, pt)) {
+          PostRightClick(hwnd, clientX, clientY);
+          return;
+        }
+        SetCursorPos(pt.X, pt.Y);
+        IntPtr lp = (IntPtr)(((clientY & 0xFFFF) << 16) | (clientX & 0xFFFF));
+        PostMessageW(hwnd, WM_MOUSEMOVE, IntPtr.Zero, lp);
+        System.Threading.Thread.Sleep(120);
+        SendMouseClickInputs(true);
       } finally {
         if (hadPrevPt) {
           SetCursorPos(prevPt.X, prevPt.Y);
@@ -3813,6 +4089,7 @@ $proc = $null
 $processStarted = $false
 $framesList = New-Object System.Collections.Generic.List[object]
 $inputMode = 'background'
+$inputIgnoredBackground = $false
 $stepsAdvanced = 0
 $windowFound = $false
 $windowTitle = ''
@@ -3963,6 +4240,7 @@ function Resolve-AliveMainWindow($wins) {
 Emit-Json @{ event = 'driver_ready' }
 
 try {
+  [PaperCupSmoke.Native]::PreventSystemSleep() | Out-Null
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   if (-not [string]::IsNullOrWhiteSpace($LeProcPath) -and (Test-Path -LiteralPath $LeProcPath)) {
     $psi.FileName = $LeProcPath
@@ -4040,8 +4318,14 @@ try {
     } else {
       12
     }
-    $stabDeadline = [DateTime]::UtcNow.AddSeconds($stabWaitSec)
-    while ([DateTime]::UtcNow -lt $stabDeadline) {
+    $stabStartUtc = [DateTime]::UtcNow
+    $stabDeadline = $stabStartUtc.AddSeconds($stabWaitSec)
+    # Slow-booting runtimes (e.g. NW.js/Chromium, Unity, Electron) often create a visible window
+    # early while still rendering uniform black for 15-40s during asset/WebGL initialization.
+    # Extend the wait ONLY while no non-uniform frame has been observed yet (zero overhead on fast engines).
+    $stabBlackGraceSec = [Math]::Min(45, [Math]::Max($stabWaitSec, [int][Math]::Floor($TimeoutSec * 0.5)))
+    $stabBlackDeadline = $stabStartUtc.AddSeconds($stabBlackGraceSec)
+    while (([DateTime]::UtcNow -lt $stabDeadline) -or ((-not $hasNonUniformTitle) -and ([DateTime]::UtcNow -lt $stabBlackDeadline))) {
       $pids = [PaperCupSmoke.Native]::GetJobPids($job, [uint32]$proc.Id)
       Record-JobProcesses $pids
       $wins = [PaperCupSmoke.Native]::FindJobWindows($pids)
@@ -4079,7 +4363,13 @@ try {
         Copy-Item -LiteralPath $stabTmpPath -Destination $titlePath -Force
         $titleHash = $candHash
         $w0 = $cw; $h0 = $ch
-        $hasNonUniformTitle = $true
+        if (-not $hasNonUniformTitle) {
+          $hasNonUniformTitle = $true
+          $settleTail = [DateTime]::UtcNow.AddSeconds(4)
+          if ($settleTail -gt $stabDeadline) {
+            $stabDeadline = $settleTail
+          }
+        }
         $distinctHashes.Add($candHash) | Out-Null
         $uniformStreak = 0
         if ($isSteadyFrame) {
@@ -4188,13 +4478,17 @@ try {
       $afterClickHash = [PaperCupSmoke.Native]::CaptureClientPng($hwnd, $outProbePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$acCapMethod, [ref]$acWgcDiag)
       Record-CaptureMethod $acCapMethod $acUniform $acWgcDiag
       if ($afterClickHash -eq $preHash) {
-        $script:inputMode = 'foreground_fallback'
-        [PaperCupSmoke.Native]::SendForegroundClick($hwnd, $cx, $cy)
-        Start-Sleep -Milliseconds 900
-        $afgCapMethod = 'black_fallback'; $afgWgcDiag = ''
-        $afterFgHash = [PaperCupSmoke.Native]::CaptureClientPng($hwnd, $outProbePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$afgCapMethod, [ref]$afgWgcDiag)
-        Record-CaptureMethod $afgCapMethod $acUniform $afgWgcDiag
-        if (-not $acUniform) { $script:distinctHashes.Add($afterFgHash) | Out-Null }
+        if ($StrictSilent -eq 1) {
+          $script:inputIgnoredBackground = $true
+        } else {
+          $script:inputMode = 'foreground_fallback'
+          [PaperCupSmoke.Native]::SendForegroundClick($hwnd, $cx, $cy)
+          Start-Sleep -Milliseconds 900
+          $afgCapMethod = 'black_fallback'; $afgWgcDiag = ''
+          $afterFgHash = [PaperCupSmoke.Native]::CaptureClientPng($hwnd, $outProbePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$afgCapMethod, [ref]$afgWgcDiag)
+          Record-CaptureMethod $afgCapMethod $acUniform $afgWgcDiag
+          if (-not $acUniform) { $script:distinctHashes.Add($afterFgHash) | Out-Null }
+        }
       } elseif (-not $acUniform) {
         $script:distinctHashes.Add($afterClickHash) | Out-Null
       }
@@ -4251,8 +4545,13 @@ try {
       } else {
         $probeTitleEnabled = [bool]($cmd.probeTitle)
         if ($stillOnTitle) {
-          $inputMode = 'foreground_fallback'
-          [PaperCupSmoke.Native]::SendForegroundKey($mainWin.Hwnd, 0x0D)
+          if ($StrictSilent -eq 1) {
+            [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x0D)
+            $script:inputIgnoredBackground = $true
+          } else {
+            $inputMode = 'foreground_fallback'
+            [PaperCupSmoke.Native]::SendForegroundKey($mainWin.Hwnd, 0x0D)
+          }
           Start-Sleep -Milliseconds 800
           $acw = 0; $ach = 0; $acUniform = $false; $acCapMethod = 'black_fallback'; $acWgcDiag = ''
           $afterEnterHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $probePath, [ref]$acw, [ref]$ach, [ref]$acUniform, [ref]$acCapMethod, [ref]$acWgcDiag)
@@ -4279,7 +4578,7 @@ try {
 
     if ($SmokeMode -eq 'boot') {
       $bootMaxSteps = [Math]::Min(16, [Math]::Max(10, $AdvanceSteps))
-      $bootMaxKept = [Math]::Max(1, [Math]::Min(3, $MaxScreenshots))
+      $bootMaxKept = if ($VerifyUiLocalization -eq 1 -and $MaxScreenshots -ge 2) { [Math]::Max(1, [Math]::Min(2, $MaxScreenshots - 1)) } else { [Math]::Max(1, [Math]::Min(3, $MaxScreenshots)) }
       $bootKept = New-Object System.Collections.Generic.List[object]
       $bootSeq = 0
       $prevBootFramePath = Join-Path $FramesDir '_boot_prev.png'
@@ -4326,7 +4625,12 @@ try {
         if ($steadyStreak -eq 1) {
           [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x20)
         } elseif ($steadyStreak -ge 2) {
-          [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
+          if ($StrictSilent -eq 1) {
+            [PaperCupSmoke.Native]::PostKey($mainWin.Hwnd, 0x0D)
+            $script:inputIgnoredBackground = $true
+          } else {
+            [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
+          }
         }
         if ($steadyStreak -ge 1) {
           Start-Sleep -Milliseconds 1050
@@ -4387,11 +4691,20 @@ try {
           $framesList.Add(@{ label = 'title'; step = $item.step; path = $titlePath; hash = $item.hash; width = $item.width; height = $item.height }) | Out-Null
         } else {
           if (Test-Path -LiteralPath $titlePath) { Remove-Item -LiteralPath $titlePath -Force -ErrorAction SilentlyContinue }
+          # Preserve initial pre-advance screen (step 0) as 'title' so post-advance gameplay/transition
+          # frames are never mislabeled as 'title'; only label the last frame '03_title.png' when
+          # earlier splash/logo screens were evicted (bootKept[0].step > 0).
+          $hasInitialStep0 = ([int]$bootKept[0].step -eq 0)
           for ($bi = 0; $bi -lt $bootKept.Count; $bi++) {
             $item = $bootKept[$bi]
             $isLast = ($bi -eq ($bootKept.Count - 1))
-            $outName = if ($isLast) { '03_title.png' } else { ('0' + ($bi + 1) + '_boot_' + ($bi + 1) + '.png') }
-            $outLabel = if ($isLast) { 'title' } elseif ($bi -eq 0) { 'dialogue_start' } else { 'dialogue_mid' }
+            if ($hasInitialStep0) {
+              $outName = if ($bi -eq 0) { '01_title.png' } else { ('0' + ($bi + 1) + '_boot_' + ($bi + 1) + '.png') }
+              $outLabel = if ($bi -eq 0) { 'title' } elseif ($bi -eq 1) { 'dialogue_start' } else { 'dialogue_mid' }
+            } else {
+              $outName = if ($isLast) { '03_title.png' } else { ('0' + ($bi + 1) + '_boot_' + ($bi + 1) + '.png') }
+              $outLabel = if ($isLast) { 'title' } elseif ($bi -eq 0) { 'dialogue_start' } else { 'dialogue_mid' }
+            }
             $dstPath = Join-Path $FramesDir $outName
             Copy-Item -LiteralPath $item.tmpPath -Destination $dstPath -Force
             $framesList.Add(@{ label = $outLabel; step = $item.step; path = $dstPath; hash = $item.hash; width = $item.width; height = $item.height }) | Out-Null
@@ -4402,6 +4715,38 @@ try {
         }
       }
       if (Test-Path -LiteralPath $prevBootFramePath) { Remove-Item -LiteralPath $prevBootFramePath -Force -ErrorAction SilentlyContinue }
+
+      # Optional UI localization verification: click Title -> Config button and capture 04_config.png
+      if ($VerifyUiLocalization -eq 1 -and $SkipVision -eq 0 -and -not $processExitedEarly -and $null -eq $errorDialog -and -not $hungDetected -and $framesList.Count -gt 0) {
+        $lastTitleEntry = $framesList[$framesList.Count - 1]
+        $lastTitleFramePath = [string]$lastTitleEntry.path
+        if (-not [string]::IsNullOrEmpty($lastTitleFramePath) -and (Test-Path -LiteralPath $lastTitleFramePath)) {
+          Emit-Json @{
+            event = 'boot_title_ready'
+            frame = $lastTitleFramePath
+            width = [int]$lastTitleEntry.width
+            height = [int]$lastTitleEntry.height
+          }
+          $cfgCmdLine = [Console]::In.ReadLine()
+          if (-not [string]::IsNullOrWhiteSpace($cfgCmdLine)) {
+            $cfgCmd = $cfgCmdLine | ConvertFrom-Json
+            if ($cfgCmd.action -eq 'click_config' -and $null -ne $cfgCmd.xNorm -and $null -ne $cfgCmd.yNorm) {
+              $cfgPath = Join-Path $FramesDir '04_config.png'
+              $cfgClickW = if ([int]$lastTitleEntry.width -gt 0) { [int]$lastTitleEntry.width } else { $mainWin.Width }
+              $cfgClickH = if ([int]$lastTitleEntry.height -gt 0) { [int]$lastTitleEntry.height } else { $mainWin.Height }
+              $cfgUniform = Invoke-BackgroundFirstClick $mainWin.Hwnd ([double]$cfgCmd.xNorm) ([double]$cfgCmd.yNorm) $cfgClickW $cfgClickH ([string]$lastTitleEntry.hash) $cfgPath
+              Start-Sleep -Milliseconds 450
+              $cw = 0; $ch = 0; $cUniform = $false; $cCapMethod = 'black_fallback'; $cWgcDiag = ''
+              $cHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $cfgPath, [ref]$cw, [ref]$ch, [ref]$cUniform, [ref]$cCapMethod, [ref]$cWgcDiag)
+              Record-CaptureMethod $cCapMethod $cUniform $cWgcDiag
+              if (-not $cUniform -and (Test-Path -LiteralPath $cfgPath)) {
+                $distinctHashes.Add($cHash) | Out-Null
+                $framesList.Add(@{ label = 'config'; step = ($stepsAdvanced + 1); path = $cfgPath; hash = $cHash; width = $cw; height = $ch }) | Out-Null
+              }
+            }
+          }
+        }
+      }
     } elseif ($SmokeMode -eq 'direct_scene') {
       $dsStartPath = Join-Path $FramesDir '01_dialogue_start.png'
       $dsStartLocked = $false
@@ -4490,19 +4835,23 @@ try {
             }
           }
           if ($stepNotAdvanced -and $dsInputTier -lt 3 -and -not $fUniform) {
-            $inputMode = 'foreground_fallback'
-            if ($fw -gt 0 -and $fh -gt 0) {
-              $safeX = [Math]::Max(8, [int][Math]::Round($fw * 0.50))
-              $safeY = [Math]::Max(8, [int][Math]::Round($fh * 0.45))
-            }
-            [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
-            Start-Sleep -Milliseconds 450
-            $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
-            Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
-            if (-not $fUniform) {
-              $dlgDiff = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
-              $fullDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
-              if ($dlgDiff -ge 0.005 -or $fullDiff -ge 0.015) { $dsInputTier = 3 }
+            if ($StrictSilent -eq 1) {
+              $script:inputIgnoredBackground = $true
+            } else {
+              $inputMode = 'foreground_fallback'
+              if ($fw -gt 0 -and $fh -gt 0) {
+                $safeX = [Math]::Max(8, [int][Math]::Round($fw * 0.50))
+                $safeY = [Math]::Max(8, [int][Math]::Round($fh * 0.45))
+              }
+              [PaperCupSmoke.Native]::SendForegroundClick($mainWin.Hwnd, $safeX, $safeY)
+              Start-Sleep -Milliseconds 450
+              $fHash = [PaperCupSmoke.Native]::CaptureClientPng($mainWin.Hwnd, $sampleTmpPath, [ref]$fw, [ref]$fh, [ref]$fUniform, [ref]$fCapMethod, [ref]$fWgcDiag)
+              Record-CaptureMethod $fCapMethod $fUniform $fWgcDiag
+              if (-not $fUniform) {
+                $dlgDiff = [PaperCupSmoke.Native]::CompareBottomRegionDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+                $fullDiff = [PaperCupSmoke.Native]::CompareBitmapDiffRatio($prevNonUniformFramePath, $sampleTmpPath)
+                if ($dlgDiff -ge 0.005 -or $fullDiff -ge 0.015) { $dsInputTier = 3 }
+              }
             }
           }
         }
@@ -4766,8 +5115,12 @@ try {
           $fallbackSampleSaved = $true
         }
         if ($step -ge 2 -and $step -le 4 -and ($distinctHashes.Count -le 1 -or ($nonUniformLoopFrames -ge 2 -and $meaningfulTransitions -eq 0)) -and -not $useForeground) {
-          $useForeground = $true
-          $inputMode = 'foreground_fallback'
+          if ($StrictSilent -eq 1) {
+            $script:inputIgnoredBackground = $true
+          } else {
+            $useForeground = $true
+            $inputMode = 'foreground_fallback'
+          }
         }
         if ($step -ge $targetSteps) {
           $needsTransitionTail = ($lastSampleUniform -or ($MaxScreenshots -ge 3 -and $slotEndIdx -lt 0))
@@ -4839,6 +5192,7 @@ try {
 } catch {
   $launchErr = $_.Exception.Message
 } finally {
+  try { [PaperCupSmoke.Native]::RestoreSystemSleep() | Out-Null } catch {}
   if ($mainProcHandle -ne [IntPtr]::Zero) {
     [PaperCupSmoke.Native]::CloseHandle($mainProcHandle) | Out-Null
     $mainProcHandle = [IntPtr]::Zero
@@ -4931,6 +5285,7 @@ Emit-Json @{
   mainProcessName = $mainProcessName
   observedProcessNames = $observedProcessNames
   inputMode = $(if ($windowFound) { $inputMode } else { 'none' })
+  inputIgnoredBackground = [bool]$inputIgnoredBackground
   stepsAdvanced = $stepsAdvanced
   durationMs = [int]$sw.ElapsedMilliseconds
   processExitedEarly = $processExitedEarly
@@ -5188,6 +5543,10 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
       input.smokeMode ?? 'auto',
       '-SkipVision',
       input.config.visionEnabled ? '0' : '1',
+      '-VerifyUiLocalization',
+      input.verifyUiLocalization ? '1' : '0',
+      '-StrictSilent',
+      input.config.strictSilent ? '1' : '0',
     ];
     if (input.useLocaleEmulator && input.leProcPath) {
       args.push('-LeProcPath', input.leProcPath);
@@ -5215,6 +5574,7 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
       let visionClickAttempted = false;
       let visionClickSkippedReason: string | undefined;
       let startButtonClicked = false;
+      let configButtonClicked = false;
       let observedDialogueScreen = false;
       let titleProbeAttempts = 0;
       const smokeMode: SmokeMode = input.smokeMode ?? 'auto';
@@ -5446,6 +5806,37 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
               // ignore closed stdin
             }
           }
+        } else if (msg.event === 'boot_title_ready') {
+          const framePath = typeof msg.frame === 'string' ? msg.frame : '';
+          let reply: Record<string, unknown> = { action: 'done' };
+          if (
+            !settled &&
+            !childClosed &&
+            framePath &&
+            input.verifyUiLocalization &&
+            input.config.visionEnabled &&
+            input.vision?.locateConfigButton
+          ) {
+            visionInFlight = true;
+            try {
+              const loc = await input.vision.locateConfigButton(framePath, visionAbort.signal);
+              if (loc.found && typeof loc.xNorm === 'number' && typeof loc.yNorm === 'number') {
+                configButtonClicked = true;
+                reply = { action: 'click_config', xNorm: loc.xNorm, yNorm: loc.yNorm };
+              }
+            } catch {
+              // Fall back gracefully without failing boot capture
+            } finally {
+              visionInFlight = false;
+            }
+          }
+          if (!settled && !childClosed) {
+            try {
+              child.stdin?.write(JSON.stringify(reply) + '\n');
+            } catch {
+              // ignore closed stdin
+            }
+          }
         } else if (msg.event === 'done') {
           donePayload = msg;
         }
@@ -5494,6 +5885,7 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
                   : donePayload.inputMode === 'background'
                     ? 'background'
                     : 'none',
+              ...(donePayload.inputIgnoredBackground ? { inputIgnoredBackground: true } : {}),
               stepsAdvanced: Number(donePayload.stepsAdvanced || 0),
               durationMs: Number(donePayload.durationMs || 0),
               processExitedEarly: Boolean(donePayload.processExitedEarly),
@@ -5558,6 +5950,7 @@ export const windowsSmokeDriver: SmokeExecutionDriver = {
               visionClickAttempted,
               visionClickSkippedReason,
               startButtonClicked,
+              configButtonClicked,
               observedDialogueScreen,
               titleProbeAttempts,
             });
@@ -6135,6 +6528,128 @@ function mirrorLastProbeArtifacts(params: {
   };
   fs.writeFileSync(path.join(lastDir, 'meta.json'), JSON.stringify(metaPayload, null, 2) + '\n', 'utf8');
   return relDir;
+}
+
+export interface BuiltinRpgMakerPreTranslateProbe {
+  engine: string;
+  manifestPath: string;
+  patchDir: string;
+  artifacts: PatchManifest['artifacts'];
+  probeInfo: PreTranslateSmokeProbeInfo;
+  hook: PatchHookMeta;
+  cleanup: () => void;
+}
+
+/**
+ * Prepares an isolated pre-translate probe patch bundle under `.papercup/tmp/smoke/` for
+ * built-in RPG Maker MV / MZ workspaces. Reuses `buildRpgMakerPatchBundle` so staged
+ * `vn_patch_font` patched fonts and `vn-ui-localize` localized UI images (auto-re-encrypted
+ * to `.rpgmvp`/`.png_` when encrypted) are verified together before burning full batch tokens,
+ * without touching `.papercup/data/vn/results/` or `last_patch.json`.
+ */
+export function prepareBuiltinRpgMakerPreTranslateProbe(
+  workspace: string,
+  profile: LocalizationProfile
+): BuiltinRpgMakerPreTranslateProbe | null {
+  const ws = realpathSafe(workspace);
+  const det = detectRpgMakerProject(ws, { scanPluginClues: false });
+  if (!det) return null;
+
+  const wsPaths = resolveWorkspacePaths(ws);
+  let track: 'scenario' | 'ui' = 'scenario';
+  let probeRows: Array<Record<string, unknown>> = [];
+  try {
+    const picked = pickPreTranslateProbeRows(ws, 3);
+    track = picked.track;
+    probeRows = picked.rows;
+  } catch {
+    const ext = extractRpgMakerCorpus(ws);
+    const pool = ext.scenarioRows.length > 0 ? ext.scenarioRows : ext.uiRows;
+    track = ext.scenarioRows.length > 0 ? 'scenario' : 'ui';
+    probeRows = pool.slice(0, 3).map((r) => ({ ...r }));
+  }
+
+  if (probeRows.length === 0) {
+    throw new SmokeError('RPG Maker 工程中未提取到可用于批译前冒烟探针的文本行。');
+  }
+
+  const probeRoot = path.join(
+    wsPaths.smokeTmpDir,
+    `probe-rpgm-${Date.now()}-${String(++smokeRunSeq).padStart(3, '0')}-${process.pid}`
+  );
+  const patchDir = path.join(probeRoot, 'patch');
+  fs.mkdirSync(patchDir, { recursive: true });
+
+  const cleanup = () => {
+    try {
+      fs.rmSync(probeRoot, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  };
+
+  try {
+    const overrideRows: RpgMakerOverrideRow[] = probeRows.map((row) => {
+      const src = String(row.source || '');
+      const target = buildPreTranslateProbeTarget(src, 'utf-8', RPGMAKER_CONTROL_PATTERN);
+      return {
+        id: String(row.id || ''),
+        file: String(row.file || ''),
+        source: src,
+        target,
+        kind: String(row.kind || 'say'),
+        track,
+      };
+    });
+
+    const emptyMemory: ProjectMemory = { glossary: {}, persona: {}, lessons: [], personaErrors: [] };
+    const built = buildRpgMakerPatchBundle(ws, profile, emptyMemory, {
+      dest: patchDir,
+      overrideRows,
+      skipLastPatchMeta: true,
+      force: true,
+    });
+
+    const primary = overrideRows[0];
+    const primaryLine =
+      typeof probeRows[0]?.line === 'number' && Number.isFinite(probeRows[0].line as number)
+        ? (probeRows[0].line as number)
+        : 1;
+    const additionalProbes = overrideRows.slice(1).map((m, idx) => ({
+      id: m.id || `probe_${idx + 1}`,
+      file: m.file,
+      line:
+        typeof probeRows[idx + 1]?.line === 'number' && Number.isFinite(probeRows[idx + 1].line as number)
+          ? (probeRows[idx + 1].line as number)
+          : idx + 2,
+      source: m.source,
+      target: m.target,
+    }));
+
+    const probeInfo: PreTranslateSmokeProbeInfo = {
+      track,
+      id: primary.id || 'probe_0',
+      file: primary.file,
+      line: primaryLine,
+      source: primary.source,
+      target: primary.target,
+      targetEncoding: 'utf-8',
+      ...(additionalProbes.length > 0 ? { additionalProbes } : {}),
+    };
+
+    return {
+      engine: det.engine,
+      manifestPath: built.manifest_path,
+      patchDir: built.patch_dir,
+      artifacts: built.artifacts,
+      probeInfo,
+      hook: built.hook,
+      cleanup,
+    };
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
 }
 
 async function preparePreTranslateProbeOverlay(
@@ -6720,6 +7235,8 @@ export async function runSmokeTest(
     maxScreenshots?: number;
     useLocaleEmulator?: boolean;
     skipVision?: boolean;
+    verifyUiLocalization?: boolean;
+    strictSilent?: boolean;
     proxyBinDir?: string | null;
     driver?: SmokeExecutionDriver;
     vision?: SmokeVisionBridge;
@@ -6741,6 +7258,7 @@ export async function runSmokeTest(
       ? { maxScreenshots: Math.max(1, Math.min(12, Math.round(options.maxScreenshots))) }
       : {}),
     ...(options.skipVision ? { visionEnabled: false } : {}),
+    ...(typeof options.strictSilent === 'boolean' ? { strictSilent: options.strictSilent } : {}),
   };
 
   const explicitManifest = options.patchManifestPath?.trim() || '';
@@ -6763,23 +7281,28 @@ export async function runSmokeTest(
 
   let activeSkill: ActiveCustomSkillInfo | null = null;
   let probePrep: Awaited<ReturnType<typeof preparePreTranslateProbeOverlay>> | null = null;
+  let builtinRpgMakerProbe: BuiltinRpgMakerPreTranslateProbe | null = null;
   if (isLegacySkillProbe) {
     activeSkill = resolveActiveCustomSkillForPreTranslateSmoke(ws, options.homeDir ?? null);
-    if (!activeSkill) {
-      throw new SmokeError(
-        '当前工作区未使用自定义逆向技能（内置引擎无需运行批译前单条微改冒烟探针，可于译后直接执行 vn_smoke_test）。'
-      );
+    if (activeSkill) {
+      probePrep = await preparePreTranslateProbeOverlay(ws, profile, activeSkill, {
+        homeDir: options.homeDir,
+        proxyBinDir: options.proxyBinDir,
+        signal: options.signal,
+      });
+    } else {
+      builtinRpgMakerProbe = prepareBuiltinRpgMakerPreTranslateProbe(ws, profile);
+      if (!builtinRpgMakerProbe) {
+        throw new SmokeError(
+          '当前工作区未使用自定义逆向技能，也未检测到支持批译前探针的内置直写引擎（如 RPG Maker MV/MZ）；可于译后直接执行 vn_smoke_test。'
+        );
+      }
     }
-    probePrep = await preparePreTranslateProbeOverlay(ws, profile, activeSkill, {
-      homeDir: options.homeDir,
-      proxyBinDir: options.proxyBinDir,
-      signal: options.signal,
-    });
   }
 
   try {
     // If overlayPath points to a patch bundle directory that already contains patch_manifest.json, route cleanly to manifest mode.
-    let manifestPath = explicitManifest;
+    let manifestPath = explicitManifest || builtinRpgMakerProbe?.manifestPath || '';
     let overlayPath = probePrep ? probePrep.overlayDir : explicitOverlay;
     if (!manifestPath && overlayPath && !probePrep) {
       const absOv = path.isAbsolute(overlayPath) ? path.resolve(overlayPath) : path.resolve(ws, overlayPath);
@@ -7162,6 +7685,14 @@ export async function runSmokeTest(
     let leFallbackWarning: string | undefined;
     let driverScriptBytes: Buffer | null = null;
     const driverScriptPath = path.join(sandbox.sandboxDir, '_papercup_smoke_driver.ps1');
+    const uiLocalizeCfg = getUiLocalizeConfigState(ws, options.homeDir);
+    const verifyUiLocalization =
+      effectiveSmokeMode === 'direct_scene'
+        ? false
+        : typeof options.verifyUiLocalization === 'boolean'
+          ? options.verifyUiLocalization
+          : Boolean(uiLocalizeCfg.effective.enabled && uiLocalizeCfg.effective.verifyInSmoke);
+
     const executeDriver = async (useLeFlag: boolean, profileGuid: string | null): Promise<SmokeDriverRunResult> => {
       try {
         return await driver.run({
@@ -7171,6 +7702,7 @@ export async function runSmokeTest(
           framesDir,
           config: effectiveCfg,
           smokeMode: effectiveSmokeMode,
+          verifyUiLocalization,
           useLocaleEmulator: useLeFlag,
           leProcPath,
           leProfileGuid: profileGuid,
@@ -7334,6 +7866,7 @@ export async function runSmokeTest(
               targetLang: profile.targetLang,
               sampleTranslations,
               smokeMode: effectiveSmokeMode,
+              ...(verifyUiLocalization ? { verifyUiLocalization: true } : {}),
               ...(isPreTranslateProbe ? { probeMode: 'pre_translate' as const } : {}),
             },
             options.signal
@@ -7348,6 +7881,7 @@ export async function runSmokeTest(
       }
     }
 
+    const activeProbeInfo = probePrep?.probeInfo ?? builtinRpgMakerProbe?.probeInfo;
     const evaluated = evaluateSmokeRules({
       driverResult,
       workspace: ws,
@@ -7359,14 +7893,15 @@ export async function runSmokeTest(
       visionEnabled: effectiveCfg.visionEnabled,
       visionSkippedByParam,
       smokeMode: effectiveSmokeMode,
+      verifyUiLocalization,
       ...(envBlackAttribution ? { envBlackScreen: envBlackAttribution } : {}),
       ...(isPreTranslateProbe
         ? {
             probeMode: 'pre_translate' as const,
-            extraSampleTargets: probePrep
+            extraSampleTargets: activeProbeInfo
               ? [
-                  probePrep.probeInfo.target,
-                  ...(probePrep.probeInfo.additionalProbes?.map((p) => p.target) ?? []),
+                  activeProbeInfo.target,
+                  ...(activeProbeInfo.additionalProbes?.map((p) => p.target) ?? []),
                 ]
               : [],
           }
@@ -7547,7 +8082,7 @@ export async function runSmokeTest(
       smokeMode: effectiveSmokeMode,
       ...(adapterVerifyDigest ? { adapterVerifyDigest } : {}),
       ...(activeSkill ? { skillEngine: activeSkill.engine, skillDigest: activeSkill.skillDigest } : {}),
-      ...(probePrep ? { preTranslateProbe: probePrep.probeInfo } : {}),
+      ...(activeProbeInfo ? { preTranslateProbe: activeProbeInfo } : {}),
       patchManifestPath: sandbox.mode === 'manifest' ? absManifestForReport.replace(/\\/g, '/') : '',
       patchManifestSha256: sandbox.mode === 'manifest' ? sandbox.manifestSha256 : '',
       ...(sandbox.mode === 'manifest' && sandbox.sceneJumpOverlay
@@ -7574,6 +8109,12 @@ export async function runSmokeTest(
       inputMode: driverResult.inputMode,
       durationMs: driverResult.durationMs,
       stepsAdvanced: driverResult.stepsAdvanced,
+      ...(verifyUiLocalization
+        ? {
+            verifyUiLocalization: true,
+            configFrameCaptured: validFrames.some((f) => f.label === 'config'),
+          }
+        : {}),
       repairRound: currentRepairRound,
       maxRepairRounds: effectiveCfg.maxRepairRounds,
       repairLimitReached,
@@ -7629,5 +8170,6 @@ export async function runSmokeTest(
     return { report, reportPath };
   } finally {
     probePrep?.cleanup();
+    builtinRpgMakerProbe?.cleanup();
   }
 }

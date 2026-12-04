@@ -25,7 +25,7 @@ import {
   type ProjectMemory,
   type TranslatorMode,
 } from './profile.js';
-import { checkCrossRowNameConsistency, qaReport, type QaFinding } from './qa.js';
+import { checkCrossRowNameConsistency, isReflowableRpgMakerRowId, qaReport, type QaFinding } from './qa.js';
 import type { BatchRouteStats } from './translation-packet.js';
 import {
   estimateRecordTokens,
@@ -973,7 +973,10 @@ export function applyResults(
     if (target.includes('\n') || target.includes('\r')) {
       throw new ApplyError(`${idText} 的译文含换行；会破坏脚本行结构。`);
     }
-    const rep = qaReport(source, target, profile, memory.glossary, { controlPattern });
+    const rep = qaReport(source, target, profile, memory.glossary, {
+      controlPattern,
+      allowLineReflow: isReflowableRpgMakerRowId(idText, controlPattern),
+    });
     if (rep.blocked) {
       const detail = rep.findings
         .filter((f) => f.severity === 'error')
@@ -1390,7 +1393,8 @@ export function generateBatches(
   const manifestBatches: Array<Record<string, unknown>> = [];
   let batchIdx = 0;
   let totalRows = 0;
-  let totalTokens = 0;
+  let totalSourceTokens = 0;
+  let totalTokensWithMargin = 0;
 
   for (const track of TRACKS) {
     const rows = loadBuildTrackRows(workspace, track);
@@ -1418,7 +1422,8 @@ export function generateBatches(
         ids: chunk.map((r) => String(r.id || '')),
       });
       totalRows += chunk.length;
-      totalTokens += est;
+      totalSourceTokens += chunkTokens;
+      totalTokensWithMargin += est;
       chunk = [];
       chunkTokens = 0;
     };
@@ -1449,7 +1454,8 @@ export function generateBatches(
     model_family: family,
     total_batches: manifestBatches.length,
     total_rows: totalRows,
-    estimated_total_source_tokens: totalTokens,
+    estimated_total_source_tokens: totalSourceTokens,
+    estimated_total_tokens_with_margin: totalTokensWithMargin,
     batches: manifestBatches,
   };
   atomicWriteText(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
@@ -1742,7 +1748,10 @@ export function mergeTrackResults(
     batchRowCounts.set(batchId, rows.length);
     let batchFailed = 0;
     for (const r of rows) {
-      const rep = qaReport(String(r.source || ''), String(r.target || ''), profile, memory.glossary, { controlPattern });
+      const rep = qaReport(String(r.source || ''), String(r.target || ''), profile, memory.glossary, {
+        controlPattern,
+        allowLineReflow: isReflowableRpgMakerRowId(String(r.id || ''), controlPattern),
+      });
       const ok = !rep.blocked;
       if (ok) passed++;
       else {

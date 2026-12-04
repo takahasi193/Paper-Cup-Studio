@@ -127,33 +127,41 @@ export function ToolCallGroup({
 
   return (
     <div>
-      <details ref={detailsRef} onToggle={handleToggle} className="pc-details w-full">
+      <details ref={detailsRef} onToggle={handleToggle} className="pc-details group/toolgrp w-full">
         <summary
           onClick={handleSummaryClick}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-raised/85 px-2.5 py-1 text-xs text-ink-2 shadow-2xs transition-colors hover:border-line-strong hover:text-ink"
+          className="inline-flex max-w-full items-center gap-2 rounded-lg py-1 pr-2 pl-0.5 text-[0.8125rem] leading-5 text-ink-3 transition-colors hover:text-ink cursor-pointer"
         >
-          <ChevronRight ref={chevronRef} className="pc-chevron size-3.5 shrink-0" aria-hidden="true" />
           {isRunning ? (
             <PixelCupLoader className="text-string" />
           ) : (
-            <SummaryIcon className="size-3.5 shrink-0" aria-hidden="true" />
+            <SummaryIcon className="size-3.5 shrink-0 text-ink-3/80 transition-colors group-hover/toolgrp:text-ink-2" aria-hidden="true" />
           )}
-          <span className={cn(isRunning && 'font-medium text-string-ink')}>{title}</span>
-          {errorCount > 0 && <span className="text-danger">· 失败 {errorCount}</span>}
+          <span className={cn('truncate', isRunning ? 'text-ink-2' : 'text-ink-3 group-hover/toolgrp:text-ink-2')}>
+            {title}
+          </span>
+          {errorCount > 0 && <span className="shrink-0 text-danger">· 失败 {errorCount}</span>}
           {!isRunning && completedCount > 0 && errorCount > 0 && (
-            <span>· 成功 {completedCount}</span>
+            <span className="shrink-0">· 成功 {completedCount}</span>
           )}
           {totalDurationMs > 0 && (
-            <span className="font-mono tabular-nums">· {formatToolDuration(totalDurationMs)}</span>
+            <span className="shrink-0 font-mono text-[11px] tabular-nums text-ink-3/75">
+              · {formatToolDuration(totalDurationMs)}
+            </span>
           )}
+          <ChevronRight
+            ref={chevronRef}
+            className="pc-chevron size-3.5 shrink-0 text-ink-3/75 transition-colors group-hover/toolgrp:text-ink-2"
+            aria-hidden="true"
+          />
         </summary>
-        <div ref={bodyRef} className="relative mt-0.5 ml-[7px] border-l border-line pl-2">
+        <div ref={bodyRef} className="relative mt-0.5 ml-[5px] border-l border-line pl-2.5">
           {isContentMounted ? tools.map((t, index) => renderRow(t, index)) : null}
         </div>
       </details>
 
       {!open && runningEntries.length > 0 && (
-        <div className="mt-0.5 ml-[7px] border-l border-string/40 pl-2">
+        <div className="mt-0.5 ml-[5px] border-l border-string/40 pl-2.5">
           {runningEntries.map(({ tool, index }) => renderRow(tool, index))}
         </div>
       )}

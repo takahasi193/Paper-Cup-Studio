@@ -23,8 +23,10 @@ import {
   EngineeringStatus,
   fetchEngineeringStatus,
   fetchQaEnhanceConfig,
+  fetchUiLocalizeConfig,
   fetchWorkbenchCorpus,
   getClientWorkspace,
+  getLiveSmokeStreamUrl,
   getWorkspaceStreamUrl,
   indexWorkspaceRuntimes,
   installWorkbenchTool,
@@ -39,6 +41,7 @@ import {
   unbindWorkbenchLocalTool,
   updateProviderApiKey,
   updateQaEnhanceConfig,
+  updateUiLocalizeConfig,
   updateWorkbenchCorpusRow,
   WorkspaceRuntimeStatus,
 } from '@/lib/api.js';
@@ -65,6 +68,7 @@ import {
   isSupportedImageMimeType,
   toImageDataUrl,
 } from '../src/lib/imageAttachments.js';
+import { extractThinkingHeadline } from '../src/components/chat/ThinkingBlock.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1434,6 +1438,101 @@ describe('Single-track Agent convergence, Settings OSS Toolbox & EngineeringPane
       'SettingsDialog.tsx must wire QA enhance toggles, optional model input, max chunk lines input, workspace override indicator, and save handler'
     );
   });
+
+  it('verifies api.ts fetchUiLocalizeConfig/updateUiLocalizeConfig workspace-header contracts and SettingsDialog UI localization wiring', async () => {
+    const apiSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'lib', 'api.ts'), 'utf8');
+    const settingsSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'dialogs', 'SettingsDialog.tsx'),
+      'utf8'
+    );
+
+    // 1. api.ts exports types & fetch/update helpers
+    assert.ok(
+      apiSrc.includes("export type UiLocalizeFontStyle = 'sans' | 'serif' | 'round'") &&
+        apiSrc.includes('export interface UiLocalizeConfig') &&
+        apiSrc.includes('export interface UiLocalizeWorkspaceOverride') &&
+        apiSrc.includes('export interface UiLocalizeConfigState') &&
+        apiSrc.includes('export async function fetchUiLocalizeConfig(') &&
+        apiSrc.includes('export async function updateUiLocalizeConfig('),
+      'web/src/lib/api.ts must export UiLocalizeConfig types and fetchUiLocalizeConfig/updateUiLocalizeConfig helpers'
+    );
+
+    // 2. Runtime fetch contract verification with active X-PaperCup-Workspace header
+    const origFetch = globalThis.fetch;
+    const prevWs = getClientWorkspace();
+    const calls: Array<{ url: string; method?: string; headers: Headers | null; body?: string }> = [];
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        method: init?.method,
+        headers: init?.headers ? new Headers(init.headers) : null,
+        body: init?.body ? String(init.body) : undefined,
+      });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          global: { enabled: true, include: 'title,conf,config', fontStyle: 'serif', verifyInSmoke: true },
+          workspaceOverride: { fontStyle: 'round' },
+          effective: { enabled: true, include: 'title,conf,config', fontStyle: 'round', verifyInSmoke: true },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const testWs = 'E:\\视觉小说\\UI汉化测试';
+    try {
+      setClientWorkspace(testWs);
+      const cfg = await fetchUiLocalizeConfig();
+      assert.equal(cfg.global.enabled, true);
+      assert.equal(cfg.workspaceOverride?.fontStyle, 'round');
+      assert.equal(cfg.effective.fontStyle, 'round');
+      assert.equal(cfg.effective.verifyInSmoke, true);
+
+      const updated = await updateUiLocalizeConfig({
+        enabled: true,
+        include: 'title,conf,config',
+        fontStyle: 'serif',
+        verifyInSmoke: true,
+      });
+      assert.equal(updated.ok, true);
+      assert.equal(updated.global.fontStyle, 'serif');
+      assert.equal(updated.effective.fontStyle, 'round');
+    } finally {
+      setClientWorkspace(prevWs);
+      globalThis.fetch = origFetch;
+    }
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].url, '/api/ui-localize/config');
+    assert.equal(calls[0].method, undefined);
+    assert.equal(calls[0].headers?.get('X-PaperCup-Workspace'), encodeURIComponent(testWs));
+
+    assert.equal(calls[1].url, '/api/ui-localize/config');
+    assert.equal(calls[1].method, 'POST');
+    assert.equal(calls[1].headers?.get('X-PaperCup-Workspace'), encodeURIComponent(testWs));
+    assert.deepEqual(JSON.parse(calls[1].body || '{}'), {
+      enabled: true,
+      include: 'title,conf,config',
+      fontStyle: 'serif',
+      verifyInSmoke: true,
+    });
+
+    // 3. SettingsDialog.tsx exposes opt-in UI localization controls while keeping existing settings forms intact
+    assert.ok(
+      settingsSrc.includes('fetchUiLocalizeConfig(controller.signal)') &&
+        settingsSrc.includes('updateUiLocalizeConfig({') &&
+        settingsSrc.includes('handleSaveUiLocalize') &&
+        settingsSrc.includes('name="uiLocalizeEnabled"') &&
+        settingsSrc.includes('name="uiLocalizeVerifyInSmoke"') &&
+        settingsSrc.includes('name="uiLocalizeInclude"') &&
+        settingsSrc.includes('name="uiLocalizeFontStyle"') &&
+        settingsSrc.includes('papercup.toml [vn.ui_localize]') &&
+        settingsSrc.includes('保存 UI 汉化配置') &&
+        settingsSrc.includes('handleSaveQaEnhance') &&
+        settingsSrc.includes('handleSaveSmoke'),
+      'SettingsDialog.tsx must expose opt-in UI localization controls (uiLocalizeEnabled, uiLocalizeVerifyInSmoke, uiLocalizeInclude, uiLocalizeFontStyle) without breaking existing settings forms'
+    );
+  });
 });
 
 describe('Multi-workspace parallel sessions — helpers, X-PaperCup-Workspace routing & component contracts', () => {
@@ -1666,6 +1765,288 @@ describe('Multi-workspace parallel sessions — helpers, X-PaperCup-Workspace ro
     assert.ok(
       apiKeyDialogTag.includes('busy={isAnyWorkspaceBusy}'),
       'App.tsx must guard ApiKeyDialog with busy={isAnyWorkspaceBusy} across all parallel workspaces'
+    );
+  });
+});
+
+describe('ThinkingBlock headline extraction & Claude Desktop conversation UI contracts', () => {
+  it('returns calm fallback headlines for empty, whitespace, or markup-only thinking input', () => {
+    assert.equal(extractThinkingHeadline('', true), '正在思考…');
+    assert.equal(extractThinkingHeadline('   \r\n\t  ', true), '正在思考…');
+    assert.equal(extractThinkingHeadline('**  **\n### ', true), '正在思考…');
+
+    assert.equal(extractThinkingHeadline('', false), '已深度思考');
+    assert.equal(extractThinkingHeadline('   \r\n\t  ', false), '已深度思考');
+    assert.equal(extractThinkingHeadline('**  **\n### ', false), '已深度思考');
+  });
+
+  it('extracts the latest substantive Chinese/Japanese/English sentence while streaming and suppresses tiny trailing fragments', () => {
+    assert.equal(
+      extractThinkingHeadline('首先分析背景。正在判断所问人物及其立场的敏感性。', true),
+      '正在判断所问人物及其立场的敏感性。'
+    );
+    assert.equal(
+      extractThinkingHeadline('まず背景を確認する。次に対象スクリプトの文字コードを検証する！', true),
+      '次に対象スクリプトの文字コードを検証する！'
+    );
+    assert.equal(
+      extractThinkingHeadline(
+        'First inspect the layout. Next verify v2.1 parser encoding rules.',
+        true
+      ),
+      'Next verify v2.1 parser encoding rules.'
+    );
+
+    // Tiny trailing mid-word fragments (< 6 chars) must be ignored so the collapsed headline never flickers
+    assert.equal(
+      extractThinkingHeadline('首先分析背景。正在判断所问人物及其立场的敏感性。\n然', true),
+      '正在判断所问人物及其立场的敏感性。'
+    );
+    assert.equal(
+      extractThinkingHeadline(
+        'First inspect the layout. Next verify the encoding rules.\nThe',
+        true
+      ),
+      'Next verify the encoding rules.'
+    );
+    assert.equal(
+      extractThinkingHeadline('まず背景を確認する。文字コードを検証する。\n次', true),
+      '文字コードを検証する。'
+    );
+
+    // Fallback when every segment is shorter than 6 chars
+    assert.equal(extractThinkingHeadline('先看\n再查', true), '再查');
+  });
+
+  it('prefers explicit bold/markdown headings when completed, strips markdown markers, and clips long headlines cleanly', () => {
+    assert.equal(
+      extractThinkingHeadline('先梳理背景。\n**检查上下文压缩**\n随后核对边界。', false),
+      '检查上下文压缩'
+    );
+    assert.equal(
+      extractThinkingHeadline('**检查上下文压缩**：\n随后核对边界。', false),
+      '检查上下文压缩'
+    );
+    assert.equal(
+      extractThinkingHeadline('先梳理背景。\n### 分析步骤\n1. 读取配置。', false),
+      '分析步骤'
+    );
+    assert.equal(
+      extractThinkingHeadline('**第一步：定位资源**\n详情\n**第二步：写回验证**', false),
+      '第一步：定位资源'
+    );
+
+    // Without explicit headings, pick the first substantive sentence (skipping tiny filler) and strip markdown markers
+    assert.equal(
+      extractThinkingHeadline(
+        '嗯。\n- 检查 **ThinkingBlock** 中的 `extractThinkingHeadline` 与 __折叠状态__。再验证布局。',
+        false
+      ),
+      '检查 ThinkingBlock 中的 extractThinkingHeadline 与 折叠状态。'
+    );
+
+    // Exact 120-char boundary stays intact; > 120 chars clips with ellipsis at <= 120 chars
+    const exact120 = '测'.repeat(120);
+    assert.equal(extractThinkingHeadline(exact120, false), exact120);
+    assert.equal(extractThinkingHeadline(exact120, true), exact120);
+
+    const longText = '分析上下文压缩策略并校验边界条件与中文长句裁剪行为'.repeat(8);
+    for (const streaming of [true, false]) {
+      const clipped = extractThinkingHeadline(longText, streaming);
+      assert.ok(
+        clipped.length <= 120,
+        `Expected clipped headline <= 120 chars (streaming=${streaming}), got ${clipped.length}`
+      );
+      assert.ok(
+        clipped.endsWith('…'),
+        `Expected clipped headline to end with ellipsis (streaming=${streaming})`
+      );
+      assert.ok(
+        longText.startsWith(clipped.slice(0, -1)),
+        `Expected clipped headline prefix to match source text (streaming=${streaming})`
+      );
+    }
+  });
+
+  it('enforces ThinkingBlock, MessageItem, and ToolCallGroup static Claude Desktop UI contracts', () => {
+    const thinkingSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'chat', 'ThinkingBlock.tsx'),
+      'utf8'
+    );
+    const messageItemSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'chat', 'MessageItem.tsx'),
+      'utf8'
+    );
+    const toolCallGroupSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'chat', 'ToolCallGroup.tsx'),
+      'utf8'
+    );
+
+    // 1. ThinkingBlock: collapsed by default (never forced open while streaming), live headline + thinking dots
+    assert.equal(
+      /\bcontrolledOpen\s*:/.test(thinkingSrc),
+      false,
+      'ThinkingBlock.tsx must NOT force controlledOpen (e.g. controlledOpen: isStreaming)'
+    );
+    const thinkingDetailsTag = /<details\b[\s\S]*?>/.exec(thinkingSrc)?.[0] ?? '';
+    assert.ok(thinkingDetailsTag.length > 0, 'Expected <details> element in ThinkingBlock.tsx');
+    assert.equal(
+      /\bopen\s*=/.test(thinkingDetailsTag),
+      false,
+      'ThinkingBlock.tsx <details> must NOT bind open={isStreaming} so it stays collapsed by default'
+    );
+    assert.ok(
+      thinkingSrc.includes('useState(false)') &&
+        thinkingSrc.includes('extractThinkingHeadline(thinking, isStreaming)') &&
+        thinkingSrc.includes('pc-think-dots'),
+      'ThinkingBlock.tsx must default to collapsed and display live headline via extractThinkingHeadline + .pc-think-dots'
+    );
+
+    // 2. MessageItem: clean Claude Desktop conversation layout (no boxed CupMark header, soft user bubble,
+    //    hover-revealed bottom actions, preserving interactive cards & lightbox)
+    assert.equal(
+      /\bCupMark\b/.test(messageItemSrc),
+      false,
+      'MessageItem.tsx must NOT render a boxed CupMark avatar header in assistant replies'
+    );
+    assert.ok(
+      messageItemSrc.includes('rounded-[18px] bg-well/85') &&
+        messageItemSrc.includes('className="pc-reveal-row flex flex-col gap-2"') &&
+        messageItemSrc.includes('className="pc-reveal-row flex flex-col items-end gap-1.5"') &&
+        messageItemSrc.includes('className="pc-reveal-action"') &&
+        messageItemSrc.includes('!isStreaming && (message.content || message.timestamp)'),
+      'MessageItem.tsx must keep soft user bubble, borderless assistant flow, and hover-revealed bottom actions'
+    );
+    assert.ok(
+      messageItemSrc.includes('<CharacterRosterFormCard') &&
+        messageItemSrc.includes('<CompactionDividerCard') &&
+        messageItemSrc.includes('<ImageLightbox') &&
+        messageItemSrc.includes('<ThinkingBlock thinking={message.thinking} isStreaming={isStreaming && isThinking} />') &&
+        messageItemSrc.includes('<ToolCallGroup'),
+      'MessageItem.tsx must keep CharacterRosterFormCard, CompactionDividerCard, ImageLightbox, ThinkingBlock, and ToolCallGroup intact'
+    );
+
+    // 3. ToolCallGroup: collapsed summary by default while surfacing live running calls when collapsed
+    assert.equal(
+      /\bcontrolledOpen\s*:/.test(toolCallGroupSrc),
+      false,
+      'ToolCallGroup.tsx must NOT force controlledOpen'
+    );
+    assert.ok(
+      toolCallGroupSrc.includes('useState(false)') &&
+        toolCallGroupSrc.includes('!open && runningEntries.length > 0'),
+      'ToolCallGroup.tsx must stay collapsed by default while keeping active running entries visible'
+    );
+  });
+});
+
+describe('Live Smoke Viewport helpers, tool label & UI integration contracts', () => {
+  it('encodes workspace & cache-bust parameters in getLiveSmokeStreamUrl and maps vn_smoke_live tool display label', () => {
+    assert.equal(getToolDisplayLabel('vn_smoke_live'), '实时游戏视口');
+
+    const prevWs = getClientWorkspace();
+    try {
+      setClientWorkspace(null);
+      assert.equal(getLiveSmokeStreamUrl(), '/api/workbench/smoke/live/stream');
+      assert.equal(getLiveSmokeStreamUrl('', 's1-0'), '/api/workbench/smoke/live/stream?v=s1-0');
+
+      const cjkWs = 'E:\\视觉小说\\测试 游戏 & 1';
+      setClientWorkspace(cjkWs);
+      const expectedFromClient = `/api/workbench/smoke/live/stream?${new URLSearchParams({ workspace: cjkWs }).toString()}`;
+      assert.equal(getLiveSmokeStreamUrl(), expectedFromClient);
+
+      const expectedWithCacheBust = `/api/workbench/smoke/live/stream?${new URLSearchParams({
+        workspace: cjkWs,
+        v: 'live-123-2',
+      }).toString()}`;
+      assert.equal(getLiveSmokeStreamUrl(cjkWs, 'live-123-2'), expectedWithCacheBust);
+
+      const expectedExplicitWs = `/api/workbench/smoke/live/stream?${new URLSearchParams({
+        workspace: 'D:/VN/Game B',
+        v: '42',
+      }).toString()}`;
+      assert.equal(getLiveSmokeStreamUrl('  D:/VN/Game B  ', 42), expectedExplicitWs);
+    } finally {
+      setClientWorkspace(prevWs);
+    }
+  });
+
+  it('enforces SmokeViewportPanel, TopBar, useAgentStream, and App.tsx live smoke viewport integration & EngineeringPanel invariants', () => {
+    const panelSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'smoke', 'SmokeViewportPanel.tsx'),
+      'utf8'
+    );
+    const topBarSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'layout', 'TopBar.tsx'),
+      'utf8'
+    );
+    const streamSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'hooks', 'useAgentStream.ts'),
+      'utf8'
+    );
+    const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'App.tsx'), 'utf8');
+
+    // 1. SmokeViewportPanel.tsx contracts: live state sync, MJPEG stream, pointer/key input, PNG attach, start/stop & collapsed-panel background copy
+    assert.ok(
+      panelSrc.includes('fetchLiveSmokeState()') &&
+        panelSrc.includes('getLiveSmokeStreamUrl(activeWorkspace') &&
+        panelSrc.includes('startLiveSmoke({ mode: sourceMode })') &&
+        panelSrc.includes('stopLiveSmoke()') &&
+        panelSrc.includes('sendLiveSmokeInput({') &&
+        panelSrc.includes("dispatchPointerClick(e, 'left')") &&
+        panelSrc.includes("dispatchPointerClick(e, 'right')") &&
+        panelSrc.includes('captureLiveSmokeImageAttachment()') &&
+        panelSrc.includes('onAttachScreenshot(') &&
+        panelSrc.includes('aria-label="收起实时游戏视口"') &&
+        panelSrc.includes('收起面板仅暂停预览拉流，游戏仍在后台沙箱运行'),
+      'SmokeViewportPanel.tsx must wire live state sync, MJPEG stream, left/right click & key input, screenshot attachment, and collapsed-panel background notice'
+    );
+
+    // 2. TopBar.tsx toggle button & running indicator
+    assert.ok(
+      topBarSrc.includes('onToggleSmokeViewport && (') &&
+        topBarSrc.includes('aria-label="实时游戏视口"') &&
+        topBarSrc.includes('aria-controls={!isDesktopEngineering ? smokeDrawerId : undefined}') &&
+        topBarSrc.includes('isSmokeViewportOpen') &&
+        topBarSrc.includes('isLiveSmokeRunning'),
+      'TopBar.tsx must expose the 实时游戏视口 toggle button wired to smokeDrawerId and running indicator'
+    );
+
+    // 3. useAgentStream.ts SSE subscription & state exposure
+    assert.ok(
+      streamSrc.includes("es.addEventListener('smoke_live_state'") &&
+        streamSrc.includes('setLiveSmokeState(data)') &&
+        streamSrc.includes('liveSmokeState,') &&
+        streamSrc.includes('setLiveSmokeState,'),
+      'useAgentStream.ts must subscribe to smoke_live_state SSE events and expose liveSmokeState / setLiveSmokeState'
+    );
+
+    // 4. App.tsx collapsible desktop <aside>, mobile <Drawer id={smokeDrawerId}>, screenshot attachment wiring & preserved EngineeringPanel invariants
+    assert.ok(
+      /<aside[\s\S]*?aria-label="实时游戏视口"[\s\S]*?<SmokeViewportPanel[\s\S]*?onAttachScreenshot=\{handleAttachLiveSmokeScreenshot\}[\s\S]*?<\/aside>/.test(
+        appSrc
+      ),
+      'App.tsx must render collapsible desktop right <aside aria-label="实时游戏视口"> with SmokeViewportPanel & onAttachScreenshot={handleAttachLiveSmokeScreenshot}'
+    );
+    assert.ok(
+      /<Drawer[\s\S]*?id=\{smokeDrawerId\}[\s\S]*?<SmokeViewportPanel[\s\S]*?onAttachScreenshot=\{handleAttachLiveSmokeScreenshot\}[\s\S]*?<\/Drawer>/.test(
+        appSrc
+      ),
+      'App.tsx must render mobile <Drawer id={smokeDrawerId}> with SmokeViewportPanel & onAttachScreenshot={handleAttachLiveSmokeScreenshot}'
+    );
+    assert.ok(
+      appSrc.includes('onToggleSmokeViewport={toggleSmokeViewport}') &&
+        appSrc.includes('smokeDrawerId={smokeDrawerId}') &&
+        appSrc.includes('handleAttachLiveSmokeScreenshot'),
+      'App.tsx must wire toggleSmokeViewport, smokeDrawerId, and handleAttachLiveSmokeScreenshot'
+    );
+    // Preserved EngineeringPanel invariants in both desktop <aside> and mobile <Drawer>
+    assert.ok(
+      /<aside[\s\S]*?<EngineeringPanel[\s\S]*?workbenchState=\{workbenchState\}[\s\S]*?<\/aside>/.test(appSrc) &&
+        /<Drawer[\s\S]*?id=\{engineeringDrawerId\}[\s\S]*?<EngineeringPanel[\s\S]*?workbenchState=\{workbenchState\}[\s\S]*?<\/Drawer>/.test(
+          appSrc
+        ),
+      'App.tsx must preserve <EngineeringPanel workbenchState={workbenchState} /> in both desktop <aside> and mobile <Drawer>'
     );
   });
 });

@@ -24,3 +24,20 @@ serve(
     });
   }
 );
+
+const cleanupLiveSmoke = () => {
+  try {
+    agentService.disposeLiveSmokeSessions();
+  } catch {
+    // ignore shutdown cleanup errors
+  }
+};
+process.once('exit', cleanupLiveSmoke);
+process.once('SIGINT', () => {
+  cleanupLiveSmoke();
+  process.exit(0);
+});
+process.once('SIGTERM', () => {
+  cleanupLiveSmoke();
+  process.exit(0);
+});

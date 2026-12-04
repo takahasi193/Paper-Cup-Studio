@@ -1569,6 +1569,52 @@ export async function updateQaEnhanceConfig(
   return res.json();
 }
 
+export type UiLocalizeFontStyle = 'sans' | 'serif' | 'round';
+
+export interface UiLocalizeConfig {
+  enabled: boolean;
+  include: string;
+  fontStyle: UiLocalizeFontStyle;
+  verifyInSmoke: boolean;
+}
+
+export interface UiLocalizeWorkspaceOverride {
+  enabled?: boolean;
+  include?: string;
+  fontStyle?: UiLocalizeFontStyle;
+  verifyInSmoke?: boolean;
+}
+
+export interface UiLocalizeConfigState {
+  global: UiLocalizeConfig;
+  workspaceOverride: UiLocalizeWorkspaceOverride | null;
+  effective: UiLocalizeConfig;
+}
+
+export async function fetchUiLocalizeConfig(signal?: AbortSignal): Promise<UiLocalizeConfigState> {
+  const res = await apiFetch('/api/ui-localize/config', { signal });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '读取 UI 美术汉化配置失败' }));
+    throw new Error(err.error || '读取 UI 美术汉化配置失败');
+  }
+  return res.json();
+}
+
+export async function updateUiLocalizeConfig(
+  payload: Partial<UiLocalizeConfig>
+): Promise<UiLocalizeConfigState & { ok: boolean }> {
+  const res = await apiFetch('/api/ui-localize/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '保存 UI 美术汉化配置失败' }));
+    throw new Error(err.error || '保存 UI 美术汉化配置失败');
+  }
+  return res.json();
+}
+
 export async function fetchChatForms(
   signal?: AbortSignal
 ): Promise<{ forms: ChatFormRecord[]; roster: unknown }> {
@@ -2050,6 +2096,152 @@ export async function runWorkbenchSmokeTest(params: {
     body: JSON.stringify(params),
   });
   return readApiResponse(res, '运行真机冒烟失败');
+}
+
+export type LiveSmokeStatus = 'idle' | 'starting' | 'running' | 'exited' | 'error';
+export type LiveSmokeSourceMode = 'auto' | 'patched' | 'raw';
+export type LiveSmokeKeyName =
+  | 'enter'
+  | 'space'
+  | 'escape'
+  | 'ctrl'
+  | 'up'
+  | 'down'
+  | 'left'
+  | 'right'
+  | 'tab'
+  | 'backspace';
+
+export interface LiveSmokeState {
+  sessionId: string | null;
+  status: LiveSmokeStatus;
+  mode: 'patched' | 'raw' | null;
+  exeRel: string | null;
+  windowTitle: string | null;
+  pid: number | null;
+  width: number;
+  height: number;
+  captureMethod: string | null;
+  frameSeq: number;
+  lastFrameAt: string | null;
+  startedAt: string | null;
+  error: string | null;
+  viewerCount: number;
+  pausedStream: boolean;
+}
+
+export type LiveSmokeInputAction =
+  | {
+      type: 'click';
+      xNorm: number;
+      yNorm: number;
+      button?: 'left' | 'right';
+      foreground?: boolean;
+    }
+  | {
+      type: 'key';
+      key: LiveSmokeKeyName;
+      foreground?: boolean;
+    }
+  | {
+      type: 'capture';
+    };
+
+export function getLiveSmokeStreamUrl(workspace?: string | null, cacheBust?: string | number): string {
+  const target = (workspace ?? clientWorkspace ?? '').trim();
+  const params = new URLSearchParams();
+  if (target) params.set('workspace', target);
+  if (cacheBust !== undefined) params.set('v', String(cacheBust));
+  const qs = params.toString();
+  return qs ? `/api/workbench/smoke/live/stream?${qs}` : '/api/workbench/smoke/live/stream';
+}
+
+export async function fetchLiveSmokeState(): Promise<{ ok: boolean; state: LiveSmokeState }> {
+  const res = await apiFetch('/api/workbench/smoke/live/state');
+  return readApiResponse(res, '获取实时游戏视口状态失败');
+}
+
+export async function startLiveSmoke(params: {
+  mode?: LiveSmokeSourceMode;
+  exe?: string;
+} = {}): Promise<{ ok: boolean; state: LiveSmokeState }> {
+  const res = await apiFetch('/api/workbench/smoke/live/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return readApiResponse(res, '启动实时游戏视口失败');
+}
+
+export async function stopLiveSmoke(): Promise<{ ok: boolean; state: LiveSmokeState }> {
+  const res = await apiFetch('/api/workbench/smoke/live/stop', {
+    method: 'POST',
+  });
+  return readApiResponse(res, '停止实时游戏视口失败');
+}
+
+export async function sendLiveSmokeInput(
+  action: LiveSmokeInputAction
+): Promise<{ ok: boolean; state: LiveSmokeState }> {
+  const res = await apiFetch('/api/workbench/smoke/live/input', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(action),
+  });
+  return readApiResponse(res, '向实时游戏窗口发送操作失败');
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export async function captureLiveSmokeImageAttachment(): Promise<{
+  attachment: ChatImageAttachment;
+  seq: number;
+  width: number;
+  height: number;
+  captureMethod: string;
+}> {
+  const res = await apiFetch('/api/workbench/smoke/live/frame?fresh=1&format=png');
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    let msg = '抓取实时游戏截图失败';
+    try {
+      const parsed = JSON.parse(errText);
+      if (parsed?.error) msg = String(parsed.error);
+    } catch {
+      if (errText.trim()) msg = errText.trim();
+    }
+    throw new Error(msg);
+  }
+  const buf = await res.arrayBuffer();
+  const rawMime = (res.headers.get('Content-Type') || 'image/png').split(';')[0].trim().toLowerCase();
+  const mimeType: SupportedImageMimeType =
+    rawMime === 'image/jpeg' || rawMime === 'image/webp' || rawMime === 'image/gif'
+      ? rawMime
+      : 'image/png';
+  const seq = Number(res.headers.get('X-Frame-Seq') || 0);
+  const width = Number(res.headers.get('X-Frame-Width') || 0);
+  const height = Number(res.headers.get('X-Frame-Height') || 0);
+  const captureMethod = res.headers.get('X-Capture-Method') || 'unknown';
+  const ext = mimeType === 'image/jpeg' ? 'jpg' : 'png';
+  return {
+    attachment: {
+      data: arrayBufferToBase64(buf),
+      mimeType,
+      name: `smoke-live-${seq || Date.now()}.${ext}`,
+    },
+    seq,
+    width,
+    height,
+    captureMethod,
+  };
 }
 
 export async function buildWorkbenchReleaseZip(): Promise<{

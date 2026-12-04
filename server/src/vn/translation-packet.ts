@@ -12,7 +12,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { CharacterRosterEntry, LocalizationProfile, PersonaCard } from './profile.js';
-import { buildControlPattern, qaReport, stripControls, type QaFinding } from './qa.js';
+import { buildControlPattern, isReflowableRpgMakerRowId, qaReport, stripControls, type QaFinding } from './qa.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
 export type TranslationRoute = 'pending' | 'tm_cache' | 'local_mt' | 'cloud_escalated';
@@ -589,6 +589,7 @@ export function reassembleUnit(
 
   const report = qaReport(unit.originalSource, finalTarget, profile, glossary, {
     controlPattern: options?.controlPattern,
+    allowLineReflow: isReflowableRpgMakerRowId(unit.id, options?.controlPattern),
   });
   const findings = [...report.findings];
 
@@ -644,6 +645,7 @@ export class TranslationMemoryCache {
     const finalTarget = wrapWithEnvelope(innerTarget, unit.envelope);
     const report = qaReport(unit.originalSource, finalTarget, profile, glossary, {
       controlPattern,
+      allowLineReflow: isReflowableRpgMakerRowId(unit.id, controlPattern),
     });
     if (report.blocked) return null;
     if (!PLACEHOLDER_RESIDUAL_RE.test(unit.originalSource) && PLACEHOLDER_RESIDUAL_RE.test(finalTarget)) {
@@ -709,7 +711,10 @@ export class TranslationMemoryCache {
         route: 'tm_cache',
         finalTarget: target,
       };
-      const rep = qaReport(source, target, profile, glossary, { controlPattern });
+      const rep = qaReport(source, target, profile, glossary, {
+        controlPattern,
+        allowLineReflow: isReflowableRpgMakerRowId(unit.id, controlPattern),
+      });
       if (!rep.blocked) {
         this.remember(unit, target);
       }

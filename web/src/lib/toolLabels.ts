@@ -27,6 +27,7 @@ const TOOL_LABELS: Record<string, string> = {
   vn_merge: '合并批次并 QA',
   vn_writeback: '生成汉化补丁',
   vn_smoke_test: '补丁冒烟测试',
+  vn_smoke_live: '实时游戏视口',
   vn_translate_batches: '批量翻译',
   vn_post_qa_parallel: '并行 QA 与角色审校',
   delegate_task: '委派子代理',

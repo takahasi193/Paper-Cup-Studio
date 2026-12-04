@@ -17,6 +17,7 @@ import {
   NO_UNPACKER_KINDS,
   NSA_MANIFEST,
   PEZIP_MANIFEST,
+  RGSS_MANIFEST,
   RPA_MANIFEST,
   SKILL_MANIFEST,
   XP3_MANIFEST,
@@ -27,6 +28,7 @@ import {
   loadProjectHarnessEngineJson,
   repackNsa,
   repackPeZip,
+  repackRgss,
   repackRpa,
   repackXp3,
   resolveEngineJson,
@@ -38,11 +40,28 @@ import {
   staysInside,
   unpackNsa,
   unpackPeZip,
+  unpackRgss,
   unpackRpa,
   unpackXp3,
   type EngineFingerprintHint,
 } from './archives.js';
 import { inspectGameAdapters, resolveWorkspaceGameAdapter } from './adapter.js';
+import { detectRgssProject, RgssAmbiguousRootError } from './rgss.js';
+import {
+  UnityAmbiguousRootError,
+  detectUnityProject,
+  formatUnityDetectionLines,
+} from './unity.js';
+import {
+  RPGMAKER_ARCHIVE_KIND,
+  RpgMakerAmbiguousRootError,
+  buildRpgMakerPatchBundle,
+  detectPackedRpgMakerHint,
+  detectRpgMakerProject,
+  extractRpgMakerToWorkspace,
+  isRpgMakerEngine,
+  unpackRpgMakerEncryptedUiImages,
+} from './rpgmaker.js';
 import {
   APPLY_REL,
   PlanConfig,
@@ -99,6 +118,7 @@ import {
 } from './roster.js';
 import { getSmokeConfigState, readPreTranslateSmokeRecord, readSmokeReport } from './smoke-config.js';
 import { getQaEnhanceConfigState } from './qa-enhance-config.js';
+import { getUiLocalizeConfigState, hasPopulatedUiLocalizeManifest } from './ui-localize-config.js';
 import { hasPopulatedWorkspacePersonaFile, readStoryTreeFile } from './persona-builder.js';
 import {
   resolveActiveCustomSkillForPreTranslateSmoke,
@@ -223,7 +243,7 @@ function claimUnpackDir(outDir: string, srcArchive: string): Set<string> {
   if (!fs.statSync(outDir).isDirectory()) throw new VnDispatchError(`解包目标不是目录：${outDir}`);
   const entries = fs.readdirSync(outDir);
   if (!entries.length) return new Set();
-  for (const mName of [SKILL_MANIFEST, COMPOSE_MANIFEST, RPA_MANIFEST, XP3_MANIFEST, PEZIP_MANIFEST, NSA_MANIFEST]) {
+  for (const mName of [SKILL_MANIFEST, COMPOSE_MANIFEST, RPA_MANIFEST, XP3_MANIFEST, PEZIP_MANIFEST, NSA_MANIFEST, RGSS_MANIFEST]) {
     const mp = path.join(outDir, mName);
     if (!isSymlinkPath(mp) && fs.existsSync(mp) && fs.statSync(mp).isFile()) {
       try {
@@ -234,7 +254,9 @@ function claimUnpackDir(outDir: string, srcArchive: string): Set<string> {
         }
         const files = Array.isArray(data.files)
           ? (data.files as Array<Record<string, unknown>>).map((f) => String(f.name || '')).filter(Boolean)
-          : [];
+          : Array.isArray(data.entries)
+            ? (data.entries as Array<Record<string, unknown>>).map((e) => String(e.path || e.name || '')).filter(Boolean)
+            : [];
         return new Set(files);
       } catch (err) {
         if (err instanceof VnDispatchError) throw err;
@@ -308,6 +330,12 @@ const ENGINE_DISPLAY_NAMES: Record<string, string> = {
   yuris: 'YU-RIS',
   qlie: 'QLIE',
   alicesoft: 'AliceSoft System 4',
+  'rpgmaker-mv': 'RPG Maker MV',
+  'rpgmaker-mz': 'RPG Maker MZ',
+  'rpgmaker-xp': 'RPG Maker XP',
+  'rpgmaker-vx': 'RPG Maker VX',
+  'rpgmaker-vxace': 'RPG Maker VX Ace',
+  'rpgmaker-packed': 'RPG Maker (Packed / Encrypted NW.js)',
 };
 
 export interface VnEngineSummary {
@@ -419,7 +447,70 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     }
   }
 
-  if (!hits.length && !projDirectReady && !dynamicDirectDetections.length) lines.push('未识别到封包。');
+  let rpgmRaw: ReturnType<typeof detectRpgMakerProject> = null;
+  let rpgmAmbiguousRoots: string[] | null = null;
+  try {
+    rpgmRaw = detectRpgMakerProject(workspace);
+  } catch (err) {
+    if (err instanceof RpgMakerAmbiguousRootError) {
+      rpgmAmbiguousRoots = err.candidates;
+    } else {
+      throw err;
+    }
+  }
+  const rpgmDet =
+    rpgmRaw &&
+    (!filterEngine || filterEngine === rpgmRaw.engine || filterEngine === 'rpgmaker')
+      ? rpgmRaw
+      : null;
+
+  let rgssRaw: ReturnType<typeof detectRgssProject> = null;
+  let rgssAmbiguousRoots: string[] | null = null;
+  if (!rpgmDet && !rpgmAmbiguousRoots) {
+    try {
+      rgssRaw = detectRgssProject(workspace);
+    } catch (err) {
+      if (err instanceof RgssAmbiguousRootError) {
+        rgssAmbiguousRoots = err.candidates;
+      } else {
+        throw err;
+      }
+    }
+  }
+  const rgssDet =
+    rgssRaw &&
+    (!filterEngine || filterEngine === rgssRaw.engine || filterEngine === 'rpgmaker' || filterEngine === 'rgss')
+      ? rgssRaw
+      : null;
+
+  let unityRaw: ReturnType<typeof detectUnityProject> = null;
+  let unityAmbiguousRoots: string[] | null = null;
+  if (!rpgmDet && !rpgmAmbiguousRoots && !rgssDet && !rgssAmbiguousRoots) {
+    try {
+      unityRaw = detectUnityProject(workspace);
+    } catch (err) {
+      if (err instanceof UnityAmbiguousRootError) {
+        unityAmbiguousRoots = err.candidates;
+      } else {
+        throw err;
+      }
+    }
+  }
+  const unityDet = unityRaw && (!filterEngine || filterEngine === 'unity') ? unityRaw : null;
+
+  if (
+    !hits.length &&
+    !projDirectReady &&
+    !dynamicDirectDetections.length &&
+    !rpgmDet &&
+    !rgssDet &&
+    !unityDet &&
+    !rpgmAmbiguousRoots &&
+    !rgssAmbiguousRoots &&
+    !unityAmbiguousRoots
+  ) {
+    lines.push('未识别到封包。');
+  }
 
   for (const hit of hits) {
     const version = hit.version || '-';
@@ -476,6 +567,91 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     }
   }
 
+  if (rpgmAmbiguousRoots) {
+    lines.push(
+      `rpgmaker_ambiguous_roots  发现多个 RPG Maker 游戏目录候选：[${rpgmAmbiguousRoots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`
+    );
+  }
+  if (rgssAmbiguousRoots) {
+    lines.push(
+      `rgss_ambiguous_roots  发现多个 RPG Maker (RGSS) 游戏目录候选：[${rgssAmbiguousRoots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`
+    );
+  }
+  if (unityAmbiguousRoots) {
+    lines.push(
+      `unity_ambiguous_roots  发现多个 Unity 游戏目录候选：[${unityAmbiguousRoots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`
+    );
+  }
+
+  if (rpgmDet) {
+    lines.push(
+      `${rpgmDet.engine}  ${RPGMAKER_ARCHIVE_KIND}  ${rpgmDet.variant}  ${rpgmDet.dataDirRel}  ready  builtin json (skip vn_unpack -> vn_adapter_verify -> vn_adapter_run(action="extract") / vn_classify -> vn_smoke_test(preTranslateProbe=true))`
+    );
+    const metaBits: string[] = [
+      ...(rpgmDet.gameRootRel !== '.' ? [`gameRoot=${rpgmDet.gameRootRel}`] : []),
+      `maps=${rpgmDet.mapFileCount}`,
+      ...(rpgmDet.startMapId !== null ? [`startMapId=${rpgmDet.startMapId}`] : []),
+      ...(rpgmDet.defaultExe ? [`exe=${rpgmDet.defaultExe}`] : []),
+      ...(rpgmDet.mainFontFilename ? [`mainFont=${rpgmDet.mainFontFilename}`] : []),
+      ...(rpgmDet.fallbackFonts ? [`fallbackFonts=${rpgmDet.fallbackFonts}`] : []),
+    ];
+    if (metaBits.length) {
+      lines.push(`rpgmaker_meta  ${metaBits.join('  ')}`);
+    }
+    if (rpgmDet.hasEncryptedImages || rpgmDet.hasEncryptedAudio) {
+      const uiCryptoHint =
+        rpgmDet.hasEncryptedImages && rpgmDet.hasEncryptionKey
+          ? '（明文 data/*.json 文本本地化不受影响；如需 UI 美术汉化可直接调用 vn_unpack 透明解密 .rpgmvp/.png_ 至 .papercup/tmp/unpacked/rpgmaker_img/，构包时自动再加密）'
+          : '（明文 data/*.json 文本本地化不受影响；仅图片/音频资源受加密）';
+      lines.push(
+        `rpgmaker_crypto  encryptedImages=${rpgmDet.hasEncryptedImages}  encryptedAudio=${rpgmDet.hasEncryptedAudio}  hasKeyInSystemJson=${rpgmDet.hasEncryptionKey}${uiCryptoHint}`
+      );
+    }
+    if (rpgmDet.woffFontFiles.length > 0) {
+      lines.push(
+        `rpgmaker_woff_fonts  ${rpgmDet.woffFontFiles.join(', ')}（MZ 写回时会自动补齐 System.json advanced.fallbackFonts 中文字体回退栈）`
+      );
+    }
+    const pc = rpgmDet.pluginClues;
+    if (
+      pc.pluginsWithNonAsciiParams.length > 0 ||
+      pc.pluginCommandNonAsciiCount > 0 ||
+      pc.inlineScriptNonAsciiCount > 0
+    ) {
+      const pList = pc.pluginsWithNonAsciiParams
+        .slice(0, 6)
+        .map((p) => `${p.name}(${p.nonAsciiParamCount})`)
+        .join(', ');
+      lines.push(
+        `rpgmaker_plugin_clues  enabledPlugins=${pc.enabledPluginCount}  nonAsciiParamPlugins=${pc.pluginsWithNonAsciiParams.length}${pList ? ` [${pList}]` : ''}  nonAsciiPluginCmds=${pc.pluginCommandNonAsciiCount}  nonAsciiInlineScripts=${pc.inlineScriptNonAsciiCount}（默认安全跳过未知插件/JS，无需全量正则扫描 js/libs/ 压缩库；若冒烟发现插件文本未译可写工作区 v2 adapter 覆盖）`
+      );
+    }
+  }
+
+  if (rgssDet) {
+    if (rgssDet.layout === 'loose') {
+      lines.push(
+        `${rgssDet.engine}  rgss-loose  rgss${rgssDet.rgssVersion}  ${rgssDet.dataDirRel || 'Data'}  ready  loose Ruby Marshal (vn_oss_tool(action="decode", tool="rvpacker-txt-rs") -> vn_classify -> vn_oss_tool(action="insert", tool="rvpacker-txt-rs"))`
+      );
+    } else {
+      lines.push(
+        `rgss_pipeline  ${rgssDet.engine} (${rgssDet.displayName})  archive=${rgssDet.archiveRel}（RGSS 封包优先级高于散文件；请先 vn_unpack 解包 -> vn_oss_tool(action="decode", tool="rvpacker-txt-rs") -> 翻译 -> vn_oss_tool(action="insert", tool="rvpacker-txt-rs") -> vn_repack / vn_writeback 重打包封包）`
+      );
+    }
+    const fontHint = rgssDet.supportsLocalFontsDir
+      ? rgssDet.bundledFontFiles.length > 0
+        ? `fonts=[${rgssDet.bundledFontFiles.join(', ')}]（缺字可调用 vn_patch_font）`
+        : '支持 Fonts/ 随附字体（若缺中文字形需在 Scripts 中确认 Font.default_name 或随附中文字体）'
+      : 'RGSS1/2 不自动加载本地 Fonts/ 目录，依赖宿主机中文字体与 Font.default_name 设置';
+    lines.push(
+      `rgss_meta  ${rgssDet.gameRootRel !== '.' ? `gameRoot=${rgssDet.gameRootRel}  ` : ''}title=${rgssDet.gameTitle || '-'}  dll=${rgssDet.libraryDll || '-'}  exe=${rgssDet.defaultExe || '-'}  ${fontHint}`
+    );
+  }
+
+  if (unityDet) {
+    lines.push(...formatUnityDetectionLines(unityDet));
+  }
+
   if (scan.unknownTotal > 0) {
     if (hits.length || projDirectReady || dynamicDirectDetections.length) lines.push('');
     for (const item of scan.unknown) {
@@ -490,6 +666,17 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
   }
 
   let engineHints = detectEngineFingerprintHints(scan);
+  if (!rpgmDet) {
+    const packedRpgm = detectPackedRpgMakerHint(workspace);
+    if (packedRpgm) {
+      engineHints.push({
+        engine: 'rpgmaker-packed',
+        displayName: ENGINE_DISPLAY_NAMES['rpgmaker-packed'] ?? 'RPG Maker (Packed / Encrypted NW.js)',
+        confidence: 'high',
+        evidence: [...packedRpgm.evidence, packedRpgm.reason],
+      });
+    }
+  }
   const locSection = readWorkspaceTomlSection(workspace, 'vn.localization');
   const declaredRaw = typeof locSection?.engine === 'string' ? locSection.engine.trim() : '';
   const declared = declaredRaw.toLowerCase();
@@ -532,7 +719,8 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     }
   }
 
-  const noPrimaryEngine = !hits.length && !projDirectReady && !dynamicDirectDetections.length;
+  const noPrimaryEngine =
+    !hits.length && !projDirectReady && !dynamicDirectDetections.length && !rpgmDet && !rgssDet && !unityDet;
   if (noPrimaryEngine || engineHints.length > 0) {
     const researchDir = resolveWorkspacePaths(workspace).researchDir;
     if (!isSymlinkPath(researchDir) && fs.existsSync(researchDir)) {
@@ -622,6 +810,24 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
   }
 
   try {
+    const matchedV2 = resolveWorkspaceGameAdapter(workspace, { homeDir });
+    if (
+      matchedV2 &&
+      matchedV2.kind === 'v2' &&
+      (!filterEngine || matchedV2.engine === filterEngine || matchedV2.name === filterEngine)
+    ) {
+      lines.push('');
+      lines.push('已匹配 v2 GameAdapter（可直接跳过解包执行 vn_adapter_verify -> vn_adapter_run）：');
+      lines.push(
+        `- ${matchedV2.name}  engine=${matchedV2.engine}  tier=${matchedV2.tier}  verified=${matchedV2.verified}  (vn_adapter_verify -> vn_adapter_run(action="extract") -> vn_adapter_run(action="build_patch"))`
+      );
+    }
+  } catch (err) {
+    lines.push('');
+    lines.push(`v2 GameAdapter 校验提示：${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  try {
     const ossReadiness = listHeadlessOssToolReadiness(homeDir);
     lines.push('');
     lines.push('OSS 工具就绪状态（可通过 vn_oss_tool 调用）：');
@@ -635,7 +841,10 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
   }
 
   const primaryEngineRaw =
-    hits[0]?.engine ?? (projDirectReady ? projEngName : dynamicDirectDetections[0]?.engine ?? '');
+    hits[0]?.engine ??
+    (projDirectReady
+      ? projEngName
+      : dynamicDirectDetections[0]?.engine ?? rpgmDet?.engine ?? rgssDet?.engine ?? unityDet?.engine ?? '');
   const engineId = primaryEngineRaw ? primaryEngineRaw.trim().toLowerCase() : null;
   const engineName = engineId ? ENGINE_DISPLAY_NAMES[engineId] ?? engineId : null;
   return {
@@ -792,6 +1001,24 @@ export function getVnStatus(cwd: string, options?: { homeDir?: string | null }):
     }
   }
 
+  const uiLocalizeState = getUiLocalizeConfigState(workspace, homeDir);
+  const uiLocalizeReady = hasPopulatedUiLocalizeManifest(workspace);
+  if (uiLocalizeState.effective.enabled || uiLocalizeReady.ready) {
+    const uiCfg = uiLocalizeState.effective;
+    if (uiCfg.enabled) {
+      const readinessNote = uiLocalizeReady.ready
+        ? `已就绪 ${uiLocalizeReady.manifestRel}（${uiLocalizeReady.entryCount} 张汉化 UI 资源，构包/冒烟自动合并）`
+        : `尚未生成 ${uiLocalizeReady.manifestRel}（请在逆向解包后、冒烟测试前使用内置技能 vn-ui-localize 完成 UI 美术汉化并 stage 生成清单）`;
+      lines.push(
+        `UI 美术汉化：已启用（include=${uiCfg.include || 'all'}，fontStyle=${uiCfg.fontStyle}，verifyInSmoke=${uiCfg.verifyInSmoke}）；${readinessNote}`
+      );
+    } else {
+      lines.push(
+        `UI 美术汉化：未启用（检测到已有 ${uiLocalizeReady.manifestRel}，共 ${uiLocalizeReady.entryCount} 张资源，构包时仍会自动合并）`
+      );
+    }
+  }
+
   const acc = acceptanceState(workspace, profile, memory);
   lines.push(`验收：${acc.state === 'accepted' ? '已验收' : acc.state === 'stale' ? '已过期' : acc.state === 'invalid' ? '记录损坏' : '未验收'}`);
 
@@ -913,6 +1140,28 @@ export async function unpackVnArchives(
     if (directSkipped > 0 && availableHits.length === 0) {
       throw new VnDispatchError('检测到 direct 直抽/直写技能，无需运行 vn_unpack，请直接调用 vn_classify。');
     }
+    const rpgm = detectRpgMakerProject(workspace, { scanPluginClues: false });
+    if (
+      rpgm &&
+      (!engineArg || engineArg === rpgm.engine || engineArg === 'rpgmaker' || engineArg === RPGMAKER_ARCHIVE_KIND) &&
+      rpgm.hasEncryptedImages &&
+      rpgm.hasEncryptionKey
+    ) {
+      const wsPathsLocal = resolveWorkspacePaths(workspace);
+      let outDir = path.join(wsPathsLocal.unpackedDir, 'rpgmaker_img');
+      if (destArg) {
+        const customDest = insideWorkspace(workspace, destArg);
+        if (!customDest) {
+          throw new VnDispatchError(`解包目标目录必须在工作区内：${destArg}`);
+        }
+        outDir = customDest;
+      }
+      const res = unpackRpgMakerEncryptedUiImages(workspace, outDir);
+      return [
+        `已透明解密 ${rpgm.displayName} 加密图片资源：${res.unpackedCount} 张 PNG -> ${displayRel(res.unpackedDir, workspace)}${res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 个非标准/超限文件）` : ''}`,
+        `后续可直接用内置技能 vn-ui-localize 扫描 ${displayRel(res.unpackedDir, workspace)}，构包（vn_writeback）时会自动重新加密为 ${rpgm.variant === 'mz' ? '.png_' : '.rpgmvp'}。`,
+      ].join('\n');
+    }
     throw new VnDispatchError(
       buildUnpackNoMatchGuidance({
         availableHits,
@@ -953,6 +1202,9 @@ export async function unpackVnArchives(
       names = unpackPeZip(src, outDir);
     } else if (!useOverrideSkill && hit.kind === 'nsa') {
       names = unpackNsa(src, outDir);
+    } else if (!useOverrideSkill && hit.kind === 'rgss') {
+      unpackRgss(src, outDir);
+      names = collectedNamesInUnpacked(outDir, RGSS_MANIFEST);
     } else {
       const binding = overrideBinding;
       if (binding.state === 'mismatch') throw new VnDispatchError(`${hit.engine} 的技能与画像哈希不一致，拒绝解包。`);
@@ -1043,6 +1295,8 @@ export async function repackVnArchives(
       repackPeZip(rootDir, target);
     } else if (mName === NSA_MANIFEST) {
       repackNsa(rootDir, target);
+    } else if (mName === RGSS_MANIFEST) {
+      repackRgss(rootDir, target);
     }
     lines.push(`已写出 ${rootDir} -> ${target}`);
     lines.push(`原包未改动：${original}`);
@@ -1084,6 +1338,28 @@ export async function classifyVnScripts(
       }
       if (directCandidate) {
         unpackedArg = String(directCandidate.direct_root || '.').trim() || '.';
+      } else if (
+        !rawUnpacked &&
+        (!options.engine || isRpgMakerEngine(options.engine) || options.engine.trim().toLowerCase() === 'rpgmaker')
+      ) {
+        const rpgm = detectRpgMakerProject(workspace, { scanPluginClues: false });
+        if (rpgm) {
+          const outChecked = insideWorkspace(workspace, outArg);
+          if (!outChecked) throw new VnDispatchError('输出目录必须在工作区内。');
+          const extracted = extractRpgMakerToWorkspace(workspace, {
+            outDir: outArg,
+            reportDest: options.report || null,
+          });
+          const lines = [
+            `分类完成：引擎 ${extracted.engine}（${extracted.detection.displayName}）；剧情 ${extracted.scenarioRows.length} 条；界面 ${extracted.uiRows.length} 条。`,
+            `剧情：${displayRel(extracted.scenarioPath, workspace)}`,
+            `界面：${displayRel(extracted.uiPath, workspace)}`,
+            `清单：${displayRel(extracted.manifestPath, workspace)}`,
+          ];
+          if (options.report) lines.push(`报告：${displayRel(path.resolve(workspace, options.report), workspace)}`);
+          if (extracted.warnings.length) lines.push('警告：', ...extracted.warnings.map((w) => `- ${w}`));
+          return lines.join('\n');
+        }
       }
     }
   }
@@ -1912,6 +2188,24 @@ export async function writebackVnCopy(
   const workspace = ctx.workspace;
   const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
   const { profile, memory } = requireReadyLocalization(workspace, homeDir);
+  const wsPaths = resolveWorkspacePaths(workspace);
+  const manifestEngine = String(readManifest(workspace)?.engine || '').trim().toLowerCase();
+  const hasExplicitUnpacked = Boolean(options.unpacked && options.unpacked.trim());
+  const hasDefaultUnpacked =
+    !isSymlinkPath(wsPaths.unpackedDir) &&
+    fs.existsSync(wsPaths.unpackedDir) &&
+    fs.statSync(wsPaths.unpackedDir).isDirectory();
+  if (
+    !hasExplicitUnpacked &&
+    (isRpgMakerEngine(manifestEngine) ||
+      (!hasDefaultUnpacked && Boolean(detectRpgMakerProject(workspace, { scanPluginClues: false }))))
+  ) {
+    const outcome = buildRpgMakerPatchBundle(workspace, profile, memory, {
+      dest: options.dest || null,
+      force: Boolean(options.force),
+    });
+    return { ok: true, ...outcome };
+  }
   const outcome = await buildPatchBundle(workspace, profile, memory, {
     homeDir,
     dest: options.dest || null,
@@ -1940,6 +2234,8 @@ export async function runVnSmokeTest(
     maxScreenshots?: number;
     useLocaleEmulator?: boolean;
     skipVision?: boolean;
+    verifyUiLocalization?: boolean;
+    strictSilent?: boolean;
     driver?: SmokeExecutionDriver;
     vision?: SmokeVisionBridge;
   } = {},
@@ -1995,6 +2291,10 @@ export async function runVnSmokeTest(
     maxScreenshots: options.maxScreenshots,
     useLocaleEmulator: options.useLocaleEmulator,
     skipVision: options.skipVision,
+    ...(typeof options.verifyUiLocalization === 'boolean'
+      ? { verifyUiLocalization: options.verifyUiLocalization }
+      : {}),
+    ...(typeof options.strictSilent === 'boolean' ? { strictSilent: options.strictSilent } : {}),
     driver: options.driver,
     vision: options.vision,
     signal,
@@ -2279,7 +2579,15 @@ export async function patchWorkspaceFont(
           }
           installRel = explicitInstallRel;
         } else {
-          installRel = explicitInstallRel || relInWs;
+          if (
+            explicitInstallRel &&
+            relInWs.toLowerCase().endsWith(`/${explicitInstallRel.toLowerCase()}`) &&
+            !fs.existsSync(path.join(workspace, ...explicitInstallRel.split('/')))
+          ) {
+            installRel = relInWs;
+          } else {
+            installRel = explicitInstallRel || relInWs;
+          }
         }
         resolvedBase = inside;
       } else if (path.isAbsolute(explicitBase)) {

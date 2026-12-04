@@ -704,6 +704,45 @@
     flex: none;
   }
 
+  /* Claude-style subtle warm dual-dot thinking glyph */
+  .pc-think-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+  }
+
+  .pc-think-dots > span {
+    display: block;
+    inline-size: 3.5px;
+    block-size: 3.5px;
+    border-radius: 999px;
+    background-color: var(--string);
+    animation: pc-think-pulse 1.35s ease-in-out infinite;
+  }
+
+  .pc-think-dots > span:nth-child(2) {
+    animation-delay: 0.28s;
+  }
+
+  @keyframes pc-think-pulse {
+    0%, 100% {
+      opacity: 0.28;
+      transform: scale(0.82);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.1);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pc-think-dots > span {
+      animation: none;
+      opacity: 0.85;
+    }
+  }
+
   /* Native Modal <dialog> Top-Layer (entry/exit animated via GSAP) */
   .pc-dialog {
     --dialog-backdrop: 0;

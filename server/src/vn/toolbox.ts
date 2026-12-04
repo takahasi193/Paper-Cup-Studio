@@ -118,7 +118,7 @@ export interface ExtractZipResult {
 }
 
 export interface HostToolProbe {
-  id: 'python' | 'fonttools' | 'mingw-x86' | 'mingw-x64';
+  id: 'python' | 'fonttools' | 'unitypy' | 'mingw-x86' | 'mingw-x64';
   available: boolean;
   path?: string;
   version?: string;
@@ -128,6 +128,7 @@ export interface HostToolProbe {
 export interface HostToolingProbeReport {
   checkedAt: string;
   probes: HostToolProbe[];
+  optionalProbes?: HostToolProbe[];
 }
 
 export const CURATED_VN_TOOLS: readonly CuratedVnTool[] = Object.freeze([
@@ -224,6 +225,61 @@ export const CURATED_VN_TOOLS: readonly CuratedVnTool[] = Object.freeze([
     tags: ['renpy', 'rpyc', 'decompile', 'script', 'python'],
   },
   {
+    id: 'rvpacker-txt-rs',
+    name: 'rvpacker-txt-rs (RPG Maker XP/VX/VX Ace CLI)',
+    kind: 'downloadable',
+    description:
+      'Headless Rust CLI to extract & write back RPG Maker XP (.rxdata), VX (.rvdata), VX Ace (.rvdata2), and RM2k/2k3 Ruby Marshal / binary data into structured `.txt` files.',
+    repo: 'RPG-Maker-Translation-Tools/rvpacker-txt-rs',
+    homepage: 'https://github.com/RPG-Maker-Translation-Tools/rvpacker-txt-rs',
+    releaseAssetPattern: '(?:windows|win64|x86_64.*windows).*\\.(?:zip|exe)$',
+    tags: ['rpgmaker', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 'rxdata', 'rvdata', 'rvdata2', 'extract', 'insert'],
+  },
+  {
+    id: 'alice-tools',
+    name: 'alice-tools (AliceSoft System 4 / AIN / AFA CLI)',
+    kind: 'downloadable',
+    description:
+      'Headless CLI (alice) to inspect, unpack, edit, and rebuild AliceSoft System 3/4 archives (.afa/.ald), compiled scripts (.ain), and data containers (.ex).',
+    repo: 'nunuhara/alice-tools',
+    homepage: 'https://github.com/nunuhara/alice-tools',
+    releaseAssetPattern: 'alice-tools-.*\\.zip$',
+    tags: ['alicesoft', 'system4', 'ain', 'afa', 'ald', 'ex', 'unpack', 'repack', 'script'],
+  },
+  {
+    id: 'sc3tools',
+    name: 'sc3tools (MAGES. / 5pb. SCX / MSB CLI)',
+    kind: 'downloadable',
+    description:
+      'Headless Rust CLI (sc3tools) by Committee of Zero to extract and replace text in MAGES./5pb. visual novel scripts (.scx, .msb).',
+    repo: 'CommitteeOfZero/sc3tools',
+    homepage: 'https://github.com/CommitteeOfZero/sc3tools',
+    releaseAssetPattern: 'sc3tools.*\\.(?:exe|zip)$',
+    tags: ['mages', '5pb', 'sc3', 'scx', 'msb', 'steinsgate', 'extract', 'insert', 'script'],
+  },
+  {
+    id: 'assetripper',
+    name: 'AssetRipper (Unity Read-Only Asset Export Reference)',
+    kind: 'downloadable',
+    description:
+      'Open-source Unity asset extractor for inspecting serialized assets, AssetBundles, TextAssets, and MonoBehaviour layouts (read-only export reference; pair with UnityPy for writeback).',
+    repo: 'AssetRipper/AssetRipper',
+    homepage: 'https://github.com/AssetRipper/AssetRipper',
+    releaseAssetPattern: 'AssetRipper_win_x64\\.zip$',
+    tags: ['unity', 'assetbundle', 'unityfs', 'textasset', 'monobehaviour', 'utage', 'naninovel', 'unpack'],
+  },
+  {
+    id: 'il2cppdumper',
+    name: 'Il2CppDumper (Unity IL2CPP Metadata Recovery)',
+    kind: 'downloadable',
+    description:
+      'Headless Unity IL2CPP dumper (GameAssembly.dll + global-metadata.dat -> dump.cs / DummyDll) for recovering script/MonoBehaviour class schemas without raw full-binary disassembly.',
+    repo: 'Perfare/Il2CppDumper',
+    homepage: 'https://github.com/Perfare/Il2CppDumper',
+    releaseAssetPattern: 'Il2CppDumper-win-v.*\\.zip$',
+    tags: ['unity', 'il2cpp', 'metadata', 'monobehaviour', 'dummydll', 'reverse'],
+  },
+  {
     id: 'python',
     name: 'Host Python 3',
     kind: 'host_probe',
@@ -236,6 +292,13 @@ export const CURATED_VN_TOOLS: readonly CuratedVnTool[] = Object.freeze([
     kind: 'host_probe',
     description: 'Python fontTools library for SFNT/TTF/TTC cmap inspection, glyph transplantation, and private font building.',
     tags: ['font', 'ttf', 'ttc', 'python'],
+  },
+  {
+    id: 'unitypy',
+    name: 'Python UnityPy',
+    kind: 'host_probe',
+    description: 'Optional Python UnityPy library for headless Unity AssetBundle / resources.assets TextAsset and Font inspection and repacking (pip install UnityPy).',
+    tags: ['unity', 'assetbundle', 'unityfs', 'textasset', 'python'],
   },
   {
     id: 'mingw-x86',
@@ -2171,9 +2234,35 @@ function probeMingwArch(arch: 'x86' | 'x64'): HostToolProbe {
   };
 }
 
+export function probeUnityPyHost(pythonPath?: string): HostToolProbe {
+  const pythonProbe = probePythonHost(pythonPath);
+  if (!pythonProbe.available || !pythonProbe.path) {
+    return {
+      id: 'unitypy',
+      available: false,
+      detail: 'Python unavailable',
+    };
+  }
+  const res = tryExecProbe(pythonProbe.path, ['-c', 'import UnityPy; print(getattr(UnityPy, "__version__", "installed"))']);
+  return res.ok
+    ? {
+        id: 'unitypy',
+        available: true,
+        path: pythonProbe.path,
+        version: res.stdout || 'installed',
+      }
+    : {
+        id: 'unitypy',
+        available: false,
+        path: pythonProbe.path,
+        detail: 'UnityPy package not importable (pip install UnityPy)',
+      };
+}
+
 export function probeHostTooling(options: { pythonPath?: string } = {}): HostToolingProbeReport {
   const pythonProbe = probePythonHost(options.pythonPath);
   let fonttoolsProbe: HostToolProbe;
+  let unitypyProbe: HostToolProbe;
   if (pythonProbe.available && pythonProbe.path) {
     const ftRes = tryExecProbe(pythonProbe.path, ['-c', 'import fontTools; print(getattr(fontTools, "__version__", "installed"))']);
     fonttoolsProbe = ftRes.ok
@@ -2189,9 +2278,28 @@ export function probeHostTooling(options: { pythonPath?: string } = {}): HostToo
           path: pythonProbe.path,
           detail: 'fontTools package not importable (pip install fonttools)',
         };
+    const upRes = tryExecProbe(pythonProbe.path, ['-c', 'import UnityPy; print(getattr(UnityPy, "__version__", "installed"))']);
+    unitypyProbe = upRes.ok
+      ? {
+          id: 'unitypy',
+          available: true,
+          path: pythonProbe.path,
+          version: upRes.stdout || 'installed',
+        }
+      : {
+          id: 'unitypy',
+          available: false,
+          path: pythonProbe.path,
+          detail: 'UnityPy package not importable (pip install UnityPy)',
+        };
   } else {
     fonttoolsProbe = {
       id: 'fonttools',
+      available: false,
+      detail: 'Python unavailable',
+    };
+    unitypyProbe = {
+      id: 'unitypy',
       available: false,
       detail: 'Python unavailable',
     };
@@ -2203,6 +2311,7 @@ export function probeHostTooling(options: { pythonPath?: string } = {}): HostToo
   return {
     checkedAt: new Date().toISOString(),
     probes: [pythonProbe, fonttoolsProbe, mingwX86, mingwX64],
+    optionalProbes: [unitypyProbe],
   };
 }
 
@@ -2218,6 +2327,8 @@ export const TOOL_BINDING_GROUP_MAP: Record<string, string> = {
   'freemote-psb': 'freemote',
   freemote: 'freemote',
   unrpyc: 'unrpyc',
+  'rvpacker-txt-rs': 'rvpacker-txt-rs',
+  rvpacker: 'rvpacker-txt-rs',
 };
 
 export const TOOL_PROVIDER_EXECUTABLES: Record<string, string[]> = {
@@ -2226,6 +2337,7 @@ export const TOOL_PROVIDER_EXECUTABLES: Record<string, string[]> = {
   vntextpatch: ['VNTextPatch.exe'],
   'freemote-psb': ['PsbDecompile.exe', 'FreeMote.PsbDecompile.exe'],
   unrpyc: ['unrpyc.py'],
+  'rvpacker-txt-rs': ['rvpacker-txt-rs.exe', 'rvpacker-txt-rs-cli.exe'],
 };
 
 export const GROUP_REQUIRED_EXECUTABLES: Record<string, string[]> = {
@@ -2233,6 +2345,7 @@ export const GROUP_REQUIRED_EXECUTABLES: Record<string, string[]> = {
   vntextpatch: ['VNTextPatch.exe'],
   freemote: ['PsbDecompile.exe', 'FreeMote.PsbDecompile.exe'],
   unrpyc: ['unrpyc.py'],
+  'rvpacker-txt-rs': ['rvpacker-txt-rs.exe', 'rvpacker-txt-rs-cli.exe'],
 };
 
 const TOOL_PREFERRED_EXECUTABLES: Record<string, string[]> = {
@@ -2243,6 +2356,7 @@ const TOOL_PREFERRED_EXECUTABLES: Record<string, string[]> = {
   freemote: ['PsbDecompile.exe', 'FreeMote.PsbDecompile.exe'],
   vntextpatch: ['VNTextPatch.exe'],
   unrpyc: ['unrpyc.py'],
+  'rvpacker-txt-rs': ['rvpacker-txt-rs.exe', 'rvpacker-txt-rs-cli.exe'],
 };
 
 const INSTALLER_FILENAME_RE = /(?:^|[-_. ])(setup|installer|unins\d+)(?:[-_. ]|$)/i;
@@ -2534,7 +2648,7 @@ export function resolveOssToolExecutableWithBinding(
 }
 
 export interface HeadlessOssToolReadiness {
-  id: 'garbro-cli' | 'freemote-psb' | 'vntextpatch' | 'unrpyc';
+  id: 'garbro-cli' | 'freemote-psb' | 'vntextpatch' | 'unrpyc' | 'rvpacker-txt-rs';
   installed: boolean;
   source?: 'custom_dir' | 'cache';
   executablePath?: string;
@@ -2570,6 +2684,11 @@ export function listHeadlessOssToolReadiness(homeDir?: string | null): HeadlessO
       id: 'unrpyc',
       groupKey: 'unrpyc',
       cacheLocs: [locateTool('unrpyc', effectiveHome)],
+    },
+    {
+      id: 'rvpacker-txt-rs',
+      groupKey: 'rvpacker-txt-rs',
+      cacheLocs: [locateTool('rvpacker-txt-rs', effectiveHome)],
     },
   ];
 
@@ -2607,6 +2726,8 @@ export const VNTEXTPATCH_SCRIPT_EXTS = new Set([
   '.src',
 ]);
 
+export const RGSS_MARSHAL_EXTS = new Set(['.rxdata', '.rvdata', '.rvdata2']);
+
 export interface PayloadFormatCounts {
   kag_ks: number;
   renpy_rpy: number;
@@ -2614,6 +2735,8 @@ export interface PayloadFormatCounts {
   psb_scn: number;
   artemis_ast: number;
   vntextpatch_scripts: number;
+  rgss_marshal: number;
+  rvpacker_txt: number;
   json_scripts: number;
   plain_txt: number;
   unknown_binary: number;
@@ -2624,7 +2747,7 @@ export interface PayloadDetectionReport {
   totalFiles: number;
   counts: PayloadFormatCounts;
   dominantFormat: string;
-  needsSecondaryDecode: 'freemote-psb' | 'unrpyc' | 'vntextpatch' | null;
+  needsSecondaryDecode: 'freemote-psb' | 'unrpyc' | 'vntextpatch' | 'rvpacker-txt-rs' | null;
   readyForBuiltinClassify: boolean;
   sampleScriptPaths: string[];
 }
@@ -2638,6 +2761,8 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
     psb_scn: 0,
     artemis_ast: 0,
     vntextpatch_scripts: 0,
+    rgss_marshal: 0,
+    rvpacker_txt: 0,
     json_scripts: 0,
     plain_txt: 0,
     unknown_binary: 0,
@@ -2687,7 +2812,14 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
       counts.json_scripts++;
       recordSample();
     } else if (ext === '.txt') {
-      counts.plain_txt++;
+      if (f.rel.toLowerCase().startsWith('rvpacker_txt/')) {
+        counts.rvpacker_txt++;
+      } else {
+        counts.plain_txt++;
+      }
+      recordSample();
+    } else if (RGSS_MARSHAL_EXTS.has(ext)) {
+      counts.rgss_marshal++;
       recordSample();
     } else if (ext === '.scn' || ext === '.psb' || ext === '.mdf') {
       counts.psb_scn++;
@@ -2713,6 +2845,8 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
     ['psb_scn', counts.psb_scn],
     ['artemis_ast', counts.artemis_ast],
     ['vntextpatch_scripts', counts.vntextpatch_scripts],
+    ['rgss_marshal', counts.rgss_marshal],
+    ['rvpacker_txt', counts.rvpacker_txt],
     ['json_scripts', counts.json_scripts],
     ['plain_txt', counts.plain_txt],
     ['unknown_binary', counts.unknown_binary],
@@ -2725,6 +2859,8 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
     needsSecondaryDecode = 'freemote-psb';
   } else if (counts.renpy_rpyc > 0 && counts.renpy_rpy === 0) {
     needsSecondaryDecode = 'unrpyc';
+  } else if (counts.rgss_marshal > 0 && counts.rvpacker_txt === 0) {
+    needsSecondaryDecode = 'rvpacker-txt-rs';
   } else if (counts.vntextpatch_scripts > 0 && counts.json_scripts === 0) {
     needsSecondaryDecode = 'vntextpatch';
   }
@@ -2739,6 +2875,7 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
       counts.kag_ks > 0 ||
       counts.renpy_rpy > 0 ||
       counts.plain_txt > 0 ||
+      counts.rvpacker_txt > 0 ||
       counts.artemis_ast > 0 ||
       counts.json_scripts > 0,
     sampleScriptPaths,

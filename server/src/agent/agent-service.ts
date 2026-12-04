@@ -22,7 +22,11 @@ import {
 import { createVnTools } from './vn-tools.js';
 import { createReverserTools } from './reverser-tools.js';
 import { createWebAndToolboxToolDefinitions } from './web-and-toolbox-tools.js';
-import { resolveBuiltinOssToolboxSkillDir, resolveBuiltinReverserSkillDir } from '../subagents/roles.js';
+import {
+  resolveBuiltinOssToolboxSkillDir,
+  resolveBuiltinReverserSkillDir,
+  resolveBuiltinUiLocalizeSkillDir,
+} from '../subagents/roles.js';
 import {
   classifySubagentError,
   SubagentManager,
@@ -36,13 +40,10 @@ import {
 } from '../subagents/subagent-manager.js';
 import {
   applyCompactionSettingsForModel,
-  computeCompactionThresholds,
   createPaperCupCompactionExtension,
-  estimateRealProjectedContextTokens,
   extractCompactionSummaryInfo,
-  hasPostUsageContextEdit,
   isPaperCupContextOverflow,
-  readPaperCupCompactionConfig,
+  resolveSessionContextUsage,
   type CompactionReason,
   type CompactionSummaryInfo,
 } from './compaction.js';
@@ -94,6 +95,18 @@ import {
   type TranslateBatchesParams,
   type TranslateBatchesSummary,
 } from './batch-orchestrator.js';
+import {
+  LiveSmokeController,
+  type LiveSmokeCommitReportOptions,
+  type LiveSmokeCommitReportResult,
+  type LiveSmokeDriverFactory,
+  type LiveSmokeFrame,
+  type LiveSmokeInputAction,
+  type LiveSmokeSourceMode,
+  type LiveSmokeStartOptions,
+  type LiveSmokeState,
+  type LiveSmokeWaitOptions,
+} from '../vn/smoke-live.js';
 import { createSmokeVisionBridge } from './smoke-vision.js';
 import {
   WORKSPACE_BATCHES_MANIFEST_REL,
@@ -147,6 +160,17 @@ import {
   type QaEnhanceConfig,
   type QaEnhanceConfigState,
 } from '../vn/qa-enhance-config.js';
+import {
+  DEFAULT_UI_LOCALIZE_CONFIG,
+  hasPopulatedUiLocalizeManifest,
+  loadGlobalUiLocalizeConfig,
+  loadWorkspaceUiLocalizeOverride,
+  mergeUiLocalizeConfig,
+  normalizeUiLocalizeConfig,
+  saveGlobalUiLocalizeConfig,
+  type UiLocalizeConfig,
+  type UiLocalizeConfigState,
+} from '../vn/ui-localize-config.js';
 import {
   DEFAULT_LOCAL_TRANSLATOR_CONFIG,
   LOCAL_ENDPOINT_PRESETS,
@@ -604,6 +628,7 @@ export interface AgentServiceOptions {
   localTranslatorFetch?: typeof fetch;
   ollamaSyncer?: OllamaSyncFn;
   smokeDriver?: SmokeExecutionDriver;
+  liveSmokeDriverFactory?: LiveSmokeDriverFactory;
 }
 
 export interface TranslatorConfigState {
@@ -702,7 +727,11 @@ function addUsageToBucket(
   const cacheRead = toSafeNonNegInt(rawUsage.cacheRead);
   const cacheWrite = toSafeNonNegInt(rawUsage.cacheWrite);
   const rawTotal = toSafeNonNegInt(rawUsage.totalTokens);
-  const entryTotal = rawTotal > 0 ? rawTotal : input + output + cacheRead + cacheWrite;
+  const componentTotal = input + output + cacheRead + cacheWrite;
+  if (componentTotal === 0 && rawTotal === 0) {
+    return;
+  }
+  const entryTotal = rawTotal > 0 ? Math.max(rawTotal, componentTotal) : componentTotal;
 
   bucket.input += input;
   bucket.output += output;
@@ -961,9 +990,11 @@ interface SharedAgentContext {
   localTranslatorFetch?: typeof fetch;
   ollamaSyncer?: OllamaSyncFn;
   smokeDriver?: SmokeExecutionDriver;
+  liveSmokeDriverFactory?: LiveSmokeDriverFactory;
   translatorConfig: LocalTranslatorConfig;
   smokeConfig: SmokeTestConfig;
   qaEnhanceConfig: QaEnhanceConfig;
+  uiLocalizeConfig: UiLocalizeConfig;
   pickFolderInFlight: Promise<FolderPickResult> | null;
   pickOllamaInFlight: Promise<FolderPickResult> | null;
   pickSmokeToolInFlight: Promise<FolderPickResult> | null;
@@ -1032,6 +1063,8 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   private localTranslatorFetch?: typeof fetch;
   private ollamaSyncer?: OllamaSyncFn;
   private smokeDriver?: SmokeExecutionDriver;
+  private liveSmokeDriverFactory?: LiveSmokeDriverFactory;
+  private liveSmokeController: LiveSmokeController | null = null;
 
   private get translatorConfig(): LocalTranslatorConfig {
     return this.shared.translatorConfig;
@@ -1050,6 +1083,12 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   }
   private set qaEnhanceConfig(value: QaEnhanceConfig) {
     this.shared.qaEnhanceConfig = value;
+  }
+  private get uiLocalizeConfig(): UiLocalizeConfig {
+    return this.shared.uiLocalizeConfig;
+  }
+  private set uiLocalizeConfig(value: UiLocalizeConfig) {
+    this.shared.uiLocalizeConfig = value;
   }
   private get pickFolderInFlight(): Promise<FolderPickResult> | null {
     return this.shared.pickFolderInFlight;
@@ -1364,7 +1403,11 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   private collectSkillPaths(): string[] {
     const globalConfigDir = this.resolveGlobalConfigDir();
     const skillDirs = collectDeduplicatedSkillDirs(this.activeWorkspace, { homeDir: globalConfigDir });
-    const builtinSkillDirs = [resolveBuiltinReverserSkillDir(), resolveBuiltinOssToolboxSkillDir()];
+    const builtinSkillDirs = [
+      resolveBuiltinReverserSkillDir(),
+      resolveBuiltinOssToolboxSkillDir(),
+      resolveBuiltinUiLocalizeSkillDir(),
+    ];
     for (const builtinSkillDir of builtinSkillDirs) {
       if (builtinSkillDir) {
         const canonicalBuiltin = realpathSafe(builtinSkillDir);
@@ -1418,6 +1461,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     this.localTranslatorFetch = shared.localTranslatorFetch;
     this.ollamaSyncer = shared.ollamaSyncer;
     this.smokeDriver = shared.smokeDriver;
+    this.liveSmokeDriverFactory = shared.liveSmokeDriverFactory;
     this.runtimeApiKeys = shared.runtimeApiKeys;
     this.keylessRuntimeProviders = shared.keylessRuntimeProviders;
     this.customProviderBaseUrls = shared.customProviderBaseUrls;
@@ -1723,6 +1767,34 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     const state = this.getQaEnhanceConfigState();
     this.emitEvent('qa_enhance_config_updated', state);
     this.shared.emitGlobal('global_qa_enhance_config_updated', {
+      sourceWorkspace: this.activeWorkspace,
+    });
+    return state;
+  }
+
+  getUiLocalizeConfigState(cwd = this.activeWorkspace): UiLocalizeConfigState {
+    const wsOverride = loadWorkspaceUiLocalizeOverride(cwd);
+    const effective = mergeUiLocalizeConfig(this.uiLocalizeConfig, wsOverride);
+    return {
+      global: { ...this.uiLocalizeConfig },
+      workspaceOverride: wsOverride,
+      effective,
+    };
+  }
+
+  updateUiLocalizeConfig(patch: Partial<UiLocalizeConfig>): UiLocalizeConfigState {
+    const next = normalizeUiLocalizeConfig(
+      { ...this.uiLocalizeConfig, ...patch },
+      this.uiLocalizeConfig
+    );
+    this.uiLocalizeConfig = next;
+    if (this.sessionMode === 'persist') {
+      saveGlobalUiLocalizeConfig(next, this.resolveGlobalConfigDir());
+    }
+    this.invalidateEngineeringStatusCache(undefined, true);
+    const state = this.getUiLocalizeConfigState();
+    this.emitEvent('ui_localize_config_updated', state);
+    this.shared.emitGlobal('global_ui_localize_config_updated', {
       sourceWorkspace: this.activeWorkspace,
     });
     return state;
@@ -2836,39 +2908,11 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       }
     }
 
-    let contextUsage: SessionTokenUsageSnapshot['contextUsage'] = null;
-    try {
-      const rawCtx = this.currentSession?.getContextUsage?.();
-      if (rawCtx && typeof rawCtx.contextWindow === 'number' && rawCtx.contextWindow > 0) {
-        const compactionCfg = readPaperCupCompactionConfig();
-        let tokens: number | null = typeof rawCtx.tokens === 'number' ? rawCtx.tokens : null;
-        let percent: number | null = typeof rawCtx.percent === 'number' ? rawCtx.percent : null;
-        if (tokens !== null && this.sessionManager) {
-          const branch = this.sessionManager.getBranch();
-          if (hasPostUsageContextEdit(branch)) {
-            const realTokens = estimateRealProjectedContextTokens(
-              this.sessionManager.buildSessionProjection(),
-              branch
-            );
-            tokens = realTokens;
-            percent = (realTokens / rawCtx.contextWindow) * 100;
-          }
-        }
-        contextUsage = {
-          tokens,
-          contextWindow: rawCtx.contextWindow,
-          percent,
-          ...(compactionCfg.enabled
-            ? {
-                triggerTokens: computeCompactionThresholds(rawCtx.contextWindow, 'main', compactionCfg)
-                  .triggerTokens,
-              }
-            : {}),
-        };
-      }
-    } catch {
-      // Ignore context probe errors while switching session/model
-    }
+    const contextUsage: SessionTokenUsageSnapshot['contextUsage'] = resolveSessionContextUsage(
+      this.currentSession,
+      'main',
+      { sessionManager: this.sessionManager }
+    );
 
     return {
       sessionId,
@@ -3563,6 +3607,18 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       hasPersona: fs.existsSync(wsPaths.personaFile),
     };
 
+    const uiLocalizeState = this.getUiLocalizeConfigState(this.activeWorkspace);
+    const uiLocalizeReady = hasPopulatedUiLocalizeManifest(this.activeWorkspace);
+    const uiLocalize = {
+      enabled: uiLocalizeState.effective.enabled,
+      include: uiLocalizeState.effective.include,
+      fontStyle: uiLocalizeState.effective.fontStyle,
+      verifyInSmoke: uiLocalizeState.effective.verifyInSmoke,
+      hasWorkspaceOverride: Boolean(uiLocalizeState.workspaceOverride),
+      ready: uiLocalizeReady.ready,
+      stagedCount: uiLocalizeReady.entryCount,
+    };
+
     const statusDoc = {
       workspace: this.activeWorkspace,
       engine: detectedEngine,
@@ -3578,6 +3634,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       checkpoints,
       postQa,
       qaEnhance,
+      uiLocalize,
       translator,
     };
     this.engineeringStatusCache.set(cacheKey, {
@@ -5001,6 +5058,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         });
       });
 
+      let boundSessionId: string | null = this.sessionManager?.getSessionId?.() ?? null;
       const vnTools = createVnTools(() => this.activeWorkspace, {
         onSkillChanged: () => this.refreshLoadedSkills(),
         getTurnSignal: () => this.activeTurnAbortController?.signal,
@@ -5011,7 +5069,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         getModelRuntime: () => this.currentSession?.modelRuntime,
         getVisionFallbackModel: () => this.resolveSmokeVisionFallbackModel(),
         getQaEnhanceModel: (requireEnabled) => this.resolveQaEnhanceModel(Boolean(requireEnabled)),
-        getSessionId: () => this.sessionManager?.getSessionId?.() ?? null,
+        getSessionId: () => boundSessionId ?? (this.sessionManager?.getSessionId?.() ?? null),
         shouldRecordDiagnostics: () => this.sessionMode === 'persist',
         onSubagentActivity: emitSubagentActivity,
         onBatchProgress: (progress) => {
@@ -5023,11 +5081,29 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         getPublicTranslatorConfig: () => toPublicTranslatorConfig(this.getEffectiveTranslatorConfig()),
         localTranslatorFetch: this.localTranslatorFetch,
         ensureLocalEndpointReady: (cfg) => this.ensureLocalTranslatorEndpointReady(cfg),
-        onLocalUsage: (delta) => this.recordLocalTranslatorUsage(delta),
+        onLocalUsage: (delta) => {
+          if (epoch !== this.sessionEpoch) return;
+          this.recordLocalTranslatorUsage(delta, boundSessionId);
+        },
         smokeDriver: this.smokeDriver,
+        liveSmoke: {
+          getState: () => this.getLiveSmokeState(),
+          getLatestFrame: () => this.getLatestLiveSmokeFrame(),
+          start: (opts) => this.startLiveSmoke(opts),
+          stop: () => this.stopLiveSmoke(),
+          captureFrame: (opts) => this.captureLiveSmokeFrame(opts),
+          waitForFrame: (opts) => this.waitLiveSmokeFrame(opts),
+          sendInput: (action) => this.sendLiveSmokeInput(action),
+          commitReport: async (opts) => {
+            const committed = await this.commitLiveSmokeReport(opts);
+            this.invalidateEngineeringStatusCache();
+            return committed;
+          },
+        },
         onVisionUsage: (provider, modelId, usage) => {
+          if (epoch !== this.sessionEpoch) return;
           this.recordSessionUsage('cloud:smoke-vision', provider, modelId, usage, {
-            sessionId: this.sessionManager?.getSessionId?.() ?? null,
+            sessionId: boundSessionId,
           });
         },
         onChatFormUpdated: (form) => {
@@ -5104,6 +5180,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
           }
         }
       }
+      boundSessionId = this.sessionManager?.getSessionId?.() ?? null;
       this.installSessionRedaction(this.sessionManager);
       if (!this.isRunningTurn) {
         this.turnUsageStartEntryIndex = this.sessionManager.getEntries().length;
@@ -5487,6 +5564,15 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         }
         this.emitEvent('thinking_delta', { delta: safeDelta });
         this.maybeEmitLiveTokenUsage();
+      } else if (update.type === 'toolcall_delta') {
+        if (this.turnTiming && this.turnTiming.firstTokenAt === null) {
+          this.turnTiming.firstTokenAt = performance.now();
+        }
+        const safeDelta = redactSecrets(String(update.delta || ''), this.getAllKnownSecrets());
+        if (safeDelta) {
+          this.inFlightMainStreamText += safeDelta;
+          this.maybeEmitLiveTokenUsage();
+        }
       }
     } else if (event.type === 'tool_execution_start') {
       if (this.turnTiming && this.turnTiming.firstTokenAt === null) {
@@ -5522,6 +5608,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         args: safeArgs,
         ...(subagentRole ? { subagentRole } : {}),
       });
+      this.emitEvent('token_usage', this.getSessionTokenUsage());
     } else if (event.type === 'tool_execution_end') {
       const safeResult = redactUnknownValue(event.result, this.getAllKnownSecrets());
       const callId = typeof event.toolCallId === 'string' && event.toolCallId ? event.toolCallId : undefined;
@@ -5620,6 +5707,8 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       } else {
         this.lastTurnError = undefined;
       }
+    } else if (event.type === 'turn_end') {
+      this.emitEvent('token_usage', this.getSessionTokenUsage());
     } else if (event.type === 'agent_end') {
       if (this.isRunningTurn && !this.turnAborted && this.lastTurnError && event.willRetry === false) {
         const hadPending =
@@ -5962,12 +6051,16 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     this.turnLock = true;
     this.pendingManualCompactionFocus = cleanFocus;
     this.lastCompletedCompactionInfo = null;
+    const prevTurnUsageStartEntryIndex = this.turnUsageStartEntryIndex;
     try {
       await this.initSession();
       if (!this.currentSession?.model) {
         throw new AppError('当前尚未选择可用模型，无法执行上下文压缩。', 400);
       }
       this.syncMainCompactionSettings();
+      if (!this.isRunningTurn) {
+        this.turnUsageStartEntryIndex = this.sessionManager?.getEntries?.().length ?? 0;
+      }
       const compactRes = await this.currentSession.compact(cleanFocus);
       const summaryInfo =
         this.lastCompletedCompactionInfo ??
@@ -6013,6 +6106,9 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         ...(cleanFocus ? { focus: cleanFocus } : {}),
       };
     } catch (err: any) {
+      if (!this.lastCompletedCompactionInfo && !this.isRunningTurn) {
+        this.turnUsageStartEntryIndex = prevTurnUsageStartEntryIndex;
+      }
       const msg = String(err?.message || err || '');
       if (/nothing to compact|already compacted|session too small/i.test(msg)) {
         return {
@@ -6833,17 +6929,20 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     }
   }
 
-  private recordLocalTranslatorUsage(delta: LocalUsageDelta): void {
+  private recordLocalTranslatorUsage(delta: LocalUsageDelta, sessionId?: string | null): void {
+    const input = toSafeNonNegInt(delta.input);
+    const output = toSafeNonNegInt(delta.output);
+    const rawTotal = toSafeNonNegInt(delta.totalTokens);
     const piUsage: Usage = {
-      input: delta.input,
-      output: delta.output,
+      input,
+      output,
       cacheRead: 0,
       cacheWrite: 0,
-      totalTokens: delta.totalTokens,
+      totalTokens: rawTotal > 0 ? Math.max(rawTotal, input + output) : input + output,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     };
     this.recordSessionUsage('local_mt:translator', 'local_mt', delta.model || 'local', piUsage, {
-      sessionId: this.sessionManager?.getSessionId?.() ?? null,
+      sessionId: sessionId !== undefined ? sessionId : (this.sessionManager?.getSessionId?.() ?? null),
       note: delta.estimated ? 'estimated' : undefined,
     });
   }
@@ -7036,6 +7135,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       throw new AppError('当前正在执行 AI 对话、子代理或批译任务，请等待完成或先中止。', 409, 'CONFLICT');
     }
     const workspace = this.activeWorkspace;
+    const originSessionId = this.sessionManager?.getSessionId?.() ?? null;
     ensureDefaultWorkbenchProfile(workspace);
     const controller = new AbortController();
     this.workbenchTranslateAbortController = controller;
@@ -7059,7 +7159,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
             model: this.currentSession?.model,
             modelRuntime: this.currentSession?.modelRuntime,
             signal: controller.signal,
-            sessionId: this.sessionManager?.getSessionId?.() ?? null,
+            sessionId: originSessionId,
             recordDiagnostics: this.sessionMode === 'persist',
             getKnownSecrets: () => this.getAllKnownSecrets(),
             onBatchProgress: (progress) => {
@@ -7068,7 +7168,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
             },
             translatorConfig: this.getEffectiveTranslatorConfig(),
             localFetch: this.localTranslatorFetch,
-            onLocalUsage: (delta) => this.recordLocalTranslatorUsage(delta),
+            onLocalUsage: (delta) => this.recordLocalTranslatorUsage(delta, originSessionId),
             ensureLocalEndpointReady: (cfg) => this.ensureLocalTranslatorEndpointReady(cfg),
           },
           params
@@ -7171,6 +7271,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     skipVision?: boolean;
   }) {
     ensureDefaultWorkbenchProfile(this.activeWorkspace);
+    const originSessionId = this.sessionManager?.getSessionId?.() ?? null;
     const hasVisionModel = Boolean(this.currentSession?.model && this.currentSession?.modelRuntime);
     const skipVision = options?.skipVision ?? !hasVisionModel;
     const vision =
@@ -7181,7 +7282,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
             getVisionFallbackModel: () => this.resolveSmokeVisionFallbackModel(),
             onUsage: (provider, modelId, usage) => {
               this.recordSessionUsage('cloud:smoke-vision', provider, modelId, usage, {
-                sessionId: this.sessionManager?.getSessionId?.() ?? null,
+                sessionId: originSessionId,
               });
             },
           })
@@ -7195,6 +7296,94 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     });
     this.invalidateEngineeringStatusCache();
     return report;
+  }
+
+  private getOrCreateLiveSmokeController(): LiveSmokeController {
+    if (!this.liveSmokeController) {
+      this.liveSmokeController = new LiveSmokeController({
+        workspace: this.activeWorkspace,
+        homeDir: this.resolveGlobalConfigDir(),
+        driverFactory: this.liveSmokeDriverFactory,
+        onStateChange: (state) => {
+          this.emitEvent('smoke_live_state', state);
+        },
+      });
+    }
+    return this.liveSmokeController;
+  }
+
+  getLiveSmokeState(): LiveSmokeState {
+    if (!this.liveSmokeController) {
+      return {
+        sessionId: null,
+        status: 'idle',
+        mode: null,
+        exeRel: null,
+        windowTitle: null,
+        pid: null,
+        width: 0,
+        height: 0,
+        captureMethod: null,
+        frameSeq: 0,
+        lastFrameAt: null,
+        startedAt: null,
+        error: null,
+        viewerCount: 0,
+        pausedStream: true,
+      };
+    }
+    return this.liveSmokeController.getState();
+  }
+
+  async startLiveSmoke(options?: LiveSmokeStartOptions): Promise<LiveSmokeState> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.start(options);
+  }
+
+  async stopLiveSmoke(): Promise<LiveSmokeState> {
+    if (!this.liveSmokeController) {
+      return this.getLiveSmokeState();
+    }
+    return this.liveSmokeController.stop();
+  }
+
+  async captureLiveSmokeFrame(options?: {
+    format?: 'png' | 'jpeg';
+    saveToDisk?: boolean;
+    alsoJpeg?: boolean;
+  }): Promise<LiveSmokeFrame> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.captureFrame(options);
+  }
+
+  async waitLiveSmokeFrame(options?: LiveSmokeWaitOptions): Promise<LiveSmokeFrame> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.waitForFrame(options);
+  }
+
+  async commitLiveSmokeReport(options: LiveSmokeCommitReportOptions): Promise<LiveSmokeCommitReportResult> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.commitReport(options);
+  }
+
+  getLatestLiveSmokeFrame(): LiveSmokeFrame | null {
+    return this.liveSmokeController?.getLatestFrame() ?? null;
+  }
+
+  async sendLiveSmokeInput(action: LiveSmokeInputAction): Promise<LiveSmokeState> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.sendInput(action);
+  }
+
+  subscribeLiveSmokeStream(listener: (frame: LiveSmokeFrame) => void): () => void {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.addViewer(listener);
+  }
+
+  disposeLiveSmoke(): void {
+    if (this.liveSmokeController) {
+      this.liveSmokeController.dispose();
+    }
   }
 
   hasSessionId(sessionId: string): boolean {
@@ -7341,6 +7530,7 @@ export class AgentService extends EventEmitter {
       localTranslatorFetch: options?.localTranslatorFetch,
       ollamaSyncer: options?.ollamaSyncer,
       smokeDriver: options?.smokeDriver,
+      liveSmokeDriverFactory: options?.liveSmokeDriverFactory,
       translatorConfig: this.loadInitialTranslatorConfig(sessionMode),
       smokeConfig:
         sessionMode === 'persist'
@@ -7350,6 +7540,10 @@ export class AgentService extends EventEmitter {
         sessionMode === 'persist'
           ? loadGlobalQaEnhanceConfig(this.resolveGlobalConfigDir())
           : { ...DEFAULT_QA_ENHANCE_CONFIG },
+      uiLocalizeConfig:
+        sessionMode === 'persist'
+          ? loadGlobalUiLocalizeConfig(this.resolveGlobalConfigDir())
+          : { ...DEFAULT_UI_LOCALIZE_CONFIG },
       pickFolderInFlight: null,
       pickOllamaInFlight: null,
       pickSmokeToolInFlight: null,
@@ -7772,6 +7966,12 @@ export class AgentService extends EventEmitter {
   updateQaEnhanceConfig(patch: Partial<QaEnhanceConfig>): QaEnhanceConfigState {
     return this.getActiveRuntime().updateQaEnhanceConfig(patch);
   }
+  getUiLocalizeConfigState(cwd?: string): UiLocalizeConfigState {
+    return this.getActiveRuntime().getUiLocalizeConfigState(cwd ?? this.activeWorkspace);
+  }
+  updateUiLocalizeConfig(patch: Partial<UiLocalizeConfig>): UiLocalizeConfigState {
+    return this.getActiveRuntime().updateUiLocalizeConfig(patch);
+  }
   async getLocalOllamaStatus(options?: {
     baseUrl?: string;
     ollamaPath?: string;
@@ -7999,6 +8199,42 @@ export class AgentService extends EventEmitter {
     skipVision?: boolean;
   }) {
     return this.getActiveRuntime().runWorkbenchSmoke(options);
+  }
+  getLiveSmokeState(): LiveSmokeState {
+    return this.getActiveRuntime().getLiveSmokeState();
+  }
+  startLiveSmoke(options?: LiveSmokeStartOptions): Promise<LiveSmokeState> {
+    return this.getActiveRuntime().startLiveSmoke(options);
+  }
+  stopLiveSmoke(): Promise<LiveSmokeState> {
+    return this.getActiveRuntime().stopLiveSmoke();
+  }
+  captureLiveSmokeFrame(options?: {
+    format?: 'png' | 'jpeg';
+    saveToDisk?: boolean;
+    alsoJpeg?: boolean;
+  }): Promise<LiveSmokeFrame> {
+    return this.getActiveRuntime().captureLiveSmokeFrame(options);
+  }
+  waitLiveSmokeFrame(options?: LiveSmokeWaitOptions): Promise<LiveSmokeFrame> {
+    return this.getActiveRuntime().waitLiveSmokeFrame(options);
+  }
+  commitLiveSmokeReport(options: LiveSmokeCommitReportOptions): Promise<LiveSmokeCommitReportResult> {
+    return this.getActiveRuntime().commitLiveSmokeReport(options);
+  }
+  getLatestLiveSmokeFrame(): LiveSmokeFrame | null {
+    return this.getActiveRuntime().getLatestLiveSmokeFrame();
+  }
+  sendLiveSmokeInput(action: LiveSmokeInputAction): Promise<LiveSmokeState> {
+    return this.getActiveRuntime().sendLiveSmokeInput(action);
+  }
+  subscribeLiveSmokeStream(listener: (frame: LiveSmokeFrame) => void): () => void {
+    return this.getActiveRuntime().subscribeLiveSmokeStream(listener);
+  }
+  disposeLiveSmokeSessions(): void {
+    for (const runtime of this.shared.runtimes.values()) {
+      runtime.disposeLiveSmoke();
+    }
   }
   emitEvent(type: string, data: any): void {
     this.getActiveRuntime().emitEvent(type, data);

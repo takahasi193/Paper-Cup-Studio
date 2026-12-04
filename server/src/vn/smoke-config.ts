@@ -39,6 +39,7 @@ export type SmokeRuleId =
   | 'text.mojibake'
   | 'text.not_patched'
   | 'font.missing_glyphs'
+  | 'input.ignored_background'
   | 'vision.skipped'
   | 'vision.defect';
 
@@ -58,7 +59,7 @@ export interface SmokeCrashInfo {
 }
 
 export interface SmokeCapturedFrame {
-  label: 'title' | 'dialogue_start' | 'dialogue_mid' | 'dialogue_end' | 'error';
+  label: 'title' | 'config' | 'dialogue_start' | 'dialogue_mid' | 'dialogue_end' | 'error';
   step: number;
   path: string;
   relPath: string;
@@ -142,6 +143,8 @@ export interface SmokeReport {
   inputMode: 'background' | 'foreground_fallback' | 'none';
   durationMs: number;
   stepsAdvanced: number;
+  verifyUiLocalization?: boolean;
+  configFrameCaptured?: boolean;
   repairRound: number;
   maxRepairRounds: number;
   repairLimitReached: boolean;
@@ -204,6 +207,7 @@ export interface SmokeTestConfig {
   advanceSteps: number;
   maxScreenshots: number;
   maxRepairRounds: number;
+  strictSilent: boolean;
 }
 
 export type SmokeOverrideConfig = Partial<SmokeTestConfig>;
@@ -243,6 +247,7 @@ export const DEFAULT_SMOKE_CONFIG: SmokeTestConfig = {
   advanceSteps: 25,
   maxScreenshots: 4,
   maxRepairRounds: 2,
+  strictSilent: false,
 };
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
@@ -280,6 +285,7 @@ export function normalizeSmokeConfig(
     advanceSteps: clampInt(src.advanceSteps, base.advanceSteps, 3, 100),
     maxScreenshots: clampInt(src.maxScreenshots, base.maxScreenshots, 1, 12),
     maxRepairRounds: clampInt(src.maxRepairRounds, base.maxRepairRounds, 0, 5),
+    strictSilent: typeof src.strictSilent === 'boolean' ? src.strictSilent : base.strictSilent,
   };
 }
 
@@ -342,6 +348,8 @@ export function loadWorkspaceSmokeOverride(workspace: string): SmokeOverrideConf
   if (maxScreenshots !== undefined) out.maxScreenshots = maxScreenshots;
   const maxRepairRounds = pickTomlInt(tbl, 0, 5, 'max_repair_rounds', 'maxRepairRounds');
   if (maxRepairRounds !== undefined) out.maxRepairRounds = maxRepairRounds;
+  const strictSilent = pickTomlBool(tbl, 'strict_silent', 'strictSilent');
+  if (strictSilent !== undefined) out.strictSilent = strictSilent;
   return Object.keys(out).length > 0 ? out : null;
 }
 

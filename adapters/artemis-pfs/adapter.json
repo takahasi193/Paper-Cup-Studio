@@ -1,0 +1,42 @@
+{
+  "schema": 2,
+  "name": "artemis-pfs",
+  "engine": "artemis",
+  "description": "Artemis Engine (.pfs pf2/pf6/pf8 + UTF-8 Lua .ast) streaming script extractor and minimal-delta incremental overlay patch builder.",
+  "match": {
+    "extensions": [
+      ".pfs",
+      ".000",
+      ".001"
+    ],
+    "magic_hex": "7066",
+    "magic_offset": 0
+  },
+  "control_pattern": "(?:\\\\n|\\[/?[A-Za-z_][A-Za-z0-9_]*(?:\\s+[A-Za-z_][A-Za-z0-9_]*=(?:\"(?:\\\\.|[^\"])*\"|[-+.\\d]+))*\\])",
+  "extract": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/extract.py",
+      "{game_dir}",
+      "{out_corpus}"
+    ]
+  },
+  "build_patch": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/build_patch.py",
+      "{game_dir}",
+      "{translated_jsonl}",
+      "{out_patch_dir}"
+    ]
+  },
+  "notes": "Streams only .ast scripts from root.pfs/root.pfs.NNN + loose disk overrides without unpacking multi-GB media assets, and emits KB-level incremental root.pfs.NNN overlays.",
+  "sha256_files": {
+    "SKILL.md": "3dd9786df6785bd4ab62c6074cb374edad26b6ced37245eaf1b39645612c2bfa",
+    "ast_parser.py": "a32a5fd4796a5fde23945c7341594759286c03ce627493471440bed07ad32cc8",
+    "build_patch.py": "169474f673b81b3399bb83e47f2a35f336b38c536f733bb4709e2625bf4e3015",
+    "extract.py": "02e146dd6de2b722d988ec51934af7a97a0293c2e1568f2ca97f3eb10c75120d",
+    "pfs_codec.py": "f3cfbfce0382231d9cbc214d99f40fe0cd4ff26016af385e08e4ba1890fca73d",
+    "test_fixture.py": "401eb5e2be90e94477ce1d2e26aed2bd473c7ae6843b65dedb9372486ec1c10b"
+  }
+}
