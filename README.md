@@ -2,6 +2,13 @@
 
 **面向视觉小说（Visual Novel）本地化工程的多 Agent 协作工作台。**
 
+<p align="center">
+  <img src="./assets/paper-cup-showcase.gif" alt="Paper Cup Studio 全流程功能演示" width="100%" />
+</p>
+<p align="center">
+  <sub>从多工作区解包、Oracle 1 静态验证、角色译名锁定、双模批译与剧情画像 QA 到实时游戏视口冒烟与「纸 / 夜」双主题切换 · <a href="./assets/paper-cup-showcase.mp4">下载 1080p 完整演示视频 (MP4)</a></sub>
+</p>
+
 Paper Cup Studio 采用 **Node.js / TypeScript Agent 核心服务端 (`server/`) + React 19 Studio Web 工作台 (`web/`) + 纯 TypeScript 确定性 VN 领域引擎 (`server/src/vn/`)** 的分层架构，将“确定性的工程计算与安全门禁”与“智能体的逆向推理、上下文翻译、UI 图片汉化和视觉审查”深度结合，一站式覆盖从**引擎识别、封包解包、逆向适配、角色锁定、云端/本地双模批译、剧情树人物画像 QA 增强、可选 UI 美术资源汉化、字库补字与字符集代理、内置实时游戏视口真机冒烟测试**到**增量汉化补丁与 ZIP 发布包生成**的完整本地化闭环。
 
 ---
@@ -157,6 +164,7 @@ paper-cup/
 ├── start-papercup.sh           # macOS / Linux 一键启动入口
 ├── package.json                # 根目录统一安装、构建、测试与启动脚本
 ├── adapters/                   # 社区 schema: 2 商业引擎适配器（如 artemis-pfs）
+├── assets/                     # README 功能演示动图与 1080p 展示视频
 ├── scripts/
 │   ├── start.mjs               # 跨平台统一启动器与构建新鲜度检查
 │   └── validate-skills.mjs     # 社区技能包与 v2 适配器 Schema、SHA-256 与 Python AST 安全校验器
