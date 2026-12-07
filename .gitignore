@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.runtime/
 *.egg-info/
 .mypy_cache/
 

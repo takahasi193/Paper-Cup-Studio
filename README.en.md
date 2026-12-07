@@ -75,8 +75,8 @@ Evaluated end-to-end on real commercial visual novel trial builds using a lightw
 ## Quick Start
 
 ### Requirements
-- **Node.js**: `>= 22.19.0`
-- **Python 3** (recommended): for community engine adapters, UI image localization, and font patching
+- **Zero-Setup Auto-Bootstrap**: On first launch via `Start-PaperCup.bat` or `./start-papercup.sh`, if **Node.js `>= 22.19.0`** or **Python 3 + required packages (`Pillow`, `fontTools`, `numpy`)** are missing, the launcher automatically downloads an isolated runtime into `.runtime/` (zero global system pollution; pass `--skip-python` to skip Python setup).
+- If launching directly with `npm start`, **Node.js `>= 22.19.0`** is required.
 
 ### Launch in One Command
 

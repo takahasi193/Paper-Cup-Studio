@@ -24,9 +24,14 @@ import zlib from 'node:zlib';
 
 // @ts-ignore scripts/start.mjs is plain ESM without .d.ts declarations
 import {
+  checkPythonRuntimeReady,
   ensurePortAvailableOrRestartOwnServer,
+  ensurePythonRuntime,
+  isNodeVersionSupported,
   isOwnPaperCupServerCommand,
+  parseArgs as parseStartArgs,
   probePortOccupied,
+  resolvePythonStandaloneSpec,
 } from '../../scripts/start.mjs';
 // @ts-ignore scripts/extract-distill-trace.mjs is plain ESM without .d.ts declarations
 import {
@@ -44,6 +49,7 @@ import {
 // @ts-ignore scripts/export-public.mjs is plain ESM without .d.ts declarations
 import {
   PUBLIC_TOP_LEVEL_ALLOWLIST,
+  scanMarkdownForPrivateRefs,
   validateExportEntries,
 } from '../../scripts/export-public.mjs';
 
@@ -574,7 +580,7 @@ import {
   SessionQueueController,
   type QueueCapableSession,
 } from '../src/agent/message-queue.js';
-import { config } from '../src/config.js';
+import { config, resolvePython } from '../src/config.js';
 import {
   CURATED_VN_TOOLS,
   RGSS_MARSHAL_EXTS,
@@ -49186,5 +49192,564 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         console.warn = origWarn;
       }
     });
+  });
+});
+
+/* ========================= 62. Zero-Pollution Environment Auto-Bootstrap (.runtime/) ========================= */
+
+describe('62. Zero-Pollution First-Launch Environment Auto-Bootstrap (.runtime/) Contracts', () => {
+  const repoRoot = path.resolve(TEST_DIR, '..', '..');
+
+  it('62.1 parseArgs handles --skip-python and PAPERCUP_SKIP_PYTHON_BOOTSTRAP flags', () => {
+    const defOpts = parseStartArgs([], {});
+    assert.equal(defOpts.skipPython, false);
+    assert.equal(defOpts.dev, false);
+    assert.equal(defOpts.rebuild, false);
+    assert.equal(defOpts.open, true);
+    assert.equal(defOpts.port, 3100);
+
+    assert.equal(parseStartArgs(['--skip-python'], {}).skipPython, true);
+    assert.equal(parseStartArgs(['--skip-python'], { PAPERCUP_SKIP_PYTHON_BOOTSTRAP: '0' }).skipPython, true);
+
+    for (const truthy of ['1', 'true', 'TRUE', 'yes', '  Yes  ']) {
+      assert.equal(
+        parseStartArgs([], { PAPERCUP_SKIP_PYTHON_BOOTSTRAP: truthy }).skipPython,
+        true,
+        `expected truthy env "${truthy}" to set skipPython=true`
+      );
+    }
+
+    for (const falsy of ['0', 'false', 'no', '', '   ', 'off']) {
+      assert.equal(
+        parseStartArgs([], { PAPERCUP_SKIP_PYTHON_BOOTSTRAP: falsy }).skipPython,
+        false,
+        `expected falsy env "${falsy}" to keep skipPython=false`
+      );
+    }
+  });
+
+  it('62.2 isNodeVersionSupported enforces >= 22.19.0 boundary conditions', () => {
+    assert.equal(isNodeVersionSupported('22.18.9'), false);
+    assert.equal(isNodeVersionSupported('v22.18.9'), false);
+    assert.equal(isNodeVersionSupported('22.18.99'), false);
+    assert.equal(isNodeVersionSupported('22.18'), false);
+    assert.equal(isNodeVersionSupported('20.19.0'), false);
+    assert.equal(isNodeVersionSupported('21.99.0'), false);
+
+    assert.equal(isNodeVersionSupported('22.19.0'), true);
+    assert.equal(isNodeVersionSupported('v22.19.0'), true);
+    assert.equal(isNodeVersionSupported('V22.19.0'), true);
+    assert.equal(isNodeVersionSupported('22.19'), true);
+    assert.equal(isNodeVersionSupported('22.19.0-rc.1'), true);
+    assert.equal(isNodeVersionSupported('22.21.1'), true);
+    assert.equal(isNodeVersionSupported('23.0.0'), true);
+    assert.equal(isNodeVersionSupported('24.1.2'), true);
+
+    assert.equal(isNodeVersionSupported(''), false);
+    assert.equal(isNodeVersionSupported('22'), false);
+    assert.equal(isNodeVersionSupported('not-a-version'), false);
+    assert.equal(isNodeVersionSupported(null as unknown as string), false);
+  });
+
+  it('62.3 resolvePythonStandaloneSpec returns pinned SHA-256 specs for all 6 targets and null for unsupported', () => {
+    const expectedTargets: Array<{
+      platform: string;
+      arch: string;
+      filenameFragment: string;
+      exeRel: string;
+    }> = [
+      { platform: 'win32', arch: 'x64', filenameFragment: 'x86_64-pc-windows-msvc', exeRel: 'python.exe' },
+      { platform: 'win32', arch: 'arm64', filenameFragment: 'aarch64-pc-windows-msvc', exeRel: 'python.exe' },
+      { platform: 'darwin', arch: 'arm64', filenameFragment: 'aarch64-apple-darwin', exeRel: 'bin/python3' },
+      { platform: 'darwin', arch: 'x64', filenameFragment: 'x86_64-apple-darwin', exeRel: 'bin/python3' },
+      { platform: 'linux', arch: 'x64', filenameFragment: 'x86_64-unknown-linux-gnu', exeRel: 'bin/python3' },
+      { platform: 'linux', arch: 'arm64', filenameFragment: 'aarch64-unknown-linux-gnu', exeRel: 'bin/python3' },
+    ];
+
+    const seenHashes = new Set<string>();
+    for (const t of expectedTargets) {
+      const spec = resolvePythonStandaloneSpec(t.platform, t.arch, {});
+      assert.ok(spec, `expected spec for ${t.platform}/${t.arch}`);
+      assert.equal(spec.platform, t.platform);
+      assert.equal(spec.arch, t.arch);
+      assert.match(spec.version, /^3\.12\.\d+$/);
+      assert.match(spec.tag, /^\d{8}$/);
+      assert.match(spec.sha256, /^[0-9a-f]{64}$/);
+      assert.ok(spec.filename.includes(t.filenameFragment), `unexpected filename ${spec.filename}`);
+      assert.equal(spec.executableRelativePath, t.exeRel);
+      assert.ok(
+        spec.url.startsWith('https://github.com/astral-sh/python-build-standalone/releases/download/'),
+        `unexpected default url ${spec.url}`
+      );
+      assert.ok(spec.url.endsWith(`/${spec.tag}/${spec.filename}`));
+      seenHashes.add(spec.sha256);
+
+      // Mirror override trims trailing slashes while keeping pinned SHA-256 intact
+      const mirrored = resolvePythonStandaloneSpec(t.platform, t.arch, {
+        PAPERCUP_PYTHON_MIRROR: 'https://mirror.example.org/python-standalone///',
+      });
+      assert.ok(mirrored);
+      assert.equal(mirrored.url, `https://mirror.example.org/python-standalone/${spec.tag}/${spec.filename}`);
+      assert.equal(mirrored.sha256, spec.sha256);
+    }
+    assert.equal(seenHashes.size, 6, 'all 6 platform/arch targets must have distinct SHA-256 digests');
+
+    for (const [platform, arch] of [
+      ['freebsd', 'x64'],
+      ['linux', 'ia32'],
+      ['win32', 'ia32'],
+      ['darwin', 'ppc64'],
+      ['sunos', 'x64'],
+    ]) {
+      assert.equal(
+        resolvePythonStandaloneSpec(platform, arch, {}),
+        null,
+        `expected unsupported ${platform}/${arch} to return null`
+      );
+    }
+  });
+
+  it('62.4 ensurePythonRuntime & checkPythonRuntimeReady enforce skipPython, PAPERCUP_PYTHON, .runtime/venv precedence, SHA-256 guard & offline non-fatal behavior', async () => {
+    // 1) Unit checks on checkPythonRuntimeReady with mocked spawnSync
+    const okProbe = checkPythonRuntimeReady('python', [], {
+      spawnSync: () => ({
+        status: 0,
+        stdout: JSON.stringify({ version: [3, 12, 16], executable: '/opt/py312', missing: [] }) + '\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(okProbe.ok, true);
+    assert.equal(okProbe.exists, true);
+    assert.equal(okProbe.versionSupported, true);
+    assert.equal(okProbe.executable, '/opt/py312');
+    assert.deepEqual(okProbe.missing, []);
+
+    const oldProbe = checkPythonRuntimeReady('python', [], {
+      spawnSync: () => ({
+        status: 0,
+        stdout: JSON.stringify({ version: [3, 8, 18], executable: '/opt/py38', missing: [] }) + '\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(oldProbe.ok, false);
+    assert.equal(oldProbe.exists, true);
+    assert.equal(oldProbe.versionSupported, false);
+
+    const partialProbe = checkPythonRuntimeReady('python', [], {
+      spawnSync: () => ({
+        status: 0,
+        stdout: JSON.stringify({ version: [3, 11, 5], executable: '/opt/py311', missing: ['fontTools'] }) + '\n',
+        stderr: '',
+      }),
+    });
+    assert.equal(partialProbe.ok, false);
+    assert.equal(partialProbe.exists, true);
+    assert.equal(partialProbe.versionSupported, true);
+    assert.deepEqual(partialProbe.missing, ['fontTools']);
+
+    const failProbe = checkPythonRuntimeReady('missing-python', [], {
+      spawnSync: () => ({ status: 1, error: new Error('ENOENT'), stdout: '', stderr: '' }),
+    });
+    assert.equal(failProbe.ok, false);
+    assert.equal(failProbe.exists, false);
+
+    await withTempWorkspace(async ({ root }) => {
+      const noSpawn = () => {
+        throw new Error('spawnSync must not be called');
+      };
+      const noFetch = async () => {
+        throw new Error('fetch must not be called');
+      };
+
+      // 2) skipPython via option & via env
+      let probeCalls = 0;
+      const skipByOpt = await ensurePythonRuntime({
+        rootDir: root,
+        env: {},
+        skipPython: true,
+        checkRuntime: () => {
+          probeCalls += 1;
+          return { ok: false, exists: false, versionSupported: false, version: null, executable: null, missing: [] };
+        },
+        spawnSync: noSpawn,
+        fetchImpl: noFetch,
+      });
+      assert.deepEqual(skipByOpt, {
+        pythonPath: undefined,
+        source: 'skipped',
+        skipped: true,
+        ready: false,
+      });
+      assert.equal(probeCalls, 0);
+
+      const skipByEnv = await ensurePythonRuntime({
+        rootDir: root,
+        env: { PAPERCUP_SKIP_PYTHON_BOOTSTRAP: 'true', PAPERCUP_PYTHON: '/custom/py' },
+        checkRuntime: () => {
+          probeCalls += 1;
+          return { ok: false, exists: false, versionSupported: false, version: null, executable: null, missing: [] };
+        },
+        spawnSync: noSpawn,
+        fetchImpl: noFetch,
+      });
+      assert.deepEqual(skipByEnv, {
+        pythonPath: '/custom/py',
+        source: 'skipped',
+        skipped: true,
+        ready: false,
+      });
+      assert.equal(probeCalls, 0);
+
+      // 3) Explicit PAPERCUP_PYTHON: respected without mutating even if packages are missing
+      const warnings: string[] = [];
+      const explicitReady = await ensurePythonRuntime({
+        rootDir: root,
+        env: { PAPERCUP_PYTHON: '/user/custom/python3' },
+        checkRuntime: (cmd: string) => ({
+          ok: cmd === '/user/custom/python3',
+          exists: true,
+          versionSupported: true,
+          version: [3, 12, 0],
+          executable: cmd,
+          missing: [],
+        }),
+        spawnSync: noSpawn,
+        fetchImpl: noFetch,
+        warn: (msg: string) => warnings.push(msg),
+      });
+      assert.deepEqual(explicitReady, {
+        pythonPath: '/user/custom/python3',
+        source: 'env',
+        skipped: false,
+        ready: true,
+      });
+      assert.equal(warnings.length, 0);
+
+      const explicitMissingDeps = await ensurePythonRuntime({
+        rootDir: root,
+        env: { PAPERCUP_PYTHON: '/user/custom/bare-py' },
+        checkRuntime: (cmd: string) => ({
+          ok: false,
+          exists: true,
+          versionSupported: true,
+          version: [3, 11, 0],
+          executable: cmd,
+          missing: ['PIL', 'fontTools'],
+        }),
+        spawnSync: noSpawn,
+        fetchImpl: noFetch,
+        warn: (msg: string) => warnings.push(msg),
+      });
+      assert.deepEqual(explicitMissingDeps, {
+        pythonPath: '/user/custom/bare-py',
+        source: 'env',
+        skipped: false,
+        ready: false,
+      });
+      assert.ok(warnings.some((w) => w.includes('PIL') && w.includes('fontTools')));
+
+      // 4) .runtime/venv precedence over .runtime/python and host Python (win32 + linux)
+      const winVenvPy = path.join(root, '.runtime', 'venv', 'Scripts', 'python.exe');
+      const winStandalonePy = path.join(root, '.runtime', 'python', 'python.exe');
+      fs.mkdirSync(path.dirname(winVenvPy), { recursive: true });
+      fs.mkdirSync(path.dirname(winStandalonePy), { recursive: true });
+      fs.writeFileSync(winVenvPy, '');
+      fs.writeFileSync(winStandalonePy, '');
+
+      const venvWins = await ensurePythonRuntime({
+        rootDir: root,
+        env: {},
+        platform: 'win32',
+        arch: 'x64',
+        checkRuntime: (cmd: string) => ({
+          ok: true,
+          exists: true,
+          versionSupported: true,
+          version: [3, 12, 16],
+          executable: cmd,
+          missing: [],
+        }),
+        spawnSync: noSpawn,
+        fetchImpl: noFetch,
+      });
+      assert.deepEqual(venvWins, {
+        pythonPath: winVenvPy,
+        source: 'runtime-venv-cache',
+        skipped: false,
+        ready: true,
+      });
+
+      fs.rmSync(winVenvPy, { force: true });
+      const standaloneFallback = await ensurePythonRuntime({
+        rootDir: root,
+        env: {},
+        platform: 'win32',
+        arch: 'x64',
+        checkRuntime: (cmd: string) => ({
+          ok: true,
+          exists: true,
+          versionSupported: true,
+          version: [3, 12, 16],
+          executable: cmd,
+          missing: [],
+        }),
+        spawnSync: noSpawn,
+        fetchImpl: noFetch,
+      });
+      assert.deepEqual(standaloneFallback, {
+        pythonPath: winStandalonePy,
+        source: 'runtime-standalone-cache',
+        skipped: false,
+        ready: true,
+      });
+
+      // Clean out runtime files for offline / tampered-download negative tests
+      fs.rmSync(path.join(root, '.runtime'), { recursive: true, force: true });
+
+      // 5) Offline download failure rejects cleanly and leaves no temp download/staging debris
+      const missingProbe = () => ({
+        ok: false,
+        exists: false,
+        versionSupported: false,
+        version: null,
+        executable: null,
+        missing: ['PIL', 'fontTools', 'numpy'],
+      });
+      await assert.rejects(
+        () =>
+          ensurePythonRuntime({
+            rootDir: root,
+            env: {},
+            platform: 'linux',
+            arch: 'x64',
+            checkRuntime: missingProbe,
+            spawnSync: noSpawn,
+            fetchImpl: async () => {
+              throw new Error('ENOTFOUND offline-sim');
+            },
+            log: () => {},
+            warn: () => {},
+          }),
+        /ENOTFOUND offline-sim/
+      );
+      const runtimeEntriesAfterOffline = fs.existsSync(path.join(root, '.runtime'))
+        ? fs.readdirSync(path.join(root, '.runtime'))
+        : [];
+      assert.deepEqual(
+        runtimeEntriesAfterOffline.filter((n) => n.startsWith('python-download-') || n.startsWith('python-staging-')),
+        [],
+        'offline download failure must clean up temp files'
+      );
+
+      // 6) Tampered download (SHA-256 mismatch) aborts BEFORE invoking tar and cleans up temp archive
+      let spawnCalledOnMismatch = false;
+      await assert.rejects(
+        () =>
+          ensurePythonRuntime({
+            rootDir: root,
+            env: {},
+            platform: 'linux',
+            arch: 'x64',
+            checkRuntime: missingProbe,
+            spawnSync: () => {
+              spawnCalledOnMismatch = true;
+              return { status: 0, stdout: '', stderr: '' };
+            },
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              statusText: 'OK',
+              arrayBuffer: async () => Buffer.from('corrupted-tarball-payload').buffer,
+            }),
+            log: () => {},
+            warn: () => {},
+          }),
+        /SHA-256/
+      );
+      assert.equal(spawnCalledOnMismatch, false, 'tar extraction must never run after SHA-256 mismatch');
+      const runtimeEntriesAfterMismatch = fs.existsSync(path.join(root, '.runtime'))
+        ? fs.readdirSync(path.join(root, '.runtime'))
+        : [];
+      assert.deepEqual(
+        runtimeEntriesAfterMismatch.filter((n) => n.startsWith('python-download-') || n.startsWith('python-staging-')),
+        [],
+        'SHA-256 mismatch must clean up downloaded archive'
+      );
+
+      // 7) Verify main() in scripts/start.mjs wraps ensurePythonRuntime in non-fatal try/catch degradation
+      const startSource = fs.readFileSync(path.join(repoRoot, 'scripts', 'start.mjs'), 'utf8');
+      assert.match(
+        startSource,
+        /try\s*\{\s*const\s+pyResult\s*=\s*await\s+ensurePythonRuntime\([\s\S]*?\}\s*catch\s*\(err\)\s*\{\s*console\.warn\(/,
+        'main() must catch ensurePythonRuntime errors as non-fatal warnings so server startup degrades gracefully offline'
+      );
+    });
+  });
+
+  it('62.5 server/src/config.ts resolvePython prioritizes .venv > .runtime/venv > .runtime/python from repo root and <root>/server', async () => {
+    await withTempWorkspace(async ({ root }) => {
+      const repoDir = path.join(root, 'repo');
+      const serverDir = path.join(repoDir, 'server');
+      fs.mkdirSync(serverDir, { recursive: true });
+
+      const touch = (filePath: string) => {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, '');
+      };
+
+      // Windows priority chain: .venv > .runtime/venv > .runtime/python > 'python'
+      const winVenv = path.join(repoDir, '.venv', 'Scripts', 'python.exe');
+      const winRtVenv = path.join(repoDir, '.runtime', 'venv', 'Scripts', 'python.exe');
+      const winRtPy = path.join(repoDir, '.runtime', 'python', 'python.exe');
+      touch(winVenv);
+      touch(winRtVenv);
+      touch(winRtPy);
+
+      assert.equal(resolvePython(repoDir, 'win32'), winVenv);
+      assert.equal(resolvePython(serverDir, 'win32'), winVenv);
+
+      // Local <root>/server/.venv beats parent <root>/.venv when cwd is <root>/server
+      const serverWinVenv = path.join(serverDir, '.venv', 'Scripts', 'python.exe');
+      touch(serverWinVenv);
+      assert.equal(resolvePython(serverDir, 'win32'), serverWinVenv);
+      fs.rmSync(serverWinVenv, { force: true });
+
+      fs.rmSync(winVenv, { force: true });
+      assert.equal(resolvePython(repoDir, 'win32'), winRtVenv);
+      assert.equal(resolvePython(serverDir, 'win32'), winRtVenv);
+
+      fs.rmSync(winRtVenv, { force: true });
+      assert.equal(resolvePython(repoDir, 'win32'), winRtPy);
+      assert.equal(resolvePython(serverDir, 'win32'), winRtPy);
+
+      fs.rmSync(winRtPy, { force: true });
+      assert.equal(resolvePython(repoDir, 'win32'), 'python');
+      assert.equal(resolvePython(serverDir, 'win32'), 'python');
+
+      // POSIX priority chain: .venv > .runtime/venv > .runtime/python
+      const posixVenv = path.join(repoDir, '.venv', 'bin', 'python3');
+      const posixRtVenv = path.join(repoDir, '.runtime', 'venv', 'bin', 'python3');
+      const posixRtPy = path.join(repoDir, '.runtime', 'python', 'bin', 'python3');
+      touch(posixVenv);
+      touch(posixRtVenv);
+      touch(posixRtPy);
+
+      assert.equal(resolvePython(repoDir, 'linux'), posixVenv);
+      assert.equal(resolvePython(serverDir, 'linux'), posixVenv);
+
+      fs.rmSync(posixVenv, { force: true });
+      assert.equal(resolvePython(repoDir, 'linux'), posixRtVenv);
+      assert.equal(resolvePython(serverDir, 'linux'), posixRtVenv);
+
+      fs.rmSync(posixRtVenv, { force: true });
+      assert.equal(resolvePython(repoDir, 'linux'), posixRtPy);
+      assert.equal(resolvePython(serverDir, 'linux'), posixRtPy);
+    });
+  });
+
+  it('62.6 launcher scripts, .gitignore, .gitattributes & README*.md preserve security and cross-platform invariants', () => {
+    const assertPureAsciiNoBom = (filePath: string) => {
+      const buf = fs.readFileSync(filePath);
+      assert.ok(
+        !(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf),
+        `${path.basename(filePath)} must not have UTF-8 BOM`
+      );
+      for (let i = 0; i < buf.length; i += 1) {
+        assert.ok(buf[i] <= 0x7f, `${path.basename(filePath)} contains non-ASCII byte 0x${buf[i].toString(16)} at offset ${i}`);
+      }
+      return buf.toString('ascii');
+    };
+
+    // 1) Start-PaperCup.bat: pure ASCII, strict CRLF, zero parenthesized path blocks
+    const batPath = path.join(repoRoot, 'Start-PaperCup.bat');
+    const batText = assertPureAsciiNoBom(batPath);
+    assert.ok(batText.includes('\r\n'), 'Start-PaperCup.bat must use CRLF line endings');
+    assert.equal(batText.replace(/\r\n/g, '').includes('\n'), false, 'Start-PaperCup.bat must not contain lone LF');
+    assert.equal(batText.replace(/\r\n/g, '').includes('\r'), false, 'Start-PaperCup.bat must not contain lone CR');
+    for (const line of batText.split('\r\n')) {
+      assert.doesNotMatch(
+        line,
+        /^\s*if\b.*\(/i,
+        `Start-PaperCup.bat must avoid parenthesized if (...) blocks that break on paths with parentheses: ${line}`
+      );
+      assert.doesNotMatch(
+        line,
+        /\)\s*else\s*\(/i,
+        `Start-PaperCup.bat must avoid parenthesized else (...) blocks: ${line}`
+      );
+    }
+    assert.ok(batText.includes('.runtime\\node\\node.exe'));
+    assert.ok(batText.includes('scripts\\bootstrap-node.ps1'));
+    assert.ok(batText.includes('-RootDir "%~dp0."'));
+    assert.ok(batText.includes('scripts\\start.mjs'));
+
+    // 2) scripts/bootstrap-node.ps1: pure ASCII, TLS 1.2, pinned SHA-256, atomic swap, valid PS AST
+    const ps1Path = path.join(repoRoot, 'scripts', 'bootstrap-node.ps1');
+    const ps1Text = assertPureAsciiNoBom(ps1Path);
+    assert.ok(ps1Text.includes('Tls12'), 'bootstrap-node.ps1 must enable TLS 1.2+');
+    assert.ok(ps1Text.includes('PAPERCUP_NODE_MIRROR'), 'bootstrap-node.ps1 must support PAPERCUP_NODE_MIRROR');
+    assert.ok(ps1Text.includes("v22.21.1"), 'bootstrap-node.ps1 must pin Node.js v22.21.1');
+    const ps1ShaMatches = ps1Text.match(/Sha256\s*=\s*'([0-9a-f]{64})'/g) || [];
+    assert.equal(ps1ShaMatches.length, 2, 'bootstrap-node.ps1 must pin 64-hex SHA-256 for win-x64 & win-arm64');
+    const hashIdx = ps1Text.indexOf('Get-FileHash');
+    const extractIdx = ps1Text.indexOf('ExtractToDirectory');
+    assert.ok(hashIdx > 0 && extractIdx > hashIdx, 'bootstrap-node.ps1 must verify SHA-256 before extraction');
+    assert.ok(ps1Text.includes('$backupDir') && ps1Text.includes('Move-Item'), 'bootstrap-node.ps1 must perform atomic swap with backup rollback');
+    assert.ok(ps1Text.includes('finally'), 'bootstrap-node.ps1 must clean up temporary files in finally');
+
+    if (process.platform === 'win32') {
+      const psAst = spawnSync(
+        'powershell',
+        [
+          '-NoProfile',
+          '-Command',
+          `$e=$null;$t=$null;[System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replace(/'/g, "''")}',[ref]$t,[ref]$e)|Out-Null;if($e.Count -gt 0){$e|%{$_.Message};exit 1}`,
+        ],
+        { encoding: 'utf8', windowsHide: true }
+      );
+      assert.equal(psAst.status, 0, `bootstrap-node.ps1 PowerShell parse failed: ${psAst.stdout} ${psAst.stderr}`);
+    }
+
+    // 3) start-papercup.sh: pure ASCII, strict LF, pinned 4-target SHA-256, atomic swap
+    const shPath = path.join(repoRoot, 'start-papercup.sh');
+    const shText = assertPureAsciiNoBom(shPath);
+    assert.equal(shText.includes('\r'), false, 'start-papercup.sh must use LF-only line endings');
+    assert.ok(shText.startsWith('#!/usr/bin/env bash\nset -euo pipefail\n'));
+    assert.ok(shText.includes('NODE_VERSION="v22.21.1"'));
+    assert.ok(shText.includes('PAPERCUP_NODE_MIRROR'));
+    for (const target of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64']) {
+      assert.match(
+        shText,
+        new RegExp(`${target}\\)\\s+expected_sha256="[0-9a-f]{64}"`),
+        `start-papercup.sh must pin 64-hex SHA-256 for ${target}`
+      );
+    }
+    assert.ok(shText.includes('curl') && shText.includes('wget'), 'start-papercup.sh must support curl and wget');
+    assert.ok(shText.includes('sha256sum') && shText.includes('shasum -a 256'), 'start-papercup.sh must support sha256sum and shasum');
+    const shVerifyIdx = shText.indexOf('actual_sha256');
+    const shTarIdx = shText.indexOf('tar -xzf');
+    assert.ok(shVerifyIdx > 0 && shTarIdx > shVerifyIdx, 'start-papercup.sh must verify SHA-256 before tar extraction');
+    assert.ok(shText.includes('backup_dir') && shText.includes('trap cleanup_bootstrap EXIT'));
+
+    // 4) .gitignore & .gitattributes isolate .runtime/ from Git and public export
+    const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
+    assert.match(gitignore, /^\.runtime\/$/m, '.gitignore must ignore .runtime/');
+    const gitattributes = fs.readFileSync(path.join(repoRoot, '.gitattributes'), 'utf8');
+    assert.match(gitattributes, /^\.runtime\s+export-ignore$/m);
+    assert.match(gitattributes, /^\.runtime\/\*\*\s+export-ignore$/m);
+    assert.match(gitattributes, /^\*\.bat\s+text\s+eol=crlf$/m);
+    assert.match(gitattributes, /^\*\.sh\s+text\s+eol=lf$/m);
+
+    // 5) README*.md: document .runtime/ & --skip-python with zero private dev references
+    for (const readme of ['README.md', 'README.en.md', 'README.ja.md']) {
+      const content = fs.readFileSync(path.join(repoRoot, readme), 'utf8');
+      assert.deepEqual(
+        scanMarkdownForPrivateRefs(readme, content),
+        [],
+        `${readme} must not leak private dev file references`
+      );
+      assert.ok(content.includes('.runtime/'), `${readme} should mention .runtime/ isolation`);
+      assert.ok(content.includes('--skip-python'), `${readme} should mention --skip-python`);
+    }
   });
 });

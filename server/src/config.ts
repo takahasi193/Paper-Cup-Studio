@@ -35,24 +35,46 @@ function findExecutableInPath(names: string[]): string | undefined {
   return undefined;
 }
 
-function resolvePython(): string {
-  // 1. Check workspace virtual environment
-  const venvCandidates =
-    process.platform === 'win32'
-      ? [path.join(process.cwd(), '.venv', 'Scripts', 'python.exe')]
-      : [
-          path.join(process.cwd(), '.venv', 'bin', 'python3'),
-          path.join(process.cwd(), '.venv', 'bin', 'python'),
-        ];
+export function resolvePython(
+  cwd: string = process.cwd(),
+  platform: NodeJS.Platform = process.platform
+): string {
+  // 1. Check workspace & isolated .runtime virtual/standalone environments
+  //    (also inspect parent root when launched with cwd = <repo>/server)
+  const searchRoots = [cwd];
+  if (path.basename(cwd).toLowerCase() === 'server') {
+    const parent = path.dirname(cwd);
+    if (parent && parent !== cwd) {
+      searchRoots.push(parent);
+    }
+  }
 
-  for (const venvPython of venvCandidates) {
-    if (isRegularFile(venvPython)) {
-      return venvPython;
+  for (const root of searchRoots) {
+    const candidates =
+      platform === 'win32'
+        ? [
+            path.join(root, '.venv', 'Scripts', 'python.exe'),
+            path.join(root, '.runtime', 'venv', 'Scripts', 'python.exe'),
+            path.join(root, '.runtime', 'python', 'python.exe'),
+          ]
+        : [
+            path.join(root, '.venv', 'bin', 'python3'),
+            path.join(root, '.venv', 'bin', 'python'),
+            path.join(root, '.runtime', 'venv', 'bin', 'python3'),
+            path.join(root, '.runtime', 'venv', 'bin', 'python'),
+            path.join(root, '.runtime', 'python', 'bin', 'python3'),
+            path.join(root, '.runtime', 'python', 'bin', 'python'),
+          ];
+
+    for (const candidate of candidates) {
+      if (isRegularFile(candidate)) {
+        return candidate;
+      }
     }
   }
 
   // 2. Non-Windows: prefer python3 when available on PATH
-  if (process.platform !== 'win32') {
+  if (platform !== 'win32') {
     if (findExecutableInPath(['python3'])) {
       return 'python3';
     }

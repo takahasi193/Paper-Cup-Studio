@@ -75,8 +75,8 @@
 ## 快速开始
 
 ### 环境准备
-- **Node.js**：`>= 22.19.0`
-- **Python 3**（推荐）：用于运行社区适配器、界面图片汉化与字体补全脚本
+- **零门槛自动准备**：使用 `Start-PaperCup.bat` 或 `./start-papercup.sh` 首次启动时，若本机缺少 **Node.js `>= 22.19.0`** 或 **Python 3 及必需包（`Pillow`、`fontTools`、`numpy`）**，启动器会自动下载隔离运行时到项目目录 `.runtime/` 下（零全局系统环境污染；可用 `--skip-python` 跳过 Python 自动准备）。
+- 若直接通过 `npm start` 启动，请确保本机已安装 **Node.js `>= 22.19.0`**。
 
 ### 一键启动
 
