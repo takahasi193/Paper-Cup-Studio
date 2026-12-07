@@ -15,6 +15,17 @@ import struct
 import sys
 import time
 
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+if hasattr(sys.stderr, "reconfigure"):
+    try:
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
 OS_NOISE_EXTS = (
     ".dll",
     ".mui",
@@ -961,6 +972,7 @@ class Win32Tracer:
         self.threads = {}
         self.bps = {}  # addr -> orig_byte
         self.bp_handlers = {}  # addr -> (kind, meta)
+        self.ret_waiters = {}  # addr -> {tid: [meta, ...]}
         self.pending_step = {}  # tid -> restore_addr
         self.open_handles = {}  # handle -> {"path": str, "offset": int}
         self.events = []
@@ -1061,9 +1073,22 @@ class Win32Tracer:
             return True
         return False
 
+    def add_ret_bp(self, addr: int, tid: int, meta) -> bool:
+        if addr in self.bps:
+            existing_kind, _ = self.bp_handlers.get(addr, (None, None))
+            if existing_kind != "ret":
+                return False
+        else:
+            if not self.add_bp(addr, "ret", None):
+                return False
+        waiters = self.ret_waiters.setdefault(addr, {})
+        waiters.setdefault(tid, []).append(meta)
+        return True
+
     def remove_bp(self, addr: int):
         orig = self.bps.pop(addr, None)
         self.bp_handlers.pop(addr, None)
+        self.ret_waiters.pop(addr, None)
         if orig is not None:
             write_mem(self.h_proc, addr, orig)
 
@@ -1233,6 +1258,11 @@ class Win32Tracer:
             return
         low_path = dll_path.lower()
         if "kernelbase.dll" in low_path or "kernel32.dll" in low_path:
+            # Ensure DLL bitness matches the target process (avoid hooking 64-bit
+            # System32 kernelbase/kernel32 inside a 32-bit WOW64 process).
+            target_is_64 = not self.is_wow64
+            if bool(mod.get("is_pe64")) != target_is_64:
+                return
             dll_name, exps = parse_exports(self.h_proc, mod, self.TARGET_APIS)
             if not mod["name"]:
                 mod["name"] = dll_name
@@ -1260,7 +1290,7 @@ class Win32Tracer:
                     and not p.lower().endswith((".dll", ".mui", ".nls", ".exe"))
                 )
                 if ret_addr and (self.match_target(p) or ov_key is not None or (self.args.mode == "io_trace" and ev is not None) or track_loose_miss):
-                    self.add_bp(ret_addr, "ret", ("CreateFile_ret", tid, p, ev, ov_key, api_name))
+                    self.add_ret_bp(ret_addr, tid, ("CreateFile_ret", tid, p, ev, ov_key, api_name))
         elif api_name in self.PROBE_APIS:
             p = read_wstr(self.h_proc, args[0]) if api_name.endswith("W") else read_cstr(self.h_proc, args[0])
             if p:
@@ -1297,9 +1327,9 @@ class Win32Tracer:
                 cur_off = info["offset"]
                 if cur_off >= self.args.min_offset and (self.args.max_offset < 0 or cur_off <= self.args.max_offset):
                     if to_read >= self.args.min_size:
-                        self.add_bp(
+                        self.add_ret_bp(
                             ret_addr,
-                            "ret",
+                            tid,
                             ("ReadFile_ret", tid, h, info["path"], cur_off, buf_ptr, to_read, nread_ptr, info.get("ov_key")),
                         )
 
@@ -1631,6 +1661,7 @@ class Win32Tracer:
         deadline = time.monotonic() + self.args.timeout_sec
         stop_reason = "completed"
         seen_init_bp = False
+        seen_wow64_init_bp = False
         ev = DEBUG_EVENT()
 
         while True:
@@ -1658,6 +1689,15 @@ class Win32Tracer:
                 self.threads[tid] = ev.u.CreateThread.hThread
             elif code == EXIT_THREAD_DEBUG_EVENT:
                 self.threads.pop(tid, None)
+                self.pending_step.pop(tid, None)
+                for r_addr in list(self.ret_waiters.keys()):
+                    w = self.ret_waiters.get(r_addr)
+                    if w and tid in w:
+                        w.pop(tid, None)
+                        if not w:
+                            self.ret_waiters.pop(r_addr, None)
+                            if self.bp_handlers.get(r_addr, (None, None))[0] == "ret":
+                                self.remove_bp(r_addr)
             elif code == LOAD_DLL_DEBUG_EVENT:
                 self.on_load_dll(ev.u.LoadDll)
             elif code == EXIT_PROCESS_DEBUG_EVENT:
@@ -1673,11 +1713,7 @@ class Win32Tracer:
                     self.threads[tid] = h_thread
 
                 if exc_code in (EXCEPTION_BREAKPOINT, STATUS_WX86_BREAKPOINT):
-                    if not seen_init_bp and exc_addr not in self.bps:
-                        seen_init_bp = True
-                        if self.args.mode == "va_snapshot":
-                            self.arm_va_snapshot_bps()
-                    elif exc_addr in self.bps and h_thread:
+                    if exc_addr in self.bps and h_thread:
                         ctx, _holder = get_thread_ctx(h_thread, self.is_wow64)
                         kind, meta = self.bp_handlers.get(exc_addr, (None, None))
                         if kind == "api":
@@ -1693,15 +1729,43 @@ class Win32Tracer:
                             set_thread_ctx(h_thread, ctx, self.is_wow64)
                             self.pending_step[tid] = exc_addr
                         elif kind == "ret":
-                            self.handle_ret_bp(tid, h_thread, ctx, meta)
+                            waiters = self.ret_waiters.get(exc_addr)
+                            matched_meta = None
+                            if waiters and tid in waiters and waiters[tid]:
+                                matched_meta = waiters[tid].pop()
+                                if not waiters[tid]:
+                                    del waiters[tid]
+                                if not waiters:
+                                    self.ret_waiters.pop(exc_addr, None)
+                            if matched_meta is not None:
+                                self.handle_ret_bp(tid, h_thread, ctx, matched_meta)
                             if self.is_wow64:
                                 ctx.Eip = exc_addr
                             else:
                                 ctx.Rip = exc_addr
-                            self.remove_bp(exc_addr)
-                            set_thread_ctx(h_thread, ctx, self.is_wow64)
+                            if self.ret_waiters.get(exc_addr):
+                                # Other thread(s) (or outer call) still await this ret_addr BP:
+                                # restore orig byte, single-step this thread, and re-arm 0xCC.
+                                orig = self.bps[exc_addr]
+                                write_mem(self.h_proc, exc_addr, orig)
+                                ctx.EFlags |= 0x100  # Trap Flag
+                                set_thread_ctx(h_thread, ctx, self.is_wow64)
+                                self.pending_step[tid] = exc_addr
+                            else:
+                                self.remove_bp(exc_addr)
+                                set_thread_ctx(h_thread, ctx, self.is_wow64)
                         elif kind == "va_snapshot":
                             self.handle_va_snapshot(tid, h_thread, ctx, exc_addr, meta)
+                    elif exc_code == EXCEPTION_BREAKPOINT and not seen_init_bp:
+                        seen_init_bp = True
+                        if not self.is_wow64 and self.args.mode == "va_snapshot":
+                            self.arm_va_snapshot_bps()
+                        cont_status = DBG_CONTINUE
+                    elif self.is_wow64 and exc_code == STATUS_WX86_BREAKPOINT and not seen_wow64_init_bp:
+                        seen_wow64_init_bp = True
+                        if self.args.mode == "va_snapshot" and not self.va_bps_armed:
+                            self.arm_va_snapshot_bps()
+                        cont_status = DBG_CONTINUE
                     else:
                         cont_status = DBG_EXCEPTION_NOT_HANDLED if ev.u.Exception.dwFirstChance else DBG_CONTINUE
                 elif exc_code in (EXCEPTION_SINGLE_STEP, STATUS_WX86_SINGLE_STEP) and h_thread:
@@ -1722,7 +1786,8 @@ class Win32Tracer:
             k32.ContinueDebugEvent(ev.dwProcessId, tid, cont_status)
 
             if self.args.mode == "va_snapshot":
-                if seen_init_bp and self.va_bps_armed and len(self.va_armed) == 0:
+                init_bp_done = seen_wow64_init_bp if self.is_wow64 else seen_init_bp
+                if init_bp_done and self.va_bps_armed and len(self.va_armed) == 0:
                     stop_reason = "no_va_breakpoints_armed"
                     break
                 if len(self.va_snapshots) >= self.args.max_hits:

@@ -218,12 +218,6 @@ export function Composer({
           bucket: tokenUsage.breakdown.roleChecker,
           alwaysShow: false,
         },
-        {
-          key: 'reverser',
-          label: '逆向分析 (reverser)',
-          bucket: tokenUsage.breakdown.reverser,
-          alwaysShow: false,
-        },
         ...(tokenUsage.breakdown.smokeVision
           ? [
               {

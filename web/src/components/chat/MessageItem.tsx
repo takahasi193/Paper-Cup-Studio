@@ -27,6 +27,7 @@ interface MessageItemProps {
   userBadge?: string;
   userBadgeTone?: 'default' | 'steer' | 'followUp';
   motionAllowed?: boolean;
+  skipEntranceAnimation?: boolean;
   subagentTasks?: SubagentTaskSummary[];
   onOpenSubagentTask?: (taskId: string, role?: string) => void;
   chatForms?: Record<string, ChatFormRecord>;
@@ -46,6 +47,7 @@ export const MessageItem = React.memo(function MessageItem({
   assistantLabel = 'Paper Cup',
   userBadge,
   userBadgeTone,
+  skipEntranceAnimation = false,
   subagentTasks = [],
   onOpenSubagentTask,
   chatForms,
@@ -56,8 +58,9 @@ export const MessageItem = React.memo(function MessageItem({
   const cursorRef = React.useRef<HTMLSpanElement>(null);
   const [previewImageIdx, setPreviewImageIdx] = React.useState<number | null>(null);
 
-  // Entry reveal on message mount
+  // Entry reveal on message mount (skipped for bulk historical hydration so session switches feel instant)
   React.useLayoutEffect(() => {
+    if (skipEntranceAnimation) return undefined;
     const el = articleRef.current;
     if (!el) return undefined;
 

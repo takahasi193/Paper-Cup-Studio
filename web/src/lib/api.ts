@@ -478,7 +478,6 @@ export interface SessionTokenUsageSnapshot {
     cloudTranslator: TokenUsageBucket;
     cloudEscalation: TokenUsageBucket;
     roleChecker: TokenUsageBucket;
-    reverser: TokenUsageBucket;
     smokeVision?: TokenUsageBucket;
     otherSubagents: TokenUsageBucket;
     compaction: TokenUsageBucket;
@@ -925,12 +924,14 @@ export async function fetchWorkspaceSessions(
 
 export async function openWorkspaceSession(
   workspacePath: string,
-  sessionId: string
+  sessionId: string,
+  signal?: AbortSignal
 ): Promise<{ ok: boolean; workspaces: WorkspaceState; session: SessionHistoryState }> {
   const res = await apiFetch('/api/workspaces/open-session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ workspace: workspacePath, sessionId }),
+    signal,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to open workspace session' }));
@@ -1267,11 +1268,15 @@ export async function compactSession(focus?: string): Promise<CompactSessionResp
   return body;
 }
 
-export async function selectSession(sessionId: string): Promise<SessionHistoryState & { ok: boolean }> {
+export async function selectSession(
+  sessionId: string,
+  signal?: AbortSignal
+): Promise<SessionHistoryState & { ok: boolean }> {
   const res = await apiFetch('/api/sessions/select', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ sessionId }),
+    signal,
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: 'Failed to switch session' }));
@@ -1611,6 +1616,90 @@ export async function updateUiLocalizeConfig(
   if (!res.ok) {
     const err = await res.json().catch(() => ({ error: '保存 UI 美术汉化配置失败' }));
     throw new Error(err.error || '保存 UI 美术汉化配置失败');
+  }
+  return res.json();
+}
+
+export const SUBAGENT_ROLE_CONFIG_KEYS = [
+  'translator',
+  'role-checker',
+  'scene-summarizer',
+  'story-analyst',
+  'custom',
+] as const;
+
+export type SubagentRoleConfigKey = (typeof SUBAGENT_ROLE_CONFIG_KEYS)[number];
+
+export const SUBAGENT_THINKING_PREFERENCES = [
+  'default',
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const;
+
+export type SubagentThinkingPreference = (typeof SUBAGENT_THINKING_PREFERENCES)[number];
+
+export interface SubagentRoleModelConfig {
+  model: string;
+  thinkingLevel: SubagentThinkingPreference;
+}
+
+export interface SubagentModelsConfig {
+  roles: Record<SubagentRoleConfigKey, SubagentRoleModelConfig>;
+}
+
+export type SubagentModelsWorkspaceOverride = Partial<
+  Record<SubagentRoleConfigKey, Partial<SubagentRoleModelConfig>>
+>;
+
+export interface SubagentRoleDefaultInfo {
+  role: SubagentRoleConfigKey;
+  defaultThinkingLevel: ThinkingLevel | null;
+  fallbackModelSource: 'main' | 'qa_enhance_or_main';
+}
+
+export interface SubagentModelsConfigState {
+  global: SubagentModelsConfig;
+  workspaceOverride: SubagentModelsWorkspaceOverride | null;
+  effective: SubagentModelsConfig;
+  roleDefaults: Record<SubagentRoleConfigKey, SubagentRoleDefaultInfo>;
+}
+
+export interface SubagentRoleModelUpdate {
+  model?: string | null;
+  thinkingLevel?: SubagentThinkingPreference | null;
+}
+
+export interface SubagentModelsConfigUpdatePayload {
+  roles: Partial<Record<SubagentRoleConfigKey, SubagentRoleModelUpdate>>;
+}
+
+export async function fetchSubagentModelsConfig(
+  signal?: AbortSignal
+): Promise<SubagentModelsConfigState> {
+  const res = await apiFetch('/api/config/subagents', { signal });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '读取子 Agent 模型配置失败' }));
+    throw new Error(err.error || '读取子 Agent 模型配置失败');
+  }
+  return res.json();
+}
+
+export async function updateSubagentModelsConfig(
+  patch: SubagentModelsConfigUpdatePayload
+): Promise<SubagentModelsConfigState & { ok: boolean }> {
+  const res = await apiFetch('/api/config/subagents', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ error: '保存子 Agent 模型配置失败' }));
+    throw new Error(err.error || '保存子 Agent 模型配置失败');
   }
   return res.json();
 }

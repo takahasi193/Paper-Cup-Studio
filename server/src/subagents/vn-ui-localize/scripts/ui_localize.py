@@ -90,6 +90,7 @@ EXCLUDE_DIR_KEYWORDS = (
 )
 
 SUPPORTED_IMAGE_EXTS = (".png", ".bmp", ".webp")
+PANEL_ASSET_KINDS = ("fullscreen_panel", "single_panel")
 
 # Font discovery (read-only lookup of common system CJK fonts; never writes outside workspace)
 CJK_FONT_CANDIDATES = {
@@ -111,9 +112,9 @@ CJK_FONT_CANDIDATES = {
         "/System/Library/Fonts/Songti.ttc",
     ],
     "round": [
-        r"C:\Windows\Fonts\SIMYOU.TTF",
         r"C:\Windows\Fonts\NotoSansSC-VF.ttf",
         r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\SIMYOU.TTF",
     ],
 }
 
@@ -340,13 +341,23 @@ def sample_transparent_text_style(roi: np.ndarray) -> Dict[str, Any]:
                 )
             )
             if edge_lum > core_lum + 12:
-                # Darker core with lighter halo/outline (e.g., lavender/amber text with white glow)
+                # Darker core with lighter halo/outline (e.g., dark/pink text with soft white glow).
+                # When a genuine semi-transparent outer halo is present, render it strictly as a
+                # soft blurred glow behind crisp solid ink (stroke_w=0) so thin fonts never turn hollow.
+                if halo_ratio > 0.30:
+                    return {
+                        "ink_rgb": dark_rgb,
+                        "stroke_rgb": None,
+                        "stroke_w": 0.0,
+                        "glow_rgb": light_rgb,
+                        "glow_radius": 1.6,
+                    }
                 return {
                     "ink_rgb": dark_rgb,
                     "stroke_rgb": light_rgb,
-                    "stroke_w": 0.78,
-                    "glow_rgb": light_rgb if halo_ratio > 0.35 else None,
-                    "glow_radius": 0.35 if halo_ratio > 0.35 else 0.0,
+                    "stroke_w": 0.65,
+                    "glow_rgb": None,
+                    "glow_radius": 0.0,
                 }
             elif core_lum > edge_lum + 12:
                 # Bright core with dark outline (e.g., white text with dark purple stroke)
@@ -359,12 +370,21 @@ def sample_transparent_text_style(roi: np.ndarray) -> Dict[str, Any]:
                 }
 
     med = np.median(cols, axis=0).astype(int).tolist()
+    med_lum = float(0.299 * med[0] + 0.587 * med[1] + 0.114 * med[2])
+    soft_glow_rgb = None
+    soft_glow_radius = 0.0
+    if halo_ratio > 0.35 and halo_mask.any():
+        halo_rgb = np.median(roi[halo_mask][:, :3].astype(np.float32), axis=0).astype(int).tolist()
+        halo_lum = float(0.299 * halo_rgb[0] + 0.587 * halo_rgb[1] + 0.114 * halo_rgb[2])
+        if abs(halo_lum - med_lum) >= 35.0:
+            soft_glow_rgb = halo_rgb
+            soft_glow_radius = 1.4
     return {
         "ink_rgb": med,
         "stroke_rgb": None,
         "stroke_w": 0.0,
-        "glow_rgb": None,
-        "glow_radius": 0.0,
+        "glow_rgb": soft_glow_rgb,
+        "glow_radius": soft_glow_radius,
     }
 
 
@@ -675,6 +695,356 @@ def _connected_component_bboxes(mask: np.ndarray) -> List[Tuple[int, int, int, i
     return out
 
 
+def _exterior_connected_mask(mask: np.ndarray) -> np.ndarray:
+    """Return boolean mask of pixels in `mask` that are 4-connected to the image boundary."""
+    h, w = mask.shape
+    if h == 0 or w == 0:
+        return np.zeros((h, w), dtype=bool)
+    padded_mask = np.pad(mask, 1, mode="constant", constant_values=True)
+    ph, _ = padded_mask.shape
+    parent: List[int] = []
+    row_runs: List[List[Tuple[int, int, int]]] = []
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> int:
+        ra, rb = find(a), find(b)
+        if ra == rb:
+            return ra
+        if ra > rb:
+            ra, rb = rb, ra
+        parent[rb] = ra
+        return ra
+
+    diff_pad = np.pad(padded_mask.astype(np.int8), ((0, 0), (1, 1)), mode="constant", constant_values=0)
+    diffs = np.diff(diff_pad, axis=1)
+    prev_runs: List[Tuple[int, int, int]] = []
+
+    for y in range(ph):
+        starts = np.where(diffs[y] == 1)[0]
+        if len(starts) == 0:
+            prev_runs = []
+            row_runs.append([])
+            continue
+        ends = np.where(diffs[y] == -1)[0]
+        curr_runs: List[Tuple[int, int, int]] = []
+        p_idx = 0
+        n_prev = len(prev_runs)
+        for sx, ex in zip(starts.tolist(), ends.tolist()):
+            while p_idx < n_prev and prev_runs[p_idx][1] <= sx:
+                p_idx += 1
+            lbl = -1
+            k = p_idx
+            while k < n_prev and prev_runs[k][0] < ex:
+                plbl = find(prev_runs[k][2])
+                lbl = plbl if lbl == -1 else union(lbl, plbl)
+                k += 1
+            if lbl == -1:
+                lbl = len(parent)
+                parent.append(lbl)
+            curr_runs.append((sx, ex, lbl))
+        prev_runs = curr_runs
+        row_runs.append(curr_runs)
+
+    ext_root = find(0)
+    out = np.zeros((h, w), dtype=bool)
+    for y in range(1, ph - 1):
+        for sx, ex, lbl in row_runs[y]:
+            if find(lbl) == ext_root:
+                x0 = max(0, sx - 1)
+                x1 = min(w, ex - 1)
+                if x1 > x0:
+                    out[y - 1, x0:x1] = True
+    return out
+
+
+def _clamp_erase_box_inside_mask(
+    ebox: List[int],
+    bbox: Tuple[int, int, int, int],
+    forbidden_mask: np.ndarray,
+) -> List[int]:
+    """Shrink erase_box padding back toward bbox so it never touches any forbidden (border/exterior) pixel."""
+    ex0, ey0, ex1, ey1 = ebox
+    bx0, by0, bx1, by1 = bbox
+    while ey0 < by0 and forbidden_mask[ey0, ex0:ex1].any():
+        ey0 += 1
+    while ey1 > by1 and forbidden_mask[ey1 - 1, ex0:ex1].any():
+        ey1 -= 1
+    while ex0 < bx0 and forbidden_mask[ey0:ey1, ex0].any():
+        ex0 += 1
+    while ex1 > bx1 and forbidden_mask[ey0:ey1, ex1 - 1].any():
+        ex1 -= 1
+    return [int(ex0), int(ey0), int(ex1), int(ey1)]
+
+
+def _split_tall_text_boxes(
+    raw_boxes: List[Tuple[int, int, int, int]],
+    text_mask: np.ndarray,
+    offset_x: int,
+    offset_y: int,
+    min_h: int = 8,
+    min_w: int = 10,
+    max_line_h: int = 64,
+    max_block_h: int = 240,
+    max_fill_density: float = 0.88,
+    split_min_h: int = 30,
+    card_w: int = 0,
+) -> List[Tuple[int, int, int, int]]:
+    """Tighten component boxes, split tightly-stacked multi-line text blocks, and filter rules/solid graphics."""
+    tight_boxes: List[Tuple[int, int, int, int]] = []
+    for gx0, gy0, gx1, gy1 in raw_boxes:
+        sub_m = text_mask[gy0:gy1, gx0:gx1]
+        ys = np.where(sub_m.any(axis=1))[0]
+        xs = np.where(sub_m.any(axis=0))[0]
+        if len(ys) == 0 or len(xs) == 0:
+            continue
+        bx0 = offset_x + gx0 + int(xs[0])
+        bx1 = offset_x + gx0 + int(xs[-1]) + 1
+        by0 = offset_y + gy0 + int(ys[0])
+        by1 = offset_y + gy0 + int(ys[-1]) + 1
+        bw, bh = bx1 - bx0, by1 - by0
+        if bh < min_h or bw < min_w or bh > max_block_h:
+            continue
+        if card_w > 0 and bw > card_w * 0.88 and bh <= 6:
+            continue
+        local_m = text_mask[(by0 - offset_y):(by1 - offset_y), (bx0 - offset_x):(bx1 - offset_x)]
+        fill_density = float(np.mean(local_m))
+        if fill_density > max_fill_density and bh > 20:
+            continue
+        if split_min_h <= bh <= max_block_h:
+            row_counts = local_m.sum(axis=1)
+            row_thresh = max(1, int(bw * 0.015))
+            runs = find_1d_runs(row_counts > row_thresh, min_gap=2, min_len=max(7, min_h - 1))
+            if len(runs) >= 2:
+                for r0, r1 in runs:
+                    sub_b = local_m[r0:r1, :]
+                    sxs = np.where(sub_b.any(axis=0))[0]
+                    if len(sxs) == 0:
+                        continue
+                    sbx0, sbx1 = bx0 + int(sxs[0]), bx0 + int(sxs[-1]) + 1
+                    sby0, sby1 = by0 + r0, by0 + r1
+                    sbh, sbw = sby1 - sby0, sbx1 - sbx0
+                    if min_h <= sbh <= max_line_h and sbw >= min_w:
+                        sub_fill = float(np.mean(sub_b[:, int(sxs[0]):int(sxs[-1]) + 1]))
+                        if not (sub_fill > max_fill_density and sbh > 20):
+                            tight_boxes.append((sbx0, sby0, sbx1, sby1))
+                continue
+        if bh > max_line_h:
+            continue
+        tight_boxes.append((bx0, by0, bx1, by1))
+    return tight_boxes
+
+
+def analyze_single_overlay(rel: str, arr: np.ndarray) -> Dict[str, Any]:
+    """Analyze a single-state small UI asset: distinguish backed button cards from floating transparent overlays.
+
+    - Backed single-state button cards (rounded/bordered solid or gentle-gradient plates, even with >15%
+      outer transparent margin) keep their backing plate & outer border intact by localizing strictly
+      enclosed text components and erasing with `row_interp`.
+    - Genuine floating text on transparent background retains `single_overlay` + `transparent` erase.
+    """
+    h, w = arr.shape[:2]
+    alpha = arr[:, :, 3]
+    rgb = arr[:, :, :3].astype(np.int16)
+
+    xs_all = np.where((alpha > 20).any(axis=0))[0]
+    ys_all = np.where((alpha > 20).any(axis=1))[0]
+    if len(xs_all) == 0 or len(ys_all) == 0:
+        return {
+            "rel": rel,
+            "w": w,
+            "h": h,
+            "kind": "single_overlay",
+            "multistate": None,
+            "regions": [],
+        }
+
+    # Check whether non-transparent pixels form a contiguous low-variance backed button card
+    plate_mask = alpha > 120
+    pxs = np.where(plate_mask.any(axis=0))[0]
+    pys = np.where(plate_mask.any(axis=1))[0]
+    if len(pxs) > 0 and len(pys) > 0:
+        px0, px1 = int(pxs[0]), int(pxs[-1]) + 1
+        py0, py1 = int(pys[0]), int(pys[-1]) + 1
+        pw, ph = px1 - px0, py1 - py0
+        if pw >= 32 and ph >= 18:
+            solidity = float(np.mean(plate_mask[py0:py1, px0:px1]))
+            cx_m = max(2, int(round(pw * 0.18)))
+            cy_m = max(2, int(round(ph * 0.18)))
+            core_slice = plate_mask[
+                py0 + cy_m:max(py0 + cy_m + 1, py1 - cy_m),
+                px0 + cx_m:max(px0 + cx_m + 1, px1 - cx_m),
+            ]
+            core_opacity = float(np.mean(core_slice)) if core_slice.size > 0 else 0.0
+
+            if solidity >= 0.65 and core_opacity >= 0.90:
+                border_r = max(2, min(8, int(round(min(pw, ph) * 0.10))))
+                padded_plate = np.pad(plate_mask, 1, mode="constant", constant_values=False)
+                interior_mask = (~_dilate_2d_bool(~padded_plate, border_r, border_r))[1:-1, 1:-1]
+                if int(interior_mask.sum()) >= max(36, int(pw * ph * 0.22)):
+                    int_rgba = arr[interior_mask]
+                    q = (int_rgba[:, :3] // 8) * 8 + 4
+                    uniq, counts = np.unique(q, axis=0, return_counts=True)
+                    mode_rgb = uniq[int(np.argmax(counts))].astype(np.int16)
+                    inlier_m = np.abs(int_rgba[:, :3].astype(np.int16) - mode_rgb).max(axis=1) <= 24
+                    bg_ratio = float(np.mean(inlier_m))
+                    if bg_ratio >= 0.50:
+                        bg_pixels = int_rgba[inlier_m]
+                        bg_std = float(np.mean(np.std(bg_pixels[:, :3].astype(np.float32), axis=0)))
+                        if bg_std <= 16.0:
+                            bg_rgba = np.median(bg_pixels, axis=0).astype(int).tolist()
+                            bg_rgb = np.array(bg_rgba[:3], dtype=np.int16)
+                            bg_tol = 28 if bg_std > 4.0 else 22
+
+                            diff_max = np.abs(rgb - bg_rgb).max(axis=2)
+                            diff_l2 = np.sqrt(np.sum((rgb - bg_rgb).astype(np.float32) ** 2, axis=2))
+                            bg_match = plate_mask & (diff_max <= bg_tol)
+                            # Exterior flood-fill peels off BOTH outer transparent margins AND any colored outer border!
+                            ext_mask = _exterior_connected_mask(~bg_match)
+                            inside_plate = (~ext_mask) & plate_mask
+
+                            interior_fg = inside_plate & ((diff_max > 18) | (diff_l2 > 26.0))
+                            soft_fg = inside_plate & ((diff_max > 8) | (diff_l2 > 12.0))
+
+                            # Fallback for compact cards where text barely touches the inner border edge
+                            if not interior_fg.any():
+                                interior_fg = interior_mask & ((diff_max > 22) | (diff_l2 > 30.0))
+                                soft_fg = interior_mask & ((diff_max > 10) | (diff_l2 > 14.0))
+                                forbidden_mask = ~interior_mask
+                            else:
+                                forbidden_mask = ext_mask
+
+                            rx = max(6, min(12, pw // 14))
+                            raw_boxes = _connected_component_bboxes(_dilate_2d_bool(interior_fg, rx=rx, ry=1))
+                            tight_boxes = _split_tall_text_boxes(
+                                raw_boxes,
+                                interior_fg,
+                                offset_x=0,
+                                offset_y=0,
+                                min_h=7,
+                                min_w=6,
+                                max_line_h=max(48, ph),
+                                max_block_h=ph,
+                                max_fill_density=0.90,
+                                split_min_h=28,
+                            )
+                            tight_boxes.sort(key=lambda b: (b[1] // 14, b[0]))
+
+                            regions: List[Dict[str, Any]] = []
+                            for reg_idx, (bx0, by0, bx1, by1) in enumerate(tight_boxes, start=1):
+                                bw, bh = bx1 - bx0, by1 - by0
+                                roi = arr[by0:by1, bx0:bx1]
+                                st = sample_solid_bg_text_style(roi, bg_rgb.astype(np.uint8))
+                                st["erase_mode"] = "row_interp"
+                                st["bg_rgba"] = bg_rgba
+
+                                ebox = _grow_erase_box_safely(
+                                    (bx0, by0, bx1, by1),
+                                    soft_fg,
+                                    tight_boxes,
+                                    w,
+                                    h,
+                                    base_pad_x=3,
+                                    base_pad_y=2,
+                                    max_grow_x=8,
+                                    max_grow_y=5,
+                                )
+                                ebox = _clamp_erase_box_inside_mask(ebox, (bx0, by0, bx1, by1), forbidden_mask)
+
+                                # Determine safe horizontal backing span across this text line's vertical band
+                                row_ok = (~forbidden_mask[by0:by1, :]).all(axis=0)
+                                ok_runs = find_1d_runs(row_ok, min_gap=1, min_len=max(8, bw))
+                                mid_x = (bx0 + bx1) // 2
+                                span_x0, span_x1 = ebox[0], ebox[2]
+                                for r0, r1 in ok_runs:
+                                    if r0 <= mid_x < r1:
+                                        span_x0 = min(ebox[0], r0 + 3)
+                                        span_x1 = max(ebox[2], r1 - 3)
+                                        break
+                                has_h_sibling = False
+                                for ox0, oy0, ox1, oy1 in tight_boxes:
+                                    if (ox0, oy0, ox1, oy1) == (bx0, by0, bx1, by1):
+                                        continue
+                                    if not (oy1 <= by0 - 4 or oy0 >= by1 + 4):
+                                        has_h_sibling = True
+                                        if ox1 <= bx0:
+                                            span_x0 = max(span_x0, min(ebox[0], ox1 + 4))
+                                        if ox0 >= bx1:
+                                            span_x1 = min(span_x1, max(ebox[2], ox0 - 4))
+
+                                span_w = max(16, span_x1 - span_x0)
+                                line_cx = (bx0 + bx1) / 2.0
+                                span_cx = (span_x0 + span_x1) / 2.0
+                                is_centered = (not has_h_sibling) and (abs(line_cx - span_cx) <= max(8.0, span_w * 0.14))
+
+                                reg_entry: Dict[str, Any] = {
+                                    "id": f"{rel}#{reg_idx}",
+                                    "local_id": reg_idx,
+                                    "bbox": [bx0, by0, bx1, by1],
+                                    "erase_box": ebox,
+                                    "max_w": span_w if is_centered else max(16, span_x1 - ebox[0]),
+                                    "target_h": max(9, bh),
+                                    "align": "center" if is_centered else "left",
+                                    "state_styles": [st],
+                                }
+                                if is_centered:
+                                    reg_entry["render_x"] = int(span_x0)
+                                regions.append(reg_entry)
+
+                            return {
+                                "rel": rel,
+                                "w": w,
+                                "h": h,
+                                "kind": "single_card",
+                                "multistate": None,
+                                "regions": regions,
+                            }
+
+    # Genuine floating text / overlay on transparent background (or textured non-card graphic)
+    transparent_ratio = float(np.mean(alpha < 15))
+    bx0, bx1 = int(xs_all[0]), int(xs_all[-1]) + 1
+    by0, by1 = int(ys_all[0]), int(ys_all[-1]) + 1
+    core_ys = np.where((alpha[by0:by1, bx0:bx1] > 120).any(axis=1))[0]
+    core_h = (int(core_ys[-1]) - int(core_ys[0]) + 1) if len(core_ys) > 0 else (by1 - by0)
+
+    if transparent_ratio > 0.15:
+        st = sample_transparent_text_style(arr[by0:by1, bx0:bx1])
+        st["erase_mode"] = "transparent"
+    else:
+        edge_px = np.concatenate(
+            [arr[by0, bx0:bx1, :4], arr[by1 - 1, bx0:bx1, :4], arr[by0:by1, bx0, :4], arr[by0:by1, bx1 - 1, :4]],
+            axis=0,
+        )
+        bg_rgba = np.median(edge_px, axis=0).astype(int).tolist()
+        st = sample_solid_bg_text_style(arr[by0:by1, bx0:bx1], np.array(bg_rgba[:3], dtype=np.uint8))
+        st["erase_mode"] = "solid"
+        st["bg_rgba"] = bg_rgba
+
+    return {
+        "rel": rel,
+        "w": w,
+        "h": h,
+        "kind": "single_overlay",
+        "multistate": None,
+        "regions": [
+            {
+                "id": f"{rel}#1",
+                "local_id": 1,
+                "bbox": [bx0, by0, bx1, by1],
+                "erase_box": [bx0, by0, bx1, by1],
+                "max_w": max(16, bx1 - bx0),
+                "target_h": max(10, core_h),
+                "align": "center",
+                "state_styles": [st],
+            }
+        ],
+    }
+
+
 def _deduplicate_near_identical_panels(
     rgb_list: List[np.ndarray],
     fg_diff_thresh: int = 12,
@@ -900,8 +1270,181 @@ def _grow_erase_box_safely(
     return [int(ex0), int(ey0), int(ex1), int(ey1)]
 
 
+def _detect_inverted_container_regions(
+    arr: np.ndarray,
+    scan_box: Tuple[int, int, int, int],
+    card_rgb: np.ndarray,
+    card_lum: float,
+    claimed_mask: np.ndarray,
+) -> List[Dict[str, Any]]:
+    """Detect high-contrast inverted (light) text inside dark local containers (capsules, tab bars, headers)."""
+    h, w = arr.shape[:2]
+    sx0, sy0, sx1, sy1 = scan_box
+    if sx1 - sx0 < 36 or sy1 - sy0 < 16 or card_lum < 140.0:
+        return []
+
+    sub_arr = arr[sy0:sy1, sx0:sx1]
+    sub_rgb = sub_arr[:, :, :3].astype(np.int16)
+    sub_a = sub_arr[:, :, 3]
+    sub_lum = (
+        0.299 * sub_rgb[:, :, 0].astype(np.float32)
+        + 0.587 * sub_rgb[:, :, 1].astype(np.float32)
+        + 0.114 * sub_rgb[:, :, 2].astype(np.float32)
+    )
+    dark_thresh = min(175.0, card_lum - 45.0)
+    dark_cand = (
+        (sub_a > 200)
+        & (~claimed_mask[sy0:sy1, sx0:sx1])
+        & (sub_lum <= dark_thresh)
+        & (np.abs(sub_rgb - card_rgb).max(axis=2) >= 45)
+    )
+    if not dark_cand.any():
+        return []
+
+    raw_conts = _connected_component_bboxes(_dilate_2d_bool(dark_cand, rx=1, ry=1))
+    regions_out: List[Dict[str, Any]] = []
+
+    for gx0, gy0, gx1, gy1 in raw_conts:
+        sub_d_raw = dark_cand[gy0:gy1, gx0:gx1]
+        ys = np.where(sub_d_raw.any(axis=1))[0]
+        xs = np.where(sub_d_raw.any(axis=0))[0]
+        if len(ys) == 0 or len(xs) == 0:
+            continue
+        dx0 = sx0 + gx0 + int(xs[0])
+        dx1 = sx0 + gx0 + int(xs[-1]) + 1
+        dy0 = sy0 + gy0 + int(ys[0])
+        dy1 = sy0 + gy0 + int(ys[-1]) + 1
+        dw, dh = dx1 - dx0, dy1 - dy0
+        if dw < 36 or dh < 16 or dh > 180:
+            continue
+
+        sub = arr[dy0:dy1, dx0:dx1]
+        sub_d = dark_cand[(dy0 - sy0):(dy1 - sy0), (dx0 - sx0):(dx1 - sx0)]
+        if float(np.mean(sub_d)) < 0.45:
+            continue
+
+        dark_px = sub[sub_d][:, :3]
+        q = (dark_px // 8) * 8 + 4
+        uniq, counts = np.unique(q, axis=0, return_counts=True)
+        cont_mode = uniq[int(np.argmax(counts))].astype(np.int16)
+        cont_inliers = (sub[:, :, 3] > 200) & (np.abs(sub[:, :, :3].astype(np.int16) - cont_mode).max(axis=2) <= 26)
+        if float(np.mean(cont_inliers)) < 0.42:
+            continue
+
+        cont_pixels = sub[cont_inliers][:, :3]
+        cont_std = float(np.mean(np.std(cont_pixels.astype(np.float32), axis=0)))
+        if cont_std > 20.0:
+            continue
+
+        cont_rgb = np.median(cont_pixels, axis=0).astype(np.int16)
+        cont_rgba = [int(cont_rgb[0]), int(cont_rgb[1]), int(cont_rgb[2]), 255]
+        cont_lum = float(0.299 * cont_rgb[0] + 0.587 * cont_rgb[1] + 0.114 * cont_rgb[2])
+        if cont_lum > dark_thresh + 10.0:
+            continue
+
+        cont_mask = (sub[:, :, 3] > 200) & (np.abs(sub[:, :, :3].astype(np.int16) - cont_rgb).max(axis=2) <= 28)
+        ext_mask = _exterior_connected_mask(~cont_mask)
+        inside_cont = (~ext_mask) & (sub[:, :, 3] > 200)
+
+        s_rgb = sub[:, :, :3].astype(np.float32)
+        s_lum = 0.299 * s_rgb[:, :, 0] + 0.587 * s_rgb[:, :, 1] + 0.114 * s_rgb[:, :, 2]
+        s_diff = np.abs(sub[:, :, :3].astype(np.int16) - cont_rgb).max(axis=2)
+
+        inv_fg = inside_cont & (s_lum >= cont_lum + 45.0) & (s_diff >= 40)
+        inv_soft = inside_cont & (s_lum >= cont_lum + 18.0) & (s_diff >= 16)
+        if not inv_fg.any():
+            continue
+
+        rx = min(12, max(6, dh // 3))
+        inv_raw = _connected_component_bboxes(_dilate_2d_bool(inv_fg, rx=rx, ry=1))
+        inv_tight = _split_tall_text_boxes(
+            inv_raw,
+            inv_fg,
+            offset_x=0,
+            offset_y=0,
+            min_h=8,
+            min_w=10,
+            max_line_h=64,
+            max_block_h=dh,
+            max_fill_density=0.85,
+            split_min_h=28,
+        )
+        # Keep only genuine interior text strictly inside the container bounds
+        inv_tight = [
+            (tx0, ty0, tx1, ty1)
+            for tx0, ty0, tx1, ty1 in inv_tight
+            if ty0 >= 2 and ty1 <= dh - 2 and tx0 >= 2 and tx1 <= dw - 2
+        ]
+        if not inv_tight:
+            continue
+
+        # Claim the entire dark container so normal card-background pass never erases or double-boxes it
+        claimed_mask[dy0:dy1, dx0:dx1] |= inside_cont | cont_mask | sub_d
+        inv_tight.sort(key=lambda b: (b[1] // 14, b[0]))
+
+        for tx0, ty0, tx1, ty1 in inv_tight:
+            tw, th = tx1 - tx0, ty1 - ty0
+            st = sample_solid_bg_text_style(sub[ty0:ty1, tx0:tx1], cont_rgb.astype(np.uint8))
+            st["erase_mode"] = "row_interp"
+            st["bg_rgba"] = cont_rgba
+
+            local_ebox = _grow_erase_box_safely(
+                (tx0, ty0, tx1, ty1),
+                inv_soft,
+                inv_tight,
+                dw,
+                dh,
+                base_pad_x=3,
+                base_pad_y=2,
+                max_grow_x=8,
+                max_grow_y=5,
+            )
+            local_ebox = _clamp_erase_box_inside_mask(local_ebox, (tx0, ty0, tx1, ty1), ext_mask)
+
+            # Determine usable horizontal interior span inside this container across the text band
+            row_ok = (~ext_mask[ty0:ty1, :]).all(axis=0)
+            ok_runs = find_1d_runs(row_ok, min_gap=1, min_len=max(8, tw))
+            mid_x = (tx0 + tx1) // 2
+            span_x0, span_x1 = local_ebox[0], local_ebox[2]
+            for r0, r1 in ok_runs:
+                if r0 <= mid_x < r1:
+                    span_x0 = min(local_ebox[0], r0 + 3)
+                    span_x1 = max(local_ebox[2], r1 - 3)
+                    break
+
+            has_h_sibling = False
+            for ox0, oy0, ox1, oy1 in inv_tight:
+                if (ox0, oy0, ox1, oy1) == (tx0, ty0, tx1, ty1):
+                    continue
+                if not (oy1 <= ty0 - 4 or oy0 >= ty1 + 4):
+                    has_h_sibling = True
+                    if ox1 <= tx0:
+                        span_x0 = max(span_x0, min(local_ebox[0], ox1 + 4))
+                    if ox0 >= tx1:
+                        span_x1 = min(span_x1, max(local_ebox[2], ox0 - 4))
+
+            span_w = max(16, span_x1 - span_x0)
+            is_centered = (not has_h_sibling) and (
+                abs(((tx0 + tx1) / 2.0) - ((span_x0 + span_x1) / 2.0)) <= max(8.0, span_w * 0.16)
+            )
+
+            reg_entry: Dict[str, Any] = {
+                "bbox": [dx0 + tx0, dy0 + ty0, dx0 + tx1, dy0 + ty1],
+                "erase_box": [dx0 + local_ebox[0], dy0 + local_ebox[1], dx0 + local_ebox[2], dy0 + local_ebox[3]],
+                "max_w": int(span_w if is_centered else max(16, span_x1 - local_ebox[0])),
+                "target_h": int(th),
+                "align": "center" if is_centered else "left",
+                "state_styles": [st],
+            }
+            if is_centered:
+                reg_entry["render_x"] = int(dx0 + span_x0)
+            regions_out.append(reg_entry)
+
+    return regions_out
+
+
 def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
-    """Scan a standalone full-size UI panel (e.g. caution/notice modal card) when a uniform interior card exists."""
+    """Scan a standalone full-size UI panel (notice cards, pure-white manual/info pages, dark capsule headers)."""
     h, w = arr.shape[:2]
     empty_asset = {
         "rel": rel,
@@ -937,6 +1480,8 @@ def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
         return empty_asset
     card_rgb = np.median(inliers, axis=0).astype(np.int16)
     card_rgba = [int(card_rgb[0]), int(card_rgb[1]), int(card_rgb[2]), 255]
+    card_lum = float(0.299 * card_rgb[0] + 0.587 * card_rgb[1] + 0.114 * card_rgb[2])
+    card_inliers_std = float(np.mean(np.std(inliers.astype(np.float32), axis=0)))
 
     # Locate largest contiguous card component on 4x downsampled grid
     ds_rgb = arr[::4, ::4, :3].astype(np.int16)
@@ -951,72 +1496,87 @@ def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
     if card_area_ratio < 0.18 or (cx1 - cx0) < 240 or (cy1 - cy0) < 120:
         return empty_asset
 
-    # Inset from card border/rounded corners so frame strokes remain 100% untouched
-    inset = max(12, min(28, int(min(cx1 - cx0, cy1 - cy0) * 0.04)))
-    ix0, iy0 = min(w - 1, cx0 + inset), min(h - 1, cy0 + inset)
-    ix1, iy1 = max(ix0 + 1, cx1 - inset), max(iy0 + 1, cy1 - inset)
+    # Inset floating modal card borders to protect frame strokes; keep flush full-screen edges minimally inset
+    base_inset = max(12, min(28, int(min(cx1 - cx0, cy1 - cy0) * 0.04)))
+    edge_inset = 4
+    ix0 = min(w - 1, cx0 + (edge_inset if cx0 <= 8 else base_inset))
+    iy0 = min(h - 1, cy0 + (edge_inset if cy0 <= 8 else base_inset))
+    ix1 = max(ix0 + 1, cx1 - (edge_inset if cx1 >= w - 8 else base_inset))
+    iy1 = max(iy0 + 1, cy1 - (edge_inset if cy1 >= h - 8 else base_inset))
 
     roi_rgb = rgb[iy0:iy1, ix0:ix1]
     roi_a = alpha[iy0:iy1, ix0:ix1]
     diff_max = np.abs(roi_rgb - card_rgb).max(axis=2)
     diff_l2 = np.sqrt(np.sum((roi_rgb - card_rgb).astype(np.float32) ** 2, axis=2))
-    # Verify interior is genuinely a clean UI card (>= 72% flat card background), never an illustration/CG
-    if float(np.mean((diff_max <= 16) & (roi_a > 200))) < 0.72:
+    # Verify interior is genuinely a clean UI card (allow slightly denser text/containers on ultra-uniform pages)
+    flat_ratio = float(np.mean((diff_max <= 16) & (roi_a > 200)))
+    if flat_ratio < 0.72 and not (flat_ratio >= 0.55 and card_inliers_std <= 6.0):
         return empty_asset
 
+    # Pass 1: Detect inverted (light) text inside dark local containers (e.g. dark capsule/tab headers)
+    claimed_mask = np.zeros((h, w), dtype=bool)
+    container_regions: List[Dict[str, Any]] = []
+    if card_lum >= 140.0:
+        container_regions.extend(
+            _detect_inverted_container_regions(arr, (ix0, iy0, ix1, iy1), card_rgb, card_lum, claimed_mask)
+        )
+        # On full-screen light/white info pages, also scan flush dark header/footer/sidebar strips outside ds_card
+        if card_area_ratio >= 0.45 and cx0 <= 8 and cx1 >= w - 8:
+            if cy0 >= 20:
+                container_regions.extend(
+                    _detect_inverted_container_regions(arr, (0, 0, w, min(h, cy0 + 4)), card_rgb, card_lum, claimed_mask)
+                )
+            if h - cy1 >= 20:
+                container_regions.extend(
+                    _detect_inverted_container_regions(arr, (0, max(0, cy1 - 4), w, h), card_rgb, card_lum, claimed_mask)
+                )
+        if card_area_ratio >= 0.45 and cy0 <= 8 and cy1 >= h - 8:
+            if cx0 >= 36:
+                container_regions.extend(
+                    _detect_inverted_container_regions(arr, (0, 0, min(w, cx0 + 4), h), card_rgb, card_lum, claimed_mask)
+                )
+            if w - cx1 >= 36:
+                container_regions.extend(
+                    _detect_inverted_container_regions(arr, (max(0, cx1 - 4), 0, w, h), card_rgb, card_lum, claimed_mask)
+                )
+
+    # Pass 2: Normal foreground text on card_rgb (excluding claimed dark containers + 2px outer border margin)
+    excl_roi = _dilate_2d_bool(claimed_mask[iy0:iy1, ix0:ix1], rx=2, ry=2) if claimed_mask.any() else None
     text_mask = (diff_max > 18) | (diff_l2 > 26.0)
+    if excl_roi is not None:
+        text_mask = text_mask & (~excl_roi)
+
     soft_mask_full = np.zeros((h, w), dtype=bool)
-    soft_mask_full[iy0:iy1, ix0:ix1] = (diff_max > 8) | (diff_l2 > 12.0)
+    soft_roi = (diff_max > 8) | (diff_l2 > 12.0)
+    if excl_roi is not None:
+        soft_roi = soft_roi & (~excl_roi)
+    soft_mask_full[iy0:iy1, ix0:ix1] = soft_roi
 
     dilated = _dilate_2d_bool(text_mask, rx=14, ry=1)
     raw_boxes = _connected_component_bboxes(dilated)
 
-    tight_boxes: List[Tuple[int, int, int, int]] = []
     card_w = ix1 - ix0
-    for gx0, gy0, gx1, gy1 in raw_boxes:
-        sub_m = text_mask[gy0:gy1, gx0:gx1]
-        ys = np.where(sub_m.any(axis=1))[0]
-        xs = np.where(sub_m.any(axis=0))[0]
-        if len(ys) == 0 or len(xs) == 0:
-            continue
-        bx0 = ix0 + gx0 + int(xs[0])
-        bx1 = ix0 + gx0 + int(xs[-1]) + 1
-        by0 = iy0 + gy0 + int(ys[0])
-        by1 = iy0 + gy0 + int(ys[-1]) + 1
-        bw, bh = bx1 - bx0, by1 - by0
-        # Filter thin divider rules and oversized non-text illustrations
-        if bh < 10 or bw < 14 or bh > 64:
-            continue
-        if bw > card_w * 0.88 and bh <= 6:
-            continue
-        fill_density = float(np.mean(text_mask[(by0 - iy0):(by1 - iy0), (bx0 - ix0):(bx1 - ix0)]))
-        if fill_density > 0.88 and bh > 20:
-            continue
-        # Split vertically stacked lines if tall
-        if 34 <= bh <= 140:
-            row_counts = text_mask[(by0 - iy0):(by1 - iy0), (bx0 - ix0):(bx1 - ix0)].sum(axis=1)
-            row_thresh = max(1, int(bw * 0.015))
-            runs = find_1d_runs(row_counts > row_thresh, min_gap=2, min_len=8)
-            if len(runs) >= 2:
-                for r0, r1 in runs:
-                    sub_b = text_mask[(by0 - iy0 + r0):(by0 - iy0 + r1), (bx0 - ix0):(bx1 - ix0)]
-                    sxs = np.where(sub_b.any(axis=0))[0]
-                    if len(sxs) == 0:
-                        continue
-                    sbx0, sbx1 = bx0 + int(sxs[0]), bx0 + int(sxs[-1]) + 1
-                    sby0, sby1 = by0 + r0, by0 + r1
-                    if (sby1 - sby0) >= 10 and (sbx1 - sbx0) >= 14:
-                        tight_boxes.append((sbx0, sby0, sbx1, sby1))
-                continue
-        tight_boxes.append((bx0, by0, bx1, by1))
+    tight_boxes = _split_tall_text_boxes(
+        raw_boxes,
+        text_mask,
+        offset_x=ix0,
+        offset_y=iy0,
+        min_h=10,
+        min_w=14,
+        max_line_h=64,
+        max_block_h=240,
+        max_fill_density=0.88,
+        split_min_h=34,
+        card_w=card_w,
+    )
 
-    if not tight_boxes:
+    if not tight_boxes and not container_regions:
         return empty_asset
 
-    tight_boxes.sort(key=lambda b: (b[1] // 18, b[0]))
     card_cx = (ix0 + ix1) / 2.0
-    regions: List[Dict[str, Any]] = []
-    for reg_idx, (bx0, by0, bx1, by1) in enumerate(tight_boxes, start=1):
+    all_normal_and_cont_boxes = list(tight_boxes) + [tuple(r["bbox"]) for r in container_regions]
+    normal_regions: List[Dict[str, Any]] = []
+    for bx0, by0, bx1, by1 in tight_boxes:
         bw, bh = bx1 - bx0, by1 - by0
         roi = arr[by0:by1, bx0:bx1]
         st = sample_solid_bg_text_style(roi, card_rgb.astype(np.uint8))
@@ -1025,7 +1585,7 @@ def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
         ebox = _grow_erase_box_safely(
             (bx0, by0, bx1, by1),
             soft_mask_full,
-            tight_boxes,
+            all_normal_and_cont_boxes,
             w,
             h,
             base_pad_x=4,
@@ -1033,17 +1593,28 @@ def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
             max_grow_x=10,
             max_grow_y=6,
         )
-        # Clamp erase box safely inside card interior
+        # Clamp erase box safely inside card interior and away from claimed dark containers
         ebox = [max(ix0, ebox[0]), max(iy0, ebox[1]), min(ix1, ebox[2]), min(iy1, ebox[3])]
+        if claimed_mask.any():
+            ebox = _clamp_erase_box_inside_mask(ebox, (bx0, by0, bx1, by1), claimed_mask)
+
+        # Check for sibling regions on the same horizontal band (e.g. 2-column manual layouts)
+        next_x = ix1 - 16
+        has_h_sibling = False
+        for ox0, oy0, ox1, oy1 in all_normal_and_cont_boxes:
+            if (ox0, oy0, ox1, oy1) == (bx0, by0, bx1, by1):
+                continue
+            if not (oy1 <= by0 - 4 or oy0 >= by1 + 4):
+                has_h_sibling = True
+                if ox0 > bx1:
+                    next_x = min(next_x, ox0 - 14)
+
         line_cx = (bx0 + bx1) / 2.0
-        is_centered = abs(line_cx - card_cx) <= card_w * 0.10
+        is_centered = (not has_h_sibling) and (abs(line_cx - card_cx) <= card_w * 0.10)
         align = "center" if is_centered else "left"
-        avail_w = int(min(card_w - 32, max(bw + 48, card_w * 0.86))) if is_centered else int(min(ix1 - ebox[0] - 16, max(bw + 32, card_w * 0.80)))
         if is_centered:
-            # Expand render canvas symmetrically around card center while keeping erase_box strictly on the old text
-            regions.append({
-                "id": f"{rel}#{reg_idx}",
-                "local_id": reg_idx,
+            avail_w = int(min(card_w - 32, max(bw + 48, card_w * 0.86)))
+            normal_regions.append({
                 "bbox": [bx0, by0, bx1, by1],
                 "erase_box": ebox,
                 "render_x": int(max(ix0 + 16, round(card_cx - avail_w / 2.0))),
@@ -1053,9 +1624,9 @@ def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
                 "state_styles": [st],
             })
         else:
-            regions.append({
-                "id": f"{rel}#{reg_idx}",
-                "local_id": reg_idx,
+            max_right_w = max(bw + 16, next_x - ebox[0])
+            avail_w = int(min(max_right_w, max(bw + 32, card_w * 0.80)))
+            normal_regions.append({
                 "bbox": [bx0, by0, bx1, by1],
                 "erase_box": ebox,
                 "max_w": max(24, avail_w),
@@ -1063,6 +1634,16 @@ def analyze_single_panel(rel: str, arr: np.ndarray) -> Dict[str, Any]:
                 "align": align,
                 "state_styles": [st],
             })
+
+    combined = normal_regions + container_regions
+    combined.sort(key=lambda r: (r["bbox"][1] // 18, r["bbox"][0]))
+    regions: List[Dict[str, Any]] = []
+    for reg_idx, reg in enumerate(combined, start=1):
+        regions.append({
+            "id": f"{rel}#{reg_idx}",
+            "local_id": reg_idx,
+            **reg,
+        })
 
     return {
         "rel": rel,
@@ -1262,8 +1843,8 @@ def build_som_sheets(input_root: str, work_dir: str, assets: List[Dict[str, Any]
     hdr_font = load_font(font_path, 13, weight=700)
     out_paths: List[str] = []
 
-    # 1. Group buttons/small overlays into compact 2x magnified Contact Sheets (up to 9 per sheet)
-    small_assets = [a for a in assets if a["kind"] in ("multistate_transparent", "multistate_panel", "single_overlay")]
+    # 1. Group buttons/small overlays/backed cards into compact 2x magnified Contact Sheets (up to 9 per sheet)
+    small_assets = [a for a in assets if a["kind"] not in PANEL_ASSET_KINDS and a.get("regions")]
     per_sheet = 9
     for page_idx in range(0, len(small_assets), per_sheet):
         chunk = small_assets[page_idx:page_idx + per_sheet]
@@ -1314,7 +1895,7 @@ def build_som_sheets(input_root: str, work_dir: str, assets: List[Dict[str, Any]
 
     # 2. Emit per-page annotated SoM PNG for each fullscreen panel with detected regions
     for asset in assets:
-        if asset["kind"] not in ("fullscreen_panel", "single_panel"):
+        if asset["kind"] not in PANEL_ASSET_KINDS:
             continue
         if not asset.get("regions"):
             continue
@@ -1392,10 +1973,12 @@ def cmd_scan(args: argparse.Namespace) -> None:
     font_path = resolve_cjk_font_path("sans")
 
     include_kws = tuple(k.strip().lower() for k in (args.include or "").split(",") if k.strip()) or DEFAULT_INCLUDE_KEYWORDS
+    max_images = max(0, int(args.max_images))
 
-    candidates: List[Tuple[str, Image.Image]] = []
-    skipped_unreadable = 0
-    seen_rel_dirs = set()
+    # Pass 1: Collect ALL matching image paths across the entire directory tree before applying max_images cap
+    # Two-level bucketing: outer = matched include-keyword order, inner = relative directory (balanced Round-Robin)
+    buckets_by_kw: Dict[int, Dict[str, List[Tuple[str, str]]]] = defaultdict(lambda: defaultdict(list))
+    total_matched = 0
 
     for dirpath, dirnames, filenames in os.walk(input_root):
         # Prune obviously non-UI directories unless explicitly matched by include_kws
@@ -1409,20 +1992,82 @@ def cmd_scan(args: argparse.Namespace) -> None:
             abs_p = os.path.join(dirpath, fn)
             rel = os.path.relpath(abs_p, input_root).replace("\\", "/")
             rel_low = rel.lower()
-            if not any(kw in rel_low for kw in include_kws):
+            matched_kw_idx = -1
+            for idx_kw, kw in enumerate(include_kws):
+                if kw in rel_low:
+                    matched_kw_idx = idx_kw
+                    break
+            if matched_kw_idx < 0:
                 continue
-            im = try_open_rgba(abs_p)
-            if im is None:
-                skipped_unreadable += 1
+            rel_dir = os.path.dirname(rel) or "."
+            buckets_by_kw[matched_kw_idx][rel_dir].append((rel, abs_p))
+            total_matched += 1
+
+    # Pass 2: Balanced two-level Round-Robin quota sampling up to max_images
+    # Preserves proportional representation across all requested keywords and subdirectories
+    kw_queues: List[Dict[str, Any]] = []
+    for kw_idx in sorted(buckets_by_kw.keys()):
+        dir_map = buckets_by_kw[kw_idx]
+        dir_list = []
+        for d_name in sorted(dir_map.keys()):
+            items_sorted = sorted(dir_map[d_name], key=lambda x: x[0])
+            dir_list.append({"dir": d_name, "items": items_sorted, "pos": 0})
+        kw_queues.append({"kw_idx": kw_idx, "dirs": dir_list, "dir_cursor": 0})
+
+    candidates: List[Tuple[str, Image.Image]] = []
+    skipped_unreadable = 0
+
+    def _pop_next_from_kw(q_obj: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+        dirs = q_obj["dirs"]
+        n_dirs = len(dirs)
+        if n_dirs == 0:
+            return None
+        for _ in range(n_dirs):
+            d_idx = q_obj["dir_cursor"] % n_dirs
+            q_obj["dir_cursor"] = (d_idx + 1) % n_dirs
+            entry = dirs[d_idx]
+            if entry["pos"] < len(entry["items"]):
+                item = entry["items"][entry["pos"]]
+                entry["pos"] += 1
+                return item
+        return None
+
+    active_kw = list(kw_queues)
+    while len(candidates) < max_images and active_kw:
+        next_active: List[Dict[str, Any]] = []
+        for q_obj in active_kw:
+            if len(candidates) >= max_images:
+                next_active.append(q_obj)
                 continue
-            if im.width <= 4 or im.height <= 4:
-                continue
-            candidates.append((rel, im))
-            seen_rel_dirs.add(os.path.dirname(rel))
-            if len(candidates) >= args.max_images:
+            picked = False
+            while True:
+                item = _pop_next_from_kw(q_obj)
+                if item is None:
+                    break
+                rel, abs_p = item
+                im = try_open_rgba(abs_p)
+                if im is None:
+                    skipped_unreadable += 1
+                    continue
+                if im.width <= 4 or im.height <= 4:
+                    continue
+                candidates.append((rel, im))
+                picked = True
                 break
-        if len(candidates) >= args.max_images:
-            break
+            if picked:
+                next_active.append(q_obj)
+        active_kw = next_active
+
+    # Tally remaining unvisited matched files by directory for explicit truncation diagnostics
+    omitted_by_dir: Dict[str, int] = {}
+    for q_obj in kw_queues:
+        for entry in q_obj["dirs"]:
+            rem = len(entry["items"]) - entry["pos"]
+            if rem > 0:
+                d_name = entry["dir"]
+                omitted_by_dir[d_name] = omitted_by_dir.get(d_name, 0) + rem
+    omitted_by_dir = dict(sorted(omitted_by_dir.items()))
+    truncated = len(omitted_by_dir) > 0
 
     assets: List[Dict[str, Any]] = []
     panel_groups: Dict[str, List[Tuple[str, np.ndarray]]] = defaultdict(list)
@@ -1439,37 +2084,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
         if ms:
             assets.append(analyze_multistate_button(rel, arr, ms))
         else:
-            alpha = arr[:, :, 3]
-            transparent_ratio = float(np.mean(alpha < 15))
-            # Single overlay (e.g. title logo or single-state label)
-            xs = np.where((alpha > 20).any(axis=0))[0]
-            ys = np.where((alpha > 20).any(axis=1))[0]
-            regions = []
-            if len(xs) > 0 and len(ys) > 0:
-                bx0, bx1 = int(xs[0]), int(xs[-1]) + 1
-                by0, by1 = int(ys[0]), int(ys[-1]) + 1
-                st = sample_transparent_text_style(arr[by0:by1, bx0:bx1]) if transparent_ratio > 0.15 else {
-                    "ink_rgb": [80, 60, 100], "stroke_rgb": None, "stroke_w": 0.0, "glow_rgb": None, "glow_radius": 0.0
-                }
-                st["erase_mode"] = "transparent" if transparent_ratio > 0.15 else "solid"
-                regions.append({
-                    "id": f"{rel}#1",
-                    "local_id": 1,
-                    "bbox": [bx0, by0, bx1, by1],
-                    "erase_box": [bx0, by0, bx1, by1],
-                    "max_w": max(16, bx1 - bx0),
-                    "target_h": max(10, by1 - by0),
-                    "align": "center",
-                    "state_styles": [st],
-                })
-            assets.append({
-                "rel": rel,
-                "w": w,
-                "h": h,
-                "kind": "single_overlay",
-                "multistate": None,
-                "regions": regions,
-            })
+            assets.append(analyze_single_overlay(rel, arr))
 
     for gkey, group in panel_groups.items():
         assets.extend(analyze_shared_panels(group, work_dir, gkey))
@@ -1484,6 +2099,9 @@ def cmd_scan(args: argparse.Namespace) -> None:
         "asset_count": len(assets),
         "region_count": sum(len(a.get("regions", [])) for a in assets),
         "skipped_unreadable": skipped_unreadable,
+        "total_matched": total_matched,
+        "truncated": truncated,
+        "omitted_by_dir": omitted_by_dir,
         "som_sheets": som_sheets,
         "assets": assets,
     }
@@ -1516,6 +2134,9 @@ def cmd_scan(args: argparse.Namespace) -> None:
         "asset_count": len(assets),
         "region_count": manifest["region_count"],
         "skipped_unreadable": skipped_unreadable,
+        "total_matched": total_matched,
+        "truncated": truncated,
+        "omitted_by_dir": omitted_by_dir,
         "som_sheets": [os.path.join(work_dir, p) for p in som_sheets],
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
@@ -1594,36 +2215,44 @@ def render_text_4x(
         if vertical:
             cy = (ch - th) // 2
             for ch_c in text:
-                cbb = font.getbbox(ch_c, stroke_width=sw)
-                ch_w = cbb[2] - cbb[0]
-                cx = (cw - ch_w) // 2 - cbb[0]
-                draw.text((cx, cy - cbb[1]), ch_c, font=font, fill=fill, stroke_width=sw, stroke_fill=sfill)
-                cy += (cbb[3] - cbb[1]) + int(round(letter_spacing * S))
+                ref_bb = font.getbbox(ch_c, stroke_width=sw_s)
+                ch_w = ref_bb[2] - ref_bb[0]
+                cx = (cw - ch_w) // 2 - ref_bb[0]
+                draw.text((cx, cy - ref_bb[1]), ch_c, font=font, fill=fill, stroke_width=sw, stroke_fill=sfill)
+                cy += (ref_bb[3] - ref_bb[1]) + int(round(letter_spacing * S))
             return
         if letter_spacing == 0 or len(text) <= 1:
             draw.text((ox - bx, oy), text, font=font, fill=fill, stroke_width=sw, stroke_fill=sfill)
         else:
             cx = ox
             for ch_c in text:
-                cbb = font.getbbox(ch_c, stroke_width=sw)
-                draw.text((cx - cbb[0], oy), ch_c, font=font, fill=fill, stroke_width=sw, stroke_fill=sfill)
-                cx += (cbb[2] - cbb[0]) + int(round(letter_spacing * S))
+                ref_bb = font.getbbox(ch_c, stroke_width=sw_s)
+                draw.text((cx - ref_bb[0], oy), ch_c, font=font, fill=fill, stroke_width=sw, stroke_fill=sfill)
+                cx += (ref_bb[2] - ref_bb[0]) + int(round(letter_spacing * S))
 
-    layer = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    # Pre-fill transparent pixels with the target layer RGB (alpha=0) so GaussianBlur
+    # and Lanczos downsampling never bleed black (0,0,0) fringing into bright halos or text.
+    layer = Image.new("RGBA", (cw, ch), (*fill_rgb, 0))
     if glow_rgb and glow_radius > 0:
-        gl = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+        gl = Image.new("RGBA", (cw, ch), (*glow_rgb, 0))
         gd = ImageDraw.Draw(gl)
-        draw_text_into(gd, (*glow_rgb, 210), sw=max(1, int(round((stroke_w + 0.7) * S))), sfill=(*glow_rgb, 210))
+        glow_sw = max(1, int(round((stroke_w + 1.4) * S)))
+        draw_text_into(gd, (*glow_rgb, 240), sw=glow_sw, sfill=(*glow_rgb, 240))
         gl = gl.filter(ImageFilter.GaussianBlur(radius=glow_radius * S))
         layer = Image.alpha_composite(layer, gl)
 
-    td = ImageDraw.Draw(layer)
-    draw_text_into(
-        td,
-        (*fill_rgb, 255),
-        sw=sw_s,
-        sfill=(*stroke_rgb, 255) if sw_s > 0 and stroke_rgb else None,
-    )
+    # Draw outward stroke strictly underneath pure unstroked solid fill so Pillow's centered
+    # stroke expansion never eats into the glyph interior (preventing hollow thin strokes).
+    if sw_s > 0 and stroke_rgb:
+        sl = Image.new("RGBA", (cw, ch), (*stroke_rgb, 0))
+        sd = ImageDraw.Draw(sl)
+        draw_text_into(sd, (*stroke_rgb, 255), sw=sw_s, sfill=(*stroke_rgb, 255))
+        layer = Image.alpha_composite(layer, sl)
+
+    fl = Image.new("RGBA", (cw, ch), (*fill_rgb, 0))
+    fd = ImageDraw.Draw(fl)
+    draw_text_into(fd, (*fill_rgb, 255), sw=0, sfill=None)
+    layer = Image.alpha_composite(layer, fl)
     return layer.resize((cw // S, ch // S), Image.Resampling.LANCZOS), compressed
 
 
@@ -1640,8 +2269,17 @@ def cmd_render(args: argparse.Namespace) -> None:
         plan = json.load(f)
 
     input_root = manifest["input_root"]
-    font_style = plan.get("font_style", args.font or "sans")
-    explicit_font = plan.get("font_path") if isinstance(plan.get("font_path"), str) else None
+    plan_dict = plan if isinstance(plan, dict) else {}
+    cli_font = (getattr(args, "font", None) or "").strip()
+    cli_font_style = (getattr(args, "font_style", None) or "").strip()
+    explicit_font: Optional[str] = None
+    if cli_font and os.path.isfile(cli_font):
+        explicit_font = cli_font
+        font_style = cli_font_style or str(plan_dict.get("font_style") or "sans")
+    else:
+        font_style = cli_font_style or cli_font or str(plan_dict.get("font_style") or "sans")
+        if isinstance(plan_dict.get("font_path"), str) and plan_dict.get("font_path"):
+            explicit_font = plan_dict["font_path"]
     font_path = resolve_cjk_font_path(font_style, explicit_font)
 
     plan_by_id: Dict[str, Dict[str, Any]] = {}
@@ -1678,8 +2316,8 @@ def cmd_render(args: argparse.Namespace) -> None:
     if unknown_ids:
         warnings.append(f"Plan contains {len(unknown_ids)} region ID(s) not in manifest: {unknown_ids[:8]}")
 
-    out_root = os.path.join(work_dir, "output")
-    preview_root = os.path.join(work_dir, "preview")
+    out_root = os.path.abspath(args.out) if getattr(args, "out", None) else os.path.join(work_dir, "output")
+    preview_root = os.path.abspath(args.preview) if getattr(args, "preview", None) else os.path.join(work_dir, "preview")
     os.makedirs(out_root, exist_ok=True)
     os.makedirs(preview_root, exist_ok=True)
 
@@ -1845,60 +2483,89 @@ def cmd_render(args: argparse.Namespace) -> None:
             "output_path": dest_path,
         })
 
-    # Build side-by-side comparison preview boards for visual QA
-    preview_paths: List[str] = []
-    hdr_font = load_font(font_path, 14, weight=700)
+    # Build side-by-side comparison preview boards for visual QA (exhaustive partition: zero omitted files)
+    for stale_fn in os.listdir(preview_root):
+        if stale_fn.startswith(("compare_buttons_", "compare_panel_")) and stale_fn.endswith((".png", ".bmp", ".webp")):
+            try:
+                os.remove(os.path.join(preview_root, stale_fn))
+            except OSError:
+                pass
 
-    small_rendered = [f for f in rendered_files if f["kind"] in ("multistate_transparent", "multistate_panel", "single_overlay")]
+    preview_paths: List[str] = []
+    preview_coverage: Dict[str, List[str]] = {}
+    hdr_font = load_font(font_path, 14, weight=700)
+    lbl_font = load_font(font_path, 12, weight=600)
+
+    panel_rendered = [f for f in rendered_files if f["kind"] in PANEL_ASSET_KINDS]
+    small_rendered = [f for f in rendered_files if f["kind"] not in PANEL_ASSET_KINDS]
+
     if small_rendered:
         cols = 3
         cw, ch = 400, 210
         per_board = 9
+        total_pages = (len(small_rendered) + per_board - 1) // per_board
         for p_idx in range(0, len(small_rendered), per_board):
             chunk = small_rendered[p_idx:p_idx + per_board]
+            page_num = p_idx // per_board + 1
             rows = (len(chunk) + cols - 1) // cols
             board = Image.new("RGBA", (cols * cw + 24, rows * ch + 46), (24, 26, 32, 255))
             d = ImageDraw.Draw(board)
-            d.text((16, 12), "UI 按钮汉化对比（左：原版日文 ｜ 右：汉化成品）", font=hdr_font, fill=(235, 240, 252, 255))
+            page_tag = f" [{page_num}/{total_pages}]" if total_pages > 1 else ""
+            d.text((16, 12), f"UI 按钮汉化对比（左/上：原版日文 ｜ 右/下：汉化成品）{page_tag}", font=hdr_font, fill=(235, 240, 252, 255))
+            covered_rels: List[str] = []
             for i, info in enumerate(chunk):
                 r, c = divmod(i, cols)
                 x0, y0 = 12 + c * cw, 40 + r * ch
                 d.rectangle([x0 + 4, y0 + 4, x0 + cw - 4, y0 + ch - 4], fill=(32, 35, 43, 255), outline=(72, 78, 92, 255))
-                d.text((x0 + 12, y0 + 10), info["rel"], font=load_font(font_path, 12, weight=600), fill=(210, 220, 238, 255))
+                d.text((x0 + 12, y0 + 10), info["rel"], font=lbl_font, fill=(210, 220, 238, 255))
                 o_im = try_open_rgba(os.path.join(input_root, info["rel"]))
                 l_im = try_open_rgba(info["output_path"])
                 if not o_im or not l_im:
                     continue
-                scale = min(1.5, (cw - 40) / max(1, o_im.width * 2), (ch - 48) / max(1, o_im.height))
-                nw, nh = max(1, int(o_im.width * scale)), max(1, int(o_im.height * scale))
-                gx = x0 + (cw - (nw * 2 + 12)) // 2
-                gy = y0 + 34 + (ch - 44 - nh) // 2
-                for j, pim in enumerate([o_im, l_im]):
-                    chk = make_checker(nw, nh, 8)
-                    chk.alpha_composite(pim.resize((nw, nh), Image.Resampling.LANCZOS))
-                    board.alpha_composite(chk, (gx + j * (nw + 12), gy))
-            p_path = os.path.join(preview_root, f"compare_buttons_{p_idx // per_board + 1}.png")
+                covered_rels.append(info["rel"])
+                if o_im.width > o_im.height * 2.5:
+                    # Stack wide horizontal strips vertically (Original top, Localized bottom) for 2x legibility
+                    scale = min(1.5, (cw - 24) / max(1, o_im.width), (ch - 56) / max(1, o_im.height * 2))
+                    nw, nh = max(1, int(o_im.width * scale)), max(1, int(o_im.height * scale))
+                    gx = x0 + (cw - nw) // 2
+                    gy = y0 + 34 + (ch - 44 - (nh * 2 + 8)) // 2
+                    for j, pim in enumerate([o_im, l_im]):
+                        chk = make_checker(nw, nh, 8)
+                        chk.alpha_composite(pim.resize((nw, nh), Image.Resampling.LANCZOS))
+                        board.alpha_composite(chk, (gx, gy + j * (nh + 8)))
+                else:
+                    scale = min(1.5, (cw - 40) / max(1, o_im.width * 2), (ch - 48) / max(1, o_im.height))
+                    nw, nh = max(1, int(o_im.width * scale)), max(1, int(o_im.height * scale))
+                    gx = x0 + (cw - (nw * 2 + 12)) // 2
+                    gy = y0 + 34 + (ch - 44 - nh) // 2
+                    for j, pim in enumerate([o_im, l_im]):
+                        chk = make_checker(nw, nh, 8)
+                        chk.alpha_composite(pim.resize((nw, nh), Image.Resampling.LANCZOS))
+                        board.alpha_composite(chk, (gx + j * (nw + 12), gy))
+            p_path = os.path.join(preview_root, f"compare_buttons_{page_num}.png")
             board.convert("RGB").save(p_path)
             preview_paths.append(p_path)
+            preview_coverage[p_path] = covered_rels
 
-    for info in rendered_files:
-        if info["kind"] not in ("fullscreen_panel", "single_panel"):
-            continue
+    for info in panel_rendered:
         o_im = try_open_rgba(os.path.join(input_root, info["rel"]))
         l_im = try_open_rgba(info["output_path"])
         if not o_im or not l_im:
             continue
         tw = 620
-        th = int(o_im.height * (tw / o_im.width))
+        th = max(1, int(o_im.height * (tw / o_im.width)))
         board = Image.new("RGBA", (tw * 2 + 36, th + 54), (24, 26, 32, 255))
         d = ImageDraw.Draw(board)
         d.text((16, 14), f"面板汉化对比：{info['rel']}（左：原版 ｜ 右：汉化成品）", font=hdr_font, fill=(235, 240, 252, 255))
         board.alpha_composite(o_im.resize((tw, th), Image.Resampling.LANCZOS), (12, 42))
         board.alpha_composite(l_im.resize((tw, th), Image.Resampling.LANCZOS), (tw + 24, 42))
         safe = info["rel"].replace("/", "_").replace("\\", "_")
+        if not safe.lower().endswith(".png"):
+            safe = f"{os.path.splitext(safe)[0]}.png"
         p_path = os.path.join(preview_root, f"compare_panel_{safe}")
         board.convert("RGB").save(p_path)
         preview_paths.append(p_path)
+        preview_coverage[p_path] = [info["rel"]]
 
     report = {
         "ok": True,
@@ -1910,6 +2577,7 @@ def cmd_render(args: argparse.Namespace) -> None:
         "compressed_regions": [cid for rf in rendered_files for cid in rf["compressed_ids"]],
         "warnings": warnings,
         "preview_images": preview_paths,
+        "preview_coverage": preview_coverage,
         "output_dir": out_root,
     }
     with open(os.path.join(work_dir, "render_report.json"), "w", encoding="utf-8") as f:
@@ -1930,25 +2598,35 @@ def cmd_stage(args: argparse.Namespace) -> None:
     work_dir = os.path.abspath(args.work)
     src_root = os.path.join(work_dir, "output")
     dest_root = os.path.abspath(args.dest)
-    if not os.path.isdir(src_root):
-        raise FileNotFoundError(f"Rendered output directory not found: {src_root}; run `render` first.")
 
-    install_prefix = (getattr(args, "install_prefix", "") or "").replace("\\", "/").strip("/")
+    install_prefix_parts = [
+        part
+        for part in (getattr(args, "install_prefix", "") or "").replace("\\", "/").strip("/").split("/")
+        if part and part not in (".", "..")
+    ]
+    install_prefix = "/".join(install_prefix_parts)
     manifest_out = getattr(args, "manifest_out", "") or ""
     workspace_root = os.path.abspath(getattr(args, "workspace", "") or os.getcwd())
 
     # Load optional render_report.json to preserve per-file translated_regions metadata
+    # and automatically pick up custom `--out` directories used during `render`.
     regions_by_rel: Dict[str, int] = {}
     report_path = os.path.join(work_dir, "render_report.json")
     if os.path.isfile(report_path):
         try:
             with open(report_path, "r", encoding="utf-8") as rf:
                 rep = json.load(rf)
+            rep_out = rep.get("output_dir")
+            if isinstance(rep_out, str) and rep_out and os.path.isdir(rep_out):
+                src_root = os.path.abspath(rep_out)
             for item in rep.get("rendered_files", []):
                 if isinstance(item, dict) and item.get("rel"):
                     regions_by_rel[str(item["rel"]).replace("\\", "/")] = int(item.get("translated_regions", 0))
         except Exception:
             pass
+
+    if not os.path.isdir(src_root):
+        raise FileNotFoundError(f"Rendered output directory not found: {src_root}; run `render` first.")
 
     # Load optional scan manifest.json for input_root_rel recording
     input_root_rel = ""
@@ -1969,14 +2647,15 @@ def cmd_stage(args: argparse.Namespace) -> None:
         for fn in sorted(filenames):
             src_p = os.path.join(dirpath, fn)
             rel = os.path.relpath(src_p, src_root).replace("\\", "/")
-            dst_p = os.path.join(dest_root, rel)
+            install_rel = f"{install_prefix}/{rel}" if install_prefix else rel
+            rel_parts = [part for part in install_rel.split("/") if part and part not in (".", "..")]
+            dst_p = os.path.join(dest_root, *rel_parts)
             os.makedirs(os.path.dirname(dst_p), exist_ok=True)
             shutil.copy2(src_p, dst_p)
-            copied.append(rel)
+            copied.append(install_rel)
             with open(dst_p, "rb") as bf:
                 raw = bf.read()
-            install_rel = f"{install_prefix}/{rel}" if install_prefix else rel
-            staged_rel = _safe_relpath(dst_p, workspace_root, rel)
+            staged_rel = _safe_relpath(dst_p, workspace_root, install_rel)
             entry: Dict[str, Any] = {
                 "rel": rel,
                 "install_rel": install_rel,
@@ -2030,6 +2709,16 @@ def cmd_stage(args: argparse.Namespace) -> None:
     if manifest_written:
         out_summary["manifest_path"] = manifest_written
         out_summary["install_prefix"] = install_prefix
+        out_summary["auto_merged_by"] = [
+            "vn_adapter_run(build_patch)",
+            "vn_adapter_verify",
+            "vn_smoke_live(preTranslateProbe=true)",
+            "vn_writeback",
+        ]
+        out_summary["note"] = (
+            "Staged UI assets recorded in manifest_path are automatically merged by Paper Cup during "
+            "build_patch, vn_adapter_verify, vn_smoke_live(preTranslateProbe=true), and vn_writeback."
+        )
     print(json.dumps(out_summary, ensure_ascii=False, indent=2))
 
 
@@ -2041,12 +2730,15 @@ def main() -> None:
     p_scan.add_argument("--input", required=True, help="Directory containing unpacked/decrypted UI images")
     p_scan.add_argument("--out", required=True, help="Workspace tmp working directory (e.g. .papercup/tmp/ui_localize)")
     p_scan.add_argument("--include", default="", help="Optional comma-separated path keywords to include")
-    p_scan.add_argument("--max-images", type=int, default=60, help="Maximum UI images to scan")
+    p_scan.add_argument("--max-images", type=int, default=120, help="Maximum UI images to scan")
 
     p_render = sub.add_parser("render", help="Render localized UI PNGs and comparison previews from translations JSON")
     p_render.add_argument("--work", required=True, help="Working directory produced by `scan`")
     p_render.add_argument("--plan", "--translations", dest="plan", required=True, help="Path to translations JSON")
-    p_render.add_argument("--font", default="sans", help="Font style preset: sans | serif | round")
+    p_render.add_argument("--font", default=None, help="Font style preset (sans | serif | round) or explicit font file path override")
+    p_render.add_argument("--font-style", dest="font_style", default=None, help="Font style preset override: sans | serif | round")
+    p_render.add_argument("--out", default=None, help="Optional output directory override for rendered PNGs (defaults to <work>/output)")
+    p_render.add_argument("--preview", default=None, help="Optional preview directory override for comparison boards (defaults to <work>/preview)")
 
     p_stage = sub.add_parser("stage", help="Stage rendered PNGs into an isolated patch/overlay staging directory")
     p_stage.add_argument("--work", required=True, help="Working directory produced by `render`")

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 import {
   DEFAULT_CLOUD_CONCURRENCY,
   DEFAULT_POST_QA_CHUNK_LINES,
@@ -59,6 +60,11 @@ import {
   type StructuredQaIssue,
 } from '../vn/persona-builder.js';
 import { getQaEnhanceConfigState, type QaEnhanceConfig } from '../vn/qa-enhance-config.js';
+import {
+  getSubagentModelsConfigState,
+  type SubagentModelsConfig,
+  type SubagentRoleConfigKey,
+} from '../vn/subagent-config.js';
 import {
   checkCharacterConfirmationGate,
   formatCharacterRosterForPrompt,
@@ -278,6 +284,8 @@ export interface BatchOrchestratorDeps {
   model?: any;
   modelOverride?: any;
   modelRuntime?: any;
+  resolveModelById?: (spec: string) => any;
+  subagentModelsConfig?: SubagentModelsConfig;
   homeDir?: string | null;
   signal?: AbortSignal;
   sessionId?: string | null;
@@ -409,6 +417,47 @@ function resolveQaEnhanceEffectiveModel(
     if (resolved) return resolved;
   }
   return deps.model;
+}
+
+function resolveEffectiveSubagentModelsConfig(deps: BatchOrchestratorDeps): SubagentModelsConfig {
+  return (
+    deps.subagentModelsConfig ??
+    getSubagentModelsConfigState(deps.cwd, deps.homeDir ?? null).effective
+  );
+}
+
+function resolveConfiguredRoleModel(
+  deps: BatchOrchestratorDeps,
+  roleKey: SubagentRoleConfigKey,
+  configuredSpec: string,
+  fallbackModel: any
+): any {
+  const trimmed = configuredSpec.trim();
+  if (!trimmed) return fallbackModel;
+  if (deps.resolveModelById) {
+    try {
+      const resolved = deps.resolveModelById(trimmed);
+      if (resolved) return resolved;
+    } catch {
+      // Fall through to warning & safe fallback
+    }
+  }
+  if (deps.modelRuntime) {
+    const resolved = resolveModelFromRuntimeSpec(deps.modelRuntime, trimmed);
+    if (resolved) return resolved;
+  }
+  console.warn(
+    `[PaperCup] Subagent role '${roleKey}' configured model "${trimmed}" could not be resolved in model registry; falling back safely.`
+  );
+  return fallbackModel;
+}
+
+function resolveRoleThinkingOverride(
+  cfg: SubagentModelsConfig,
+  roleKey: SubagentRoleConfigKey
+): ThinkingLevel | undefined {
+  const pref = cfg.roles[roleKey].thinkingLevel;
+  return pref !== 'default' ? pref : undefined;
 }
 
 function formatModelLabel(model: any): string | undefined {
@@ -993,7 +1042,18 @@ export async function runTranslateBatches(
   const usage = emptyUsage();
   const cloudUsage = emptyUsage();
   const localUsage: SubagentUsageStats & { estimated?: boolean } = emptyUsage();
-  const modelKey = deps.model?.provider && deps.model?.id ? `${deps.model.provider}/${deps.model.id}` : '';
+  const subagentModelsCfg = resolveEffectiveSubagentModelsConfig(deps);
+  const translatorModel = resolveConfiguredRoleModel(
+    deps,
+    'translator',
+    subagentModelsCfg.roles.translator.model,
+    deps.model
+  );
+  const translatorThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'translator');
+  const modelKey =
+    translatorModel?.provider && translatorModel?.id
+      ? `${translatorModel.provider}/${translatorModel.id}`
+      : '';
   const translatorModelLabel =
     activeMode === 'local_mt' ? effectiveTranslatorConfig.model || '' : modelKey || undefined;
   const summaryRouteStats = {
@@ -1095,7 +1155,7 @@ export async function runTranslateBatches(
       failedUnits: TranslationUnit[]
     ): Promise<void> => {
       if (cloudEscalationDisabled || failedUnits.length === 0 || poolTracker.isAborted()) return;
-      if (!deps.model && !deps.modelRuntime) {
+      if (!translatorModel && !deps.modelRuntime) {
         escalationWarning =
           escalationWarning || '未配置云端主模型，无法执行失败行云端升舱修复（已保留本地译文）。';
         return;
@@ -1111,8 +1171,10 @@ export async function runTranslateBatches(
       try {
         const res = await subagentManager.runSubagentWithMetrics('translator', repairPrompt, {
           cwd,
-          model: deps.model,
+          model: translatorModel,
           modelRuntime: deps.modelRuntime,
+          resolveModelById: deps.resolveModelById,
+          ...(translatorThinkingOverride ? { thinkingLevel: translatorThinkingOverride } : {}),
           signal: poolTracker.signal,
           sessionId: deps.sessionId,
           parentCallId: deps.parentCallId,
@@ -1495,8 +1557,10 @@ export async function runTranslateBatches(
       laneFreshSession = true;
       return subagentManager.createManagedSubagentSession('translator', {
         cwd,
-        model: deps.model,
+        model: translatorModel,
         modelRuntime: deps.modelRuntime,
+        resolveModelById: deps.resolveModelById,
+        ...(translatorThinkingOverride ? { thinkingLevel: translatorThinkingOverride } : {}),
         getKnownSecrets: deps.getKnownSecrets,
       });
     };
@@ -2178,8 +2242,26 @@ export async function runBuildPersona(
   }
 
   const qaEnhanceCfg = getQaEnhanceConfigState(cwd, deps.homeDir ?? null).effective;
-  const targetModel = resolveQaEnhanceEffectiveModel(deps, qaEnhanceCfg, { requireEnabled: false });
-  const modelLabel = formatModelLabel(targetModel);
+  const qaFallbackModel = resolveQaEnhanceEffectiveModel(deps, qaEnhanceCfg, { requireEnabled: false });
+  const subagentModelsCfg = resolveEffectiveSubagentModelsConfig(deps);
+  const storyAnalystModel = resolveConfiguredRoleModel(
+    deps,
+    'story-analyst',
+    subagentModelsCfg.roles['story-analyst'].model,
+    qaFallbackModel
+  );
+  const sceneSummarizerModel = resolveConfiguredRoleModel(
+    deps,
+    'scene-summarizer',
+    subagentModelsCfg.roles['scene-summarizer'].model,
+    qaFallbackModel
+  );
+  const storyAnalystThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'story-analyst');
+  const sceneSummarizerThinkingOverride = resolveRoleThinkingOverride(
+    subagentModelsCfg,
+    'scene-summarizer'
+  );
+  const modelLabel = formatModelLabel(storyAnalystModel);
 
   const maxChunkLines = Math.max(
     1,
@@ -2314,8 +2396,10 @@ export async function runBuildPersona(
     try {
       const res = await subagentManager.runSubagentWithMetrics('story-analyst', stage0Prompt, {
         cwd,
-        model: targetModel,
+        model: storyAnalystModel,
         modelRuntime: deps.modelRuntime,
+        resolveModelById: deps.resolveModelById,
+        ...(storyAnalystThinkingOverride ? { thinkingLevel: storyAnalystThinkingOverride } : {}),
         signal: deps.signal,
         sessionId: deps.sessionId,
         parentCallId: deps.parentCallId,
@@ -2456,8 +2540,10 @@ export async function runBuildPersona(
       try {
         const res = await subagentManager.runSubagentWithMetrics('scene-summarizer', chunkPrompt, {
           cwd,
-          model: targetModel,
+          model: sceneSummarizerModel,
           modelRuntime: deps.modelRuntime,
+          resolveModelById: deps.resolveModelById,
+          ...(sceneSummarizerThinkingOverride ? { thinkingLevel: sceneSummarizerThinkingOverride } : {}),
           signal: stage1Tracker.signal,
           sessionId: deps.sessionId,
           parentCallId: deps.parentCallId,
@@ -2639,8 +2725,10 @@ export async function runBuildPersona(
           try {
             const res = await subagentManager.runSubagentWithMetrics('story-analyst', foldPrompt, {
               cwd,
-              model: targetModel,
+              model: storyAnalystModel,
               modelRuntime: deps.modelRuntime,
+              resolveModelById: deps.resolveModelById,
+              ...(storyAnalystThinkingOverride ? { thinkingLevel: storyAnalystThinkingOverride } : {}),
               signal: foldTracker.signal,
               sessionId: deps.sessionId,
               parentCallId: deps.parentCallId,
@@ -2804,8 +2892,10 @@ export async function runBuildPersona(
   try {
     const res = await subagentManager.runSubagentWithMetrics('story-analyst', stage2Prompt, {
       cwd,
-      model: targetModel,
+      model: storyAnalystModel,
       modelRuntime: deps.modelRuntime,
+      resolveModelById: deps.resolveModelById,
+      ...(storyAnalystThinkingOverride ? { thinkingLevel: storyAnalystThinkingOverride } : {}),
       signal: deps.signal,
       sessionId: deps.sessionId,
       parentCallId: deps.parentCallId,
@@ -2930,9 +3020,10 @@ export async function runBuildPersona(
     if (holisticPrompt.length <= maxPersonaPromptChars) {
       const res = await subagentManager.runSubagentWithMetrics('story-analyst', holisticPrompt, {
         cwd,
-        model: targetModel,
+        model: storyAnalystModel,
         modelRuntime: deps.modelRuntime,
-        thinkingLevel: 'medium',
+        resolveModelById: deps.resolveModelById,
+        thinkingLevel: storyAnalystThinkingOverride ?? 'medium',
         signal: deps.signal,
         sessionId: deps.sessionId,
         parentCallId: deps.parentCallId,
@@ -2954,9 +3045,10 @@ export async function runBuildPersona(
         ].join('\n\n');
         const retryRes = await subagentManager.runSubagentWithMetrics('story-analyst', retryPrompt, {
           cwd,
-          model: targetModel,
+          model: storyAnalystModel,
           modelRuntime: deps.modelRuntime,
-          thinkingLevel: 'low',
+          resolveModelById: deps.resolveModelById,
+          thinkingLevel: storyAnalystThinkingOverride ?? 'low',
           signal: deps.signal,
           sessionId: deps.sessionId,
           parentCallId: deps.parentCallId,
@@ -3007,9 +3099,10 @@ export async function runBuildPersona(
 
       const baseRes = await subagentManager.runSubagentWithMetrics('story-analyst', commonPrompt, {
         cwd,
-        model: targetModel,
+        model: storyAnalystModel,
         modelRuntime: deps.modelRuntime,
-        thinkingLevel: 'medium',
+        resolveModelById: deps.resolveModelById,
+        thinkingLevel: storyAnalystThinkingOverride ?? 'medium',
         signal: deps.signal,
         sessionId: deps.sessionId,
         parentCallId: deps.parentCallId,
@@ -3049,9 +3142,10 @@ export async function runBuildPersona(
 
         const branchRes = await subagentManager.runSubagentWithMetrics('story-analyst', branchPrompt, {
           cwd,
-          model: targetModel,
+          model: storyAnalystModel,
           modelRuntime: deps.modelRuntime,
-          thinkingLevel: 'medium',
+          resolveModelById: deps.resolveModelById,
+          thinkingLevel: storyAnalystThinkingOverride ?? 'medium',
           signal: deps.signal,
           sessionId: deps.sessionId,
           parentCallId: deps.parentCallId,
@@ -3305,7 +3399,15 @@ export async function runPostQaParallel(
   );
 
   const qaEnhanceCfg = getQaEnhanceConfigState(cwd, deps.homeDir ?? null).effective;
-  const roleCheckerModel = resolveQaEnhanceEffectiveModel(deps, qaEnhanceCfg, { requireEnabled: true });
+  const qaFallbackModel = resolveQaEnhanceEffectiveModel(deps, qaEnhanceCfg, { requireEnabled: true });
+  const subagentModelsCfg = resolveEffectiveSubagentModelsConfig(deps);
+  const roleCheckerModel = resolveConfiguredRoleModel(
+    deps,
+    'role-checker',
+    subagentModelsCfg.roles['role-checker'].model,
+    qaFallbackModel
+  );
+  const roleCheckerThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'role-checker');
   const roleCheckerModelLabel = formatModelLabel(roleCheckerModel);
   const effectiveAutoApply =
     params.autoApplyFixes !== undefined
@@ -3536,6 +3638,8 @@ export async function runPostQaParallel(
           cwd,
           model: roleCheckerModel,
           modelRuntime: deps.modelRuntime,
+          resolveModelById: deps.resolveModelById,
+          ...(roleCheckerThinkingOverride ? { thinkingLevel: roleCheckerThinkingOverride } : {}),
           signal: poolTracker.signal,
           sessionId: deps.sessionId,
           parentCallId: deps.parentCallId,

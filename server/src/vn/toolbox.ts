@@ -2259,7 +2259,24 @@ export function probeUnityPyHost(pythonPath?: string): HostToolProbe {
       };
 }
 
-export function probeHostTooling(options: { pythonPath?: string } = {}): HostToolingProbeReport {
+const HOST_TOOLING_CACHE_TTL_MS = 60_000;
+const hostToolingCache = new Map<string, { report: HostToolingProbeReport; cachedAt: number }>();
+
+export function probeHostTooling(options: { pythonPath?: string; forceRefresh?: boolean } = {}): HostToolingProbeReport {
+  const cacheKey = (options.pythonPath ?? '').trim();
+  if (!options.forceRefresh) {
+    const cached = hostToolingCache.get(cacheKey);
+    if (cached && Date.now() - cached.cachedAt < HOST_TOOLING_CACHE_TTL_MS) {
+      return {
+        checkedAt: cached.report.checkedAt,
+        probes: cached.report.probes.map((p) => ({ ...p })),
+        ...(cached.report.optionalProbes
+          ? { optionalProbes: cached.report.optionalProbes.map((p) => ({ ...p })) }
+          : {}),
+      };
+    }
+  }
+
   const pythonProbe = probePythonHost(options.pythonPath);
   let fonttoolsProbe: HostToolProbe;
   let unitypyProbe: HostToolProbe;
@@ -2308,10 +2325,16 @@ export function probeHostTooling(options: { pythonPath?: string } = {}): HostToo
   const mingwX86 = probeMingwArch('x86');
   const mingwX64 = probeMingwArch('x64');
 
-  return {
+  const report: HostToolingProbeReport = {
     checkedAt: new Date().toISOString(),
     probes: [pythonProbe, fonttoolsProbe, mingwX86, mingwX64],
     optionalProbes: [unitypyProbe],
+  };
+  hostToolingCache.set(cacheKey, { report, cachedAt: Date.now() });
+  return {
+    checkedAt: report.checkedAt,
+    probes: report.probes.map((p) => ({ ...p })),
+    optionalProbes: report.optionalProbes ? report.optionalProbes.map((p) => ({ ...p })) : undefined,
   };
 }
 
@@ -2371,13 +2394,37 @@ export function resolveCustomBindingGroupKey(toolId: string): string | null {
   return TOOL_BINDING_GROUP_MAP[String(toolId ?? '').trim().toLowerCase()] ?? null;
 }
 
+const NON_SCRIPT_MEDIA_EXTS = new Set([
+  '.ogg', '.wav', '.mp3', '.flac', '.opus', '.m4a', '.aac', '.wma', '.oga', '.ac3',
+  '.png', '.jpg', '.jpeg', '.bmp', '.gif', '.webp', '.tga', '.tlg', '.dds', '.tif', '.tiff', '.psd', '.ico', '.cur', '.ani', '.bpg', '.avif',
+  '.mp4', '.mkv', '.avi', '.wmv', '.mpg', '.mpeg', '.webm', '.ogv', '.mov', '.flv',
+]);
+
+export interface WalkBoundedFilesOptions {
+  maxFiles?: number;
+  maxDepth?: number;
+  skipNames?: Set<string>;
+  /** Skip unambiguous audio/image/video media files so media-heavy trees never consume traversal budget. */
+  skipMedia?: boolean;
+  /** Visit these top-level subdirectory names first at depth 0 before remaining entries. */
+  priorityDirs?: readonly string[];
+}
+
 export function walkBoundedFiles(
   rootDir: string,
-  options: { maxFiles?: number; maxDepth?: number; skipNames?: Set<string> } = {}
+  options: WalkBoundedFilesOptions = {}
 ): Array<{ abs: string; rel: string; size: number }> {
   const maxFiles = options.maxFiles ?? 8192;
   const maxDepth = options.maxDepth ?? 16;
   const skipNames = options.skipNames ?? new Set(['.git', '.papercup', 'node_modules']);
+  const skipMedia = Boolean(options.skipMedia);
+  const priorityRank = new Map<string, number>();
+  if (options.priorityDirs?.length) {
+    options.priorityDirs.forEach((name, idx) => {
+      const key = name.toLowerCase();
+      if (!priorityRank.has(key)) priorityRank.set(key, idx);
+    });
+  }
   if (isSymlinkPath(rootDir) || !fs.existsSync(rootDir)) return [];
   let rootSt: fs.Stats;
   try {
@@ -2388,34 +2435,59 @@ export function walkBoundedFiles(
   if (!rootSt.isDirectory()) return [];
 
   const baseReal = realpathSafe(rootDir);
-  const out: Array<{ abs: string; rel: string; size: number }> = [];
+  const nonMedia: Array<{ abs: string; rel: string; size: number }> = [];
+  const media: Array<{ abs: string; rel: string; size: number }> = [];
+  const maxVisitedEntries = Math.max(maxFiles * 16, 200_000);
+  let visitedEntries = 0;
 
   const visit = (dir: string, depth: number) => {
-    if (depth > maxDepth || out.length >= maxFiles) return;
+    if (depth > maxDepth || nonMedia.length >= maxFiles || visitedEntries >= maxVisitedEntries) return;
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => {
+        if (depth === 0 && priorityRank.size > 0) {
+          const ra = a.isDirectory() ? priorityRank.get(a.name.toLowerCase()) : undefined;
+          const rb = b.isDirectory() ? priorityRank.get(b.name.toLowerCase()) : undefined;
+          if (ra !== undefined || rb !== undefined) {
+            if (ra === undefined) return 1;
+            if (rb === undefined) return -1;
+            if (ra !== rb) return ra - rb;
+          }
+        }
+        return a.name.localeCompare(b.name);
+      });
     } catch {
       return;
     }
     for (const ent of entries) {
-      if (out.length >= maxFiles) break;
+      if (nonMedia.length >= maxFiles || visitedEntries >= maxVisitedEntries) break;
+      visitedEntries++;
       if (skipNames.has(ent.name)) continue;
       const full = path.join(dir, ent.name);
       if (isSymlinkPath(full)) continue;
       if (ent.isDirectory()) {
         visit(full, depth + 1);
       } else if (ent.isFile()) {
+        const ext = path.extname(ent.name).toLowerCase();
+        const isMedia = NON_SCRIPT_MEDIA_EXTS.has(ext);
+        if (isMedia && (skipMedia || media.length >= maxFiles)) {
+          continue;
+        }
         const resolved = realpathSafe(full);
         const relCheck = path.relative(baseReal, resolved);
         if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
         try {
           const st = fs.statSync(full);
-          out.push({
+          const item = {
             abs: full,
             rel: path.relative(rootDir, full).replace(/\\/g, '/'),
             size: st.size,
-          });
+          };
+          if (isMedia) {
+            media.push(item);
+          } else {
+            nonMedia.push(item);
+          }
         } catch {
           // ignore unreadable file
         }
@@ -2424,7 +2496,9 @@ export function walkBoundedFiles(
   };
 
   visit(rootDir, 0);
-  return out;
+  if (skipMedia || media.length === 0) return nonMedia;
+  const remaining = Math.max(0, maxFiles - nonMedia.length);
+  return remaining > 0 ? [...nonMedia, ...media.slice(0, remaining)] : nonMedia;
 }
 
 export function readHeadHex(filePath: string, bytes = 8): string {
@@ -2781,7 +2855,11 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
     return emptyResult;
   }
 
-  const files = walkBoundedFiles(wsPaths.unpackedDir, { skipNames: new Set(['.git']) });
+  const files = walkBoundedFiles(wsPaths.unpackedDir, {
+    maxFiles: 32768,
+    skipNames: new Set(['.git']),
+    priorityDirs: ['vntextpatch_json', 'psb_json', 'rvpacker_txt'],
+  });
   const sampleScriptPaths: string[] = [];
   let totalFiles = 0;
 
@@ -2894,6 +2972,7 @@ const GARBRO_ARCHIVE_EXTENSIONS = new Set([
   '.pck',
   '.pac',
   '.pak',
+  '.pack',
   '.gxp',
   '.epk',
   '.fpk',
@@ -2978,6 +3057,221 @@ export function collectTargetArchivePaths(
   return out;
 }
 
+function classifyGarbroArchiveCategory(filePathOrName: string): GarbroArchiveCategory {
+  const base = path.basename(filePathOrName);
+  const isScriptPriority = SCRIPT_PRIORITY_ARCHIVE_NAME_RE.test(base);
+  const isMedia = !isScriptPriority && MEDIA_ARCHIVE_NAME_RE.test(base);
+  return isScriptPriority ? 'script_priority' : isMedia ? 'media' : 'general';
+}
+
+const ARCHIVE_SUFFIX_SEARCH_SKIP_DIRS = new Set([
+  '.papercup',
+  '.git',
+  'node_modules',
+  '.papercup_backup',
+  'papercup_backup',
+]);
+
+function resolveRelativeSegmentsInDir(
+  rootReal: string,
+  baseDirAbs: string,
+  segments: readonly string[],
+  caseInsensitive: boolean
+): { abs: string; rel: string; size: number } | null {
+  let cur = baseDirAbs;
+  for (let i = 0; i < segments.length; i++) {
+    const wanted = segments[i];
+    const wantedKey = caseInsensitive ? wanted.toLowerCase() : wanted;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    const isLast = i === segments.length - 1;
+    let matchedName: string | null = null;
+    for (const ent of entries) {
+      const entKey = caseInsensitive ? ent.name.toLowerCase() : ent.name;
+      if (entKey !== wantedKey) continue;
+      const candAbs = path.join(cur, ent.name);
+      if (isSymlinkPath(candAbs)) continue;
+      if (isLast ? ent.isFile() : ent.isDirectory()) {
+        matchedName = ent.name;
+        break;
+      }
+    }
+    if (!matchedName) return null;
+    cur = path.join(cur, matchedName);
+  }
+
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(cur);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  const realTarget = realpathSafe(cur);
+  const relCheck = path.relative(rootReal, realTarget);
+  if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+    return null;
+  }
+  return {
+    abs: realTarget,
+    rel: relCheck.replace(/\\/g, '/'),
+    size: st.size,
+  };
+}
+
+export interface ResolveExplicitArchivesOptions {
+  maxDepth?: number;
+  caseInsensitive?: boolean;
+}
+
+export interface ResolveExplicitArchivesResult {
+  targets: CandidateArchiveForGarbro[];
+  autoResolved: Array<{ requested: string; resolved: string }>;
+}
+
+/**
+ * Resolve explicit caller-supplied archive paths against `<workspace>`:
+ * 1) Exact direct path `<workspace>/<rel>` (symlink-safe, stays inside workspace).
+ * 2) Bounded depth-limited (`<= maxDepth`, default `3`, skipping `.papercup`/`.git`/`node_modules`)
+ *    relative suffix search inside `<workspace>` for `/<rel>` (case-insensitive on Windows):
+ *    - Unique match (1 file): auto-resolves to that workspace-relative path.
+ *    - Ambiguous match (>1 files): throws listing all candidate workspace-relative paths.
+ *    - Zero matches: throws naming the missing requested path and any discovered archive candidates.
+ */
+export function resolveExplicitArchivesForGarbro(
+  workspace: string,
+  requestedArchives: readonly string[],
+  discoveredCandidates: readonly CandidateArchiveForGarbro[] = [],
+  options: ResolveExplicitArchivesOptions = {}
+): ResolveExplicitArchivesResult {
+  const wsReal = realpathSafe(workspace);
+  const maxDepth = Math.max(0, Math.min(6, Math.floor(options.maxDepth ?? 3)));
+  const caseInsensitive = options.caseInsensitive ?? process.platform === 'win32';
+  const fold = (s: string) => (caseInsensitive ? s.toLowerCase() : s);
+
+  const discoveredByReal = new Map<string, CandidateArchiveForGarbro>();
+  for (const cand of discoveredCandidates) {
+    try {
+      discoveredByReal.set(realpathSafe(cand.abs), cand);
+    } catch {
+      // ignore unreachable candidate
+    }
+  }
+
+  // Lazily enumerate subdirectory roots at depth 1..maxDepth once across all requested archives.
+  let nestedDirs: string[] | null = null;
+  const getNestedDirs = (): string[] => {
+    if (nestedDirs !== null) return nestedDirs;
+    const dirs: string[] = [];
+    const walkDirs = (dirAbs: string, depth: number) => {
+      if (depth >= maxDepth) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        if (ARCHIVE_SUFFIX_SEARCH_SKIP_DIRS.has(ent.name) || ent.name.startsWith('.')) continue;
+        const full = path.join(dirAbs, ent.name);
+        if (isSymlinkPath(full)) continue;
+        const realSub = realpathSafe(full);
+        const relCheck = path.relative(wsReal, realSub);
+        if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+        dirs.push(realSub);
+        walkDirs(realSub, depth + 1);
+      }
+    };
+    walkDirs(wsReal, 0);
+    nestedDirs = dirs;
+    return dirs;
+  };
+
+  const toCandidate = (hit: { abs: string; rel: string; size: number }): CandidateArchiveForGarbro => {
+    const existing = discoveredByReal.get(hit.abs);
+    if (existing) return existing;
+    return {
+      rel: hit.rel,
+      abs: hit.abs,
+      size: hit.size,
+      category: classifyGarbroArchiveCategory(hit.abs),
+    };
+  };
+
+  const matchedByReal = new Map<string, CandidateArchiveForGarbro>();
+  const autoResolved: Array<{ requested: string; resolved: string }> = [];
+
+  for (const rawReq of requestedArchives) {
+    const trimmed = String(rawReq ?? '').trim();
+    if (!trimmed) continue;
+    if (trimmed.includes('\x00')) {
+      throw new Error(`指定的封包路径不合法：${rawReq}`);
+    }
+    const cleanReq = trimmed.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    if (
+      !cleanReq ||
+      /^[A-Za-z]:/.test(cleanReq) ||
+      cleanReq.split('/').some((seg) => seg === '..' || seg === '.')
+    ) {
+      throw new Error(`指定的封包路径不合法或越界工作区：${rawReq}`);
+    }
+    const segs = cleanReq.split('/').filter(Boolean);
+
+    // 1. Direct path at `<workspace>/<rel>`
+    const directHit = resolveRelativeSegmentsInDir(wsReal, wsReal, segs, caseInsensitive);
+    if (directHit) {
+      matchedByReal.set(directHit.abs, toCandidate(directHit));
+      continue;
+    }
+
+    // 2. Bounded depth-limited (`<= maxDepth`) relative suffix search inside `<workspace>` for `/<rel>`
+    const suffixHitsByReal = new Map<string, { abs: string; rel: string; size: number }>();
+    for (const subDir of getNestedDirs()) {
+      const hit = resolveRelativeSegmentsInDir(wsReal, subDir, segs, caseInsensitive);
+      if (hit && !suffixHitsByReal.has(hit.abs)) {
+        suffixHitsByReal.set(hit.abs, hit);
+      }
+    }
+
+    const suffixHits = Array.from(suffixHitsByReal.values()).sort((a, b) => a.rel.localeCompare(b.rel));
+    if (suffixHits.length === 1) {
+      const only = suffixHits[0];
+      matchedByReal.set(only.abs, toCandidate(only));
+      if (fold(only.rel) !== fold(cleanReq)) {
+        autoResolved.push({ requested: trimmed, resolved: only.rel });
+      }
+      continue;
+    }
+
+    if (suffixHits.length > 1) {
+      const candList = suffixHits.map((h) => h.rel).join('、');
+      throw new Error(
+        `指定的封包路径「${trimmed}」在工作区子目录中命中了多个候选文件（共 ${suffixHits.length} 个），存在歧义，请显式指定完整的工作区相对路径：${candList}`
+      );
+    }
+
+    const availableDesc = discoveredCandidates
+      .slice(0, 20)
+      .map((c) => `${c.rel} (${formatHumanBytes(c.size)}, ${c.category})`)
+      .join('、');
+    throw new Error(
+      availableDesc
+        ? `指定的封包文件不存在（工作区根目录及 ${maxDepth} 层子目录内均未找到「${trimmed}」）。当前工作区已发现的候选封包：${availableDesc}`
+        : `指定的封包文件不存在（工作区根目录及 ${maxDepth} 层子目录内均未找到「${trimmed}」）。请先核对封包在工作区中的实际相对路径。`
+    );
+  }
+
+  return {
+    targets: Array.from(matchedByReal.values()),
+    autoResolved,
+  };
+}
+
 export function listCandidateArchivesForGarbro(
   workspace: string,
   options: {
@@ -3003,14 +3297,7 @@ export function listCandidateArchivesForGarbro(
     } catch {
       continue;
     }
-    const base = path.basename(absPath);
-    const isScriptPriority = SCRIPT_PRIORITY_ARCHIVE_NAME_RE.test(base);
-    const isMedia = !isScriptPriority && MEDIA_ARCHIVE_NAME_RE.test(base);
-    const category: GarbroArchiveCategory = isScriptPriority
-      ? 'script_priority'
-      : isMedia
-        ? 'media'
-        : 'general';
+    const category = classifyGarbroArchiveCategory(absPath);
     items.push({
       rel: path.relative(workspace, absPath).replace(/\\/g, '/'),
       abs: absPath,

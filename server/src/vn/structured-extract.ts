@@ -15,7 +15,10 @@ import { resolveWorkspacePaths } from './workspace-paths.js';
 export type StructuredSourceKind = 'vntextpatch_json' | 'psb_json' | 'artemis_ast' | 'rvpacker_txt';
 
 const MAX_STRUCTURED_FILES = 4096;
-const MAX_STRUCTURED_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_STRUCTURED_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_STRUCTURED_VISITED_ENTRIES = 200_000;
+const KNOWN_STRUCTURED_SUBDIRS = ['vntextpatch_json', 'psb_json', 'rvpacker_txt'] as const;
+const STRUCTURED_CANDIDATE_EXTS = new Set(['.json', '.jsonl', '.ast', '.txt']);
 const VALID_UI_KINDS = new Set(['choice', 'button', 'menu', 'name', 'system']);
 const LANG_TAG_RE = /^[a-z]{2}(?:-[a-z]{2})?$/i;
 const CJK_OR_KANA_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/;
@@ -646,43 +649,79 @@ function walkStructuredFiles(unpackedRoot: string): WalkedFile[] {
   const baseReal = realpathSafe(unpackedRoot);
   const out: WalkedFile[] = [];
   const skipDirs = new Set(['.git', 'node_modules', '__pycache__']);
+  const knownSubdirSet = new Set<string>(KNOWN_STRUCTURED_SUBDIRS);
 
-  const visit = (dir: string, depth: number) => {
-    if (depth > 16 || out.length >= MAX_STRUCTURED_FILES) return;
-    let entries: fs.Dirent[];
+  const walkSubtree = (
+    startDir: string,
+    budget: number,
+    skipTopLevelDirs?: Set<string>
+  ) => {
+    if (isSymlinkPath(startDir) || !fs.existsSync(startDir)) return;
+    let dirSt: fs.Stats;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      dirSt = fs.statSync(startDir);
     } catch {
       return;
     }
-    for (const ent of entries) {
-      if (out.length >= MAX_STRUCTURED_FILES) break;
-      if (skipDirs.has(ent.name) || ent.name.startsWith('.')) continue;
-      const full = path.join(dir, ent.name);
-      if (isSymlinkPath(full)) continue;
-      if (ent.isDirectory()) {
-        visit(full, depth + 1);
-      } else if (ent.isFile()) {
-        const resolved = realpathSafe(full);
-        const relCheck = path.relative(baseReal, resolved);
-        if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
-        try {
-          const fst = fs.statSync(full);
-          if (fst.size > 0 && fst.size <= MAX_STRUCTURED_FILE_BYTES) {
-            out.push({
-              rel: path.relative(unpackedRoot, full).replace(/\\/g, '/'),
-              abs: full,
-              size: fst.size,
-            });
+    if (!dirSt.isDirectory()) return;
+    const startReal = realpathSafe(startDir);
+    const startRelCheck = path.relative(baseReal, startReal);
+    if (startRelCheck.startsWith('..') || path.isAbsolute(startRelCheck)) return;
+
+    let collected = 0;
+    let visited = 0;
+
+    const visit = (dir: string, depth: number) => {
+      if (depth > 16 || collected >= budget || visited >= MAX_STRUCTURED_VISITED_ENTRIES) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (collected >= budget || visited >= MAX_STRUCTURED_VISITED_ENTRIES) break;
+        visited++;
+        if (skipDirs.has(ent.name) || ent.name.startsWith('.')) continue;
+        if (depth === 0 && skipTopLevelDirs?.has(ent.name.toLowerCase())) continue;
+        const full = path.join(dir, ent.name);
+        if (isSymlinkPath(full)) continue;
+        if (ent.isDirectory()) {
+          visit(full, depth + 1);
+        } else if (ent.isFile()) {
+          const ext = path.extname(ent.name).toLowerCase();
+          if (!STRUCTURED_CANDIDATE_EXTS.has(ext)) continue;
+          const resolved = realpathSafe(full);
+          const relCheck = path.relative(baseReal, resolved);
+          if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) continue;
+          try {
+            const fst = fs.statSync(full);
+            if (fst.size > 0 && fst.size <= MAX_STRUCTURED_FILE_BYTES) {
+              out.push({
+                rel: path.relative(unpackedRoot, full).replace(/\\/g, '/'),
+                abs: full,
+                size: fst.size,
+              });
+              collected++;
+            }
+          } catch {
+            // ignore unreadable file
           }
-        } catch {
-          // ignore unreadable file
         }
       }
-    }
+    };
+
+    visit(startDir, 0);
   };
 
-  visit(unpackedRoot, 0);
+  // Walk known secondary-decode output subdirs first with dedicated budgets so large media dirs never truncate them.
+  for (const subdir of KNOWN_STRUCTURED_SUBDIRS) {
+    walkSubtree(path.join(unpackedRoot, subdir), MAX_STRUCTURED_FILES);
+  }
+
+  // General walk over remaining unpacked directories (skipping already-walked known subdirs and non-structured media).
+  walkSubtree(unpackedRoot, MAX_STRUCTURED_FILES, knownSubdirSet);
+
   out.sort((a, b) => a.rel.localeCompare(b.rel));
   return out;
 }

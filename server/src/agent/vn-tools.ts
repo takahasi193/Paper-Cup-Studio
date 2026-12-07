@@ -61,6 +61,7 @@ import {
   QA_ENHANCE_MIN_MAP_CHUNK_LINES,
   getQaEnhanceConfigState,
 } from '../vn/qa-enhance-config.js';
+import type { SubagentModelsConfig } from '../vn/subagent-config.js';
 import { hasPopulatedWorkspacePersonaFile } from '../vn/persona-builder.js';
 import { isSymlinkPath, loadProfile } from '../vn/profile.js';
 import {
@@ -75,11 +76,17 @@ import {
   runTranslateBatches,
 } from './batch-orchestrator.js';
 import {
+  type LiveSmokeAdvanceOptions,
+  type LiveSmokeAdvanceResult,
+  type LiveSmokeBatchResult,
+  type LiveSmokeBatchStep,
   type LiveSmokeCommitFrameInput,
   type LiveSmokeCommitReportOptions,
   type LiveSmokeCommitReportResult,
   type LiveSmokeFrame,
   type LiveSmokeInputAction,
+  type LiveSmokeLedgerSummaryEntry,
+  type LiveSmokeProbeRowInput,
   type LiveSmokeSourceMode,
   type LiveSmokeStartOptions,
   type LiveSmokeState,
@@ -177,6 +184,7 @@ function appendHeuristicReferenceDisclaimer(text: string): string {
 }
 
 export interface VnToolOptions {
+  includeLegacyTools?: boolean;
   onSkillChanged?: () => void | Promise<void>;
   getTurnSignal?: () => AbortSignal | undefined;
   getKnownSecrets?: () => Iterable<string>;
@@ -184,6 +192,8 @@ export interface VnToolOptions {
   subagentManager?: SubagentManager;
   getModel?: () => any;
   getModelRuntime?: () => any;
+  resolveModelById?: (spec: string) => any;
+  getSubagentModelsConfig?: (cwd?: string) => SubagentModelsConfig;
   getVisionFallbackModel?: () => any;
   getQaEnhanceModel?: (requireEnabled?: boolean) => any;
   getSessionId?: () => string | null;
@@ -200,16 +210,31 @@ export interface VnToolOptions {
   liveSmoke?: {
     getState: () => LiveSmokeState;
     getLatestFrame?: () => LiveSmokeFrame | null;
+    getCapturedLedger?: () => LiveSmokeLedgerSummaryEntry[];
     start: (opts?: LiveSmokeStartOptions) => Promise<LiveSmokeState>;
     stop: () => Promise<LiveSmokeState>;
-    captureFrame: (opts?: { format?: 'png' | 'jpeg'; saveToDisk?: boolean; alsoJpeg?: boolean }) => Promise<LiveSmokeFrame>;
+    captureFrame: (opts?: {
+      format?: 'png' | 'jpeg';
+      saveToDisk?: boolean;
+      alsoJpeg?: boolean;
+      annotateGrid?: boolean;
+      markerX?: number | null;
+      markerY?: number | null;
+    }) => Promise<LiveSmokeFrame>;
     waitForFrame?: (opts?: LiveSmokeWaitOptions) => Promise<LiveSmokeFrame>;
     sendInput: (action: LiveSmokeInputAction) => Promise<LiveSmokeState>;
+    advanceDialogue?: (opts?: LiveSmokeAdvanceOptions) => Promise<LiveSmokeAdvanceResult>;
+    runBatch?: (
+      steps: ReadonlyArray<LiveSmokeBatchStep>,
+      opts?: { annotateGrid?: boolean }
+    ) => Promise<LiveSmokeBatchResult>;
     commitReport?: (opts: LiveSmokeCommitReportOptions) => Promise<LiveSmokeCommitReportResult>;
   };
   onVisionUsage?: (provider: string, modelId: string, usage: Usage) => void;
   onChatFormUpdated?: (form: ChatFormRecord) => void;
 }
+
+export type CreateVnToolsOptions = VnToolOptions;
 
 export function createVnTools(cwdProvider: () => string, options?: VnToolOptions) {
   const observedCorpusStructureFailures = new Set<string>();
@@ -315,7 +340,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnDetectTool = defineTool({
     name: 'vn_detect',
     label: 'Detect VN Engine',
-    description: 'Detect the visual novel engine and available archive unpack paths in the workspace.',
+    description: 'Detect VN engine, archives, and coverage summary in workspace.',
     parameters: Type.Object({}),
     execute: async (_toolCallId, _params, signal) =>
       runReferenceText('No engine detected.', (ws) => detectVnEngines(ws), signal),
@@ -341,30 +366,41 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     };
   };
 
+  const formatLiveSmokeRunningReminder = (): string | null => {
+    const st = options?.liveSmoke?.getState?.();
+    if (!st || st.status !== 'running') return null;
+    const sid = st.sessionId ?? 'active';
+    if (!st.reportCommitted) {
+      return `[Live Smoke 提醒] 实时冒烟沙箱仍在运行（sessionId=${sid}，已抓帧=${st.frameSeq}，reportCommitted=false）。若画面核验已完成，请调用 vn_smoke_live(action="commit_report", frames=[...], autoStop=true) 落盘正式 smoke/report.json 并自动释放沙箱，或调用 vn_smoke_live(action="stop") 关闭沙箱。`;
+    }
+    return `[Live Smoke 提醒] 实时冒烟沙箱仍在运行（sessionId=${sid}，reportCommitted=true）。不再需要观察画面时请调用 vn_smoke_live(action="stop") 释放沙箱。`;
+  };
+
   const vnStatusTool = defineTool({
     name: 'vn_status',
     label: 'VN Status',
-    description:
-      'Call directly as a tool (never via bash): check localization profile readiness (source_lang, target_lang, narrative_pov), QA enhancement state, acceptance state, translated/expected segment progress, and remaining batch counts.',
+    description: 'Check profile readiness, QA enhancement, acceptance state, and translation progress.',
     parameters: Type.Object({}),
     execute: async (_toolCallId, _params, signal) =>
-      runText('Status check completed.', (ws) => getVnStatus(ws, { homeDir: options?.getHomeDir?.() }), signal),
+      runText(
+        'Status check completed.',
+        (ws) => {
+          const base = getVnStatus(ws, { homeDir: options?.getHomeDir?.() });
+          const reminder = formatLiveSmokeRunningReminder();
+          return reminder ? `${base}\n\n${reminder}` : base;
+        },
+        signal
+      ),
   });
 
   const vnUnpackTool = defineTool({
     name: 'vn_unpack',
     label: 'VN Unpack',
-    description:
-      'Unpack the visual novel game archive (.rpa, .xp3, .nsa, etc.) into .papercup/tmp/unpacked/<archive>. Optionally set provider="garbro" to dispatch commercial archives to GARbro CLI.',
+    description: 'Unpack game archives into .papercup/tmp/unpacked/<archive> (builtin, skill, or provider="garbro").',
     parameters: Type.Object({
-      archive: Type.Optional(Type.String({ description: 'Optional specific archive filename to unpack' })),
-      dest: Type.Optional(Type.String({ description: 'Optional destination directory inside workspace' })),
-      engine: Type.Optional(
-        Type.String({
-          description:
-            'Optional explicit engine identifier (e.g. kirikiri, renpy, nscripter, or custom skill name — NOT archive kind like xp3/rpa)',
-        })
-      ),
+      archive: Type.Optional(Type.String({ description: 'Specific archive filename' })),
+      dest: Type.Optional(Type.String({ description: 'Destination dir inside workspace' })),
+      engine: Type.Optional(Type.String({ description: 'Explicit engine id (e.g. kirikiri, renpy, nscripter, or skill name)' })),
       provider: Type.Optional(
         Type.Union(
           [
@@ -374,8 +410,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             Type.Literal('skill'),
           ],
           {
-            description:
-              'Optional unpack provider: auto (default builtin/skill), builtin, garbro (GARbro CLI), or skill (project engine skill)',
+            description: 'Unpack provider: auto | builtin | garbro | skill',
           }
         )
       ),
@@ -435,7 +470,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_oss_tool',
     label: 'VN OSS Unpack & Script Toolbox',
     description:
-      'Unified headless OSS unpack and script-codec toolbox (`list`, `install`, `unpack` via GARbro CLI, `decode` via FreeMote PSB / VNTextPatch / unrpyc / rvpacker-txt-rs, `insert` via VNTextPatch insertlocal or rvpacker-txt-rs write, and `import_dir`). Never launches GUI windows.',
+      'Headless OSS unpack/codec toolbox (list|install|unpack|decode|insert|import_dir) for GARbro CLI, FreeMote PSB, VNTextPatch, unrpyc, and rvpacker-txt-rs.',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal('list'),
@@ -458,43 +493,38 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             Type.Literal('rvpacker'),
           ],
           {
-            description:
-              'Target OSS tool: garbro-cli / garbro-mod, freemote-psb / freemote, vntextpatch, unrpyc, or rvpacker-txt-rs (RPG Maker XP/VX/VX Ace).',
+            description: 'Target OSS tool id',
           }
         )
       ),
       archives: Type.Optional(
         Type.Array(Type.String(), {
-          description:
-            'Optional archive relative paths or basenames for action="unpack" (prefer script_priority archives first).',
+          description: 'Archive rel paths/basenames for unpack',
         })
       ),
       includeMedia: Type.Optional(
         Type.Boolean({
-          description: 'Include media-named archives (voice/bgm/cg/movie) during action="unpack" (default false).',
+          description: 'Include media archives in unpack (default false)',
         })
       ),
       includeScripts: Type.Optional(
         Type.Boolean({
-          description:
-            'Include Ruby Scripts.* during rvpacker-txt-rs decode/insert (default false to prevent mutating Ruby code).',
+          description: 'Include Ruby Scripts.* in rvpacker-txt-rs (default false)',
         })
       ),
       sourceDir: Type.Optional(
         Type.String({
-          description:
-            'Source directory path: workspace-relative original scripts/game dir for action="insert", or external unpacked dir for action="import_dir".',
+          description: 'Source scripts dir (insert) or external unpacked dir (import_dir)',
         })
       ),
       jsonDir: Type.Optional(
         Type.String({
-          description: 'Workspace-relative VNTextPatch JSON directory or rvpacker_txt directory for action="insert".',
+          description: 'Workspace-relative VNTextPatch JSON or rvpacker_txt dir (insert)',
         })
       ),
       outDir: Type.Optional(
         Type.String({
-          description:
-            'Optional workspace-relative output directory inside .papercup/tmp/ for action="insert" (default ".papercup/tmp/vntextpatch_rebuilt" or ".papercup/tmp/rvpacker_rebuilt").',
+          description: 'Output dir inside .papercup/tmp/ (insert)',
         })
       ),
     }),
@@ -812,12 +842,11 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnClassifyTool = defineTool({
     name: 'vn_classify',
     label: 'VN Classify Scripts',
-    description:
-      'Call directly as a tool (never via bash): classify unpacked script files into .papercup/data/build/scenario.jsonl (dialogue) and .papercup/data/build/ui.jsonl (system UI) and record totals in .papercup/data/vn/text.json.',
+    description: 'Classify unpacked scripts into .papercup/data/build/{scenario,ui}.jsonl and .papercup/data/vn/text.json.',
     parameters: Type.Object({
-      unpacked: Type.Optional(Type.String({ description: 'Unpacked scripts directory path, default .papercup/tmp/unpacked' })),
-      out: Type.Optional(Type.String({ description: 'Output directory for classified files, default .papercup/data/build' })),
-      engine: Type.Optional(Type.String({ description: 'Optional explicit engine name for classify override lookup' })),
+      unpacked: Type.Optional(Type.String({ description: 'Unpacked dir (default .papercup/tmp/unpacked)' })),
+      out: Type.Optional(Type.String({ description: 'Output dir (default .papercup/data/build)' })),
+      engine: Type.Optional(Type.String({ description: 'Explicit engine name' })),
     }),
     execute: async (_toolCallId, params, signal) =>
       runReferenceText(
@@ -830,13 +859,12 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnQaTool = defineTool({
     name: 'vn_qa',
     label: 'VN QA Verification',
-    description:
-      'Call directly as a tool (never via bash): run deterministic QA checks on visual novel translations. Provide either `pairs` (path to JSONL with {source, target} lines; full track files of any segment count are supported and return summary + up to 200 findings when >200 rows) OR both inline text strings `source` and `target`.',
+    description: 'Run deterministic QA on translations via JSONL `pairs` path OR inline `source` + `target`.',
     parameters: Type.Object({
-      pairs: Type.Optional(Type.String({ description: 'Path to JSONL file containing {source, target} objects' })),
-      source: Type.Optional(Type.String({ description: 'Inline Japanese/source text line (use with target, not pairs)' })),
-      target: Type.Optional(Type.String({ description: 'Inline Chinese/target text line (use with source, not pairs)' })),
-      json: Type.Optional(Type.Boolean({ description: 'Output machine-readable JSON report' })),
+      pairs: Type.Optional(Type.String({ description: 'Path to {source, target} JSONL' })),
+      source: Type.Optional(Type.String({ description: 'Inline source line (with target)' })),
+      target: Type.Optional(Type.String({ description: 'Inline target line (with source)' })),
+      json: Type.Optional(Type.Boolean({ description: 'JSON output' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const hasPairs = typeof params.pairs === 'string' && params.pairs.trim() !== '';
@@ -866,18 +894,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnApplyTool = defineTool({
     name: 'vn_apply',
     label: 'VN Apply Translation',
-    description:
-      'Safely apply full-track translated JSONL results back into unpacked scripts with QA pre-checks, full-coverage gate against .papercup/data/vn/text.json, and .bak backups.',
+    description: 'Legacy: apply translated JSONL into unpacked scripts with QA/coverage gates and .bak backups.',
     parameters: Type.Object({
-      track: Type.String({ description: 'Track name: scenario or ui' }),
-      input: Type.String({ description: 'Path to merged translation results JSONL file' }),
-      root: Type.String({ description: 'Path to unpacked game directory (e.g. .papercup/tmp/unpacked/<archive>)' }),
-      scene: Type.Optional(Type.String({ description: 'Optional scene filter' })),
-      allowPartial: Type.Optional(
-        Type.Boolean({ description: 'Explicitly allow partial track writeback (blocked at final release)' })
-      ),
-      encoding: Type.Optional(Type.String({ description: 'Optional explicit output encoding' })),
-      json: Type.Optional(Type.Boolean({ description: 'Output machine-readable JSON summary' })),
+      track: Type.String({ description: 'Track: scenario or ui' }),
+      input: Type.String({ description: 'Merged results JSONL path' }),
+      root: Type.String({ description: 'Unpacked game dir' }),
+      scene: Type.Optional(Type.String({ description: 'Scene filter' })),
+      allowPartial: Type.Optional(Type.Boolean({ description: 'Allow partial writeback' })),
+      encoding: Type.Optional(Type.String({ description: 'Output encoding' })),
+      json: Type.Optional(Type.Boolean({ description: 'JSON summary' })),
     }),
     execute: async (_toolCallId, params, signal) =>
       runText(
@@ -899,12 +924,12 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnRepackTool = defineTool({
     name: 'vn_repack',
     label: 'VN Repack Archive',
-    description: 'Repack modified unpacked scripts into a new archive outside the workspace without overwriting original files.',
+    description: 'Legacy: repack unpacked scripts into an exported archive without overwriting originals.',
     parameters: Type.Object({
-      source: Type.Optional(Type.String({ description: 'Unpacked source directory (e.g. .papercup/tmp/unpacked/<archive>)' })),
-      dest: Type.Optional(Type.String({ description: 'Optional export directory outside workspace' })),
-      dryRun: Type.Optional(Type.Boolean({ description: 'Preview target output path without writing files' })),
-      force: Type.Optional(Type.Boolean({ description: 'Allow overwriting existing files in export destination' })),
+      source: Type.Optional(Type.String({ description: 'Unpacked source dir' })),
+      dest: Type.Optional(Type.String({ description: 'Export dir outside workspace' })),
+      dryRun: Type.Optional(Type.Boolean({ description: 'Preview only' })),
+      force: Type.Optional(Type.Boolean({ description: 'Overwrite export target' })),
     }),
     execute: async (_toolCallId, params, signal) =>
       runText(
@@ -922,26 +947,24 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnAcceptTool = defineTool({
     name: 'vn_accept',
     label: 'VN Accept Release Gate',
-    description:
-      'Run final deterministic acceptance validation (including full-track coverage vs .papercup/data/vn/text.json) for a translated track and patch bundle (`patch_manifest.json` from vn_writeback, verifying all artifact SHA-256 & byte lengths) or single repacked archive before release. Supply `archive` plus either `track` + `input` (translator results JSONL) or `report`.',
+    description: 'Run deterministic acceptance gate on patch_manifest.json (or archive) with track+input/report, or archive-only when scope="partial".',
     parameters: Type.Object({
-      archive: Type.String({
-        description:
-          'Path to `patch_manifest.json` (recommended, returned as manifest_path by vn_writeback) or a single repacked archive file',
-      }),
-      track: Type.Optional(Type.String({ description: 'Track name (scenario or ui), paired with input' })),
-      input: Type.Optional(Type.String({ description: 'Path to merged results JSONL file, paired with track' })),
-      report: Type.Optional(Type.String({ description: 'Optional report JSON path from vn report (alternative to track + input)' })),
-      allowNoResidueCheck: Type.Optional(Type.Boolean({ description: 'Explicitly override residue_check=false rejection if user confirmed' })),
-      allowSkipSmoke: Type.Optional(
-        Type.Boolean({
-          description:
-            'Explicitly skip runtime smoke-test gate when enabled (only use if user approved skipping for DRM/special titles)',
+      archive: Type.String({ description: 'Path to patch_manifest.json or repacked archive' }),
+      track: Type.Optional(Type.String({ description: 'Track (scenario|ui), paired with input' })),
+      input: Type.Optional(Type.String({ description: 'Merged results JSONL, paired with track' })),
+      report: Type.Optional(Type.String({ description: 'Report JSON path (alternative to track+input)' })),
+      scope: Type.Optional(
+        Type.Union([Type.Literal('full'), Type.Literal('partial')], {
+          description: 'Acceptance scope: full (default) | partial (archive-only partial/opening patch)',
         })
       ),
-      json: Type.Optional(Type.Boolean({ description: 'Output machine-readable JSON result' })),
+      allowNoResidueCheck: Type.Optional(Type.Boolean({ description: 'Override residue_check=false rejection' })),
+      allowSkipSmoke: Type.Optional(Type.Boolean({ description: 'Skip runtime smoke gate if user approved' })),
+      json: Type.Optional(Type.Boolean({ description: 'JSON output' })),
     }),
     execute: async (_toolCallId, params, signal) => {
+      const scope = params.scope;
+      const isPartial = scope === 'partial';
       const hasReport = typeof params.report === 'string' && params.report.trim() !== '';
       const hasTrackInput =
         typeof params.track === 'string' &&
@@ -949,7 +972,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         typeof params.input === 'string' &&
         params.input.trim() !== '';
 
-      if (!hasReport && !hasTrackInput) {
+      if (!isPartial && !hasReport && !hasTrackInput) {
         return validationError('vn_accept requires `archive` together with either `report` or both `track` and `input`.');
       }
 
@@ -958,9 +981,10 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         (ws) =>
           acceptVnRelease(ws, {
             archive: params.archive,
+            scope,
             report: hasReport ? params.report!.trim() : undefined,
-            track: hasReport ? undefined : params.track!.trim(),
-            input: hasReport ? undefined : params.input!.trim(),
+            track: !hasReport && hasTrackInput ? params.track!.trim() : undefined,
+            input: !hasReport && hasTrackInput ? params.input!.trim() : undefined,
             allowNoResidueCheck: params.allowNoResidueCheck,
             allowSkipSmoke: params.allowSkipSmoke,
             json: params.json,
@@ -973,19 +997,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnReleaseTool = defineTool({
     name: 'vn_release',
     label: 'VN Release Notes & Gate',
-    description: 'Verify all accepted tracks and generate final release notes for the localized visual novel patch.',
+    description: 'Verify accepted tracks and generate final release notes.',
     parameters: Type.Object({
-      track: Type.Optional(Type.String({ description: 'Optional single track degradation filter (scenario or ui)' })),
-      note: Type.Optional(Type.String({ description: 'Optional release note text' })),
-      claimHumanReviewed: Type.Optional(
-        Type.String({
-          description: 'Optional relative path inside workspace to a human proofreading/review disclosure file (<= 32 KiB)',
-        })
-      ),
-      out: Type.Optional(Type.String({ description: 'Optional release note file path inside workspace' })),
-      overwrite: Type.Optional(Type.Boolean({ description: 'Allow overwriting an existing release note file' })),
-      dryRun: Type.Optional(Type.Boolean({ description: 'Preview release note without writing file' })),
-      json: Type.Optional(Type.Boolean({ description: 'Output machine-readable JSON result' })),
+      track: Type.Optional(Type.String({ description: 'Single track filter (scenario|ui)' })),
+      note: Type.Optional(Type.String({ description: 'Extra release note text' })),
+      claimHumanReviewed: Type.Optional(Type.String({ description: 'Workspace-relative human review disclosure file (<=32 KiB)' })),
+      out: Type.Optional(Type.String({ description: 'Output file path inside workspace' })),
+      overwrite: Type.Optional(Type.Boolean({ description: 'Overwrite existing output file' })),
+      dryRun: Type.Optional(Type.Boolean({ description: 'Preview without writing' })),
+      json: Type.Optional(Type.Boolean({ description: 'JSON output' })),
     }),
     execute: async (_toolCallId, params, signal) =>
       runText(
@@ -1008,78 +1028,42 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_learn_skill',
     label: 'Learn Engine Unpack & System-Text Skill',
     description:
-      '遗留 4 脚本技能接口（主要用于维护已有旧技能）；新逆向引擎请优先编写 .papercup/adapters/<name>/adapter.json（先调 vn_adapter_run(action="schema") 查看契约）。 Verify candidate unpack.py/repack.py (for unknown archives or failed/protected builtin variants, setting override_builtin=true) OR unpackedDir analysis/direct scripts (extract.py/apply.py for unpacked containers or direct single-file scripts like .ain), run identity + per-format variable-length target-mutation & extract.py readback roundtrip checks, enforce scenario-coverage completeness (rejecting full-extraction skills with >=30 rows and near-zero `say` dialogue unless confirmLowScenarioCoverage=true), and package into .papercup/skills/engine-<engine>/ plus harness engine.json. For >64 MiB real `archive` files, also pass `sampleArchive` (<=64 MiB workspace subset with identical extension & magic bytes at magicOffset). Note: extract.py JSONL rows must contain id, file, positive integer line (not offset), kind (say/system/choice/name/button/menu; scenario/ui accepted as aliases), and non-empty single-line source; apply.py MUST write row["target"] (falling back to source only if target is absent).',
+      'Legacy 4-script skill packager (prefer v2 GameAdapter). Verify unpack/repack or extract/apply scripts and package into .papercup/skills/engine-<engine>/.',
     parameters: Type.Object({
-      engine: Type.String({ description: 'Lowercase engine identifier (e.g. yuris, tyrano, sys42)' }),
+      engine: Type.String({ description: 'Lowercase engine id' }),
       pipeline: Type.Optional(
         Type.Union([Type.Literal('skill'), Type.Literal('builtin'), Type.Literal('direct')], {
-          description: 'Optional skill pipeline mode: skill (unpack/repack), builtin (post-unpack analysis), or direct (single-file extract/apply without outer archive)',
+          description: 'Pipeline mode: skill | builtin | direct',
         })
       ),
-      unpackScript: Type.Optional(Type.String({ description: 'Relative path inside workspace to candidate unpack.py (<archive> <dest>) for unknown archives' })),
-      repackScript: Type.Optional(Type.String({ description: 'Relative path inside workspace to candidate repack.py (<src_dir> <dest_archive>) for unknown archives' })),
-      unpackedDir: Type.Optional(Type.String({ description: 'Relative path inside workspace to already-unpacked directory (e.g. ".papercup/tmp/unpacked") or game script directory (for pipeline="direct")' })),
-      extractScript: Type.Optional(Type.String({ description: 'Relative path inside workspace to extractor extract.py (<dir> <out_jsonl>); each JSONL line requires id, file, line>=1, kind, non-empty single-line source' })),
-      applyScript: Type.Optional(Type.String({ description: 'Relative path inside workspace to custom apply.py (<results_jsonl> <dir>)' })),
-      encoding: Type.Optional(Type.String({ description: 'Script encoding declared for this engine (e.g. cp932, utf-8, utf-16le)' })),
-      customEncodings: Type.Optional(
-        Type.Array(Type.String(), {
-          description:
-            'Optional custom codec names handled by this skill apply.py (e.g. ["pal-charset"]); written into engine.json custom_encodings so vn_writeback passes PAPERCUP_TARGET_ENCODING/PAPERCUP_WORKSPACE/PAPERCUP_PATCH_OPTIONS_JSON cleanly',
-        })
-      ),
-      controlPattern: Type.Optional(Type.String({ description: 'Optional regex matching custom engine control tags' })),
-      requireWriteback: Type.Optional(Type.Boolean({ description: 'Require identity + randomized target-mutation & readback writeback verification before saving ready skill (default true)' })),
-      confirmLowScenarioCoverage: Type.Optional(
-        Type.Boolean({
-          description:
-            'Explicitly confirm that the target game/sample genuinely contains very few or zero scenario dialogue (`say`) rows after auditing binary sections/runtime loaders (default false; required only when total>=30 and `say` is 0 or <10 & <5%)',
-        })
-      ),
-      archive: Type.Optional(Type.String({ description: 'Relative path inside workspace to the real original game archive (never inside .papercup/tmp/ or backup dirs)' })),
-      sampleArchive: Type.Optional(
-        Type.String({
-          description:
-            'Optional relative path inside workspace to a <= 64 MiB subset archive with identical extension and magic bytes at magicOffset, used for roundtrip verification when real `archive` exceeds 64 MiB',
-        })
-      ),
-      suffix: Type.Optional(Type.String({ description: 'Optional archive extension matcher (e.g. .ypf)' })),
-      magicHex: Type.Optional(Type.String({ description: 'Optional container magic header hex bytes (e.g. 59504600)' })),
-      magicOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 4096, description: 'Optional byte offset for magicHex, default 0' })),
+      unpackScript: Type.Optional(Type.String({ description: 'Candidate unpack.py rel path' })),
+      repackScript: Type.Optional(Type.String({ description: 'Candidate repack.py rel path' })),
+      unpackedDir: Type.Optional(Type.String({ description: 'Unpacked or direct script dir rel path' })),
+      extractScript: Type.Optional(Type.String({ description: 'Candidate extract.py rel path' })),
+      applyScript: Type.Optional(Type.String({ description: 'Candidate apply.py rel path' })),
+      encoding: Type.Optional(Type.String({ description: 'Declared script encoding' })),
+      customEncodings: Type.Optional(Type.Array(Type.String(), { description: 'Custom codec names handled by apply.py' })),
+      controlPattern: Type.Optional(Type.String({ description: 'Regex for engine control tags' })),
+      requireWriteback: Type.Optional(Type.Boolean({ description: 'Require writeback roundtrip (default true)' })),
+      confirmLowScenarioCoverage: Type.Optional(Type.Boolean({ description: 'Confirm genuinely low say coverage (default false)' })),
+      archive: Type.Optional(Type.String({ description: 'Original game archive rel path' })),
+      sampleArchive: Type.Optional(Type.String({ description: 'Subset archive (<=64 MiB) rel path when archive >64 MiB' })),
+      suffix: Type.Optional(Type.String({ description: 'Archive extension matcher' })),
+      magicHex: Type.Optional(Type.String({ description: 'Container magic hex bytes' })),
+      magicOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 4096, description: 'Magic byte offset (default 0)' })),
       classifyProfile: Type.Optional(
         Type.Union([Type.Literal('kag'), Type.Literal('renpy'), Type.Literal('plain')], {
-          description: 'Optional built-in script classifier preset to bind in engine.json',
+          description: 'Built-in classifier preset',
         })
       ),
-      classifyExtensions: Type.Optional(
-        Type.Array(Type.String(), {
-          description:
-            'Optional plain-text script extensions for built-in classifier (e.g. [".ks", ".txt"]); omit binary extensions like .bin/.ain/.dat when extractScript handles extraction',
-        })
-      ),
-      classifyTags: Type.Optional(
-        Type.Record(Type.String(), Type.String(), {
-          description: 'Optional tag -> kind mapping merged into engine.json classify.tags (e.g. {"ptext":"system","tb_ptext_show":"system"})',
-        })
-      ),
-      classifyTextAttrs: Type.Optional(
-        Type.Array(Type.String(), {
-          description: 'Optional ordered text attribute names stored in engine.json classify.text_attrs',
-        })
-      ),
-      systemTextFiles: Type.Optional(
-        Type.Array(Type.String(), {
-          description: 'Discovered engine-level system/UI text sources recorded in SKILL.md and engine.json',
-        })
-      ),
-      rasterUiAssets: Type.Optional(
-        Type.Array(Type.String(), {
-          description: 'Discovered image-baked UI/menu assets (not text-translatable) recorded as non-blocking notice in SKILL.md',
-        })
-      ),
-      note: Type.Optional(Type.String({ description: 'Concise format/system-text/evidence note saved in SKILL.md' })),
-      overwrite: Type.Optional(Type.Boolean({ description: 'Overwrite existing project skill/profile for this engine' })),
-      dryRun: Type.Optional(Type.Boolean({ description: 'Verify and preview diff without writing files' })),
+      classifyExtensions: Type.Optional(Type.Array(Type.String(), { description: 'Plain-text script extensions' })),
+      classifyTags: Type.Optional(Type.Record(Type.String(), Type.String(), { description: 'Tag -> kind map' })),
+      classifyTextAttrs: Type.Optional(Type.Array(Type.String(), { description: 'Ordered text attribute names' })),
+      systemTextFiles: Type.Optional(Type.Array(Type.String(), { description: 'System/UI text sources' })),
+      rasterUiAssets: Type.Optional(Type.Array(Type.String(), { description: 'Image-baked UI assets' })),
+      note: Type.Optional(Type.String({ description: 'Short format note for SKILL.md' })),
+      overwrite: Type.Optional(Type.Boolean({ description: 'Overwrite existing skill' })),
+      dryRun: Type.Optional(Type.Boolean({ description: 'Verify without writing' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const engine = params.engine.trim();
@@ -1151,20 +1135,13 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnPromoteSkillTool = defineTool({
     name: 'vn_promote_skill',
     label: 'Promote or Export Sanitized Engine Skill',
-    description:
-      'Sanitize (strip direct_root/source-sample/local paths & recompute SHA-256 digests) and promote a verified project-level skill into ~/.papercup/skills/ as a self-contained package, or export a clean PR-ready skill package to `exportDir`.',
+    description: 'Legacy: sanitize and promote a workspace skill to ~/.papercup/skills/ or exportDir.',
     parameters: Type.Object({
-      skill: Type.String({ description: 'Project skill name to promote or export (e.g. engine-nexas-pacf)' }),
-      overwrite: Type.Optional(Type.Boolean({ description: 'Allow overwriting an existing destination skill with the same name' })),
-      dryRun: Type.Optional(Type.Boolean({ description: 'Preview sanitized export without writing files' })),
-      exportDir: Type.Optional(
-        Type.String({
-          description: 'Optional destination directory to export a clean PR-ready self-contained skill package instead of writing to ~/.papercup/skills/',
-        })
-      ),
-      includeTestFixture: Type.Optional(
-        Type.Boolean({ description: 'Include test_fixture.py when present in the source skill directory (default true)' })
-      ),
+      skill: Type.String({ description: 'Workspace skill name (e.g. engine-yuris)' }),
+      overwrite: Type.Optional(Type.Boolean({ description: 'Overwrite destination skill' })),
+      dryRun: Type.Optional(Type.Boolean({ description: 'Preview without writing' })),
+      exportDir: Type.Optional(Type.String({ description: 'Optional PR export dir' })),
+      includeTestFixture: Type.Optional(Type.Boolean({ description: 'Include test_fixture.py (default true)' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const skill = params.skill.trim();
@@ -1192,25 +1169,24 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnPlanTool = defineTool({
     name: 'vn_plan',
     label: 'VN Text Plan & Batch Split',
-    description:
-      'Analyze classified .papercup/data/build/*.jsonl rows (counts, distributions, scene boundaries, per-model-family token estimates), save rational batch/session/concurrency limits in .papercup/data/vn/plan.json, and optionally split .papercup/tmp/work/batches/batch_xxx.jsonl.',
+    description: 'Analyze .papercup/data/build/*.jsonl, save .papercup/data/vn/plan.json, and optionally split batches.',
     parameters: Type.Object({
-      model: Type.Optional(Type.String({ description: 'Target translation model name for tokenizer family calibration' })),
-      family: Type.Optional(Type.String({ description: 'Optional explicit model family (qwen/deepseek/gemini/claude/openai/generic)' })),
-      batchMaxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: 'Max rows per batch (1..500)' })),
-      batchMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Max estimated source tokens per batch (>=100)' })),
-      sessionMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Max cumulative source tokens per translator session before automatic rotation (>= batchMaxSourceTokens)' })),
+      model: Type.Optional(Type.String({ description: 'Target translation model name' })),
+      family: Type.Optional(Type.String({ description: 'Model family (qwen/deepseek/gemini/claude/openai/generic)' })),
+      batchMaxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: 'Max rows/batch (1..500)' })),
+      batchMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Max source tokens/batch (>=100)' })),
+      sessionMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Max source tokens/session (>=batchMaxSourceTokens)' })),
       concurrency: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Concurrent translator worker lanes (1..${MAX_CLOUD_CONCURRENCY}, cloud default ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
         })
       ),
-      marginRatio: Type.Optional(Type.Number({ minimum: 0, maximum: 0.5, description: 'Safety margin ratio, default 0.10' })),
-      generateBatches: Type.Optional(Type.Boolean({ description: 'Save plan config and generate boundary-aware .papercup/tmp/work/batches/batch_xxx.jsonl + manifest.json' })),
-      force: Type.Optional(Type.Boolean({ description: 'Allow overwriting/regenerating batches when .papercup/tmp/work/out already contains outputs' })),
-      note: Type.Optional(Type.String({ description: 'Adjustment note recorded in .papercup/data/vn/plan.json config_history' })),
+      marginRatio: Type.Optional(Type.Number({ minimum: 0, maximum: 0.5, description: 'Safety margin (default 0.10)' })),
+      generateBatches: Type.Optional(Type.Boolean({ description: 'Write .papercup/tmp/work/batches/batch_xxx.jsonl + manifest.json' })),
+      force: Type.Optional(Type.Boolean({ description: 'Regenerate batches even if work/out exists' })),
+      note: Type.Optional(Type.String({ description: 'Config history note' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       if (
@@ -1248,7 +1224,11 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               : {}),
           });
         },
-        (payload) => ({ text: JSON.stringify(payload, null, 2) }),
+        (payload) => {
+          const reminder = formatLiveSmokeRunningReminder();
+          const out = reminder ? { ...payload, liveSmokeNotice: reminder } : payload;
+          return { text: JSON.stringify(out, null, 2) };
+        },
         signal
       );
       if (!res.isError && params.generateBatches) {
@@ -1265,8 +1245,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnCheckpointTool = defineTool({
     name: 'vn_checkpoint',
     label: 'VN Local Git Checkpoint',
-    description:
-      'Manage isolated local Git checkpoints inside the game workspace (never adds remotes/pushes, ignores archives & secrets). Commits mark [saved/pending-qa] vs [qa-verified].',
+    description: 'Manage local Git checkpoints in the workspace (init|save|list|rollback).',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal('init'),
@@ -1274,10 +1253,10 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         Type.Literal('list'),
         Type.Literal('rollback'),
       ]),
-      stage: Type.Optional(Type.String({ description: 'Stage name for save (e.g. classify, batch, qa, pre-writeback)' })),
-      summary: Type.Optional(Type.String({ description: 'Short summary note for checkpoint commit' })),
-      qaVerified: Type.Optional(Type.Boolean({ description: 'Set true ONLY after full deterministic + semantic QA passed' })),
-      commit: Type.Optional(Type.String({ description: 'Target commit ref for rollback' })),
+      stage: Type.Optional(Type.String({ description: 'Stage name for save' })),
+      summary: Type.Optional(Type.String({ description: 'Checkpoint note' })),
+      qaVerified: Type.Optional(Type.Boolean({ description: 'True only after full QA passed' })),
+      commit: Type.Optional(Type.String({ description: 'Commit ref for rollback' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       let checkpointPayload: Record<string, unknown> | null = null;
@@ -1313,11 +1292,10 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnMergeTool = defineTool({
     name: 'vn_merge',
     label: 'VN Merge Batches & Run Deterministic QA',
-    description:
-      'Merge .papercup/tmp/work/out/batch_*.jsonl in deterministic order into .papercup/data/results/scenario.jsonl and .papercup/data/results/ui.jsonl, computing genuine qa_report ok/findings per row and updating .papercup/data/vn/progress.json.',
+    description: 'Merge .papercup/tmp/work/out/batch_*.jsonl into .papercup/data/results/*.jsonl with deterministic QA.',
     parameters: Type.Object({
-      track: Type.Optional(Type.String({ description: 'Optional track filter (scenario or ui)' })),
-      allowPartial: Type.Optional(Type.Boolean({ description: 'Allow merging before all batches are present (blocked at final writeback/release)' })),
+      track: Type.Optional(Type.String({ description: 'Track filter (scenario|ui)' })),
+      allowPartial: Type.Optional(Type.Boolean({ description: 'Allow partial merge before all batches finish' })),
     }),
     execute: async (_toolCallId, params, signal) =>
       runAction(
@@ -1332,19 +1310,12 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_writeback',
     label: 'VN Build Delta Patch Bundle',
     description:
-      'Write full QA-verified .papercup/data/results/<track>.jsonl into an isolated staging copy and assemble a lightweight, re-assemblable delta patch bundle inside <workspace>/patch/ by default (safe in-place overwrite after validation passes, or external export via explicit dest) containing only changed artifacts under files/, patch_manifest.json, sources/<track>.jsonl, one-click install_patch.bat/uninstall_patch.bat (defaulting to parent game dir ..), README.md, and optional papercup_patch.ini, while syncing <workspace>/补丁说明.md. Original game files and .papercup/tmp/unpacked/ remain untouched.',
+      'Assemble delta patch bundle into <workspace>/patch/ (or dest) from verified results without modifying original game files.',
     parameters: Type.Object({
-      dest: Type.Optional(
-        Type.String({ description: 'Optional patch output directory outside workspace (defaults to built-in <workspace>/patch/ with safe in-place update)' })
-      ),
-      unpacked: Type.Optional(Type.String({ description: 'Optional unpacked dir path inside workspace (defaults to .papercup/tmp/unpacked)' })),
-      encoding: Type.Optional(
-        Type.String({
-          description:
-            'Optional patch encoding override (builtin: gbk, utf-8, utf-8-bom, utf-16le, utf-16le-bom, cp932; skill apply.py also supports custom:<name> or codecs declared in engine.json custom_encodings); defaults to engine-tiered auto strategy or [vn.patch]',
-        })
-      ),
-      force: Type.Optional(Type.Boolean({ description: 'Allow writing into non-empty external destination directory (built-in patch/ always updates safely in place after validation)' })),
+      dest: Type.Optional(Type.String({ description: 'External output dir (defaults to <workspace>/patch/)' })),
+      unpacked: Type.Optional(Type.String({ description: 'Unpacked dir (defaults to .papercup/tmp/unpacked)' })),
+      encoding: Type.Optional(Type.String({ description: 'Encoding override (gbk, utf-8, utf-16le, cp932, custom:<name>)' })),
+      force: Type.Optional(Type.Boolean({ description: 'Allow non-empty external dest' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const res = await runAction(
@@ -1378,79 +1349,30 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_smoke_test',
     label: 'VN Runtime Patch Smoke Test',
     description:
-      'Run a controlled, ESLint-style runtime smoke test of a delta patch bundle (patchManifest), an external overlay directory / single replacement file (overlayPath + optional overlayTarget), OR a one-click pre-translation 1-line custom-skill probe (preTranslateProbe=true, which deterministically modifies 1 row in an isolated temp staging copy, runs apply/repack without touching data/results or tmp/unpacked, tests the real game in an NTFS hardlink sandbox, and unlocks vn_translate_batches). Writes .papercup/data/vn/smoke/report.json (and pre-translate.json when preTranslateProbe=true). Never use bash to launch game executables directly.',
+      'Run automated runtime smoke test in an isolated hardlink sandbox (patchManifest, overlayPath, or preTranslateProbe) and write .papercup/data/vn/smoke/report.json.',
     parameters: Type.Object({
-      patchManifest: Type.Optional(
-        Type.String({
-          description:
-            'Path to patch_manifest.json returned by vn_writeback (defaults to the latest vn_writeback bundle when overlayPath and preTranslateProbe are omitted)',
-        })
-      ),
-      overlayPath: Type.Optional(
-        Type.String({
-          description:
-            'Optional external overlay directory (mirrored relative to game root) or single replacement archive/file to smoke test without patch_manifest.json; mutually exclusive with patchManifest (can be paired with preTranslateProbe=true for pre-translation localized probe runs). Repeated failed overlayPath runs count toward maxRepairRounds and hard-block once reached, unlocking only when vn_re_trace(mode="io_trace", overlayPath=...) confirms opened > 0 (or when switching to formal vn_adapter_verify / patchManifest).',
-        })
-      ),
-      overlayTarget: Type.Optional(
-        Type.String({
-          description:
-            'Relative path inside game directory when overlayPath is a single file (e.g. "game/data.pac"; auto-inferred when unique in vn_detect) or optional subdir prefix when overlayPath is a directory',
-        })
-      ),
+      patchManifest: Type.Optional(Type.String({ description: 'Path to patch_manifest.json' })),
+      overlayPath: Type.Optional(Type.String({ description: 'Overlay dir/file path (exclusive with patchManifest)' })),
+      overlayTarget: Type.Optional(Type.String({ description: 'Relative target path inside game dir for overlayPath' })),
       sceneJumpOverlay: Type.Optional(
         Type.String({
-          description:
-            '可选的场景跳转触发覆盖目录（如 ".papercup/tmp/scene-jump"），仅在隔离沙箱中叠加于 patchManifest 正式补丁之上，用于 direct_scene 直达剧情渲染验证；优先跳转到立即显示可见背景与带说话人的中段对话节点（避开黑屏淡入/视频/纯独白序章），且确保该目标句已在探针补丁中翻译；严禁打入 build_patch 产物，且不可与 overlayPath 同时传入',
+          description: 'Sandbox-only scene jump dir for direct_scene (选立即可见背景+带说话人的已翻译对话节点；禁打入正式补丁)',
         })
       ),
       smokeMode: Type.Optional(
         Type.Union([Type.Literal('boot'), Type.Literal('direct_scene'), Type.Literal('auto')], {
-          description:
-            '双轨冒烟模式："boot" 仅验证启动与主标题界面渲染；"direct_scene" 跳过标题直接验证剧情场景渲染（常与 sceneJumpOverlay 搭配，优先选立即呈现背景+带说话人对话的中段场景并确保目标行已翻译）；"auto" 为全流程模式（传入 sceneJumpOverlay 时默认 "direct_scene"）',
+          description: 'Smoke mode: boot | direct_scene | auto',
         })
       ),
-      preTranslateProbe: Type.Optional(
-        Type.Boolean({
-          description:
-            'One-click pre-translation 1-line micro-edit smoke probe for custom reverse-engineered skills (mutually exclusive with patchManifest). Can also be paired with overlayPath or sceneJumpOverlay for pre-translation localized probe runs (exempting untranslated_dialogue while still enforcing mojibake/tofu/overflow/crash checks). Must pass before vn_translate_batches when smoke gating is enabled.',
-        })
-      ),
-      exe: Type.Optional(Type.String({ description: 'Optional relative path to game executable inside workspace' })),
-      advanceSteps: Type.Optional(
-        Type.Number({
-          description:
-            'Optional dialogue advance steps (3..100, default from settings; direct_scene mode executes up to 12 steps per run)',
-        })
-      ),
-      timeoutSec: Type.Optional(Type.Number({ description: 'Optional hard timeout in seconds (15..300, default from settings)' })),
-      maxScreenshots: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          maximum: 12,
-          description:
-            'Optional maximum screenshots saved per smoke run (1..12, default 4; vision inspection evenly samples up to 6 frames while all captured PNGs stay on disk)',
-        })
-      ),
-      useLocaleEmulator: Type.Optional(Type.Boolean({ description: 'Override whether to launch via configured LEProc.exe' })),
-      skipVision: Type.Optional(
-        Type.Boolean({
-          description:
-            'Skip cloud multimodal vision inspection for this run. MUST NOT pass skipVision=true when a vision-capable model is available; only omit or leave false unless explicitly requested by the user or no vision model exists.',
-        })
-      ),
-      verifyUiLocalization: Type.Optional(
-        Type.Boolean({
-          description:
-            'Optional override for Title & Config UI art localization verification during boot/auto smoke tests (defaults to ui_localize.enabled && ui_localize.verifyInSmoke). When true, boot smoke automatically locates & clicks the Config button to capture both Title and Config screens and checks for untranslated Japanese UI.',
-        })
-      ),
-      strictSilent: Type.Optional(
-        Type.Boolean({
-          description:
-            'Optional override for strict background-only mode (defaults to smoke.json strictSilent=false). When true, disables brief foreground SendInput fallback completely and reports input.ignored_background if the engine ignores background messages.',
-        })
-      ),
+      preTranslateProbe: Type.Optional(Type.Boolean({ description: 'Pre-translation probe mode' })),
+      exe: Type.Optional(Type.String({ description: 'Relative game .exe path' })),
+      advanceSteps: Type.Optional(Type.Number({ description: 'Dialogue advance steps (3..100)' })),
+      timeoutSec: Type.Optional(Type.Number({ description: 'Timeout seconds (15..300)' })),
+      maxScreenshots: Type.Optional(Type.Integer({ minimum: 1, maximum: 12, description: 'Max screenshots (1..12, default 4)' })),
+      useLocaleEmulator: Type.Optional(Type.Boolean({ description: 'Launch via LEProc.exe' })),
+      skipVision: Type.Optional(Type.Boolean({ description: 'Skip vision review (do not set when vision model exists)' })),
+      verifyUiLocalization: Type.Optional(Type.Boolean({ description: 'Verify Title & Config UI localization' })),
+      strictSilent: Type.Optional(Type.Boolean({ description: 'Strict background-only input (default false)' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const visionBridge = buildVisionBridge(params.skipVision);
@@ -1497,7 +1419,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_smoke_live',
     label: 'VN Built-in Live Smoke Viewport',
     description:
-      'Interactive Antigravity/Codex-style observation-frame controller for Paper Cup\'s persistent sandboxed game window. Works identically whether the UI panel is expanded or collapsed: `start` launches a patched/probe/raw sandbox and auto-settles past cold-boot black screens without blind key presses; `click`/`key` send input and auto-settle transitions returning diffRatio/changed/settled/inputMode + inline JPEG frame (lossless PNG saved to disk ledger); `wait` waits for non_uniform/changed/settled; `screenshot` grabs a fresh frame; `commit_report` verifies selected real session frame seqs through cloud smoke-vision and writes formal .papercup/data/vn/smoke/report.json for vn_accept.',
+      'Interactive sandboxed game viewport (status|start|screenshot|click|key|move|wheel|wait|advance|batch|commit_report|stop). Supports v2/builtin preTranslateProbe + sceneJumpOverlay direct-scene jumps, auto-settled grid-annotated observation frames, sticky foreground input, multi-step batch & contact-sheet dialogue advance, and formal commit_report.',
     parameters: Type.Object({
       action: Type.Union(
         [
@@ -1506,66 +1428,115 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           Type.Literal('screenshot'),
           Type.Literal('click'),
           Type.Literal('key'),
+          Type.Literal('move'),
+          Type.Literal('wheel'),
           Type.Literal('wait'),
+          Type.Literal('advance'),
+          Type.Literal('batch'),
           Type.Literal('commit_report'),
           Type.Literal('stop'),
         ],
-        { description: 'Live viewport action: status | start | screenshot | click | key | wait | commit_report | stop' }
+        { description: 'Viewport action' }
       ),
       mode: Type.Optional(
         Type.Union([Type.Literal('auto'), Type.Literal('patched'), Type.Literal('raw')], {
-          description: 'For action="start": patched (default when patch manifest exists), raw (unpatched sandbox), or auto',
+          description: 'start mode: auto | patched | raw',
         })
       ),
-      patchManifest: Type.Optional(
-        Type.String({ description: 'For action="start": optional explicit path to patch_manifest.json to mount in the sandbox' })
+      patchManifest: Type.Optional(Type.String({ description: 'start: patch_manifest.json path' })),
+      sceneJumpOverlay: Type.Optional(
+        Type.String({ description: 'start: sandbox-only scene jump dir for direct-scene verification' })
       ),
       preTranslateProbe: Type.Optional(
-        Type.Boolean({ description: 'For action="start": auto-build an isolated pre-translation probe patch for supported built-in engines (e.g. RPG Maker MV/MZ)' })
+        Type.Boolean({ description: 'start: auto-build/reuse pre-translation probe patch (builtin or v2 adapter)' })
       ),
-      exe: Type.Optional(
-        Type.String({ description: 'For action="start": optional relative .exe path inside the workspace' })
+      adapterName: Type.Optional(Type.String({ description: 'start: v2 adapter name for preTranslateProbe' })),
+      gameDir: Type.Optional(
+        Type.String({ description: 'start: relative game subdirectory for dual-root/nested workspaces in preTranslateProbe' })
       ),
-      xNorm: Type.Optional(
-        Type.Number({ minimum: 0, maximum: 1, description: 'For action="click": normalized X coordinate [0..1]' })
+      probeFile: Type.Optional(Type.String({ description: 'start: script file filter for v2 preTranslateProbe' })),
+      probeCount: Type.Optional(
+        Type.Integer({ minimum: 1, maximum: 20, description: 'start: auto probe row count (default 6)' })
       ),
-      yNorm: Type.Optional(
-        Type.Number({ minimum: 0, maximum: 1, description: 'For action="click": normalized Y coordinate [0..1]' })
+      probeRows: Type.Optional(
+        Type.Array(
+          Type.Object({
+            id: Type.String({ description: 'Corpus row id' }),
+            target: Type.String({ description: 'Chinese probe translation (controls auto-aligned)' }),
+          }),
+          { description: 'start: explicit probe translations [{ id, target }] for v2 preTranslateProbe' }
+        )
       ),
+      exe: Type.Optional(Type.String({ description: 'start: relative .exe path' })),
+      annotateGrid: Type.Optional(
+        Type.Boolean({ description: 'Overlay 0.1 normalized coordinate grid & click reticle on observe JPEG (default true; PNG stays clean)' })
+      ),
+      useLocaleEmulator: Type.Optional(
+        Type.Boolean({ description: 'start: explicitly enable/disable Locale Emulator for x86 Shift-JIS games (default auto)' })
+      ),
+      xNorm: Type.Optional(Type.Number({ minimum: 0, maximum: 1, description: 'click/move/wheel/advance: X [0..1]' })),
+      yNorm: Type.Optional(Type.Number({ minimum: 0, maximum: 1, description: 'click/move/wheel/advance: Y [0..1]' })),
       button: Type.Optional(
         Type.Union([Type.Literal('left'), Type.Literal('right')], {
-          description: 'For action="click": mouse button (default left)',
+          description: 'click: mouse button (default left)',
         })
       ),
       key: Type.Optional(
-        Type.String({
-          description: 'For action="key": enter | space | escape | ctrl | up | down | left | right | tab | backspace',
-        })
+        Type.String({ description: 'key: enter|space|escape|ctrl|up|down|left|right|tab|backspace|f1..f11' })
       ),
-      foreground: Type.Optional(
-        Type.Boolean({ description: 'Force brief foreground SendInput directly instead of background-first auto-fallback (default false)' })
-      ),
-      strictSilent: Type.Optional(
-        Type.Boolean({ description: 'For action="click"|"key": disable brief foreground fallback completely (defaults to smoke.json strictSilent)' })
-      ),
-      settleTimeoutMs: Type.Optional(
-        Type.Number({ minimum: 200, maximum: 30000, description: 'For action="start"|"click"|"key"|"wait": max ms to wait for visual settle (defaults: start=30000, click/key=4000, wait=10000)' })
-      ),
+      delta: Type.Optional(Type.Integer({ description: 'wheel: scroll ticks (<0 down/next, >0 up/backlog)' })),
+      foreground: Type.Optional(Type.Boolean({ description: 'Override foreground SendInput (auto-sticky after fallback)' })),
+      strictSilent: Type.Optional(Type.Boolean({ description: 'click/key: disable foreground fallback' })),
+      settleTimeoutMs: Type.Optional(Type.Number({ minimum: 200, maximum: 30000, description: 'Max settle wait ms' })),
       waitUntil: Type.Optional(
         Type.Union([Type.Literal('settled'), Type.Literal('changed'), Type.Literal('non_uniform')], {
-          description: 'For action="wait": condition to wait for (default "settled")',
+          description: 'wait condition (default settled)',
         })
       ),
-      waitMs: Type.Optional(
-        Type.Number({ minimum: 200, maximum: 30000, description: 'Alias of settleTimeoutMs for action="wait"' })
+      waitMs: Type.Optional(Type.Number({ minimum: 200, maximum: 30000, description: 'wait timeout ms' })),
+      steps: Type.Optional(
+        Type.Integer({ minimum: 1, maximum: 10, description: 'advance: dialogue beats to sample (default 3)' })
       ),
-      includeScreenshot: Type.Optional(
-        Type.Boolean({ description: 'For action="click"|"key"|"start": also capture and return a settled observation frame (default true)' })
+      advanceInput: Type.Optional(
+        Type.Union(
+          [Type.Literal('enter'), Type.Literal('space'), Type.Literal('click'), Type.Literal('wheel_down')],
+          { description: 'advance: primary advance input (default enter; auto-falls back on stall)' }
+        )
       ),
+      includeInitialFrame: Type.Optional(Type.Boolean({ description: 'advance: include current frame as step 0 (default true)' })),
+      batchSteps: Type.Optional(
+        Type.Array(
+          Type.Object({
+            type: Type.Union([
+              Type.Literal('click'),
+              Type.Literal('key'),
+              Type.Literal('move'),
+              Type.Literal('wheel'),
+              Type.Literal('wait'),
+              Type.Literal('screenshot'),
+            ]),
+            xNorm: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+            yNorm: Type.Optional(Type.Number({ minimum: 0, maximum: 1 })),
+            button: Type.Optional(Type.Union([Type.Literal('left'), Type.Literal('right')])),
+            key: Type.Optional(Type.String()),
+            delta: Type.Optional(Type.Integer()),
+            foreground: Type.Optional(Type.Boolean()),
+            strictSilent: Type.Optional(Type.Boolean()),
+            waitUntil: Type.Optional(
+              Type.Union([Type.Literal('settled'), Type.Literal('changed'), Type.Literal('non_uniform')])
+            ),
+            waitMs: Type.Optional(Type.Number({ minimum: 100, maximum: 30000 })),
+            capture: Type.Optional(Type.Boolean()),
+            note: Type.Optional(Type.String()),
+          }),
+          { description: 'batch: 1..12 sequential actions with per-step auto-settle' }
+        )
+      ),
+      includeScreenshot: Type.Optional(Type.Boolean({ description: 'Return settled frame (default true)' })),
       frames: Type.Optional(
         Type.Array(
           Type.Object({
-            seq: Type.Number({ minimum: 1, description: 'Real frame seq returned by an earlier vn_smoke_live action in this session' }),
+            seq: Type.Number({ minimum: 1, description: 'Captured frame seq' }),
             label: Type.Union([
               Type.Literal('title'),
               Type.Literal('config'),
@@ -1575,20 +1546,17 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               Type.Literal('error'),
             ]),
           }),
-          { description: 'For action="commit_report": list of captured session frame seqs and semantic labels to verify and persist as formal smoke/report.json' }
+          { description: 'commit_report: frames [{ seq, label }] to verify & persist' }
         )
       ),
       smokeMode: Type.Optional(
         Type.Union([Type.Literal('boot'), Type.Literal('direct_scene'), Type.Literal('auto')], {
-          description: 'For action="commit_report": optional smokeMode override (auto-inferred from labels when omitted)',
+          description: 'commit_report: smokeMode override',
         })
       ),
-      verifyUiLocalization: Type.Optional(
-        Type.Boolean({ description: 'For action="commit_report": override whether cloud vision checks Title/Config UI localization' })
-      ),
-      skipVision: Type.Optional(
-        Type.Boolean({ description: 'For action="commit_report": explicitly skip cloud vision review (never pass when a vision model is available)' })
-      ),
+      verifyUiLocalization: Type.Optional(Type.Boolean({ description: 'commit_report: check Title/Config UI' })),
+      skipVision: Type.Optional(Type.Boolean({ description: 'commit_report: skip cloud vision review' })),
+      autoStop: Type.Optional(Type.Boolean({ description: 'commit_report: stop sandbox automatically when ok (default false)' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const bridge = options?.liveSmoke;
@@ -1598,9 +1566,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       const model = options?.getModel?.();
       const supportsImage = Array.isArray(model?.input) && model.input.includes('image');
 
+      const getLedgerTail = () => {
+        const all = bridge.getCapturedLedger?.();
+        return all && all.length > 0 ? all.slice(-12) : undefined;
+      };
+
       const formatFrameResult = (frame: LiveSmokeFrame, state: LiveSmokeState, extra: Record<string, unknown> = {}) => {
         const inlineBuf = frame.jpegBuffer ?? frame.buffer;
         const inlineMime = frame.jpegBuffer ? 'image/jpeg' : frame.mimeType;
+        const capturedLedger = getLedgerTail();
         const summary = {
           ok: true,
           ...extra,
@@ -1611,13 +1585,20 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             height: frame.height,
             captureMethod: frame.captureMethod,
             uniform: frame.uniform,
+            screenHint: frame.screenHint ?? (frame.uniform ? 'uniform_solid' : 'active_scene'),
+            meanLuma: frame.meanLuma ?? null,
             diffRatio: frame.diffRatio ?? null,
+            bottomDiffRatio: frame.bottomDiffRatio ?? null,
             changed: frame.changed ?? null,
             settled: frame.settled ?? null,
             settleWaitMs: frame.settleWaitMs ?? null,
             inputMode: frame.inputMode ?? state.lastInputMode ?? null,
+            stickyForeground: Boolean(state.stickyForeground),
             inputIgnoredBackground: Boolean(frame.inputIgnoredBackground ?? state.inputIgnoredBackground),
+            gridAnnotated: Boolean(frame.gridAnnotated),
+            lastClickNorm: frame.lastClickNorm ?? null,
             processAlive: state.status === 'running',
+            reportCommitted: Boolean(state.reportCommitted),
             exitCode: state.exitCode ?? null,
             errorDialog: state.errorDialog ?? null,
             capturedAt: frame.capturedAt,
@@ -1625,6 +1606,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             savedPath: frame.savedPath,
             inlineImageAttached: supportsImage,
             inlineMimeType: supportsImage ? inlineMime : null,
+            ...(capturedLedger ? { capturedLedger } : {}),
           },
           frame: {
             seq: frame.seq,
@@ -1632,7 +1614,9 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             height: frame.height,
             captureMethod: frame.captureMethod,
             uniform: frame.uniform,
+            screenHint: frame.screenHint ?? (frame.uniform ? 'uniform_solid' : 'active_scene'),
             diffRatio: frame.diffRatio ?? null,
+            bottomDiffRatio: frame.bottomDiffRatio ?? null,
             changed: frame.changed ?? null,
             settled: frame.settled ?? null,
             capturedAt: frame.capturedAt,
@@ -1660,15 +1644,40 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         };
       };
 
-      const buildScreenshotResponse = async (state: LiveSmokeState, extra: Record<string, unknown> = {}) => {
-        const frame = await bridge.captureFrame({ format: 'png', saveToDisk: true, alsoJpeg: supportsImage });
+      const buildScreenshotResponse = async (
+        state: LiveSmokeState,
+        extra: Record<string, unknown> = {},
+        captureExtras: { markerX?: number | null; markerY?: number | null } = {}
+      ) => {
+        const frame = await bridge.captureFrame({
+          format: 'png',
+          saveToDisk: true,
+          alsoJpeg: supportsImage,
+          ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
+          ...(typeof captureExtras.markerX === 'number' ? { markerX: captureExtras.markerX } : {}),
+          ...(typeof captureExtras.markerY === 'number' ? { markerY: captureExtras.markerY } : {}),
+        });
         return formatFrameResult(frame, bridge.getState(), extra);
       };
 
       try {
         if (params.action === 'status') {
+          const capturedLedger = getLedgerTail();
           return {
-            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, state: bridge.getState() }, null, 2) }],
+            content: [
+              {
+                type: 'text' as const,
+                text: JSON.stringify(
+                  {
+                    ok: true,
+                    state: bridge.getState(),
+                    ...(capturedLedger ? { capturedLedger } : {}),
+                  },
+                  null,
+                  2
+                ),
+              },
+            ],
             details: { exitCode: 0 },
           };
         }
@@ -1686,10 +1695,21 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             mode: params.mode,
             exe: params.exe?.trim() || undefined,
             patchManifest: params.patchManifest?.trim() || undefined,
+            sceneJumpOverlay: params.sceneJumpOverlay?.trim() || undefined,
             preTranslateProbe: Boolean(params.preTranslateProbe),
+            adapterName: params.adapterName?.trim() || undefined,
+            gameDir: params.gameDir?.trim() || undefined,
+            probeFile: params.probeFile?.trim() || undefined,
+            ...(typeof params.probeCount === 'number' ? { probeCount: params.probeCount } : {}),
+            ...(Array.isArray(params.probeRows) && params.probeRows.length > 0
+              ? { probeRows: params.probeRows as LiveSmokeProbeRowInput[] }
+              : {}),
+            ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
+            ...(typeof params.useLocaleEmulator === 'boolean' ? { useLocaleEmulator: params.useLocaleEmulator } : {}),
             ...(loadedProf.profile ? { profile: loadedProf.profile } : {}),
             waitForSettle: shouldSettle,
             ...(typeof params.settleTimeoutMs === 'number' ? { settleTimeoutMs: params.settleTimeoutMs } : {}),
+            signal,
           });
           if (shouldSettle && state.status === 'running') {
             const latest = bridge.getLatestFrame?.();
@@ -1725,6 +1745,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               baselineHash,
               saveToDisk: true,
               alsoJpeg: supportsImage,
+              ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
             });
             return formatFrameResult(frame, bridge.getState(), { action: 'wait', waitUntil });
           }
@@ -1743,7 +1764,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             xNorm,
             yNorm,
             button: params.button === 'right' ? 'right' : 'left',
-            foreground: Boolean(params.foreground),
+            ...(typeof params.foreground === 'boolean' ? { foreground: params.foreground } : {}),
             ...(typeof params.strictSilent === 'boolean' ? { strictSilent: params.strictSilent } : {}),
             skipPostCapture: shouldSettle && Boolean(bridge.waitForFrame),
           });
@@ -1755,6 +1776,9 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                 baselineHash,
                 saveToDisk: true,
                 alsoJpeg: supportsImage,
+                ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
+                markerX: xNorm,
+                markerY: yNorm,
                 inputMode: state.lastInputMode ?? null,
                 inputIgnoredBackground: Boolean(state.inputIgnoredBackground),
               });
@@ -1765,24 +1789,81 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                 button: params.button ?? 'left',
               });
             }
-            return await buildScreenshotResponse(state, { action: 'click', xNorm, yNorm, button: params.button ?? 'left' });
+            return await buildScreenshotResponse(
+              state,
+              { action: 'click', xNorm, yNorm, button: params.button ?? 'left' },
+              { markerX: xNorm, markerY: yNorm }
+            );
           }
           return {
             content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'click', state }, null, 2) }],
             details: { exitCode: 0 },
           };
         }
+        if (params.action === 'move') {
+          const xNorm = clampNormCoord(params.xNorm);
+          const yNorm = clampNormCoord(params.yNorm);
+          if (xNorm === null || yNorm === null) {
+            return validationError('vn_smoke_live(action="move") requires numeric xNorm and yNorm in [0..1].');
+          }
+          const shouldCapture = params.includeScreenshot !== false;
+          const state = await bridge.sendInput({
+            type: 'move',
+            xNorm,
+            yNorm,
+            skipPostCapture: shouldCapture,
+          });
+          if (shouldCapture && state.status === 'running') {
+            return await buildScreenshotResponse(state, { action: 'move', xNorm, yNorm }, { markerX: xNorm, markerY: yNorm });
+          }
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'move', state }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'wheel') {
+          const delta = typeof params.delta === 'number' && Number.isFinite(params.delta) ? Math.trunc(params.delta) : -1;
+          const xNorm = params.xNorm !== undefined ? clampNormCoord(params.xNorm) : null;
+          const yNorm = params.yNorm !== undefined ? clampNormCoord(params.yNorm) : null;
+          const baselineHash = bridge.getLatestFrame?.()?.hash ?? '';
+          const shouldSettle = params.includeScreenshot !== false;
+          const state = await bridge.sendInput({
+            type: 'wheel',
+            delta: delta === 0 ? -1 : delta,
+            ...(xNorm !== null ? { xNorm } : {}),
+            ...(yNorm !== null ? { yNorm } : {}),
+            skipPostCapture: shouldSettle && Boolean(bridge.waitForFrame),
+          });
+          if (shouldSettle && state.status === 'running') {
+            if (bridge.waitForFrame) {
+              const frame = await bridge.waitForFrame({
+                waitUntil: 'settled',
+                timeoutMs: params.settleTimeoutMs ?? 4_000,
+                baselineHash,
+                saveToDisk: true,
+                alsoJpeg: supportsImage,
+                ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
+              });
+              return formatFrameResult(frame, bridge.getState(), { action: 'wheel', delta });
+            }
+            return await buildScreenshotResponse(state, { action: 'wheel', delta });
+          }
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'wheel', state }, null, 2) }],
+            details: { exitCode: 0 },
+          };
+        }
         if (params.action === 'key') {
           const key = normalizeLiveSmokeKey(params.key);
           if (!key) {
-            return validationError('vn_smoke_live(action="key") requires a valid key (enter|space|escape|ctrl|up|down|left|right|tab|backspace).');
+            return validationError('vn_smoke_live(action="key") requires a valid key (enter|space|escape|ctrl|up|down|left|right|tab|backspace|f1..f11).');
           }
           const baselineHash = bridge.getLatestFrame?.()?.hash ?? '';
           const shouldSettle = params.includeScreenshot !== false;
           const state = await bridge.sendInput({
             type: 'key',
             key,
-            foreground: Boolean(params.foreground),
+            ...(typeof params.foreground === 'boolean' ? { foreground: params.foreground } : {}),
             ...(typeof params.strictSilent === 'boolean' ? { strictSilent: params.strictSilent } : {}),
             skipPostCapture: shouldSettle && Boolean(bridge.waitForFrame),
           });
@@ -1794,6 +1875,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                 baselineHash,
                 saveToDisk: true,
                 alsoJpeg: supportsImage,
+                ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
                 inputMode: state.lastInputMode ?? null,
                 inputIgnoredBackground: Boolean(state.inputIgnoredBackground),
               });
@@ -1804,6 +1886,200 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           return {
             content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, action: 'key', state }, null, 2) }],
             details: { exitCode: 0 },
+          };
+        }
+        if (params.action === 'advance') {
+          if (!bridge.advanceDialogue) {
+            return validationError('Live Smoke Viewport bridge does not support advance in this runtime.');
+          }
+          const res = await bridge.advanceDialogue({
+            steps: params.steps,
+            input: params.advanceInput,
+            xNorm: params.xNorm,
+            yNorm: params.yNorm,
+            foreground: params.foreground,
+            strictSilent: params.strictSilent,
+            stepTimeoutMs: params.settleTimeoutMs,
+            includeInitialFrame: params.includeInitialFrame,
+            annotateGrid: params.annotateGrid,
+          });
+          const capturedLedger = getLedgerTail();
+          const summary = {
+            ok: res.ok,
+            action: 'advance',
+            requestedSteps: res.requestedSteps,
+            advancedSteps: res.advancedSteps,
+            distinctFrames: res.distinctFrames,
+            frames: res.frames,
+            contactSheetAttached: Boolean(supportsImage && res.contactSheetJpeg),
+            ...(res.stalled ? { stalled: true, stallHint: res.stallHint } : {}),
+            reportCommitted: Boolean(res.state.reportCommitted),
+            ...(res.state.status === 'running' && !res.state.reportCommitted
+              ? {
+                  nextStepHint:
+                    '核验完截图后请调用 vn_smoke_live(action="commit_report", frames=[...], autoStop=true) 落盘正式 smoke/report.json 并自动释放沙箱。',
+                }
+              : {}),
+            ...(res.error ? { error: res.error } : {}),
+            state: res.state,
+            ...(capturedLedger ? { capturedLedger } : {}),
+          };
+          const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+            {
+              type: 'text',
+              text: redactSecrets(JSON.stringify(summary, null, 2), options?.getKnownSecrets?.()),
+            },
+          ];
+          if (supportsImage) {
+            if (res.contactSheetJpeg) {
+              content.push({
+                type: 'image',
+                data: res.contactSheetJpeg.toString('base64'),
+                mimeType: 'image/jpeg',
+              });
+            } else if (res.lastFrame) {
+              const buf = res.lastFrame.jpegBuffer ?? res.lastFrame.buffer;
+              content.push({
+                type: 'image',
+                data: buf.toString('base64'),
+                mimeType: res.lastFrame.jpegBuffer ? 'image/jpeg' : res.lastFrame.mimeType,
+              });
+            }
+          }
+          return {
+            content,
+            details: { exitCode: res.ok ? 0 : 1, frameSeq: res.lastFrame?.seq },
+            ...(res.ok ? {} : { isError: true }),
+          };
+        }
+        if (params.action === 'batch') {
+          if (!bridge.runBatch) {
+            return validationError('Live Smoke Viewport bridge does not support batch in this runtime.');
+          }
+          if (!Array.isArray(params.batchSteps) || params.batchSteps.length === 0) {
+            return validationError('vn_smoke_live(action="batch") requires non-empty batchSteps array.');
+          }
+          const normalizedSteps: LiveSmokeBatchStep[] = [];
+          for (const raw of params.batchSteps) {
+            if (raw.type === 'click') {
+              const xNorm = clampNormCoord(raw.xNorm);
+              const yNorm = clampNormCoord(raw.yNorm);
+              if (xNorm === null || yNorm === null) {
+                return validationError('batch click step requires numeric xNorm and yNorm in [0..1].');
+              }
+              normalizedSteps.push({
+                type: 'click',
+                xNorm,
+                yNorm,
+                button: raw.button,
+                foreground: raw.foreground,
+                strictSilent: raw.strictSilent,
+                waitUntil: raw.waitUntil,
+                waitMs: raw.waitMs,
+                capture: raw.capture,
+                note: raw.note,
+              });
+            } else if (raw.type === 'key') {
+              const k = normalizeLiveSmokeKey(raw.key);
+              if (!k) {
+                return validationError(`batch key step has unsupported key: ${String(raw.key)}`);
+              }
+              normalizedSteps.push({
+                type: 'key',
+                key: k,
+                foreground: raw.foreground,
+                strictSilent: raw.strictSilent,
+                waitUntil: raw.waitUntil,
+                waitMs: raw.waitMs,
+                capture: raw.capture,
+                note: raw.note,
+              });
+            } else if (raw.type === 'move') {
+              const xNorm = clampNormCoord(raw.xNorm);
+              const yNorm = clampNormCoord(raw.yNorm);
+              if (xNorm === null || yNorm === null) {
+                return validationError('batch move step requires numeric xNorm and yNorm in [0..1].');
+              }
+              normalizedSteps.push({
+                type: 'move',
+                xNorm,
+                yNorm,
+                waitMs: raw.waitMs,
+                capture: raw.capture,
+                note: raw.note,
+              });
+            } else if (raw.type === 'wheel') {
+              normalizedSteps.push({
+                type: 'wheel',
+                delta: typeof raw.delta === 'number' && Number.isFinite(raw.delta) ? Math.trunc(raw.delta) : -1,
+                xNorm: raw.xNorm,
+                yNorm: raw.yNorm,
+                waitUntil: raw.waitUntil,
+                waitMs: raw.waitMs,
+                capture: raw.capture,
+                note: raw.note,
+              });
+            } else if (raw.type === 'wait') {
+              normalizedSteps.push({
+                type: 'wait',
+                waitUntil: raw.waitUntil,
+                waitMs: raw.waitMs,
+                capture: raw.capture,
+                note: raw.note,
+              });
+            } else {
+              normalizedSteps.push({ type: 'screenshot', note: raw.note });
+            }
+          }
+          const res = await bridge.runBatch(normalizedSteps, {
+            ...(typeof params.annotateGrid === 'boolean' ? { annotateGrid: params.annotateGrid } : {}),
+          });
+          const capturedLedger = getLedgerTail();
+          const summary = {
+            ok: res.ok,
+            action: 'batch',
+            stepsCompleted: res.stepsCompleted,
+            totalSteps: res.totalSteps,
+            stoppedAtStep: res.stoppedAtStep,
+            results: res.results,
+            contactSheetAttached: Boolean(supportsImage && res.contactSheetJpeg),
+            reportCommitted: Boolean(res.state.reportCommitted),
+            ...(res.state.status === 'running' && !res.state.reportCommitted
+              ? {
+                  nextStepHint:
+                    '核验完截图后请调用 vn_smoke_live(action="commit_report", frames=[...], autoStop=true) 落盘正式 smoke/report.json 并自动释放沙箱。',
+                }
+              : {}),
+            ...(res.error ? { error: res.error } : {}),
+            state: res.state,
+            ...(capturedLedger ? { capturedLedger } : {}),
+          };
+          const content: Array<{ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }> = [
+            {
+              type: 'text',
+              text: redactSecrets(JSON.stringify(summary, null, 2), options?.getKnownSecrets?.()),
+            },
+          ];
+          if (supportsImage) {
+            if (res.contactSheetJpeg) {
+              content.push({
+                type: 'image',
+                data: res.contactSheetJpeg.toString('base64'),
+                mimeType: 'image/jpeg',
+              });
+            } else if (res.lastFrame) {
+              const buf = res.lastFrame.jpegBuffer ?? res.lastFrame.buffer;
+              content.push({
+                type: 'image',
+                data: buf.toString('base64'),
+                mimeType: res.lastFrame.jpegBuffer ? 'image/jpeg' : res.lastFrame.mimeType,
+              });
+            }
+          }
+          return {
+            content,
+            details: { exitCode: res.ok ? 0 : 1, frameSeq: res.lastFrame?.seq },
+            ...(res.ok ? {} : { isError: true }),
           };
         }
         if (params.action === 'commit_report') {
@@ -1845,6 +2121,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             smokeMode: params.smokeMode,
             signal,
           });
+          let stopped = false;
+          if (params.autoStop && committed.report.ok) {
+            try {
+              await bridge.stop();
+              stopped = true;
+            } catch {
+              // ignore autoStop error
+            }
+          }
           return {
             content: [
               {
@@ -1855,6 +2140,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                       ok: committed.report.ok,
                       action: 'commit_report',
                       reportPath: committed.reportPath,
+                      autoStopped: stopped,
                       summary: committed.report.summary,
                       errorCount: committed.report.errorCount,
                       warningCount: committed.report.warningCount,
@@ -1894,60 +2180,40 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_translate_batches',
     label: 'VN Programmatic Batch Translation Orchestrator',
     description:
-      'Programmatically translate pending batches from .papercup/tmp/work/batches/manifest.json via isolated translator subagent sessions, enforcing per-session token caps with auto session rotation, strict lightweight validation + direct persistence into .papercup/tmp/work/out/batch_xxx.jsonl, and periodic local Git checkpoints. Returns ONLY concise status metrics — never prints raw JSONL lines to main agent.',
+      'Translate pending manifest batches via isolated translator workers into .papercup/tmp/work/out/ and return concise metrics.',
     parameters: Type.Object({
-      batchIds: Type.Optional(Type.Array(Type.String(), { description: 'Optional explicit batch IDs (e.g. ["batch_000"]); omit to translate all pending batches' })),
-      startBatch: Type.Optional(Type.String({ description: 'Optional inclusive start batch ID' })),
-      endBatch: Type.Optional(Type.String({ description: 'Optional inclusive end batch ID' })),
-      track: Type.Optional(Type.String({ description: 'Optional track filter: scenario or ui' })),
-      includeFailed: Type.Optional(Type.Boolean({ description: 'Re-run batches marked qa_failed' })),
-      force: Type.Optional(Type.Boolean({ description: 'Re-translate even if already checked in to .papercup/tmp/work/out' })),
+      batchIds: Type.Optional(Type.Array(Type.String(), { description: 'Explicit batch IDs (omit for all pending)' })),
+      startBatch: Type.Optional(Type.String({ description: 'Inclusive start batch ID' })),
+      endBatch: Type.Optional(Type.String({ description: 'Inclusive end batch ID' })),
+      track: Type.Optional(Type.String({ description: 'Track filter (scenario|ui)' })),
+      includeFailed: Type.Optional(Type.Boolean({ description: 'Re-run qa_failed batches' })),
+      force: Type.Optional(Type.Boolean({ description: 'Re-translate already checked-in batches' })),
       concurrency: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Concurrent translator worker lanes (1..${MAX_CLOUD_CONCURRENCY}; defaults to plan.json concurrency or ${DEFAULT_CLOUD_CONCURRENCY} in cloud mode)`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
         })
       ),
-      sessionMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Override per-session cumulative source token cap before rotating to a fresh session' })),
-      glossary: Type.Optional(Type.String({ description: 'Optional concise glossary override' })),
-      personaSummary: Type.Optional(Type.String({ description: 'Optional concise persona override' })),
-      contextSummary: Type.Optional(Type.String({ description: 'Short story/style cue injected into translator sessions' })),
-      checkpointInterval: Type.Optional(Type.Integer({ minimum: 0, description: 'Save local Git [saved/pending-qa] checkpoint every N batches (default 10, 0 disables)' })),
+      sessionMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Session rotation token cap' })),
+      glossary: Type.Optional(Type.String({ description: 'Concise glossary override' })),
+      personaSummary: Type.Optional(Type.String({ description: 'Concise persona override' })),
+      contextSummary: Type.Optional(Type.String({ description: 'Short story/style cue' })),
+      checkpointInterval: Type.Optional(Type.Integer({ minimum: 0, description: 'Git checkpoint interval (default 10, 0 disables)' })),
       mode: Type.Optional(
         Type.Union([Type.Literal('cloud_subagent'), Type.Literal('local_mt')], {
-          description: 'Optional override translator mode for this run (cloud_subagent or local_mt)',
+          description: 'Translator mode override',
         })
       ),
       preset: Type.Optional(
         Type.Union([Type.Literal('sakura'), Type.Literal('hy-mt'), Type.Literal('plain-lines')], {
-          description: 'Optional local MT prompt preset override (sakura, hy-mt, or plain-lines)',
+          description: 'Local MT preset override',
         })
       ),
-      packetLines: Type.Optional(
-        Type.Integer({
-          minimum: 1,
-          maximum: 50,
-          description: 'Optional local MT packet line count override (1..50)',
-        })
-      ),
-      escalateFailedRows: Type.Optional(
-        Type.Boolean({
-          description: 'Optional toggle for row-level cloud repair on QA-failed local MT rows',
-        })
-      ),
-      allowUnconfirmedCharacters: Type.Optional(
-        Type.Boolean({
-          description:
-            'Explicitly bypass the pre-translation character roster confirmation gate (ONLY when the user explicitly asks to skip character confirmation)',
-        })
-      ),
-      allowSkipPreTranslateSmoke: Type.Optional(
-        Type.Boolean({
-          description:
-            'Explicitly bypass the pre-translation custom-skill smoke-probe gate (ONLY when the user explicitly asks to skip pre-translation smoke testing)',
-        })
-      ),
+      packetLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 50, description: 'Local MT packet lines (1..50)' })),
+      escalateFailedRows: Type.Optional(Type.Boolean({ description: 'Cloud-repair QA-failed local MT rows' })),
+      allowUnconfirmedCharacters: Type.Optional(Type.Boolean({ description: 'Bypass character confirmation gate (user-requested only)' })),
+      allowSkipPreTranslateSmoke: Type.Optional(Type.Boolean({ description: 'Bypass pre-translate smoke gate (user-requested only)' })),
     }),
     execute: async (toolCallId, params, signal) => {
       if (!options?.subagentManager) {
@@ -1961,6 +2227,9 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             subagentManager: options.subagentManager,
             model: options.getModel?.(),
             modelRuntime: options.getModelRuntime?.(),
+            resolveModelById: options.resolveModelById,
+            subagentModelsConfig: options.getSubagentModelsConfig?.(cwdProvider()),
+            homeDir: options.getHomeDir?.() ?? null,
             signal: merged.signal,
             sessionId: options.getSessionId?.() ?? null,
             parentCallId: toolCallId,
@@ -2003,27 +2272,23 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_build_persona',
     label: 'VN Build Story Tree & Character Personas (Source-Only)',
     description:
-      'Analyze read-only source script track (.papercup/data/build/scenario.jsonl — never translated outputs) via Stage 0 world primer -> Stage 1 concurrent scene-summarizer map (with incremental resume in .papercup/data/vn/story_tree.json) -> Stage 2 Story Tree (common trunk + parallel branches, with automatic hierarchical Arc Merge folding for long scripts) -> Stage 3 holistic joint character Persona Card synthesis (.papercup/data/vn/persona.json). Run only when QA enhancement is enabled or explicitly requested before vn_post_qa_parallel.',
+      'Build .papercup/data/vn/story_tree.json and persona.json from source scenario.jsonl before vn_post_qa_parallel when QA enhancement is enabled.',
     parameters: Type.Object({
       concurrency: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Concurrent scene-summarizer / fold workers (1..${MAX_CLOUD_CONCURRENCY}; defaults to plan.json concurrency or ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
         })
       ),
       maxChunkLines: Type.Optional(
         Type.Integer({
           minimum: QA_ENHANCE_MIN_MAP_CHUNK_LINES,
           maximum: QA_ENHANCE_MAX_MAP_CHUNK_LINES,
-          description: `Max source lines per Stage 1 map chunk (${QA_ENHANCE_MIN_MAP_CHUNK_LINES}..${QA_ENHANCE_MAX_MAP_CHUNK_LINES}; defaults to qa_enhance maxMapChunkLines)`,
+          description: `Max source lines/chunk (${QA_ENHANCE_MIN_MAP_CHUNK_LINES}..${QA_ENHANCE_MAX_MAP_CHUNK_LINES})`,
         })
       ),
-      force: Type.Optional(
-        Type.Boolean({
-          description: 'Ignore cached Stage 0/Stage 1 results in story_tree.json and rebuild from scratch (default false)',
-        })
-      ),
+      force: Type.Optional(Type.Boolean({ description: 'Rebuild from scratch (default false)' })),
     }),
     execute: async (toolCallId, params, signal) => {
       if (!options?.subagentManager) {
@@ -2038,6 +2303,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             model: options.getModel?.(),
             modelOverride: resolveQaEnhanceModel(false),
             modelRuntime: options.getModelRuntime?.(),
+            resolveModelById: options.resolveModelById,
+            subagentModelsConfig: options.getSubagentModelsConfig?.(cwdProvider()),
             homeDir: options.getHomeDir?.() ?? null,
             signal: merged.signal,
             sessionId: options.getSessionId?.() ?? null,
@@ -2077,41 +2344,26 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_post_qa_parallel',
     label: 'VN Post-Translation Merge, Deterministic QA & Parallel Role Check',
     description:
-      'Merge all checked-in batches into .papercup/data/results/<track>.jsonl with genuine deterministic qa_report results, then run parallel role-checker semantic reviews (with file/scene boundary-aware slicing, optional story_tree.json branch context & branch-scoped persona injection, structured JSON parsing, incremental chunk persistence in .papercup/data/vn/post_qa_state.json, fatal quota circuit-breaking, and optional anti-degradation autoApplyFixes that atomically patch affected work/out batches and re-run mergeVnBatches). Re-running resumes ONLY unfinished/changed chunks cleanly.',
+      'Merge batches into .papercup/data/results/*.jsonl with deterministic QA, then run resumable parallel role-checker semantic review.',
     parameters: Type.Object({
-      track: Type.Optional(Type.String({ description: 'Optional track filter: scenario or ui' })),
+      track: Type.Optional(Type.String({ description: 'Track filter (scenario|ui)' })),
       concurrency: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Concurrent role-checker workers (1..${MAX_CLOUD_CONCURRENCY}; defaults to plan.json concurrency or ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
         })
       ),
       batchMaxLines: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: 200,
-          description: `Max lines per file/scene boundary-aware role-checker review chunk (1..200, default ${DEFAULT_POST_QA_CHUNK_LINES})`,
+          description: `Max lines/chunk (1..200, default ${DEFAULT_POST_QA_CHUNK_LINES})`,
         })
       ),
-      skipRoleChecker: Type.Optional(
-        Type.Boolean({
-          description:
-            'Run deterministic merge + qa_report only without launching new LLM role-checker calls (reuses cached chunk reviews). Never use this to bypass pending/interrupted semantic QA unless explicitly instructed by user.',
-        })
-      ),
-      autoApplyFixes: Type.Optional(
-        Type.Boolean({
-          description:
-            'Auto-apply high-severity structured role-checker fixes that pass deterministic qaReport + cross-row name checks by atomically updating affected .papercup/tmp/work/out/batch_*.jsonl files and re-running mergeVnBatches (defaults to qa_enhance effective config).',
-        })
-      ),
-      allowSkipBuildPersona: Type.Optional(
-        Type.Boolean({
-          description:
-            'Explicitly allow running vn_post_qa_parallel when qa_enhance.enabled=true without first running vn_build_persona (ONLY when user explicitly asks to skip story-tree/persona synthesis).',
-        })
-      ),
+      skipRoleChecker: Type.Optional(Type.Boolean({ description: 'Deterministic merge+QA only (user-requested only)' })),
+      autoApplyFixes: Type.Optional(Type.Boolean({ description: 'Auto-apply validated high-severity fixes and re-merge' })),
+      allowSkipBuildPersona: Type.Optional(Type.Boolean({ description: 'Skip vn_build_persona requirement (user-requested only)' })),
     }),
     execute: async (toolCallId, params, signal) => {
       if (!options?.subagentManager) {
@@ -2134,6 +2386,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             model: options.getModel?.(),
             modelOverride: resolveQaEnhanceModel(true),
             modelRuntime: options.getModelRuntime?.(),
+            resolveModelById: options.resolveModelById,
+            subagentModelsConfig: options.getSubagentModelsConfig?.(cwdProvider()),
             homeDir: options.getHomeDir?.() ?? null,
             signal: merged.signal,
             sessionId: options.getSessionId?.() ?? null,
@@ -2174,8 +2428,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnExtractRosterTool = defineTool({
     name: 'vn_extract_roster',
     label: 'VN Extract Character Roster',
-    description:
-      'Deterministically scan classified .papercup/data/build/scenario.jsonl and .papercup/data/build/ui.jsonl to extract all appearing character names, speaker IDs, occurrence counts, short sample dialogue lines, and existing locked/glossary translations. Call this after vn_classify and BEFORE vn_translate_batches so you can propose consistent default Chinese translations via vn_request_character_confirmation.',
+    description: 'Scan .papercup/data/build/{scenario,ui}.jsonl for character names, speaker IDs, counts, and sample lines.',
     parameters: Type.Object({}),
     execute: async (_toolCallId, _params, signal) =>
       runAction(
@@ -2190,25 +2443,23 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_request_character_confirmation',
     label: 'VN Send Character Confirmation Form',
     description:
-      'Send an interactive editable character name confirmation form directly into the user chat conversation (persisted in .papercup/data/vn/forms/<formId>.json). Provide EVERY real appearing character in `characters` with a proposed defaultTarget Chinese translation (plus optional gender, aliases such as surname/given-name splits, and brief note). Put any false-positive non-character candidates from vn_extract_roster (UI buttons, SFX labels, system terms, etc.) into `excludedNames` with a short reason instead of forcing them into the character list; once submitted, excluded entries are persisted in characters.json as dismissedNames and never pollute the glossary. After calling this tool, briefly notify the user to review/edit and submit the form, then STOP your turn and wait — NEVER start vn_translate_batches before the user submits the form.',
+      'Send editable character translation confirmation form to chat (.papercup/data/vn/forms/). Put non-character false positives in excludedNames; stop turn and wait for user submission.',
     parameters: Type.Object({
-      title: Type.Optional(Type.String({ description: 'Optional form heading (default: 角色译名确认表)' })),
-      description: Type.Optional(Type.String({ description: 'Optional concise helper description shown above the form' })),
+      title: Type.Optional(Type.String({ description: 'Form title' })),
+      description: Type.Optional(Type.String({ description: 'Short form helper text' })),
       characters: Type.Array(
         Type.Object({
-          id: Type.Optional(Type.String({ description: 'Optional character id from vn_extract_roster' })),
-          sourceName: Type.String({ description: 'Exact source character name from the game' }),
-          defaultTarget: Type.String({ description: 'Agent-proposed default Chinese translation (non-empty)' }),
-          speakerIds: Type.Optional(
-            Type.Array(Type.String(), { description: 'Optional script speaker identifiers mapped to this character' })
-          ),
+          id: Type.Optional(Type.String({ description: 'Roster character id' })),
+          sourceName: Type.String({ description: 'Exact source character name' }),
+          defaultTarget: Type.String({ description: 'Proposed Chinese translation' }),
+          speakerIds: Type.Optional(Type.Array(Type.String(), { description: 'Mapped script speaker IDs' })),
           aliases: Type.Optional(
             Type.Array(
               Type.Object({
-                source: Type.String({ description: 'Source surname, given name, or nickname variant' }),
-                target: Type.String({ description: 'Corresponding fixed target translation' }),
+                source: Type.String({ description: 'Source alias/surname/given name' }),
+                target: Type.String({ description: 'Fixed target translation' }),
               }),
-              { description: 'Optional surname/given-name/nickname translation pairs to lock alongside the full name' }
+              { description: 'Locked alias pairs' }
             )
           ),
           gender: Type.Optional(
@@ -2219,30 +2470,27 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               Type.Literal('other'),
             ])
           ),
-          note: Type.Optional(Type.String({ description: 'Optional short role/pronoun/tone note for user reference' })),
+          note: Type.Optional(Type.String({ description: 'Short role/tone note' })),
         }),
-        { minItems: 0, description: 'All genuine appearing characters with default proposed translations (may be empty only when excludedNames covers all extracted false positives)' }
+        { minItems: 0, description: 'Genuine characters with proposed translations' }
       ),
       excludedNames: Type.Optional(
         Type.Array(
           Type.Object({
-            sourceName: Type.String({ description: 'Exact extracted candidate sourceName that is NOT a character (e.g. button, SFX, system label)' }),
-            reason: Type.Optional(Type.String({ description: 'Short explanation of why this candidate is not a character' })),
+            sourceName: Type.String({ description: 'Non-character false positive sourceName' }),
+            reason: Type.Optional(Type.String({ description: 'Exclusion reason' })),
           }),
-          { description: 'Optional non-character false positives to dismiss from the confirmation gate without polluting glossary/roster' }
+          { description: 'Non-character false positives to dismiss' }
         )
       ),
-      skipOracle1Reason: Type.Optional(
-        Type.String({
-          description:
-            'Optional explicit reason to bypass the Pre-Roster Oracle 1 verification gate ONLY for Hook DLL / dynamic runtime patch workflows where static roundtrip verification does not apply',
-        })
-      ),
+      skipOracle1Reason: Type.Optional(Type.String({ description: 'Reason to bypass Oracle 1 gate (dynamic/Hook DLL workflows only)' })),
+      skipSmokeReason: Type.Optional(Type.String({ description: 'Reason to bypass pre-roster smoke gate (only when target cannot launch)' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const merged = mergeAbortSignals(signal, options?.getTurnSignal?.());
       try {
         const skipOracle1Reason = params.skipOracle1Reason?.trim() || undefined;
+        const skipSmokeReason = params.skipSmokeReason?.trim() || undefined;
         const form = requestVnCharacterConfirmation(
           cwdProvider(),
           {
@@ -2251,6 +2499,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             characters: params.characters,
             excludedNames: params.excludedNames,
             skipOracle1Reason,
+            skipSmokeReason,
           },
           {
             sessionId: options?.getSessionId?.() ?? null,
@@ -2260,10 +2509,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         options?.onChatFormUpdated?.(form);
         const excludedCount = form.excludedItems?.length ?? 0;
         const excludedHint = excludedCount > 0 ? `，另预排除 ${excludedCount} 项非角色候选` : '';
-        const skipNote = skipOracle1Reason ? `（已按声明原因跳过 Oracle 1 前置门禁：${skipOracle1Reason}）` : '';
+        const skipNotes: string[] = [];
+        if (skipOracle1Reason) skipNotes.push(`跳过 Oracle 1：${skipOracle1Reason}`);
+        if (skipSmokeReason) skipNotes.push(`跳过前置冒烟：${skipSmokeReason}`);
+        const skipNote = skipNotes.length > 0 ? `（已按声明原因${skipNotes.join('；')}）` : '';
+        const liveSmokeReminder = formatLiveSmokeRunningReminder();
         const text = [
           `已向对话界面发送角色译名确认表单（formId=${form.formId}，共 ${form.items.length} 位角色${excludedHint}，状态=awaiting_user_confirmation）${skipNote}。`,
           '表单已持久化到 .papercup/data/vn/forms/，等待用户在对话中编辑并点击提交。',
+          ...(liveSmokeReminder ? [liveSmokeReminder] : []),
           '【指令】请简短提醒用户在下方表单核对/修改待译名并点击提交，然后立即结束当前回复并等待用户提交；在用户提交锁定前严禁调用 vn_translate_batches。',
         ].join('\n');
         return {
@@ -2293,62 +2547,35 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_adapter_verify',
     label: 'Verify Game Adapter (Oracle 1 & Optional Oracle 2)',
     description:
-      'Run Oracle 1 static roundtrip verification (`verifyAdapterStatic`: clean original view overlaying .papercup_backup/, corpus sanity + dialogue coverage gate, variable-length Chinese probe writeback & readback, untouched neighbor checks) and optionally Oracle 2 runtime smoke test (`runRuntimeSmokeOracle`).',
+      'Run Oracle 1 static roundtrip verification on a v2 GameAdapter and optionally Oracle 2 runtime smoke test.',
     parameters: Type.Object({
-      adapterName: Type.Optional(
-        Type.String({ description: 'Optional adapter name or engine identifier (defaults to auto-matched workspace/global/repo adapter)' })
-      ),
-      gameDir: Type.Optional(
-        Type.String({ description: 'Optional workspace-relative game directory path (defaults to workspace root)' })
-      ),
+      adapterName: Type.Optional(Type.String({ description: 'Adapter name or engine id (auto-matched if omitted)' })),
+      gameDir: Type.Optional(Type.String({ description: 'Workspace-relative game dir (default root)' })),
       confirmLowScenarioCoverage: Type.Optional(
         Type.Boolean({
-          description:
-            'ONLY pass true AFTER an initial verification failed on low scenario coverage and you confirmed the game genuinely has very few or zero scenario dialogue (say) rows; MUST NOT set true on the first run',
+          description: 'Confirm genuinely low say coverage after initial failure; MUST NOT set true on the first run',
         })
       ),
       confirmEncodingAnomaly: Type.Optional(
         Type.Boolean({
-          description:
-            'ONLY pass true AFTER an initial verification failed on encoding audit and you verified the characters are intentional source text; MUST NOT set true on the first run',
+          description: 'Confirm intentional source chars after initial encoding audit failure; MUST NOT set true on the first run',
         })
       ),
       confirmCorpusStructure: Type.Optional(
         Type.Boolean({
-          description:
-            'ONLY pass true AFTER an initial vn_adapter_verify run failed on corpus structure quality and you verified the reported samples are genuinely part of the game; MUST NOT set true on the first run (runtime guard rejects preemptive true)',
+          description: 'Confirm genuine structure after initial corpus structure failure; MUST NOT set true on the first run',
         })
       ),
-      runSmoke: Type.Optional(
-        Type.Boolean({ description: 'Also run Oracle 2 controlled runtime smoke test on the verified probe patch (default false)' })
-      ),
+      runSmoke: Type.Optional(Type.Boolean({ description: 'Also run Oracle 2 runtime smoke (default false)' })),
       smokeMode: Type.Optional(
         Type.Union([Type.Literal('boot'), Type.Literal('direct_scene'), Type.Literal('auto')], {
-          description:
-            'Oracle 2 运行时冒烟模式（默认 "boot"，仅验证干净补丁启动与主标题界面渲染；可选 "direct_scene" 或 "auto"）',
+          description: 'Oracle 2 smoke mode (default boot)',
         })
       ),
-      exeOverride: Type.Optional(
-        Type.String({ description: 'Optional workspace-relative game .exe path override for Oracle 2 smoke test' })
-      ),
-      skipVision: Type.Optional(
-        Type.Boolean({
-          description:
-            'Skip cloud multimodal vision inspection during Oracle 2 smoke test. MUST NOT pass skipVision=true when a vision-capable model is available.',
-        })
-      ),
-      verifyUiLocalization: Type.Optional(
-        Type.Boolean({
-          description:
-            'Optional override for Title & Config UI art localization verification during Oracle 2 boot/auto smoke test (defaults to ui_localize.enabled && ui_localize.verifyInSmoke).',
-        })
-      ),
-      strictSilent: Type.Optional(
-        Type.Boolean({
-          description:
-            'Optional override for strict background-only smoke mode (defaults to smoke.json strictSilent=false).',
-        })
-      ),
+      exeOverride: Type.Optional(Type.String({ description: 'Relative .exe path override' })),
+      skipVision: Type.Optional(Type.Boolean({ description: 'Skip vision review (do not set when vision model exists)' })),
+      verifyUiLocalization: Type.Optional(Type.Boolean({ description: 'Override Title & Config UI check' })),
+      strictSilent: Type.Optional(Type.Boolean({ description: 'Strict background-only smoke mode (default false)' })),
     }),
     execute: async (_toolCallId, params, signal) =>
       runAction(
@@ -2420,7 +2647,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           const hints: string[] = [];
           if (staticRes.ok && staticRes.fontWarnings && staticRes.fontWarnings.length > 0) {
             hints.push(
-              '检测到 fontWarnings：请在发送角色确认表单（vn_request_character_confirmation）或批译前先调用 vn_patch_font 补字，确保 build_patch 按 data["entries"][].install_rel 与 patched_rel（相对 .papercup/data/vn/fonts/）打包字体并重跑 vn_adapter_verify。'
+              '检测到 fontWarnings（静态字体文件扫描提示）：请结合游戏实际字体加载链评估中文缺字风险，可按需采用 CSS/插件字体回退、子集替换或调用 vn_patch_font 补字；若选用 vn_patch_font，请确认 build_patch 按 .papercup/data/vn/fonts/manifest.json 中 data["entries"][].install_rel 与 patched_rel（相对 .papercup/data/vn/fonts/）打包后复验。'
             );
           }
           const uiLocalizeCfg = getUiLocalizeConfigState(ws, homeDir).effective;
@@ -2456,8 +2683,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnAdapterRunTool = defineTool({
     name: 'vn_adapter_run',
     label: 'Run, List, or Inspect Schema for v2 Game Adapters',
-    description:
-      'Inspect the v2 GameAdapter contract (`action="schema"`), list discovered & invalid adapters (`action="list"`), run `extract` (`action="extract"` -> writes .papercup/data/build/{scenario,ui}.jsonl & text.json), or run `build_patch` (`action="build_patch"` -> consumes .papercup/data/results/ and outputs patch/ + patch_manifest.json + install_patch.bat). Note: adapter.json must declare `schema: 2`, `extract.command`, and `build_patch.command`; call `action="schema"` for the full contract.',
+    description: 'Inspect v2 GameAdapter contract (`schema`, incl. `extends`), list adapters (`list`), run `extract`, or run `build_patch`.',
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal('extract'),
@@ -2465,15 +2691,11 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         Type.Literal('list'),
         Type.Literal('schema'),
       ]),
-      adapterName: Type.Optional(
-        Type.String({ description: 'Optional adapter name or engine identifier (defaults to auto-matched adapter)' })
-      ),
-      gameDir: Type.Optional(
-        Type.String({ description: 'Optional workspace-relative game directory path (defaults to workspace root)' })
-      ),
-      outPatchDir: Type.Optional(
-        Type.String({ description: 'Optional output directory for build_patch (defaults to <workspace>/patch/)' })
-      ),
+      adapterName: Type.Optional(Type.String({ description: 'Adapter name or engine id (auto-matched if omitted)' })),
+      gameDir: Type.Optional(Type.String({ description: 'Workspace-relative game dir (default root)' })),
+      outPatchDir: Type.Optional(Type.String({ description: 'Output dir for build_patch (default <workspace>/patch/)' })),
+      partial: Type.Optional(Type.Boolean({ description: 'build_patch: allow partial patch without full coverage (default false)' })),
+      translatedJsonl: Type.Optional(Type.String({ description: 'build_patch (partial=true): workspace-relative translated JSONL path' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       if (params.action === 'schema') {
@@ -2589,6 +2811,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           const built = await runAdapterBuildPatchForWorkspace(ws, adapter, {
             gameDir: params.gameDir?.trim() || undefined,
             outPatchDir: params.outPatchDir?.trim() || undefined,
+            partial: params.partial,
+            translatedJsonl: params.translatedJsonl?.trim() || undefined,
             homeDir,
             signal: abortSig,
           });
@@ -2611,16 +2835,11 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnAdapterPromoteTool = defineTool({
     name: 'vn_adapter_promote',
     label: 'Promote or Export Sanitized Game Adapter',
-    description:
-      'Sanitize (strip workspace-specific keys & compute sha256_files digests) and promote a verified workspace adapter (.papercup/adapters/<name>/) to global ~/.papercup/adapters/ or export a clean PR-ready bundle to `outDir`.',
+    description: 'Sanitize and promote a verified workspace adapter to ~/.papercup/adapters/ or outDir.',
     parameters: Type.Object({
       adapterName: Type.String({ description: 'Workspace adapter name under .papercup/adapters/<name>/' }),
-      outDir: Type.Optional(
-        Type.String({ description: 'Optional destination directory for exporting a clean PR-ready adapter bundle instead of ~/.papercup/adapters/' })
-      ),
-      overwrite: Type.Optional(
-        Type.Boolean({ description: 'Allow overwriting an existing destination adapter directory' })
-      ),
+      outDir: Type.Optional(Type.String({ description: 'Optional PR export dir' })),
+      overwrite: Type.Optional(Type.Boolean({ description: 'Overwrite existing destination' })),
     }),
     execute: async (_toolCallId, params, signal) => {
       const adapterName = params.adapterName.trim();
@@ -2643,7 +2862,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     },
   });
 
-  return [
+  const includeLegacyTools = options?.includeLegacyTools !== false;
+  const tools = [
     vnDetectTool,
     vnStatusTool,
     vnUnpackTool,
@@ -2664,11 +2884,10 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     vnSmokeTestTool,
     vnSmokeLiveTool,
     vnQaTool,
-    vnApplyTool,
-    vnRepackTool,
+    ...(includeLegacyTools ? [vnApplyTool, vnRepackTool] : []),
     vnAcceptTool,
     vnReleaseTool,
-    vnLearnSkillTool,
-    vnPromoteSkillTool,
+    ...(includeLegacyTools ? [vnLearnSkillTool, vnPromoteSkillTool] : []),
   ];
+  return tools;
 }

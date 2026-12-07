@@ -11,6 +11,8 @@ interface ThinkingBlockProps {
 
 const MAX_HEADLINE_CHARS = 120;
 const MIN_LIVE_SEGMENT_CHARS = 6;
+const MAX_COMPLETED_SCAN_CHARS = 12_000;
+const MAX_STREAMING_SCAN_CHARS = 4_096;
 
 function cleanThinkingSegment(raw: string): string {
   return raw
@@ -20,7 +22,10 @@ function cleanThinkingSegment(raw: string): string {
     .trim();
 }
 
-function splitThinkingSegments(thinking: string): {
+function splitThinkingSegments(
+  thinking: string,
+  options?: { stopOnFirstHeading?: boolean }
+): {
   segments: string[];
   headings: string[];
 } {
@@ -37,10 +42,22 @@ function splitThinkingSegments(thinking: string): {
     const mdHeading = /^#{1,4}\s+(.{3,80})$/.exec(trimmed);
     if (boldHeading?.[1]) {
       const clean = cleanThinkingSegment(boldHeading[1]);
-      if (clean) headings.push(clean);
+      if (clean) {
+        headings.push(clean);
+        if (options?.stopOnFirstHeading) {
+          if (segments.length === 0) segments.push(clean);
+          return { segments, headings };
+        }
+      }
     } else if (mdHeading?.[1]) {
       const clean = cleanThinkingSegment(mdHeading[1]);
-      if (clean) headings.push(clean);
+      if (clean) {
+        headings.push(clean);
+        if (options?.stopOnFirstHeading) {
+          if (segments.length === 0) segments.push(clean);
+          return { segments, headings };
+        }
+      }
     }
 
     // Split line into natural Chinese/Japanese/English clauses or sentences
@@ -67,7 +84,16 @@ export function extractThinkingHeadline(thinking: string, isStreaming: boolean):
   if (!thinking || !thinking.trim()) {
     return isStreaming ? '正在思考…' : '已深度思考';
   }
-  const { segments, headings } = splitThinkingSegments(thinking);
+  const sample = isStreaming
+    ? thinking.length > MAX_STREAMING_SCAN_CHARS
+      ? thinking.slice(-MAX_STREAMING_SCAN_CHARS)
+      : thinking
+    : thinking.length > MAX_COMPLETED_SCAN_CHARS
+      ? thinking.slice(0, MAX_COMPLETED_SCAN_CHARS)
+      : thinking;
+  const { segments, headings } = splitThinkingSegments(sample, {
+    stopOnFirstHeading: !isStreaming,
+  });
   if (segments.length === 0) {
     return isStreaming ? '正在思考…' : '已深度思考';
   }
@@ -97,14 +123,18 @@ function formatThinkingSeconds(ms: number): string {
   return `${Math.round(sec)}s`;
 }
 
-export function ThinkingBlock({ thinking, isStreaming = false }: ThinkingBlockProps) {
+export const ThinkingBlock = React.memo(function ThinkingBlock({
+  thinking,
+  isStreaming = false,
+}: ThinkingBlockProps) {
   const cursorRef = React.useRef<HTMLSpanElement>(null);
   const startedAtRef = React.useRef<number | null>(isStreaming ? Date.now() : null);
   const [elapsedMs, setElapsedMs] = React.useState<number | null>(null);
   const [isOpen, setIsOpen] = React.useState(false);
 
-  const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle } =
+  const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle, isContentMounted } =
     useGsapDetails({
+      lazy: true,
       onOpenChange: setIsOpen,
     });
 
@@ -203,15 +233,17 @@ export function ThinkingBlock({ thinking, isStreaming = false }: ThinkingBlockPr
           isStreaming ? 'border-string/55' : 'border-line-strong/80'
         )}
       >
-        {isStreaming ? (
-          <>
-            <StreamingText text={thinking} />
-            <span ref={cursorRef} className="pc-stream-cursor" aria-hidden="true" />
-          </>
-        ) : (
-          thinking
-        )}
+        {isContentMounted ? (
+          isStreaming ? (
+            <>
+              <StreamingText text={thinking} />
+              <span ref={cursorRef} className="pc-stream-cursor" aria-hidden="true" />
+            </>
+          ) : (
+            thinking
+          )
+        ) : null}
       </div>
     </details>
   );
-}
+});

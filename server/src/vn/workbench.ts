@@ -45,10 +45,12 @@ import {
   type ChatFormRecord,
 } from './roster.js';
 import { extractStructuredUnpackedCorpus } from './structured-extract.js';
+import { detectRpgMakerProject } from './rpgmaker.js';
 import {
   detectRgssProject,
   stageTranslatedRvpackerTxtDir,
 } from './rgss.js';
+import { detectUnityProject } from './unity.js';
 import {
   CURATED_VN_TOOLS,
   CUSTOM_BINDINGS_FILENAME,
@@ -71,6 +73,7 @@ import {
   readCustomToolBindingDirs,
   readHeadHex,
   resolveCustomBindingGroupKey,
+  resolveExplicitArchivesForGarbro,
   resolveGithubLatestReleaseAsset,
   resolveOssToolExecutableWithBinding,
   resolveToolsCacheDir,
@@ -309,6 +312,12 @@ function resolveEngineDisplayName(engineId: string | null, hints: EngineFingerpr
     renpy: "Ren'Py",
     nscripter: 'NScripter',
     'pe-zip': 'PE+ZIP Bundle',
+    'rpgmaker-mv': 'RPG Maker MV',
+    'rpgmaker-mz': 'RPG Maker MZ',
+    'rpgmaker-xp': 'RPG Maker XP (RGSS)',
+    'rpgmaker-vx': 'RPG Maker VX (RGSS2)',
+    'rpgmaker-vxace': 'RPG Maker VX Ace (RGSS3)',
+    unity: 'Unity',
     siglus: 'SiglusEngine',
     reallive: 'RealLive',
     artemis: 'Artemis Engine',
@@ -380,10 +389,46 @@ export function detectWorkbenchPipeline(
     engineId = scan.hits[0].engine.toLowerCase();
     engineKnown = true;
     confidence = 'high';
-  } else if (fingerprintHints.length > 0) {
-    engineId = fingerprintHints[0].engine.toLowerCase();
-    engineKnown = true;
-    confidence = fingerprintHints[0].confidence;
+  } else {
+    let rpgmDet: ReturnType<typeof detectRpgMakerProject> = null;
+    try {
+      rpgmDet = detectRpgMakerProject(workspace, { scanPluginClues: false });
+    } catch {
+      rpgmDet = null;
+    }
+    if (rpgmDet) {
+      engineId = rpgmDet.engine.toLowerCase();
+      engineKnown = true;
+      confidence = 'high';
+    } else {
+      let rgssDet: ReturnType<typeof detectRgssProject> = null;
+      try {
+        rgssDet = detectRgssProject(workspace);
+      } catch {
+        rgssDet = null;
+      }
+      if (rgssDet) {
+        engineId = rgssDet.engine.toLowerCase();
+        engineKnown = true;
+        confidence = 'high';
+      } else {
+        let unityDet: ReturnType<typeof detectUnityProject> = null;
+        try {
+          unityDet = detectUnityProject(workspace);
+        } catch {
+          unityDet = null;
+        }
+        if (unityDet) {
+          engineId = unityDet.engine.toLowerCase();
+          engineKnown = true;
+          confidence = 'high';
+        } else if (fingerprintHints.length > 0) {
+          engineId = fingerprintHints[0].engine.toLowerCase();
+          engineKnown = true;
+          confidence = fingerprintHints[0].confidence;
+        }
+      }
+    }
   }
 
   const container: ContainerDetectionReport = {
@@ -609,6 +654,7 @@ export function listWorkbenchToolProviders(
 
   const hasBuiltinArchiveHit = detection.container.archiveHits.some((h) => BUILTIN_ARCHIVE_KINDS.has(h.kind));
   const engine = detection.container.engineId ?? '';
+  const isBuiltinDirectRpgMaker = engine === 'rpgmaker-mv' || engine === 'rpgmaker-mz';
   const customBindings = readCustomToolBindingDirs(effectiveHome);
 
   const resolveExecutableWithBinding = (
@@ -694,9 +740,9 @@ export function listWorkbenchToolProviders(
       executionMode: 'headless',
       description: '开源 200+ 种视觉小说封包通用命令行解包器，支持 CatSystem2 / Artemis / Siglus / BGI / Majiro / YU-RIS 等商业引擎。',
       supportedEngines: ['*'],
-      priority: !hasBuiltinArchiveHit ? (garbroConsoleExe ? 90 : 88) : 75,
-      recommended: !hasBuiltinArchiveHit,
-      ...(!hasBuiltinArchiveHit
+      priority: !hasBuiltinArchiveHit && !isBuiltinDirectRpgMaker ? (garbroConsoleExe ? 90 : 88) : 75,
+      recommended: !hasBuiltinArchiveHit && !isBuiltinDirectRpgMaker,
+      ...(!hasBuiltinArchiveHit && !isBuiltinDirectRpgMaker
         ? {
             recommendedReason: garbroConsoleExe
               ? '内置解包未命中，优先使用 GARbro 命令行静默提取'
@@ -1073,41 +1119,27 @@ export async function runWorkbenchHeadlessTool(params: {
       detection,
       includeMedia: true,
     });
-    if (allCandidates.length === 0) {
-      throw new WorkbenchError('工作区未检测到可交给 GARbro CLI 的封包文件，建议使用 GARbro 图形界面或手动导入。', 400);
-    }
 
     const maxArchives = Math.max(1, Math.floor(params.maxArchives ?? 24));
     let targets: CandidateArchiveForGarbro[];
     let skippedMediaCount = 0;
 
-    if (params.archives?.length) {
-      const normReqs = params.archives
-        .map((a) => String(a ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '').toLowerCase())
-        .filter(Boolean);
-      const matchedMap = new Map<string, CandidateArchiveForGarbro>();
-      for (const req of normReqs) {
-        for (const cand of allCandidates) {
-          const candRelLower = cand.rel.toLowerCase();
-          const candBaseLower = path.posix.basename(candRelLower);
-          if (candRelLower === req || candBaseLower === req) {
-            matchedMap.set(cand.abs, cand);
-          }
-        }
+    const explicitArchives = (params.archives ?? []).map((a) => String(a ?? '').trim()).filter(Boolean);
+    if (explicitArchives.length > 0) {
+      let resolved: ReturnType<typeof resolveExplicitArchivesForGarbro>;
+      try {
+        resolved = resolveExplicitArchivesForGarbro(params.workspace, explicitArchives, allCandidates);
+      } catch (err: any) {
+        throw new WorkbenchError(String(err?.message || err), 400);
       }
-      const matched = Array.from(matchedMap.values());
-      if (matched.length === 0) {
-        const availableDesc = allCandidates
-          .slice(0, 20)
-          .map((c) => `${c.rel} (${formatHumanBytes(c.size)}, ${c.category})`)
-          .join('、');
-        throw new WorkbenchError(
-          `指定的封包未匹配到任何候选封包：${params.archives.join(', ')}。可用候选封包：${availableDesc}`,
-          400
-        );
+      if (resolved.targets.length === 0) {
+        throw new WorkbenchError(`指定的封包未匹配到任何有效文件：${explicitArchives.join(', ')}`, 400);
       }
-      targets = matched.slice(0, maxArchives);
+      targets = resolved.targets.slice(0, maxArchives);
     } else {
+      if (allCandidates.length === 0) {
+        throw new WorkbenchError('工作区未检测到可交给 GARbro CLI 的封包文件，建议使用 GARbro 图形界面或手动导入。', 400);
+      }
       const filteredCandidates = listCandidateArchivesForGarbro(params.workspace, {
         homeDir: effectiveHome,
         detection,
@@ -1172,7 +1204,10 @@ export async function runWorkbenchHeadlessTool(params: {
     if (!fs.existsSync(wsPaths.unpackedDir)) {
       throw new WorkbenchError('尚未生成解包目录，请先完成容器解包或导入已解包目录。', 400);
     }
-    const files = walkBoundedFiles(wsPaths.unpackedDir, { skipNames: new Set(['.git', 'psb_json']) });
+    const files = walkBoundedFiles(wsPaths.unpackedDir, {
+      skipNames: new Set(['.git', 'psb_json']),
+      skipMedia: true,
+    });
     const targets = files
       .filter((f) => {
         const ext = path.posix.extname(f.rel).toLowerCase();
@@ -1194,12 +1229,32 @@ export async function runWorkbenchHeadlessTool(params: {
     for (const item of targets) {
       const destSubdir = path.dirname(path.join(outDir, item.rel));
       fs.mkdirSync(destSubdir, { recursive: true });
-      await execFileAsync(exeReal, [item.abs], {
-        cwd: destSubdir,
-        timeout: MAX_TOOL_RUN_TIMEOUT_MS,
-        maxBuffer: 2 * 1024 * 1024,
-        signal: params.signal,
-      });
+      // FreeMote PsbDecompile writes <stem>.json / <stem>.resx.json next to its input path rather than cwd.
+      // Stage a temporary input copy inside destSubdir so outputs land directly in psb_json/ without polluting unpacked/.
+      const stagedInput = path.join(destSubdir, path.basename(item.abs));
+      const needsStage = realpathSafe(path.dirname(item.abs)) !== realpathSafe(destSubdir);
+      if (needsStage) {
+        if (isSymlinkPath(stagedInput)) {
+          throw new WorkbenchError(`安全拦截：暂存路径为符号链接（${item.rel}）。`, 403);
+        }
+        fs.copyFileSync(item.abs, stagedInput);
+      }
+      try {
+        await execFileAsync(exeReal, [needsStage ? stagedInput : item.abs], {
+          cwd: destSubdir,
+          timeout: MAX_TOOL_RUN_TIMEOUT_MS,
+          maxBuffer: 2 * 1024 * 1024,
+          signal: params.signal,
+        });
+      } finally {
+        if (needsStage && !isSymlinkPath(stagedInput) && fs.existsSync(stagedInput)) {
+          try {
+            fs.rmSync(stagedInput, { force: true });
+          } catch {
+            // ignore cleanup error
+          }
+        }
+      }
       converted++;
     }
     return {
@@ -1241,6 +1296,7 @@ export async function runWorkbenchHeadlessTool(params: {
     }
     const files = walkBoundedFiles(wsPaths.unpackedDir, {
       skipNames: new Set(['.git', 'node_modules', 'vntextpatch_json', 'psb_json']),
+      skipMedia: true,
     });
     const targets = files.filter((f) => {
       const ext = path.posix.extname(f.rel).toLowerCase();
@@ -1355,7 +1411,10 @@ export async function runWorkbenchHeadlessTool(params: {
   if (params.toolId === 'rvpacker-txt-rs') {
     let inputRoot: string | null = null;
     if (!isSymlinkPath(wsPaths.unpackedDir) && fs.existsSync(wsPaths.unpackedDir)) {
-      const unpackedFiles = walkBoundedFiles(wsPaths.unpackedDir, { skipNames: new Set(['.git', 'rvpacker_txt']) });
+      const unpackedFiles = walkBoundedFiles(wsPaths.unpackedDir, {
+        skipNames: new Set(['.git', 'rvpacker_txt']),
+        skipMedia: true,
+      });
       const firstMarshal = unpackedFiles.find((f) => RGSS_MARSHAL_EXTS.has(path.posix.extname(f.rel).toLowerCase()));
       if (firstMarshal) {
         const parentDir = path.dirname(firstMarshal.abs);
@@ -1430,16 +1489,51 @@ export async function runWorkbenchHeadlessTool(params: {
   throw new WorkbenchError(`暂不支持直接执行工具 ${params.toolId}。`, 400);
 }
 
+function hasSecondaryDecodedOutput(unpackedDir: string): boolean {
+  if (isSymlinkPath(unpackedDir) || !fs.existsSync(unpackedDir)) return false;
+  const checks: Array<{ subdir: string; match: (relLower: string) => boolean }> = [
+    {
+      subdir: 'vntextpatch_json',
+      match: (relLower) => relLower.endsWith('.json') || relLower.endsWith('.jsonl'),
+    },
+    {
+      subdir: 'psb_json',
+      match: (relLower) => relLower.endsWith('.json') && !relLower.endsWith('.resx.json'),
+    },
+    {
+      subdir: 'rvpacker_txt',
+      match: (relLower) => relLower.endsWith('.txt'),
+    },
+  ];
+  for (const { subdir, match } of checks) {
+    const dir = path.join(unpackedDir, subdir);
+    if (isSymlinkPath(dir) || !fs.existsSync(dir)) continue;
+    const files = walkBoundedFiles(dir, {
+      maxFiles: 64,
+      maxDepth: 8,
+      skipNames: new Set(['.git', 'node_modules']),
+      skipMedia: true,
+    });
+    if (files.some((f) => f.size > 0 && match(f.rel.toLowerCase()))) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Run structured Stage 2 -> Stage 3 extraction first (for VNTextPatch JSON, FreeMote PSB JSON,
- * or Artemis `.ast` when built-in `.ks`/`.rpy` scripts are absent), falling back cleanly to `classifyVnScripts`.
+ * Run structured Stage 2 -> Stage 3 extraction first (for secondary-decoded VNTextPatch JSON,
+ * FreeMote PSB JSON, rvpacker-txt-rs outputs — even when utility `.ks` scripts coexist — or
+ * Artemis `.ast` when built-in `.ks`/`.rpy` scripts are absent), falling back cleanly to `classifyVnScripts`.
  */
 export async function runWorkbenchStructuredOrBuiltinExtract(
   workspace: string,
   options: { homeDir?: string | null; engine?: string } = {}
 ): Promise<string> {
+  const wsPaths = resolveWorkspacePaths(workspace);
   const payload = detectStage2Payload(workspace);
-  if (payload.counts.kag_ks === 0 && payload.counts.renpy_rpy === 0) {
+  const hasSecondaryDecoded = hasSecondaryDecodedOutput(wsPaths.unpackedDir);
+  if (hasSecondaryDecoded || (payload.counts.kag_ks === 0 && payload.counts.renpy_rpy === 0)) {
     const structured = extractStructuredUnpackedCorpus(workspace, { engine: options.engine });
     if (structured && structured.classification.lines.length > 0) {
       const written = writeClassification(workspace, WORKSPACE_BUILD_REL, structured.classification);

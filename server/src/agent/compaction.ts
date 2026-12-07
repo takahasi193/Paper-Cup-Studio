@@ -34,7 +34,7 @@ import {
   resolveWorkspacePaths,
 } from '../vn/workspace-paths.js';
 
-export type CompactionRole = 'main' | 'reverser' | 'subagent';
+export type CompactionRole = 'main' | 'subagent';
 export type CompactionReason = 'manual' | 'threshold' | 'overflow';
 
 export interface CompactionSummaryInfo {
@@ -52,22 +52,18 @@ export interface CompactionSummaryInfo {
 export interface PaperCupCompactionConfig {
   enabled: boolean;
   mainSoftCapTokens: number;
-  reverserSoftCapTokens: number;
   keepRecentTokens: number;
   pruneProtectTokens: number;
   pruneMinReclaimTokens: number;
   mainSoftCapExplicit?: boolean;
-  reverserSoftCapExplicit?: boolean;
 }
 
 export const HUGE_WINDOW_THRESHOLD_TOKENS = 500_000;
 export const DEFAULT_HUGE_MAIN_SOFT_CAP_TOKENS = 200_000;
-export const DEFAULT_HUGE_REVERSER_SOFT_CAP_TOKENS = 180_000;
 
 export const DEFAULT_PAPERCUP_COMPACTION_CONFIG: Readonly<PaperCupCompactionConfig> = Object.freeze({
   enabled: true,
   mainSoftCapTokens: 140_000,
-  reverserSoftCapTokens: 120_000,
   keepRecentTokens: 20_000,
   pruneProtectTokens: 24_000,
   pruneMinReclaimTokens: 12_000,
@@ -138,7 +134,6 @@ const DEFAULT_MIN_CHARS_TO_PRUNE = 1200;
 const DEFAULT_MAX_SNIPPET_CHARS = 300;
 const MAX_ARGS_HINT_CHARS = 120;
 const MAIN_ANCHOR_MAX_CHARS = 1200;
-const REVERSER_ANCHOR_MAX_CHARS = 1000;
 const SUBAGENT_ANCHOR_MAX_CHARS = 800;
 
 const DISABLED_ENV_VALUES = new Set(['0', 'false', 'off', 'no']);
@@ -190,16 +185,10 @@ export function readPaperCupCompactionConfig(
     DEFAULT_PAPERCUP_COMPACTION_CONFIG.mainSoftCapTokens,
     4096
   );
-  const reverserSoftCap = parseEnvPositiveIntWithFlag(
-    env.PAPERCUP_REVERSER_COMPACT_TOKENS,
-    DEFAULT_PAPERCUP_COMPACTION_CONFIG.reverserSoftCapTokens,
-    4096
-  );
 
   return {
     enabled,
     mainSoftCapTokens: mainSoftCap.value,
-    reverserSoftCapTokens: reverserSoftCap.value,
     keepRecentTokens: parseEnvPositiveInt(
       env.PAPERCUP_COMPACT_KEEP_RECENT_TOKENS,
       DEFAULT_PAPERCUP_COMPACTION_CONFIG.keepRecentTokens,
@@ -216,7 +205,6 @@ export function readPaperCupCompactionConfig(
       0
     ),
     ...(mainSoftCap.explicit ? { mainSoftCapExplicit: true } : {}),
-    ...(reverserSoftCap.explicit ? { reverserSoftCapExplicit: true } : {}),
   };
 }
 
@@ -227,26 +215,21 @@ export function readPaperCupCompactionConfig(
  */
 export function computeCompactionThresholds(
   contextWindow: number,
-  role: CompactionRole,
+  _role: CompactionRole,
   cfg: PaperCupCompactionConfig = readPaperCupCompactionConfig()
 ): CompactionThresholds {
   const normalizedWindow =
     Number.isFinite(contextWindow) && contextWindow > 0
       ? Math.floor(contextWindow)
       : DEFAULT_FALLBACK_CONTEXT_WINDOW;
-  const isReverser = role === 'reverser';
-  const configuredSoftCap = isReverser ? cfg.reverserSoftCapTokens : cfg.mainSoftCapTokens;
-  const defaultSoftCap = isReverser
-    ? DEFAULT_PAPERCUP_COMPACTION_CONFIG.reverserSoftCapTokens
-    : DEFAULT_PAPERCUP_COMPACTION_CONFIG.mainSoftCapTokens;
-  const softCapExplicit = isReverser ? Boolean(cfg.reverserSoftCapExplicit) : Boolean(cfg.mainSoftCapExplicit);
+  const configuredSoftCap = cfg.mainSoftCapTokens;
+  const defaultSoftCap = DEFAULT_PAPERCUP_COMPACTION_CONFIG.mainSoftCapTokens;
+  const softCapExplicit = Boolean(cfg.mainSoftCapExplicit);
   const softCapTokens =
     normalizedWindow >= HUGE_WINDOW_THRESHOLD_TOKENS &&
     !softCapExplicit &&
     configuredSoftCap === defaultSoftCap
-      ? isReverser
-        ? DEFAULT_HUGE_REVERSER_SOFT_CAP_TOKENS
-        : DEFAULT_HUGE_MAIN_SOFT_CAP_TOKENS
+      ? DEFAULT_HUGE_MAIN_SOFT_CAP_TOKENS
       : configuredSoftCap;
   const baseReserveTokens = Math.min(24_576, Math.floor(normalizedWindow * 0.25));
   const triggerTokens = Math.max(
@@ -685,18 +668,10 @@ export function buildDomainCompactionInstructions(
       'Paper Cup Visual Novel Localization Session — preserve these exact structured details:',
       '1. Goal & User Constraints: narrative POV, target style, patch mode, and any explicit user rules or overrides.',
       '2. Current VN Pipeline Stage: exact stage reached (detect / unpack / classify / adapter_verify (or SC-probe smoke for Hook/Delta) / roster / plan / translate / post-QA / merge / writeback / smoke / accept / release) and what remains.',
-      '3. Engine & Skill Status: detected VN engine, builtin vs learned/direct skill name, encoding, and control-tag pattern.',
+      '3. Engine, Reverse-Engineering & Skill Status: detected VN engine, builtin vs adapter/skill name, encoding, control-tag pattern, and if reverse engineering is active, verified binary/script offsets & codecs tagged by data layer (`[layer: raw]` / `[layer: post-xor]` / `[layer: post-decompress]` / `[layer: inner-script]`, never carrying earlier-layer dead ends across a peeled outer layer).',
       '4. Locked Character Roster & Glossary Decisions: exact locked character names, aliases, gender/pronouns, honorific rules, and key terminology decisions.',
       '5. Latest QA / Smoke Failure Root Causes & Blockers: exact ruleIds, failing batch IDs, file paths, and error messages.',
       '6. Next Concrete Steps: ordered immediate actions without repeating already completed stages.',
-    ].join('\n');
-  } else if (role === 'reverser') {
-    base = [
-      'Paper Cup VN Reverse-Engineering Session — preserve these exact structured details:',
-      '1. Verified Binary/Container/Script Layout (TAGGED BY DATA LAYER): every verified offset, magic, header field, index/TOC layout, and codec formula MUST include its layer tag (`[layer: raw]`, `[layer: post-xor]`, `[layer: post-decompress]`, `[layer: inner-script]`).',
-      '2. LAYER-SCOPED DISPROVEN HYPOTHESES / DEAD ENDS (same-layer only): list failed hypotheses tagged by the EXACT data layer on which they were tested. HARD RULE: once a new outer layer (e.g. XOR/decryption/unpacking) is verified and peeled, ALL header-size guesses, entropy conclusions, and compression rejections measured on the earlier outer layer are AUTOMATICALLY INVALIDATED — NEVER carry them forward as cross-layer "DO NOT RETRY" dead ends.',
-      '3. Exact Decompression Oracle & Paths: decompression starts immediately after verified fixed header fields (never subtract unverified guessed header bytes) and must match `len(out) == declared_usize`. Preserve exact paths under `.papercup/research/`, `.papercup/skills/`, and generated scripts (`unpack.py`, `repack.py`, `extract.py`, `apply.py`, `engine.json`).',
-      '4. Remaining Unknowns & Next Minimal Verification Experiment: prefer `vn_re_lookup`, `vn_re_inspect`, or `vn_re_trace` (`DR0` watchpoint) over blind scans, and list the exact next byte oracle or writeback check.',
     ].join('\n');
   } else {
     base = [
@@ -821,21 +796,6 @@ export function buildDeterministicWorkspaceAnchor(
       // Workspace may not have VN state initialized yet; omit cleanly.
     }
     body = truncateAtLineBoundary(sections.join('\n'), MAIN_ANCHOR_MAX_CHARS);
-  } else if (role === 'reverser') {
-    const lines: string[] = [];
-    const researchFiles = listFilesDeterministically(wsPaths.researchDir, PAPERCUP_RESEARCH_REL, 3, 25);
-    const skillFiles = listFilesDeterministically(wsPaths.skillsDir, PAPERCUP_SKILLS_REL, 3, 25);
-    if (researchFiles.length > 0) {
-      lines.push('Research files:', ...researchFiles);
-    } else {
-      lines.push(`Research files: (none under ${PAPERCUP_RESEARCH_REL})`);
-    }
-    if (skillFiles.length > 0) {
-      lines.push('Skill files:', ...skillFiles);
-    } else {
-      lines.push(`Skill files: (none under ${PAPERCUP_SKILLS_REL})`);
-    }
-    body = truncateAtLineBoundary(lines.join('\n'), REVERSER_ANCHOR_MAX_CHARS);
   } else {
     const lines: string[] = [];
     const skillNames = listProjectSkillNames(wsPaths.skillsDir);

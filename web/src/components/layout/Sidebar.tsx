@@ -86,7 +86,7 @@ interface SidebarProps {
   inDrawer?: boolean;
 }
 
-const BUILTIN_ROLES = ['translator', 'reverser', 'role-checker'] as const;
+const BUILTIN_ROLES = ['translator', 'role-checker'] as const;
 
 function SectionLabel({
   id,
@@ -108,6 +108,20 @@ function SectionLabel({
       {children}
     </h2>
   );
+}
+
+function lookupWorkspaceSessionsState(
+  map: Record<string, OtherWorkspaceSessionsState>,
+  wsPath: string
+): OtherWorkspaceSessionsState | undefined {
+  if (map[wsPath]) return map[wsPath];
+  const targetKey = normalizeWorkspaceKey(wsPath);
+  if (!targetKey) return undefined;
+  if (map[targetKey]) return map[targetKey];
+  for (const [k, v] of Object.entries(map)) {
+    if (normalizeWorkspaceKey(k) === targetKey) return v;
+  }
+  return undefined;
 }
 
 export function Sidebar({
@@ -370,7 +384,7 @@ export function Sidebar({
               {otherWorkspaces.map((wsPath) => {
                 const wsKey = normalizeWorkspaceKey(wsPath);
                 const wsBaseName = getPathBase(wsPath) || wsPath;
-                const wsState = otherWorkspaceSessions[wsPath];
+                const wsState = lookupWorkspaceSessionsState(otherWorkspaceSessions, wsPath);
                 const wsRuntime = workspaceRuntimes[wsKey];
                 const wsRunningBadge = formatWorkspaceRuntimeBadge(wsRuntime);
                 const wsAlert = !wsRuntime?.busy ? unreadWorkspaceAlerts[wsKey] : undefined;

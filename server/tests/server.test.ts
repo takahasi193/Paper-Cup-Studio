@@ -121,6 +121,7 @@ const ALL_ISOLATED_ENV_KEYS = [
   'MAGPIE_MODEL',
   'PI_OFFLINE',
   'PAPERCUP_HOME',
+  'PAPERCUP_LEGACY_TOOLS',
   'USERPROFILE',
   'HOME',
 ] as const;
@@ -269,31 +270,58 @@ async function runTests() {
         'vn_detect',
         'vn_status',
         'vn_unpack',
+        'vn_oss_tool',
         'vn_classify',
+        'vn_adapter_verify',
+        'vn_adapter_run',
+        'vn_adapter_promote',
         'vn_extract_roster',
         'vn_request_character_confirmation',
         'vn_qa',
-        'vn_apply',
-        'vn_repack',
         'vn_accept',
         'vn_release',
-        'vn_learn_skill',
-        'vn_promote_skill',
         'vn_plan',
         'vn_checkpoint',
         'vn_merge',
         'vn_writeback',
         'vn_smoke_test',
+        'vn_smoke_live',
         'vn_translate_batches',
         'vn_post_qa_parallel',
+        'vn_re_inspect',
+        'vn_re_lookup',
+        'vn_re_trace',
+        'vn_patch_font',
         'delegate_task',
         'create_subagent',
       ]) {
         assert(activeTools.includes(requiredTool), `Required tool not active: ${requiredTool}`);
       }
+      for (const omittedLegacyTool of ['vn_apply', 'vn_repack', 'vn_learn_skill', 'vn_promote_skill']) {
+        assert(
+          !activeTools.includes(omittedLegacyTool),
+          `Legacy tool should be omitted from default fresh workspace session: ${omittedLegacyTool}`
+        );
+      }
+      const mainLoadedSkillNames = (session as any)._resourceLoader
+        ?.getSkills?.()
+        ?.skills?.map((s: any) => s.name) ?? [];
+      assert(
+        mainLoadedSkillNames.includes('vn-reverse-engineering'),
+        `Main Agent should load bundled vn-reverse-engineering skill by default, got: ${mainLoadedSkillNames.join(', ')}`
+      );
+      assert(
+        mainLoadedSkillNames.includes('vn-oss-toolbox'),
+        `Main Agent should load bundled vn-oss-toolbox skill by default, got: ${mainLoadedSkillNames.join(', ')}`
+      );
+      assert(
+        !mainLoadedSkillNames.includes('reverse-engineer-anything'),
+        `Main Agent should NOT load obsolete reverse-engineer-anything skill, got: ${mainLoadedSkillNames.join(', ')}`
+      );
 
       // 5. サブエージェント隔離初期化（systemPrompt getter エラー回避・ツール権限分離）検証
       console.log('5. Verifying SubagentManager session creation & tool isolation...');
+      assert(!('reverser' in BUILTIN_SUBAGENTS), 'Built-in reverser role must be removed from BUILTIN_SUBAGENTS');
       const subagentManager = new SubagentManager();
       subagentManager.setCustomToolsProvider(() => createVnTools(() => coreWs));
 
@@ -325,31 +353,37 @@ async function runTests() {
         checkerSub.session.dispose?.();
       }
 
-      const reverserSub = await subagentManager.createSubagentSession('reverser', { cwd: coreWs });
+      let removedReverserErr: Error | null = null;
+      try {
+        await subagentManager.createSubagentSession('reverser', { cwd: coreWs });
+      } catch (err) {
+        removedReverserErr = err as Error;
+      }
+      assert(
+        removedReverserErr !== null && /Subagent role 'reverser' not found/.test(removedReverserErr.message),
+        `createSubagentSession('reverser') must reject cleanly, got: ${removedReverserErr?.message}`
+      );
+
+      subagentManager.registerProfile({
+        name: 'custom_re_helper',
+        description: 'Dynamic guarded RE helper for tool isolation check.',
+        systemPrompt: 'Inspect unknown archives and call vn_learn_skill when verified.',
+        allowedTools: ['read', 'write', 'edit', 'ls', 'find', 'bash', 'vn_detect', 'vn_learn_skill', 'vn_oss_tool', 'vn_adapter_verify'],
+      });
+      const customReSub = await subagentManager.createSubagentSession('custom_re_helper', { cwd: coreWs });
       try {
         assert(
-          reverserSub.session.systemPrompt.includes('vn_learn_skill'),
-          'reverser systemPrompt missing vn_learn_skill instructions'
+          customReSub.session.systemPrompt.includes('vn_learn_skill'),
+          'custom_re_helper systemPrompt missing vn_learn_skill instructions'
         );
-        const revTools = reverserSub.session.getActiveToolNames();
-        for (const expectedTool of ['read', 'write', 'edit', 'ls', 'find', 'bash', 'vn_detect', 'vn_learn_skill']) {
-          assert(revTools.includes(expectedTool), `reverser missing expected tool ${expectedTool}, got: ${revTools.join(', ')}`);
+        const revTools = customReSub.session.getActiveToolNames();
+        for (const expectedTool of ['read', 'write', 'edit', 'ls', 'find', 'bash', 'vn_detect', 'vn_learn_skill', 'vn_oss_tool', 'vn_adapter_verify']) {
+          assert(revTools.includes(expectedTool), `custom_re_helper missing expected tool ${expectedTool}, got: ${revTools.join(', ')}`);
         }
-        assert(!revTools.includes('vn_apply'), 'reverser should not receive vn_apply');
-        assert(!revTools.includes('delegate_task'), 'reverser should not receive delegate_task');
-        const loadedSkillNames = (reverserSub.session as any)._resourceLoader
-          ?.getSkills?.()
-          ?.skills?.map((s: any) => s.name) ?? [];
-        assert(
-          loadedSkillNames.includes('vn-reverse-engineering'),
-          `reverser should load bundled vn-reverse-engineering skill by default, got: ${loadedSkillNames.join(', ')}`
-        );
-        assert(
-          !loadedSkillNames.includes('reverse-engineer-anything'),
-          `reverser should NOT load obsolete reverse-engineer-anything skill, got: ${loadedSkillNames.join(', ')}`
-        );
+        assert(!revTools.includes('vn_apply'), 'custom_re_helper should not receive vn_apply');
+        assert(!revTools.includes('delegate_task'), 'custom_re_helper should not receive delegate_task');
       } finally {
-        reverserSub.session.dispose?.();
+        customReSub.session.dispose?.();
       }
 
       // 6. 動的サブエージェント生成（権限境界含む）・異常終了・AbortSignal・VNツール契約検証
@@ -636,6 +670,8 @@ async function runTests() {
       entryData,
     ]);
     fs.writeFileSync(path.join(tmpWs, 'script.ypf'), ypfBuf);
+    // Explicitly opt into legacy 4-script skill tools for this legacy skill packaging E2E test
+    process.env.PAPERCUP_LEGACY_TOOLS = '1';
 
     const learnService = new AgentService(tmpWs, { sessionMode: 'memory' });
     const learnRouter = createApiRouter(learnService);
@@ -643,23 +679,12 @@ async function runTests() {
       await learnService.initSession();
 
       const learnMainFaux = createFauxCore({ tokensPerSecond: 10000 });
-      const learnSubFaux = createFauxCore({ tokensPerSecond: 10000 });
       const learnMainSession = (learnService as any).currentSession;
       learnMainSession.agent.state.model = learnMainFaux.getModel();
       learnMainSession.agent.streamFunction = learnMainFaux.streamSimple;
       learnMainSession._modelRuntime.hasConfiguredAuth = () => true;
 
-      const learnSubMgr = (learnService as any).subagentManager as SubagentManager;
-      const origLearnCreateSub = learnSubMgr.createSubagentSession.bind(learnSubMgr);
-      let capturedReverserSystem = '';
-
-      learnSubMgr.createSubagentSession = async (roleName, opts) => {
-        const res = await origLearnCreateSub(roleName, opts);
-        (res.session as any).agent.state.model = learnSubFaux.getModel();
-        (res.session as any).agent.streamFunction = learnSubFaux.streamSimple;
-        (res.session as any)._modelRuntime.hasConfiguredAuth = () => true;
-        return res;
-      };
+      let capturedMainSystem = '';
 
       const ypfUnpackPy = [
         'import sys',
@@ -700,23 +725,25 @@ async function runTests() {
         '',
       ].join('\n');
 
-      learnSubFaux.setResponses([
+      learnMainFaux.setResponses([
         (ctx) => {
           const sysMsg = ctx.messages.find((m) => m.role === 'system');
-          capturedReverserSystem = sysMsg ? getSystemMessageText(sysMsg as any) : '';
-          return fauxAssistantMessage([
+          capturedMainSystem = sysMsg ? getSystemMessageText(sysMsg as any) : '';
+          return fauxAssistantMessage([fauxToolCall('vn_detect', {}, { id: 'tc-main-detect-1' })]);
+        },
+        () =>
+          fauxAssistantMessage([
             fauxToolCall(
               'write',
               { path: '.papercup/tmp/yuris/unpack.py', content: ypfUnpackPy },
-              { id: 'tc-rev-write-unpack' }
+              { id: 'tc-main-write-unpack' }
             ),
             fauxToolCall(
               'write',
               { path: '.papercup/tmp/yuris/repack.py', content: ypfRepackPy },
-              { id: 'tc-rev-write-repack' }
+              { id: 'tc-main-write-repack' }
             ),
-          ]);
-        },
+          ]),
         () =>
           fauxAssistantMessage([
             fauxToolCall(
@@ -732,37 +759,24 @@ async function runTests() {
                 classifyExtensions: ['.txt'],
                 note: 'YPF0 container synthetic test',
               },
-              { id: 'tc-rev-learn' }
+              { id: 'tc-main-learn' }
             ),
           ]),
         (ctx) => {
           const learnRes = ctx.messages.find(
             (m) => m.role === 'toolResult' && (m as any).toolName === 'vn_learn_skill'
           ) as any;
-          assert(learnRes && learnRes.isError !== true, `vn_learn_skill failed inside reverser: ${JSON.stringify(learnRes)}`);
-          return fauxAssistantMessage([fauxToolCall('vn_detect', {}, { id: 'tc-rev-detect' })]);
+          assert(learnRes && learnRes.isError !== true, `vn_learn_skill failed in Main Agent: ${JSON.stringify(learnRes)}`);
+          return fauxAssistantMessage([fauxToolCall('vn_detect', {}, { id: 'tc-main-detect-2' })]);
         },
         (ctx) => {
-          const detectRes = ctx.messages.find(
-            (m) => m.role === 'toolResult' && (m as any).toolName === 'vn_detect'
-          ) as any;
+          const detectRes = [...ctx.messages]
+            .reverse()
+            .find((m) => m.role === 'toolResult' && (m as any).toolName === 'vn_detect') as any;
           const detectText = (detectRes?.content || []).map((c: any) => c.text || '').join('');
           assert(detectText.includes('ready') && detectText.includes('skill unpack'), `Expected ready skill unpack, got: ${detectText}`);
-          return fauxAssistantMessage('Learned skill engine-yuris for script.ypf.');
+          return fauxAssistantMessage([fauxToolCall('vn_unpack', {}, { id: 'tc-main-unpack' })]);
         },
-      ]);
-
-      learnMainFaux.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('vn_detect', {}, { id: 'tc-main-detect-1' })]),
-        () =>
-          fauxAssistantMessage([
-            fauxToolCall(
-              'delegate_task',
-              { role: 'reverser', task: 'Analyze script.ypf and package its unpack/repack skill.' },
-              { id: 'tc-main-rev' }
-            ),
-          ]),
-        () => fauxAssistantMessage([fauxToolCall('vn_unpack', {}, { id: 'tc-main-unpack' })]),
         () =>
           fauxAssistantMessage([
             fauxToolCall('vn_classify', { unpacked: '.papercup/tmp/unpacked/script', out: '.papercup/data/build' }, { id: 'tc-main-classify' }),
@@ -784,11 +798,11 @@ async function runTests() {
       }
 
       assert(
-        !capturedReverserSystem.includes('EARLY_BLOCKER: CP932_VS_ZH_CN') &&
-          capturedReverserSystem.includes('PAPERCUP_CHAR_REMAP_PATH') &&
-          capturedReverserSystem.includes('vn_adapter_verify') &&
-          capturedReverserSystem.includes('vn_learn_skill'),
-        `Reverser system prompt should embed non-blocking v2/CP932 delta-patch reversing guidelines`
+        !capturedMainSystem.includes('EARLY_BLOCKER: CP932_VS_ZH_CN') &&
+          capturedMainSystem.includes('PAPERCUP_CHAR_REMAP_PATH') &&
+          capturedMainSystem.includes('vn_adapter_verify') &&
+          capturedMainSystem.includes('vn-reverse-engineering'),
+        `Main Agent system prompt should embed non-blocking v2/CP932 delta-patch reversing guidelines`
       );
       assert(
         learnEvents.some(
@@ -2102,6 +2116,8 @@ async function runTests() {
     fs.writeFileSync(path.join(tmpP2Ws, '.papercup', 'tmp', 'p2ypf', 'unpack.py'), p2UnpackPy, 'utf8');
     fs.writeFileSync(path.join(tmpP2Ws, '.papercup', 'tmp', 'p2ypf', 'repack.py'), p2RepackPy, 'utf8');
     fs.writeFileSync(path.join(tmpP2Ws, '.papercup', 'tmp', 'p2ypf', 'apply.py'), p2ApplyPy, 'utf8');
+    // Explicitly opt into legacy skill tools for this legacy unpack/repack/apply E2E test
+    process.env.PAPERCUP_LEGACY_TOOLS = '1';
 
     const p2Service = new AgentService(tmpP2Ws, { sessionMode: 'memory' });
     try {
@@ -2386,6 +2402,12 @@ async function runTests() {
       obs2Session._modelRuntime.hasConfiguredAuth = () => true;
 
       const obs2SubMgr = (obs2Service as any).subagentManager as SubagentManager;
+      obs2SubMgr.registerProfile({
+        name: 'research_probe',
+        description: 'Dynamic guarded research subagent for observability verification.',
+        systemPrompt: 'Inspect unknown archives and write research notes.',
+        allowedTools: ['read', 'write', 'edit', 'ls', 'bash'],
+      });
       const origObs2CreateSub = obs2SubMgr.createSubagentSession.bind(obs2SubMgr);
       obs2SubMgr.createSubagentSession = async (roleName, opts) => {
         const res = await origObs2CreateSub(roleName, opts);
@@ -2446,8 +2468,8 @@ async function runTests() {
       ]);
 
       obs2MainFaux.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Research demo archive layout' }, { id: 'tc-obs2-main-1' })]),
-        () => fauxAssistantMessage('reverser 已完成阶段性落盘。'),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Research demo archive layout' }, { id: 'tc-obs2-main-1' })]),
+        () => fauxAssistantMessage('research_probe 已完成阶段性落盘。'),
       ]);
 
       await obs2Service.executeTurn('研究未知封包');
@@ -2499,7 +2521,7 @@ async function runTests() {
           }),
       ]);
       obs2MainFaux.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Second research attempt' }, { id: 'tc-obs2-main-2' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Second research attempt' }, { id: 'tc-obs2-main-2' })]),
         () => fauxAssistantMessage('unreachable'),
       ]);
 
@@ -2787,6 +2809,8 @@ async function runTests() {
     const sysExport = path.join(sysRoot, 'pezip_game.patch');
     const sysVerifyDir = path.join(sysRoot, 'verify_repacked');
     fs.mkdirSync(sysWs, { recursive: true });
+    // Explicitly opt into legacy skill tools so main session can invoke vn_promote_skill after subagent creates skill
+    process.env.PAPERCUP_LEGACY_TOOLS = '1';
 
     const peZipService = new AgentService(sysWs, { sessionMode: 'memory' });
     try {
@@ -2833,6 +2857,12 @@ async function runTests() {
       tSess._modelRuntime.hasConfiguredAuth = () => true;
 
       const peZipSubMgr = (peZipService as any).subagentManager as SubagentManager;
+      peZipSubMgr.registerProfile({
+        name: 'post_unpack_analyst',
+        description: 'Dynamic guarded post-unpack analyst for PE+ZIP skill packaging test.',
+        systemPrompt: 'Inspect unpacked files for system/UI text and call vn_learn_skill when verified.',
+        allowedTools: ['read', 'write', 'edit', 'ls', 'find', 'bash', 'vn_detect', 'vn_learn_skill'],
+      });
       const origPeZipCreate = peZipSubMgr.createSubagentSession.bind(peZipSubMgr);
       peZipSubMgr.createSubagentSession = async (roleName, opts) => {
         const res = await origPeZipCreate(roleName, opts);
@@ -2840,7 +2870,7 @@ async function runTests() {
         (res.session as any).agent.state.model = subFaux.getModel();
         (res.session as any).agent.streamFunction = subFaux.streamSimple;
         (res.session as any)._modelRuntime.hasConfiguredAuth = () => true;
-        if (roleName === 'reverser') {
+        if (roleName === 'post_unpack_analyst') {
           const researchDir = path.join(sysWs, '.papercup', 'research', 'tyrano');
           const tmpSkillDir = path.join(sysWs, '.papercup', 'tmp', 'tyrano');
           fs.mkdirSync(researchDir, { recursive: true });
@@ -2913,14 +2943,10 @@ async function runTests() {
           subFaux.setResponses([
             (ctx) => {
               const sysMsg = ctx.messages.find((m: any) => m.role === 'system') as any;
-              const revPrompt = sysMsg ? getSystemMessageText(sysMsg) : String((res.session as any).agent.state.systemPrompt || '');
-              // Generic reverser contract assertions (no single-game file literals)
+              const subPrompt = sysMsg ? getSystemMessageText(sysMsg) : String((res.session as any).agent.state.systemPrompt || '');
               assert(
-                revPrompt.includes('vn-reverse-engineering') &&
-                  revPrompt.includes('vn_adapter_verify') &&
-                  revPrompt.includes('vn_learn_skill') &&
-                  revPrompt.includes('system/UI'),
-                `reverser prompt must instruct generic system/UI audit & v2/legacy skill packaging, got: ${revPrompt.slice(0, 400)}`
+                subPrompt.includes('vn_learn_skill') && subPrompt.includes('system/UI'),
+                `post_unpack_analyst prompt mismatch, got: ${subPrompt.slice(0, 400)}`
               );
               return fauxAssistantMessage([
                 fauxToolCall(
@@ -3007,7 +3033,7 @@ async function runTests() {
             fauxToolCall(
               'delegate_task',
               {
-                role: 'reverser',
+                role: 'post_unpack_analyst',
                 task: '审计已解包到 .papercup/tmp/unpacked/ 的引擎结构与系统文本，通过 vn_learn_skill(unpackedDir=".papercup/tmp/unpacked") 生成技能与指引。',
               },
               { id: 'tc-tyr-rev' }
@@ -3424,7 +3450,13 @@ async function runTests() {
       assert(qaIntRoleCheckerCalls === 2, `Expected circuit-breaker to stop after chunk 1 without running chunk 2, got ${qaIntRoleCheckerCalls}`);
       assert(fs.existsSync(path.join(qaIntWs, '.papercup', 'data', 'vn', 'post_qa_state.json')), 'Expected .papercup/data/vn/post_qa_state.json to exist');
 
-      // Re-run interrupted QA cleanly into interrupted status file, then simulate reverser subagent failure with artifacts + parent abort
+      // Re-run interrupted QA cleanly into interrupted status file, then simulate guarded subagent failure with artifacts + parent abort
+      qaIntSubMgr.registerProfile({
+        name: 'layout_inspector',
+        description: 'Dynamic guarded subagent for interruption recovery context test.',
+        systemPrompt: 'Inspect extra layout files and record notes.',
+        allowedTools: ['read', 'write', 'ls'],
+      });
       qaIntRoleCheckerCalls = 0;
       qaIntSubFaux.setResponses([
         // note: chunk 0 is already cached in post_qa_state.json so first call hits chunk 1 directly!
@@ -3443,7 +3475,7 @@ async function runTests() {
       let revResObserved: any = null;
       qaIntMainFaux.setResponses([
         () => fauxAssistantMessage([fauxToolCall('vn_post_qa_parallel', { batchMaxLines: 2, concurrency: 1 }, { id: 'tc-qi-qa-int' })]),
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Inspect extra layout' }, { id: 'tc-qi-rev' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'layout_inspector', task: 'Inspect extra layout' }, { id: 'tc-qi-rev' })]),
         (ctx) => {
           revResObserved = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-qi-rev') ?? null;
           return fauxAssistantMessage('', { stopReason: 'aborted', errorMessage: 'Request aborted' });
@@ -3494,7 +3526,7 @@ async function runTests() {
             : '';
           sawRecoveryContext = Boolean(
             recoveryMsg &&
-              recoveryText.includes('subagent=reverser') &&
+              recoveryText.includes('subagent=layout_inspector') &&
               recoveryText.includes('.papercup/research/demo/01-layout.md') &&
               recoveryText.includes('reviewed=1/3 pending=2')
           );
@@ -5698,6 +5730,12 @@ async function runTests() {
       mainSess26c.agent.streamFunction = mainFaux26c.streamSimple;
       mainSess26c._modelRuntime.hasConfiguredAuth = () => true;
       const subMgr26c = (svc26c as any).subagentManager as SubagentManager;
+      subMgr26c.registerProfile({
+        name: 'research_probe',
+        description: 'Dynamic guarded research subagent for pivot/budget/stall/resume tests.',
+        systemPrompt: 'Inspect workspace carefully and respect budgets.',
+        allowedTools: ['read', 'write', 'edit', 'ls', 'bash'],
+      });
       const origCreate26c = subMgr26c.createSubagentSession.bind(subMgr26c);
       let createCalls26c = 0;
       subMgr26c.createSubagentSession = async (roleName, opts) => {
@@ -5729,10 +5767,10 @@ async function runTests() {
       ]);
       let hardStopResultText = '';
       mainFaux26c.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Test pivot hard stop' }, { id: 'tc-26c-main-1' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Test pivot hard stop' }, { id: 'tc-26c-main-1' })]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-26c-main-1') as any;
-          assert(tr?.isError === true, `5th consecutive failure must hard-stop reverser: ${JSON.stringify(tr)}`);
+          assert(tr?.isError === true, `5th consecutive failure must hard-stop research_probe: ${JSON.stringify(tr)}`);
           hardStopResultText = String(tr?.content?.[0]?.text || '');
           assert(hardStopResultText.includes('硬熔断阈值'), `Expected hard-stop message, got: ${hardStopResultText}`);
           return fauxAssistantMessage('已收到硬熔断报告。');
@@ -5778,7 +5816,7 @@ async function runTests() {
         () => fauxAssistantMessage('should not reach after budget abort'),
       ]);
       mainFaux26c.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Test tool budget' }, { id: 'tc-26c-main-2' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Test tool budget' }, { id: 'tc-26c-main-2' })]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-26c-main-2') as any;
           const txt = String(tr?.content?.[0]?.text || '');
@@ -5809,7 +5847,7 @@ async function runTests() {
       tieredCalls.push(() => fauxAssistantMessage('should not reach after 10-call budget abort'));
       subFaux26c.setResponses(tieredCalls);
       mainFaux26c.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Test tiered budget notices' }, { id: 'tc-26c-main-3' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Test tiered budget notices' }, { id: 'tc-26c-main-3' })]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-26c-main-3') as any;
           const txt = String(tr?.content?.[0]?.text || '');
@@ -5831,16 +5869,12 @@ async function runTests() {
         `Expected 8/10 (remaining 2) budget warning on call 8/10, got: ${tieredObservations[8]}`
       );
       assert(
-        BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('heredoc') &&
-          BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('PIVOT REQUIRED') &&
-          BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('row["target"]') &&
-          BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('half-width katakana') &&
-          BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('lookup keys') &&
+        !('reverser' in BUILTIN_SUBAGENTS) &&
           PAPERCUP_SYSTEM_PROMPT.includes('harness') &&
           PAPERCUP_SYSTEM_PROMPT.includes('vn_promote_skill') &&
           PAPERCUP_SYSTEM_PROMPT.includes('全局依赖目录') &&
-          PAPERCUP_SYSTEM_PROMPT.includes('resumeTaskId'),
-        'Updated system prompts missing required generic reverser/main-agent guardrail clauses'
+          PAPERCUP_SYSTEM_PROMPT.includes('heredoc'),
+        'Updated system prompts missing required generic main-agent guardrail clauses'
       );
 
       // 无进展停滞熔断测试: max_reverser_stall_calls = 6 (写文件重置计数后再连续 6 次纯读/ls 触发熔断)
@@ -5873,7 +5907,7 @@ async function runTests() {
       let stallStopDetails: any = null;
       let stallStopText = '';
       mainFaux26c.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Test stall stop' }, { id: 'tc-26c-main-stall' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Test stall stop' }, { id: 'tc-26c-main-stall' })]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-26c-main-stall') as any;
           stallStopDetails = tr?.details ?? null;
@@ -5909,12 +5943,12 @@ async function runTests() {
       ]);
       let resumeId1 = '';
       mainFaux26c.setResponses([
-        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'reverser', task: 'Stage 0 probe task-alpha' }, { id: 'tc-26c-m-r1' })]),
+        () => fauxAssistantMessage([fauxToolCall('delegate_task', { role: 'research_probe', task: 'Stage 0 probe task-alpha' }, { id: 'tc-26c-m-r1' })]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-26c-m-r1') as any;
           assert(
             tr?.isError === true && tr?.details?.resumable === true && typeof tr?.details?.resumeTaskId === 'string',
-            `Turn 1 reverser should pause resumably, got: ${JSON.stringify(tr)}`
+            `Turn 1 research_probe should pause resumably, got: ${JSON.stringify(tr)}`
           );
           resumeId1 = tr.details.resumeTaskId;
           return fauxAssistantMessage('暂存恢复点');
@@ -5936,7 +5970,7 @@ async function runTests() {
       mainFaux26c.setResponses([
         () =>
           fauxAssistantMessage([
-            fauxToolCall('delegate_task', { role: 'reverser', resumeTaskId: resumeId1, task: '继续完成最后一步' }, { id: 'tc-26c-m-r2' }),
+            fauxToolCall('delegate_task', { role: 'research_probe', resumeTaskId: resumeId1, task: '继续完成最后一步' }, { id: 'tc-26c-m-r2' }),
           ]),
         (ctx) => {
           turn2Res = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-26c-m-r2') ?? null;
@@ -5952,8 +5986,10 @@ async function runTests() {
           turn2Res?.details?.resumedFromTaskId === resumeId1 &&
           turn2Res?.details?.resumeFallback === false &&
           turn2Res?.details?.resumable === true &&
-          String(turn2Res?.content?.[0]?.text || '').includes('[reverser_session'),
-        `Expected warm-cache reuse without recreating session, got createCalls=${createCalls26c}, hist=${turn2SawTurn1History}, res=${JSON.stringify(turn2Res)}`
+          typeof turn2Res?.details?.resumeTaskId === 'string' &&
+          !String(turn2Res?.content?.[0]?.text || '').includes('[reverser_session') &&
+          !String(turn2Res?.content?.[0]?.text || '').includes('[reverser_gatekeeper'),
+        `Expected warm-cache reuse without recreating session or legacy reverser notices, got createCalls=${createCalls26c}, hist=${turn2SawTurn1History}, res=${JSON.stringify(turn2Res)}`
       );
 
       // Turn 3: 失效/未知 resumeTaskId 优雅降级为新会话并前置提醒
@@ -5961,7 +5997,7 @@ async function runTests() {
       let turn3Res: any = null;
       subFaux26c.setResponses([
         (ctx) => {
-          turn3SawFallbackNote = JSON.stringify(ctx.messages).includes('subtask-reverser-expired-999 expired');
+          turn3SawFallbackNote = JSON.stringify(ctx.messages).includes('subtask-research_probe-expired-999 expired');
           return fauxAssistantMessage('已在新会话接续完成。');
         },
       ]);
@@ -5970,7 +6006,7 @@ async function runTests() {
           fauxAssistantMessage([
             fauxToolCall(
               'delegate_task',
-              { role: 'reverser', resumeTaskId: 'subtask-reverser-expired-999', task: '降级检查并完成' },
+              { role: 'research_probe', resumeTaskId: 'subtask-research_probe-expired-999', task: '降级检查并完成' },
               { id: 'tc-26c-m-r3' }
             ),
           ]),
@@ -6374,6 +6410,12 @@ async function runTests() {
       mainSess27._modelRuntime.hasConfiguredAuth = () => true;
 
       const subMgr27 = (svc27 as any).subagentManager as SubagentManager;
+      subMgr27.registerProfile({
+        name: 'research_probe',
+        description: 'Dynamic guarded research subagent for interactive chat & streaming tests.',
+        systemPrompt: 'Inspect workspace samples and answer follow-up questions.',
+        allowedTools: ['read', 'ls', 'bash'],
+      });
       const origCreate27 = subMgr27.createSubagentSession.bind(subMgr27);
       let createCalls27 = 0;
       subMgr27.createSubagentSession = async (roleName, opts) => {
@@ -6411,16 +6453,16 @@ async function runTests() {
       mainFaux27.setResponses([
         () =>
           fauxAssistantMessage([
-            fauxToolCall('delegate_task', { role: 'reverser', task: '请侦察样本目录并给出结构结论' }, { id: 'tc-27a-main' }),
+            fauxToolCall('delegate_task', { role: 'research_probe', task: '请侦察样本目录并给出结构结论' }, { id: 'tc-27a-main' }),
           ]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-27a-main') as any;
           taskId1 = String(tr?.details?.taskId || '');
           assert(taskId1.length > 0 && tr?.details?.resumable === true, `Expected valid resumable taskId1, got: ${JSON.stringify(tr)}`);
-          return fauxAssistantMessage('主代理已收到 Reverser 初步结构报告。');
+          return fauxAssistantMessage('主代理已收到子代理初步结构报告。');
         },
       ]);
-      await svc27.executeTurn('委派 reverser 检查结构');
+      await svc27.executeTurn('委派子代理检查结构');
 
       const sawThinkingDelta = streamDeltas27.some((d) => d.taskId === taskId1 && d.kind === 'thinking');
       const sawTextDelta = streamDeltas27.some((d) => d.taskId === taskId1 && d.kind === 'text');
@@ -7390,9 +7432,8 @@ async function runTests() {
 
     // 29e. Prompt regression guard: no Stage 0 CP932 hard stop anywhere
     assert(
-      !PAPERCUP_SYSTEM_PROMPT.includes('EARLY_BLOCKER: CP932_VS_ZH_CN') &&
-        !BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('EARLY_BLOCKER: CP932_VS_ZH_CN'),
-      'CP932 early blocker hard stop must be removed from prompts'
+      !PAPERCUP_SYSTEM_PROMPT.includes('EARLY_BLOCKER: CP932_VS_ZH_CN') && !('reverser' in BUILTIN_SUBAGENTS),
+      'CP932 early blocker hard stop must be removed from prompts and reverser must be removed from BUILTIN_SUBAGENTS'
     );
   });
 
@@ -7521,16 +7562,12 @@ async function runTests() {
 
     // 30f. Prompt constraint regression checks
     assert(
-      BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('Consumer-Side Addressing Verification') &&
-        BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('offset/pointer') &&
-        BUILTIN_SUBAGENTS.reverser.systemPrompt.includes('control_pattern'),
-      'Reverser prompt missing mandatory consumer-side addressing or control_pattern constraints'
-    );
-    assert(
-      PAPERCUP_SYSTEM_PROMPT.includes('崩溃/异常与“补丁未生效”故障排查铁律') &&
+      !('reverser' in BUILTIN_SUBAGENTS) &&
+        PAPERCUP_SYSTEM_PROMPT.includes('消费端寻址') &&
+        PAPERCUP_SYSTEM_PROMPT.includes('崩溃/异常与“补丁未生效”故障排查铁律') &&
         PAPERCUP_SYSTEM_PROMPT.includes('严禁手工调用 `unpack.py`') &&
         PAPERCUP_SYSTEM_PROMPT.includes('严禁通过 `bash` 启动或 `taskkill` 游戏'),
-      'Main system prompt missing crash-diagnosis or sandbox/process-guard constraints'
+      'Main system prompt missing crash-diagnosis, consumer-side addressing, or sandbox/process-guard constraints'
     );
   });
 
@@ -10212,7 +10249,13 @@ async function runTests() {
         `Expected turn_error to restore only earliest followUp, got: ${JSON.stringify(errEv35c)}`
       );
 
-      // 35d. Delegated subagent (reverser) live Steer + stall/failure reset (explicit budget preserved) + main session note
+      // 35d. Delegated guarded subagent live Steer + stall/failure reset (explicit budget preserved) + main session note
+      ((svc35 as any).subagentManager as SubagentManager).registerProfile({
+        name: 'research_probe',
+        description: 'Dynamic guarded research subagent for live steer test.',
+        systemPrompt: 'Inspect workspace structure carefully.',
+        allowedTools: ['read', 'ls', 'write', 'bash'],
+      });
       events35.length = 0;
       const tomlPath35d = path.join(ws35, 'papercup.toml');
       fs.writeFileSync(
@@ -10242,9 +10285,9 @@ async function runTests() {
           fauxAssistantMessage([
             fauxToolCall('read', { path: 'definitely_missing_sample_35d.bin' }, { id: 'tc-35d-fail-read' }),
           ]),
-        // Step 2: pause while user steers the running delegated reverser
+        // Step 2: pause while user steers the running delegated subagent
         async () => {
-          const runningTasks = svc35.listSubagentTasks().filter((t) => t.status === 'running' && t.role === 'reverser');
+          const runningTasks = svc35.listSubagentTasks().filter((t) => t.status === 'running' && t.role === 'research_probe');
           delegatedTaskId35d = runningTasks[0]?.taskId || '';
           const snapBefore = delegatedTaskId35d ? svc35.getSubagentTask(delegatedTaskId35d) : null;
           preSteerFailureCount = snapBefore?.consecutiveHypothesisFailures ?? 0;
@@ -10277,7 +10320,7 @@ async function runTests() {
       mainFaux35.setResponses([
         () =>
           fauxAssistantMessage([
-            fauxToolCall('delegate_task', { role: 'reverser', task: '分析样本结构' }, { id: 'tc-35d-del' }),
+            fauxToolCall('delegate_task', { role: 'research_probe', task: '分析样本结构' }, { id: 'tc-35d-del' }),
           ]),
         (ctx) => {
           const tr = ctx.messages.find((m) => m.role === 'toolResult' && (m as any).toolCallId === 'tc-35d-del') as any;
@@ -10290,7 +10333,7 @@ async function runTests() {
       ]);
 
       try {
-        const turn35dPromise = svc35.executeTurn('委派 reverser 分析封包');
+        const turn35dPromise = svc35.executeTurn('委派子代理分析封包');
         await subStep2Started35d;
         assert(
           delegatedTaskId35d.length > 0 && preSteerFailureCount >= 1 && preSteerStallCount >= 1 && preSteerMaxTools === 25,
@@ -11104,10 +11147,16 @@ async function runTests() {
       sess37.agent.streamFunction = mainFaux37.streamSimple;
       sess37._modelRuntime.hasConfiguredAuth = () => true;
 
-      // Capture subagent settingsManager & inject faux streams for translator and reverser
+      // Capture subagent settingsManager & inject faux streams for translator and interactive research_probe
       let translatorCompactionEnabledSeen: boolean | undefined;
-      let reverserFaux37: ReturnType<typeof createFauxCore> | null = null;
+      let interactiveSubFaux37: ReturnType<typeof createFauxCore> | null = null;
       const subMgr37 = (svc37 as any).subagentManager as SubagentManager;
+      subMgr37.registerProfile({
+        name: 'research_probe',
+        description: 'Dynamic guarded subagent for interactive compaction verification.',
+        systemPrompt: 'Inspect workspace files and maintain analysis summary.',
+        allowedTools: ['read', 'ls', 'write', 'bash'],
+      });
       const origCreateSub37 = subMgr37.createSubagentSession.bind(subMgr37);
       subMgr37.createSubagentSession = async (roleName, opts) => {
         const res = await origCreateSub37(roleName, opts);
@@ -11115,16 +11164,16 @@ async function runTests() {
           translatorCompactionEnabledSeen = (res.session as any).settingsManager?.getCompactionEnabled?.();
         }
         const subFaux = createFauxCore({
-          provider: roleName === 'reverser' ? 'faux-main-37' : `faux-sub-37-${roleName}`,
-          models: [{ id: roleName === 'reverser' ? 'main-37-1' : `sub-37-${roleName}`, reasoning: false }],
+          provider: roleName === 'research_probe' ? 'faux-main-37' : `faux-sub-37-${roleName}`,
+          models: [{ id: roleName === 'research_probe' ? 'main-37-1' : `sub-37-${roleName}`, reasoning: false }],
         });
         (res.session as any).agent.state.model = subFaux.getModel();
         (res.session as any).agent.streamFunction = subFaux.streamSimple;
         (res.session as any)._modelRuntime.hasConfiguredAuth = () => true;
         if (roleName === 'translator') {
           subFaux.setResponses([fauxAssistantMessage('{"id":"1","target":"你好"}')]);
-        } else if (roleName === 'reverser') {
-          reverserFaux37 = subFaux;
+        } else if (roleName === 'research_probe') {
+          interactiveSubFaux37 = subFaux;
           const longAnalysis = (tag: string) =>
             `${tag} 分析结论：` + '二进制偏移 0x0040 索引表结构与 XOR 密钥验证记录。'.repeat(320);
           subFaux.setResponses([
@@ -11132,8 +11181,8 @@ async function runTests() {
               fauxAssistantMessage([
                 fauxToolCall('read', { path: '.papercup/research/engine-demo/01-layout.md' }, { id: 'tc-rev-37-1' }),
               ]),
-            () => fauxAssistantMessage(longAnalysis('Reverser-Step1')),
-            () => fauxAssistantMessage('## Reverser Compaction Summary\n- Verified header offset 0x0040\n- Disproven XOR 0x55 hypothesis'),
+            () => fauxAssistantMessage(longAnalysis('Subagent-Step1')),
+            () => fauxAssistantMessage('## Subagent Compaction Summary\n- Verified header offset 0x0040\n- Disproven XOR 0x55 hypothesis'),
           ]);
         }
         return res;
@@ -11456,9 +11505,9 @@ async function runTests() {
       });
       assert(transCompactRes.status === 400, `Expected 400 compacting translator subagent, got ${transCompactRes.status}`);
 
-      // Interactive reverser task (kept hot in resumableSessions)
+      // Interactive subagent task (kept hot in resumableSessions)
       const revRun = await subMgr37.runSubagentWithMetrics(
-        'reverser',
+        'research_probe',
         padText('请分析 DEMO.pak 文件头并验证偏移结构'),
         {
           cwd: ws37,
@@ -11468,7 +11517,7 @@ async function runTests() {
           recordDiagnostics: true,
         }
       );
-      assert(revRun.resumable === true, 'Reverser session should remain hot/resumable after clean completion');
+      assert(revRun.resumable === true, 'Interactive subagent session should remain hot/resumable after clean completion');
 
       const compactionTokensBeforeSub = svc37.getSessionTokenUsage().breakdown.compaction.totalTokens;
       const revIdleCompactRes = await fetch(`${baseUrl37}/api/subagents/${encodeURIComponent(revRun.taskId)}/compact`, {
@@ -11476,20 +11525,20 @@ async function runTests() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ focus: '保留二进制头偏移' }),
       });
-      assert(revIdleCompactRes.status === 200, `Expected 200 for idle reverser compact, got ${revIdleCompactRes.status}`);
+      assert(revIdleCompactRes.status === 200, `Expected 200 for idle subagent compact, got ${revIdleCompactRes.status}`);
       const revIdleCompactJson = await revIdleCompactRes.json();
       assert(
         revIdleCompactJson.ok === true &&
           revIdleCompactJson.status === 'compacted' &&
           revIdleCompactJson.taskId === revRun.taskId &&
-          revIdleCompactJson.result?.summary?.includes('Reverser Compaction Summary') &&
+          revIdleCompactJson.result?.summary?.includes('Subagent Compaction Summary') &&
           revIdleCompactJson.result?.checkpointPath?.startsWith('.papercup/tmp/diagnostics/compactions/'),
-        `Unexpected idle reverser compact response: ${JSON.stringify(revIdleCompactJson)}`
+        `Unexpected idle subagent compact response: ${JSON.stringify(revIdleCompactJson)}`
       );
 
       const revSnapAfterIdle = await (await fetch(`${baseUrl37}/api/subagents/tasks/${encodeURIComponent(revRun.taskId)}`)).json();
       const expectedRevTrigger37 = revSnapAfterIdle.contextUsage?.contextWindow
-        ? computeCompactionThresholds(revSnapAfterIdle.contextUsage.contextWindow, 'reverser').triggerTokens
+        ? computeCompactionThresholds(revSnapAfterIdle.contextUsage.contextWindow, 'subagent').triggerTokens
         : undefined;
       assert(
         revSnapAfterIdle.compactionCount === 1 &&
@@ -11504,7 +11553,7 @@ async function runTests() {
               m.compaction?.reason === 'manual' &&
               m.compaction?.focus === '保留二进制头偏移'
           ),
-        `Expected updated compactionCount, contextUsage (with reverser triggerTokens=${String(expectedRevTrigger37)}) & compaction divider on reverser snapshot: ${JSON.stringify({ compactionCount: revSnapAfterIdle.compactionCount, contextUsage: revSnapAfterIdle.contextUsage, msgRoles: revSnapAfterIdle.messages?.map((m: any) => m.role) })}`
+        `Expected updated compactionCount, contextUsage (with subagent triggerTokens=${String(expectedRevTrigger37)}) & compaction divider on subagent snapshot: ${JSON.stringify({ compactionCount: revSnapAfterIdle.compactionCount, contextUsage: revSnapAfterIdle.contextUsage, msgRoles: revSnapAfterIdle.messages?.map((m: any) => m.role) })}`
       );
       const compactionTokensAfterSub = svc37.getSessionTokenUsage().breakdown.compaction.totalTokens;
       assert(
@@ -11512,20 +11561,20 @@ async function runTests() {
         `Expected subagent compaction usage forwarded into main breakdown.compaction (${compactionTokensBeforeSub} -> ${compactionTokensAfterSub})`
       );
 
-      // Running-queued compaction on interactive reverser via direct subagent message
-      assert(reverserFaux37 !== null, 'Expected reverser faux handle');
+      // Running-queued compaction on interactive subagent via direct subagent message
+      assert(interactiveSubFaux37 !== null, 'Expected interactive subagent faux handle');
       let notifyRevRunning!: () => void;
       const revRunningStarted = new Promise<void>((r) => (notifyRevRunning = r));
       let releaseRevRunning!: () => void;
       const revRunningGate = new Promise<void>((r) => (releaseRevRunning = r));
-      reverserFaux37!.setResponses([
+      interactiveSubFaux37!.setResponses([
         async () => {
           notifyRevRunning();
           await revRunningGate;
-          return fauxAssistantMessage(padText('Reverser 第二轮直接对话回复'));
+          return fauxAssistantMessage(padText('Subagent 第二轮直接对话回复'));
         },
-        () => fauxAssistantMessage('## Reverser Queued Compaction Summary\n- Confirmed round-trip unpack/repack script'),
-        () => fauxAssistantMessage('## Reverser Queued Split-Turn Context\n- Confirmed round-trip unpack/repack script'),
+        () => fauxAssistantMessage('## Subagent Queued Compaction Summary\n- Confirmed round-trip unpack/repack script'),
+        () => fauxAssistantMessage('## Subagent Queued Split-Turn Context\n- Confirmed round-trip unpack/repack script'),
       ]);
 
       const directMsgRes = await fetch(`${baseUrl37}/api/subagents/tasks/${encodeURIComponent(revRun.taskId)}/message`, {
@@ -12825,7 +12874,13 @@ async function runTests() {
         `Main contextUsage must deduct 10K reasoning (37K->27K) & add CJK-accurate trailing (${expectedTrailing41}) without context_edit, got: ${JSON.stringify(ctxMainReal)} (prev=${JSON.stringify(ctxMain41)})`
       );
 
-      // --- 41d & 41f (subagent-manager): normalizeUsageRecord totalTokens invariant & reverser reasoning-deducted contextUsage ---
+      // --- 41d & 41f (subagent-manager): normalizeUsageRecord totalTokens invariant & interactive subagent reasoning-deducted contextUsage ---
+      subMgr41.registerProfile({
+        name: 'research_probe',
+        description: 'Dynamic guarded subagent for reasoning-deducted contextUsage verification.',
+        systemPrompt: 'Inspect workspace headers.',
+        allowedTools: ['read', 'ls', 'bash'],
+      });
       subMgr41.createSubagentSession = async (roleName, opts) => {
         const res = await origCreateSub41(roleName, opts);
         const subModel = subFaux41.getModel();
@@ -12861,7 +12916,7 @@ async function runTests() {
         };
         return res;
       };
-      const revRun41 = await subMgr41.runSubagentWithMetrics('reverser', 'Header check', {
+      const revRun41 = await subMgr41.runSubagentWithMetrics('research_probe', 'Header check', {
         cwd: ws41,
         model: model41,
         modelRuntime: sess41._modelRuntime,
@@ -12872,8 +12927,8 @@ async function runTests() {
       assert(
         revSnap41?.contextUsage &&
           revSnap41.contextUsage.tokens === 16_000 &&
-          revSnap41.contextUsage.triggerTokens === computeCompactionThresholds(revSnap41.contextUsage.contextWindow, 'reverser').triggerTokens,
-        `Reverser contextUsage must deduct 8K reasoning (24K->16K) without context_edit & expose reverser triggerTokens, got: ${JSON.stringify(revSnap41?.contextUsage)}`
+          revSnap41.contextUsage.triggerTokens === computeCompactionThresholds(revSnap41.contextUsage.contextWindow, 'subagent').triggerTokens,
+        `Interactive subagent contextUsage must deduct 8K reasoning (24K->16K) without context_edit & expose subagent triggerTokens, got: ${JSON.stringify(revSnap41?.contextUsage)}`
       );
 
       // Verify subagent normalizeUsageRecord enforces totalTokens >= componentTotal
@@ -13606,6 +13661,186 @@ async function runTests() {
       svc42.off('agent_event', onLiveEvent42);
       await svc42.stopLiveSmoke().catch(() => {});
       (svc42 as any).disposeCurrentSessionState?.(true);
+    }
+  });
+
+  console.log('\n43. Verifying GET/POST /api/config/subagents defaults, validation, partial persistence, resets, SSE event & workspace overrides...');
+  await withIsolatedHomeAndEnv('papercup-subagents-http-', async ({ ws: ws43, home: homeRoot43 }) => {
+    const home43 = path.join(homeRoot43, '.papercup');
+    let svc43Mem: AgentService | null = null;
+    let svc43Persist: AgentService | null = null;
+    let svc43Reload: AgentService | null = null;
+    try {
+      // 43a. Memory mode: defaults & roleDefaults, 400 validation, partial update, reset via null/""/"default", zero disk leak
+      svc43Mem = new AgentService(ws43, { sessionMode: 'memory' });
+      const router43Mem = createApiRouter(svc43Mem);
+      const sseEvents43: any[] = [];
+      const onSubCfgEvent = (ev: any) => {
+        if (ev?.type === 'subagent_models_config_updated') sseEvents43.push(ev.data);
+      };
+      svc43Mem.on('agent_event', onSubCfgEvent);
+
+      const defRes = await router43Mem.request('/api/config/subagents');
+      assert(defRes.status === 200, `Expected 200 from GET /api/config/subagents, got ${defRes.status}`);
+      const defBody = await defRes.json();
+      assert(
+        defBody.workspaceOverride === null &&
+          defBody.global?.roles?.translator?.model === '' &&
+          defBody.global?.roles?.translator?.thinkingLevel === 'default' &&
+          defBody.global?.roles?.['role-checker']?.model === '' &&
+          defBody.global?.roles?.['role-checker']?.thinkingLevel === 'default' &&
+          defBody.global?.roles?.['scene-summarizer']?.model === '' &&
+          defBody.global?.roles?.['scene-summarizer']?.thinkingLevel === 'default' &&
+          defBody.global?.roles?.['story-analyst']?.model === '' &&
+          defBody.global?.roles?.['story-analyst']?.thinkingLevel === 'default' &&
+          defBody.global?.roles?.custom?.model === '' &&
+          defBody.global?.roles?.custom?.thinkingLevel === 'default' &&
+          defBody.roleDefaults?.translator?.defaultThinkingLevel === 'off' &&
+          defBody.roleDefaults?.translator?.fallbackModelSource === 'main' &&
+          defBody.roleDefaults?.['role-checker']?.defaultThinkingLevel === 'low' &&
+          defBody.roleDefaults?.['role-checker']?.fallbackModelSource === 'qa_enhance_or_main' &&
+          defBody.roleDefaults?.['scene-summarizer']?.defaultThinkingLevel === 'low' &&
+          defBody.roleDefaults?.['scene-summarizer']?.fallbackModelSource === 'qa_enhance_or_main' &&
+          defBody.roleDefaults?.['story-analyst']?.defaultThinkingLevel === 'max' &&
+          defBody.roleDefaults?.['story-analyst']?.fallbackModelSource === 'qa_enhance_or_main' &&
+          defBody.roleDefaults?.custom?.defaultThinkingLevel === null &&
+          defBody.roleDefaults?.custom?.fallbackModelSource === 'main',
+        `Unexpected default /api/config/subagents payload: ${JSON.stringify(defBody)}`
+      );
+
+      // Malformed payloads -> 400
+      for (const badBody of [
+        'not-json',
+        JSON.stringify([1, 2]),
+        JSON.stringify({}),
+        JSON.stringify({ roles: [] }),
+        JSON.stringify({ roles: { invalidRole: { model: 'openai/gpt-5' } } }),
+        JSON.stringify({ roles: { translator: null } }),
+        JSON.stringify({ roles: { translator: { model: 123 } } }),
+        JSON.stringify({ roles: { 'story-analyst': { thinkingLevel: 'extreme' } } }),
+      ]) {
+        const badRes = await router43Mem.request('/api/config/subagents', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: badBody,
+        });
+        assert(badRes.status === 400, `Expected 400 for malformed /api/config/subagents payload ${badBody}, got ${badRes.status}`);
+      }
+
+      // Partial update in memory mode preserves untouched roles, emits SSE, and does NOT write global file
+      const memSave1 = await router43Mem.request('/api/config/subagents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roles: {
+            translator: { model: 'deepseek/deepseek-chat', thinkingLevel: 'low' },
+            'story-analyst': { model: 'anthropic/claude-opus-4-6', thinkingLevel: 'xhigh' },
+          },
+        }),
+      });
+      assert(memSave1.status === 200, `Expected 200 from POST /api/config/subagents, got ${memSave1.status}`);
+      const memBody1 = await memSave1.json();
+      assert(
+        memBody1.ok === true &&
+          memBody1.global?.roles?.translator?.model === 'deepseek/deepseek-chat' &&
+          memBody1.global?.roles?.translator?.thinkingLevel === 'low' &&
+          memBody1.global?.roles?.['story-analyst']?.model === 'anthropic/claude-opus-4-6' &&
+          memBody1.global?.roles?.['story-analyst']?.thinkingLevel === 'xhigh' &&
+          memBody1.global?.roles?.['role-checker']?.model === '' &&
+          sseEvents43.length === 1 &&
+          sseEvents43[0]?.effective?.roles?.translator?.model === 'deepseek/deepseek-chat',
+        `Unexpected memory-mode partial update result: ${JSON.stringify(memBody1)}`
+      );
+      assert(
+        !fs.existsSync(path.join(home43, 'subagent-models.json')),
+        'memory sessionMode must NOT persist subagent-models.json to global home dir'
+      );
+
+      // Reset via null / "" / "default" while preserving other roles
+      const memReset = await router43Mem.request('/api/config/subagents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roles: {
+            translator: { model: null, thinkingLevel: 'default' },
+            'story-analyst': { model: '', thinkingLevel: null },
+          },
+        }),
+      });
+      assert(memReset.status === 200, `Expected 200 on reset POST, got ${memReset.status}`);
+      const memResetBody = await memReset.json();
+      assert(
+        memResetBody.ok === true &&
+          memResetBody.effective?.roles?.translator?.model === '' &&
+          memResetBody.effective?.roles?.translator?.thinkingLevel === 'default' &&
+          memResetBody.effective?.roles?.['story-analyst']?.model === '' &&
+          memResetBody.effective?.roles?.['story-analyst']?.thinkingLevel === 'default',
+        `Expected null/""/"default" reset to restore defaults: ${JSON.stringify(memResetBody)}`
+      );
+      svc43Mem.off('agent_event', onSubCfgEvent);
+      (svc43Mem as any).disposeCurrentSessionState?.(true);
+      svc43Mem = null;
+
+      // 43b. Persist mode: global persistence across AgentService restart + papercup.toml kebab & snake_case overrides
+      svc43Persist = new AgentService(ws43, { sessionMode: 'persist' });
+      const router43Persist = createApiRouter(svc43Persist);
+      const persistSave = await router43Persist.request('/api/config/subagents', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          roles: {
+            'role-checker': { model: 'openai/gpt-4o-mini', thinkingLevel: 'medium' },
+            'story-analyst': { model: 'anthropic/claude-opus-4-6', thinkingLevel: 'high' },
+          },
+        }),
+      });
+      assert(persistSave.status === 200, `Expected 200 from persist POST, got ${persistSave.status}`);
+      assert(
+        fs.existsSync(path.join(home43, 'subagent-models.json')),
+        'persist sessionMode must write subagent-models.json to global home dir'
+      );
+      (svc43Persist as any).disposeCurrentSessionState?.(true);
+      svc43Persist = null;
+
+      fs.writeFileSync(
+        path.join(ws43, 'papercup.toml'),
+        [
+          '[vn.subagents.role-checker]',
+          'model = "google/gemini-2.5-flash"',
+          'thinking_level = "low"',
+          '',
+          '[vn.subagents.story_analyst]',
+          'thinking_level = "max"',
+          '',
+        ].join('\n'),
+        'utf8'
+      );
+
+      svc43Reload = new AgentService(ws43, { sessionMode: 'persist' });
+      const router43Reload = createApiRouter(svc43Reload);
+      const reloadRes = await router43Reload.request('/api/config/subagents');
+      assert(reloadRes.status === 200, `Expected 200 after persist reload, got ${reloadRes.status}`);
+      const reloadBody = await reloadRes.json();
+      assert(
+        reloadBody.global?.roles?.['role-checker']?.model === 'openai/gpt-4o-mini' &&
+          reloadBody.global?.roles?.['role-checker']?.thinkingLevel === 'medium' &&
+          reloadBody.global?.roles?.['story-analyst']?.model === 'anthropic/claude-opus-4-6' &&
+          reloadBody.global?.roles?.['story-analyst']?.thinkingLevel === 'high' &&
+          reloadBody.workspaceOverride?.['role-checker']?.model === 'google/gemini-2.5-flash' &&
+          reloadBody.workspaceOverride?.['role-checker']?.thinkingLevel === 'low' &&
+          reloadBody.workspaceOverride?.['story-analyst']?.thinkingLevel === 'max' &&
+          reloadBody.effective?.roles?.['role-checker']?.model === 'google/gemini-2.5-flash' &&
+          reloadBody.effective?.roles?.['role-checker']?.thinkingLevel === 'low' &&
+          reloadBody.effective?.roles?.['story-analyst']?.model === 'anthropic/claude-opus-4-6' &&
+          reloadBody.effective?.roles?.['story-analyst']?.thinkingLevel === 'max',
+        `Unexpected reloaded + workspace-overridden /api/config/subagents state: ${JSON.stringify(reloadBody)}`
+      );
+
+      console.log('Step 43 passed (GET/POST /api/config/subagents defaults, roleDefaults, 400 validation, partial update, null/""/"default" resets, SSE event, persist reload & papercup.toml kebab+snake_case overrides).');
+    } finally {
+      (svc43Mem as any)?.disposeCurrentSessionState?.(true);
+      (svc43Persist as any)?.disposeCurrentSessionState?.(true);
+      (svc43Reload as any)?.disposeCurrentSessionState?.(true);
     }
   });
 

@@ -15,7 +15,12 @@ import { promisify } from 'node:util';
 import { config } from '../config.js';
 import { sha256Hex, staysInside } from './archives.js';
 import type { TrackName } from './classify.js';
-import { buildInstallBatchScripts, type PatchArtifactEntry } from './patch.js';
+import {
+  buildInstallBatchScripts,
+  mergeLocalizedUiAssetsIntoPatchDir,
+  mergePatchedFontsIntoPatchDir,
+  type PatchArtifactEntry,
+} from './patch.js';
 import { isSymlinkPath, realpathSafe } from './profile.js';
 
 const execFileAsync = promisify(execFile);
@@ -562,7 +567,7 @@ export function detectUnityProject(workspace: string): UnityDetectionResult | nu
     tier = 'encrypted_manual_triage';
     triageSummary = il2cppMetadataEncrypted
       ? '检测到 IL2CPP global-metadata.dat 非标准魔数（已加密/混淆），严禁盲目全量反汇编 GameAssembly.dll；请先经 vn_re_trace 或人工分析确认解密点或转用运行时文本拦截。'
-      : `检测到 ${suspiciousEncryptedBundles.length} 个非 UnityFS 加密 AssetBundle，请先核验自定义封包头或由 reverser 定位解密逻辑。`;
+      : `检测到 ${suspiciousEncryptedBundles.length} 个非 UnityFS 加密 AssetBundle，请先核验自定义封包头或通过逆向工具定位解密逻辑。`;
   } else if (
     plainUnityFsBundles.length > 0 ||
     fs.existsSync(path.join(dataAbs, 'resources.assets')) ||
@@ -1351,6 +1356,15 @@ export function buildUnityLoosePatch(
 
   if (artifacts.length === 0) {
     throw new Error('没有检测到发生变化的 Unity 外置剧本条目，拒绝生成空补丁。');
+  }
+
+  const addedFonts = mergePatchedFontsIntoPatchDir(ws, absOut, artifacts);
+  if (addedFonts.length > 0) {
+    artifacts.push(...addedFonts);
+  }
+  const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, absOut, artifacts);
+  if (addedUiAssets.length > 0) {
+    artifacts.push(...addedUiAssets);
   }
 
   const createdAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');

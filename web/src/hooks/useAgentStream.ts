@@ -9,6 +9,7 @@ import {
   getWorkspaceStreamUrl,
   LiveSmokeState,
   ModelsState,
+  normalizeWorkspaceKey,
   PendingQueueState,
   QueuedCompactionInfo,
   QueuedMessageMode,
@@ -139,6 +140,30 @@ export function parseSseJson<T = any>(raw: unknown): T | null {
   }
 }
 
+export function computeSessionHistoryFingerprint(state: SessionHistoryState): string {
+  const msgs = Array.isArray(state.messages) ? state.messages : [];
+  const first = msgs[0];
+  const last = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
+  const lastTools = Array.isArray(last?.tools) ? last.tools : [];
+  const lastTool = lastTools.length > 0 ? lastTools[lastTools.length - 1] : undefined;
+  return [
+    normalizeWorkspaceKey(state.workspace),
+    state.sessionId ?? '',
+    msgs.length,
+    first?.id ?? '',
+    last?.id ?? '',
+    last?.content?.length ?? 0,
+    last?.thinking?.length ?? 0,
+    lastTools.length,
+    lastTool ? (lastTool.result !== undefined && lastTool.result !== null ? 1 : 0) : 0,
+    state.isRunning ? 1 : 0,
+    state.isCompacting ? 1 : 0,
+    state.tokenUsage?.total?.totalTokens ?? -1,
+    Array.isArray(state.subagentTasks) ? state.subagentTasks.length : 0,
+    Array.isArray(state.chatForms) ? state.chatForms.length : 0,
+  ].join('|');
+}
+
 export function upsertSubagentTaskList(
   prev: SubagentTaskSummary[],
   incoming: SubagentTaskSummary
@@ -194,6 +219,8 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   const segmentCommittedInTurnRef = useRef(false);
   const isStreamingRef = useRef(false);
   const activeSessionIdRef = useRef<string | null>(null);
+  const lastHydratedWorkspaceRef = useRef<string | null>(null);
+  const lastHydratedFingerprintRef = useRef<string | null>(null);
   const hasOpenedSseRef = useRef(false);
   const msgSeqRef = useRef(0);
   const subagentStreamListenersRef = useRef<Set<(ev: SubagentStreamDeltaEvent) => void>>(new Set());
@@ -272,24 +299,37 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       return undefined;
     }
 
+    let disposed = false;
+    const boundWsKey = normalizeWorkspaceKey(boundWorkspace);
+    const alreadyHydratedForWorkspace =
+      Boolean(boundWsKey) && lastHydratedWorkspaceRef.current === boundWsKey;
+
     hasOpenedSseRef.current = false;
-    isStreamingRef.current = false;
-    turnErroredRef.current = false;
-    segmentCommittedInTurnRef.current = false;
-    activeSessionIdRef.current = null;
-    setIsStreaming(false);
-    setIsThinking(false);
-    setIsCompacting(false);
-    setQueuedCompaction(null);
-    setPendingQueue(EMPTY_QUEUE);
-    setActiveDirectSubagentTaskId(null);
-    setSubagentTasks([]);
-    setChatForms({});
-    resetStreaming();
+    // Always clear previous workspace's cached SSE session snapshots so they can never overwrite the new workspace
+    setLatestSessionState(null);
+    setLatestSessionsList(null);
+
+    if (!alreadyHydratedForWorkspace) {
+      isStreamingRef.current = false;
+      turnErroredRef.current = false;
+      segmentCommittedInTurnRef.current = false;
+      activeSessionIdRef.current = null;
+      lastHydratedFingerprintRef.current = null;
+      setIsStreaming(false);
+      setIsThinking(false);
+      setIsCompacting(false);
+      setQueuedCompaction(null);
+      setPendingQueue(EMPTY_QUEUE);
+      setActiveDirectSubagentTaskId(null);
+      setSubagentTasks([]);
+      setChatForms({});
+      resetStreaming();
+    }
 
     const es = new EventSource(getWorkspaceStreamUrl(boundWorkspace));
 
     es.onopen = () => {
+      if (disposed) return;
       if (hasOpenedSseRef.current) {
         onReconnectRef.current?.();
       } else {
@@ -298,6 +338,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     };
 
     es.addEventListener('workspaces_status', (e) => {
+      if (disposed) return;
       const data = parseSseJson<WorkspaceState>(e.data);
       if (data && typeof data.active === 'string') {
         onWorkspacesStatusRef.current?.(data);
@@ -305,6 +346,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     });
 
     es.addEventListener('sync_state', (e) => {
+      if (disposed) return;
       const data = parseSseJson(e.data);
       if (!data) return;
       if ('sessionId' in data) {
@@ -376,6 +418,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
         ) {
           segmentCommittedInTurnRef.current = true;
         }
+        lastHydratedFingerprintRef.current = null;
         setMessages((prev) => appendCompactionMessageIfMissing(prev, result));
       }
       if (data) {
@@ -417,6 +460,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
         const committed = data?.message as ChatMessage | undefined;
         if (committed && committed.role === 'assistant') {
           segmentCommittedInTurnRef.current = true;
+          lastHydratedFingerprintRef.current = null;
           setMessages((prev) =>
             prev.some((m) => m.id === committed.id) ? prev : [...prev, committed]
           );
@@ -434,6 +478,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
         const injected = data?.message as ChatMessage | undefined;
         if (injected && injected.role === 'user' && (injected.content || injected.images?.length)) {
           segmentCommittedInTurnRef.current = false;
+          lastHydratedFingerprintRef.current = null;
           setMessages((prev) =>
             prev.some((m) => m.id === injected.id) ? prev : [...prev, injected]
           );
@@ -655,35 +700,54 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     });
 
     es.addEventListener('session_changed', (e) => {
+      if (disposed) return;
       const data = parseSseJson<SessionHistoryState>(e.data);
       if (!data) return;
+      if (data.workspace && boundWsKey && normalizeWorkspaceKey(data.workspace) !== boundWsKey) {
+        return;
+      }
+      const fp = computeSessionHistoryFingerprint(data);
+      const isDuplicate = fp === lastHydratedFingerprintRef.current;
       turnErroredRef.current = false;
       segmentCommittedInTurnRef.current = false;
       isStreamingRef.current = Boolean(data.isRunning);
       activeSessionIdRef.current = data.sessionId ?? null;
-      setIsStreaming(Boolean(data.isRunning));
-      setIsThinking(Boolean(data.activeTurn?.isThinking));
-      setIsCompacting(Boolean(data.isCompacting));
-      setQueuedCompaction(data.queuedCompaction ?? null);
-      setActiveDirectSubagentTaskId(data.activeDirectSubagentTaskId ?? null);
-      if (Array.isArray(data.subagentTasks)) {
-        setSubagentTasks(data.subagentTasks.slice(0, MAX_SUBAGENT_TASKS));
+      if (data.workspace) {
+        lastHydratedWorkspaceRef.current = normalizeWorkspaceKey(data.workspace);
       }
-      if (data.tokenUsage) {
-        setTokenUsage(data.tokenUsage);
-      }
-      if (data.pendingQueue) {
-        setPendingQueue(normalizeQueueState(data.pendingQueue));
-      } else {
-        setPendingQueue(EMPTY_QUEUE);
-      }
-      if (data.isRunning && data.activeTurn) {
-        applyActiveTurnSnapshot(data.activeTurn);
-      } else {
-        resetStreaming();
-      }
-      if (Array.isArray(data.messages)) {
-        setMessages(data.messages);
+      if (!isDuplicate) {
+        lastHydratedFingerprintRef.current = fp;
+        setIsStreaming(Boolean(data.isRunning));
+        setIsThinking(Boolean(data.activeTurn?.isThinking));
+        setIsCompacting(Boolean(data.isCompacting));
+        setQueuedCompaction(data.queuedCompaction ?? null);
+        setActiveDirectSubagentTaskId(data.activeDirectSubagentTaskId ?? null);
+        if (Array.isArray(data.subagentTasks)) {
+          setSubagentTasks(data.subagentTasks.slice(0, MAX_SUBAGENT_TASKS));
+        }
+        if (data.tokenUsage) {
+          setTokenUsage(data.tokenUsage);
+        }
+        if (Array.isArray(data.chatForms)) {
+          const nextForms: Record<string, ChatFormRecord> = {};
+          for (const f of data.chatForms) {
+            if (f?.formId) nextForms[f.formId] = f;
+          }
+          setChatForms(nextForms);
+        }
+        if (data.pendingQueue) {
+          setPendingQueue(normalizeQueueState(data.pendingQueue));
+        } else {
+          setPendingQueue(EMPTY_QUEUE);
+        }
+        if (data.isRunning && data.activeTurn) {
+          applyActiveTurnSnapshot(data.activeTurn);
+        } else {
+          resetStreaming();
+        }
+        if (Array.isArray(data.messages)) {
+          setMessages(data.messages);
+        }
       }
       if (Array.isArray(data.sessions)) {
         setLatestSessionState(data);
@@ -691,6 +755,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     });
 
     es.addEventListener('sessions_updated', (e) => {
+      if (disposed) return;
       const data = parseSseJson<{ sessionId?: unknown; sessions?: SessionSummary[] }>(e.data);
       if (data && Array.isArray(data.sessions)) {
         const sid = typeof data.sessionId === 'string' ? data.sessionId : null;
@@ -705,6 +770,8 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     });
 
     es.addEventListener('session_reset', (e) => {
+      if (disposed) return;
+      lastHydratedFingerprintRef.current = null;
       turnErroredRef.current = false;
       segmentCommittedInTurnRef.current = false;
       isStreamingRef.current = false;
@@ -903,6 +970,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
           : '已中止任务。'
         : finalResponse || '已完成任务。';
 
+      lastHydratedFingerprintRef.current = null;
       setMessages((prev) => [
         ...prev,
         {
@@ -935,6 +1003,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       const errNotice = `执行出错: ${data?.message || '未知错误'}`;
       const content = finalResponse ? `${finalResponse}\n\n${errNotice}` : errNotice;
 
+      lastHydratedFingerprintRef.current = null;
       setMessages((prev) => [
         ...prev,
         {
@@ -952,6 +1021,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     });
 
     return () => {
+      disposed = true;
       es.close();
     };
   }, [boundWorkspace, applyActiveTurnSnapshot, resetStreaming]);
@@ -959,6 +1029,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   const addUserMessage = useCallback(
     (prompt: string, images?: ChatImageAttachment[]): string => {
       const id = nextId();
+      lastHydratedFingerprintRef.current = null;
       setMessages((prev) => [
         ...prev,
         {
@@ -975,10 +1046,12 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   );
 
   const removeMessage = useCallback((id: string) => {
+    lastHydratedFingerprintRef.current = null;
     setMessages((prev) => prev.filter((m) => m.id !== id));
   }, []);
 
   const addErrorMessage = useCallback((message: string) => {
+    lastHydratedFingerprintRef.current = null;
     setMessages((prev) => [
       ...prev,
       {
@@ -992,12 +1065,41 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   }, []);
 
   const hydrateMessages = useCallback((history: ChatMessage[]) => {
+    lastHydratedFingerprintRef.current = null;
     setMessages(history);
   }, []);
+
+  const clearSessionForSwitch = useCallback(() => {
+    lastHydratedFingerprintRef.current = null;
+    lastHydratedWorkspaceRef.current = null;
+    activeSessionIdRef.current = null;
+    isStreamingRef.current = false;
+    turnErroredRef.current = false;
+    segmentCommittedInTurnRef.current = false;
+    setMessages([]);
+    setIsStreaming(false);
+    setIsThinking(false);
+    setIsCompacting(false);
+    setQueuedCompaction(null);
+    setPendingQueue(EMPTY_QUEUE);
+    setActiveDirectSubagentTaskId(null);
+    setSubagentTasks([]);
+    setChatForms({});
+    setTokenUsage(null);
+    resetStreaming();
+  }, [resetStreaming]);
 
   const hydrateSessionState = useCallback(
     (state: SessionHistoryState) => {
       activeSessionIdRef.current = state.sessionId ?? null;
+      if (state.workspace) {
+        lastHydratedWorkspaceRef.current = normalizeWorkspaceKey(state.workspace);
+      }
+      const fp = computeSessionHistoryFingerprint(state);
+      if (fp === lastHydratedFingerprintRef.current) {
+        return;
+      }
+      lastHydratedFingerprintRef.current = fp;
       setMessages(state.messages || []);
       if (Array.isArray(state.subagentTasks)) {
         setSubagentTasks(state.subagentTasks.slice(0, MAX_SUBAGENT_TASKS));
@@ -1109,6 +1211,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     appendCompactionResult,
     hydrateMessages,
     hydrateSessionState,
+    clearSessionForSwitch,
     subscribeSubagentStream,
     subscribeSubagentQueue,
     subscribeSubagentQueueRestored,

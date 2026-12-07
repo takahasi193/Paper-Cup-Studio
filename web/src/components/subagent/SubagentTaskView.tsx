@@ -99,12 +99,14 @@ const supportsFieldSizing =
 
 function roleDisplayName(role?: string | null): string {
   switch (role) {
-    case 'reverser':
-      return 'Reverser 逆向工程师';
     case 'role-checker':
       return 'Role Checker 审校专家';
     case 'translator':
       return 'Translator 批量译员';
+    case 'scene-summarizer':
+      return 'Scene Summarizer 剧情摘要';
+    case 'story-analyst':
+      return 'Story Analyst 剧情与人设分析';
     default:
       return role || 'Subagent';
   }
@@ -112,12 +114,14 @@ function roleDisplayName(role?: string | null): string {
 
 function roleAssistantLabel(role?: string | null): string {
   switch (role) {
-    case 'reverser':
-      return 'Reverser';
     case 'role-checker':
       return 'Role Checker';
     case 'translator':
       return 'Translator';
+    case 'scene-summarizer':
+      return 'Scene Summarizer';
+    case 'story-analyst':
+      return 'Story Analyst';
     default:
       return role || 'Subagent';
   }
@@ -882,7 +886,7 @@ export function SubagentTaskView({
       setImageNotice(null);
       setOptimisticTurn({
         taskId: res.taskId,
-        role: activeRole || 'reverser',
+        role: activeRole || 'role-checker',
         priorEntries: priorSnapEntries,
         userMessage: {
           id: `${res.taskId}-opt-u`,
@@ -1271,9 +1275,15 @@ export function SubagentTaskView({
           {/* Compact telemetry strip */}
           {(activeSummary || currentSnap) && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
-              <span className="font-mono text-ink-2">
-                {(activeSummary?.model ?? currentSnap?.model) || '默认模型'} ·{' '}
-                {(activeSummary?.thinkingLevel ?? currentSnap?.thinkingLevel) || 'medium'}
+              <span
+                className="inline-flex items-center gap-1 rounded-md border border-line bg-well/75 px-1.5 py-0.5 font-mono text-ink-2"
+                title="子代理当前使用的模型与思考强度"
+              >
+                <span>{(activeSummary?.model ?? currentSnap?.model) || '默认模型'}</span>
+                <span className="text-ink-3/70" aria-hidden="true">
+                  ·
+                </span>
+                <span>思考 {(activeSummary?.thinkingLevel ?? currentSnap?.thinkingLevel) || '默认'}</span>
               </span>
               <span>
                 工具 {toolCount}

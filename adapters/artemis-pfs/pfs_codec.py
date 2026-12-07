@@ -211,15 +211,13 @@ def is_pfs_file(path: Path) -> bool:
         return False
 
 
-def discover_pfs_archives(game_dir: Path) -> List[Path]:
-    """Discover Artemis .pfs and .pfs.NNN archives in load order (lowest -> highest priority).
+def resolve_artemis_engine_root(game_dir: Path) -> Tuple[Path, List[Path]]:
+    """Resolve the single Artemis engine root directory and its .pfs/.pfs.NNN archives in load order.
 
-    Load order:
-      1. Non-root *.pfs (sorted) and their numeric overlays
-      2. root.pfs
-      3. root.pfs.000, root.pfs.001, ... (ascending numeric order)
+    Fails loudly if more than one distinct directory contains Artemis .pfs archives (e.g. an outer
+    wrapper folder holding multiple trial/QA copies) instead of silently merging them.
     """
-    root = Path(game_dir)
+    root = Path(game_dir).resolve()
     found: List[Tuple[int, str, int, Path]] = []
 
     def scan_dir(cur: Path, depth: int) -> None:
@@ -251,14 +249,43 @@ def discover_pfs_archives(game_dir: Path) -> List[Path]:
                 continue
             if not is_pfs_file(item):
                 continue
-            rel = item.relative_to(root).as_posix().lower()
             base_group = f"{item.parent.relative_to(root).as_posix().lower()}/{base_name}"
             is_root = 1 if base_name == "root.pfs" else 0
             found.append((is_root, base_group, seq, item))
 
     scan_dir(root, 0)
+    if not found:
+        return root, []
+
+    distinct_dirs = sorted(
+        {item.parent.resolve() for (_, _, _, item) in found},
+        key=lambda d: d.as_posix().lower(),
+    )
+    if len(distinct_dirs) > 1:
+        rel_dirs = [
+            d.relative_to(root).as_posix() if d != root else "."
+            for d in distinct_dirs
+        ]
+        raise RuntimeError(
+            "Ambiguous Artemis workspace: found .pfs archives in multiple distinct directories "
+            f"({', '.join(rel_dirs)}). Point the workspace directly to a single game root directory."
+        )
+
+    engine_root = distinct_dirs[0]
     found.sort(key=lambda t: (t[0], t[1], t[2], t[3].as_posix().lower()))
-    return [t[3] for t in found]
+    return engine_root, [t[3] for t in found]
+
+
+def discover_pfs_archives(game_dir: Path) -> List[Path]:
+    """Discover Artemis .pfs and .pfs.NNN archives in load order (lowest -> highest priority).
+
+    Load order:
+      1. Non-root *.pfs (sorted) and their numeric overlays
+      2. root.pfs
+      3. root.pfs.000, root.pfs.001, ... (ascending numeric order)
+    """
+    _, archives = resolve_artemis_engine_root(game_dir)
+    return archives
 
 
 @dataclass(frozen=True)
@@ -280,11 +307,11 @@ class VirtualAsset:
 
 def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[PfsArchive]]:
     """Build merged virtual view of all .ast files across PFS overlays + loose disk overrides."""
-    root = Path(game_dir)
+    engine_root, arc_paths = resolve_artemis_engine_root(game_dir)
     archives: List[PfsArchive] = []
     merged: Dict[str, VirtualAsset] = {}
 
-    for arc_path in discover_pfs_archives(root):
+    for arc_path in arc_paths:
         try:
             arc = PfsArchive(arc_path)
         except ValueError:
@@ -301,7 +328,7 @@ def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[
                 pfs_entry=entry,
             )
 
-    # Loose .ast files on disk override PFS archive entries in Artemis Engine.
+    # Loose .ast files on disk override PFS archive entries relative to engine_root in Artemis Engine.
     def scan_loose(cur: Path, depth: int) -> None:
         if depth > 6:
             return
@@ -318,7 +345,7 @@ def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[
                     continue
                 scan_loose(item, depth + 1)
             elif item.is_file() and low.endswith(".ast"):
-                rel = item.relative_to(root).as_posix()
+                rel = item.relative_to(engine_root).as_posix()
                 merged[rel.lower()] = VirtualAsset(
                     rel_path=rel,
                     raw_name=rel.replace("/", "\\"),
@@ -326,14 +353,14 @@ def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[
                     disk_path=item,
                 )
 
-    scan_loose(root, 0)
+    scan_loose(engine_root, 0)
     assets = sorted(merged.values(), key=lambda a: a.rel_path.lower())
     return assets, archives
 
 
 def compute_next_overlay_target(game_dir: Path, archives: Sequence[PfsArchive]) -> Tuple[Optional[str], int]:
     """Compute the next incremental overlay filename (e.g. root.pfs.000 / root.pfs.001) and PFS version."""
-    root = Path(game_dir)
+    root = Path(game_dir).resolve()
     if not archives:
         return None, 8
 
@@ -350,7 +377,7 @@ def compute_next_overlay_target(game_dir: Path, archives: Sequence[PfsArchive]) 
     m_base = PFS_OVERLAY_RE.match(base_name)
     if m_base:
         base_name = m_base.group(1)
-    base_dir = base_arc.path.parent
+    base_dir = base_arc.path.resolve().parent
 
     # Match version of the base archive (default pf8 for modern Artemis, pf6 for legacy pf6).
     target_version = base_arc.version if base_arc.version in (6, 8) else 8

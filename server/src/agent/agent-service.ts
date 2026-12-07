@@ -1,7 +1,6 @@
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
-import readline from 'node:readline';
 import { performance } from 'node:perf_hooks';
 import { EventEmitter } from 'node:events';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
@@ -97,11 +96,16 @@ import {
 } from './batch-orchestrator.js';
 import {
   LiveSmokeController,
+  type LiveSmokeAdvanceOptions,
+  type LiveSmokeAdvanceResult,
+  type LiveSmokeBatchResult,
+  type LiveSmokeBatchStep,
   type LiveSmokeCommitReportOptions,
   type LiveSmokeCommitReportResult,
   type LiveSmokeDriverFactory,
   type LiveSmokeFrame,
   type LiveSmokeInputAction,
+  type LiveSmokeLedgerSummaryEntry,
   type LiveSmokeSourceMode,
   type LiveSmokeStartOptions,
   type LiveSmokeState,
@@ -120,6 +124,7 @@ import {
   resolveWorkspacePaths,
 } from '../vn/workspace-paths.js';
 import { detectModelFamily, estimateTextTokens } from '../vn/tokens.js';
+import { resolveExtraAdapterDirs, resolveRepoAdaptersDir } from '../vn/adapter.js';
 import { collectDeduplicatedSkillDirs } from '../vn/skill-registry.js';
 import {
   loadWorkspaceTranslatorOverride,
@@ -171,6 +176,20 @@ import {
   type UiLocalizeConfig,
   type UiLocalizeConfigState,
 } from '../vn/ui-localize-config.js';
+import {
+  cloneSubagentModelsConfig,
+  cloneSubagentRoleDefaults,
+  DEFAULT_SUBAGENT_MODELS_CONFIG,
+  loadGlobalSubagentModelsConfig,
+  loadWorkspaceSubagentModelsOverride,
+  mergeSubagentModelsConfig,
+  normalizeSubagentModelsConfig,
+  resolveSubagentRoleConfigKey,
+  saveGlobalSubagentModelsConfig,
+  type SubagentModelsConfig,
+  type SubagentModelsConfigPatch,
+  type SubagentModelsConfigState,
+} from '../vn/subagent-config.js';
 import {
   DEFAULT_LOCAL_TRANSLATOR_CONFIG,
   LOCAL_ENDPOINT_PRESETS,
@@ -812,7 +831,19 @@ function truncateToolResultForHistory(
 
   const contentList = Array.isArray(rawContent) ? rawContent : [];
   const truncatedContent = contentList.map((part) => {
-    if (!part || typeof part !== 'object' || part.type !== 'text' || typeof part.text !== 'string') {
+    if (!part || typeof part !== 'object') {
+      return part;
+    }
+    if (part.type === 'image' && typeof part.data === 'string' && part.data.length > 0) {
+      const approxBytes = Math.floor((part.data.length * 3) / 4);
+      return {
+        type: 'image',
+        mimeType: typeof part.mimeType === 'string' && part.mimeType ? part.mimeType : 'image/png',
+        omittedInHistory: true,
+        approxBytes,
+      };
+    }
+    if (part.type !== 'text' || typeof part.text !== 'string') {
       return part;
     }
     if (part.text.length <= MAX_HISTORY_TOOL_RESULT_TEXT_CHARS) {
@@ -903,7 +934,6 @@ export interface SessionTokenUsageSnapshot {
     cloudTranslator: TokenUsageBucket;
     cloudEscalation: TokenUsageBucket;
     roleChecker: TokenUsageBucket;
-    reverser: TokenUsageBucket;
     smokeVision: TokenUsageBucket;
     otherSubagents: TokenUsageBucket;
     compaction: TokenUsageBucket;
@@ -995,6 +1025,7 @@ interface SharedAgentContext {
   smokeConfig: SmokeTestConfig;
   qaEnhanceConfig: QaEnhanceConfig;
   uiLocalizeConfig: UiLocalizeConfig;
+  subagentModelsConfig: SubagentModelsConfig;
   pickFolderInFlight: Promise<FolderPickResult> | null;
   pickOllamaInFlight: Promise<FolderPickResult> | null;
   pickSmokeToolInFlight: Promise<FolderPickResult> | null;
@@ -1025,7 +1056,10 @@ interface SharedAgentContext {
   memorySessions: Map<string, Map<string, MemorySessionRecord>>;
   wrappedSessionManagers: WeakSet<SessionManager>;
   engineeringStatusCache: Map<string, { value: any; cachedAt: number }>;
+  workbenchStateCache: Map<string, { value: any; cachedAt: number }>;
   sessionFileMetaCache: Map<string, CachedSessionFileMeta>;
+  sessionManagerCache: Map<string, { mtimeMs: number; size: number; manager: SessionManager; filePath: string }>;
+  loadedSessionIndexDirs: Set<string>;
   memorySeq: number;
   runtimes: Map<string, WorkspaceAgentRuntime>;
   globalEvents: EventEmitter;
@@ -1089,6 +1123,12 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   }
   private set uiLocalizeConfig(value: UiLocalizeConfig) {
     this.shared.uiLocalizeConfig = value;
+  }
+  private get subagentModelsConfig(): SubagentModelsConfig {
+    return this.shared.subagentModelsConfig;
+  }
+  private set subagentModelsConfig(value: SubagentModelsConfig) {
+    this.shared.subagentModelsConfig = value;
   }
   private get pickFolderInFlight(): Promise<FolderPickResult> | null {
     return this.shared.pickFolderInFlight;
@@ -1162,6 +1202,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   private sessionEpoch = 0;
   private sessionManager: SessionManager | null = null;
   private resourceLoader: DefaultResourceLoader | null = null;
+  private resourceLoaderWorkspace: string | null = null;
   private settingsManager: SettingsManager | null = null;
   private subagentManager = new SubagentManager();
   private isRunningTurn = false;
@@ -1209,7 +1250,28 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   private memorySessions: Map<string, Map<string, MemorySessionRecord>>;
   private wrappedSessionManagers: WeakSet<SessionManager>;
   private engineeringStatusCache: Map<string, { value: any; cachedAt: number }>;
+  private workbenchStateCache: Map<string, { value: any; cachedAt: number }>;
+  private sessionSwitchChain: Promise<void> = Promise.resolve();
   private sessionFileMetaCache: Map<string, CachedSessionFileMeta>;
+  private sessionManagerCache: Map<string, { mtimeMs: number; size: number; manager: SessionManager; filePath: string }>;
+  private loadedSessionIndexDirs: Set<string>;
+  private cachedSkillsKey: string | null = null;
+  private cachedSkillsResult: { skills: any[]; diagnostics: any[] } | null = null;
+  private cachedProjection: {
+    sessionId: string | null;
+    entryCount: number;
+    leafId: string | null;
+    messages: PersistedChatMessage[];
+  } | null = null;
+  private cachedTokenUsage: {
+    sessionId: string | null;
+    entryCount: number;
+    leafId: string | null;
+    turnUsageStartEntryIndex: number;
+    translatorMode: string;
+    modelKey: string;
+    snapshot: SessionTokenUsageSnapshot;
+  } | null = null;
   private lastTurnError: string | undefined;
   private turnUsageStartEntryIndex = 0;
   private inFlightMainStreamText = '';
@@ -1244,7 +1306,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     return map;
   }
 
-  disposeCurrentSessionState(clearManager: boolean): void {
+  disposeCurrentSessionState(clearManager: boolean, clearResources = false): void {
     this.sessionEpoch += 1;
     this.initSessionPromise = null;
     this.turnUsageStartEntryIndex = 0;
@@ -1263,7 +1325,15 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     this.turnOverflowCompactionAttempted = false;
     this.hasKnowledgeLookup = false;
     this.adapterResearchHintEmitted = false;
-    this.settingsManager = null;
+    const dropResources =
+      clearResources ||
+      (this.resourceLoaderWorkspace !== null &&
+        this.resourceLoaderWorkspace !== this.workspaceKey(this.activeWorkspace));
+    if (dropResources) {
+      this.settingsManager = null;
+      this.resourceLoader = null;
+      this.resourceLoaderWorkspace = null;
+    }
     if (this.activeDirectSubagentTaskId) {
       const reason = '会话或工作区已切换，已中止子代理对话。';
       this.activeDirectSubagentAbortController?.abort(reason);
@@ -1283,13 +1353,200 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         console.warn('Error disposing previous session:', e);
       }
       this.currentSession = null;
-      this.resourceLoader = null;
       this.pendingSkillReload = false;
     }
     if (clearManager) {
+      if (this.sessionMode === 'persist' && this.sessionManager) {
+        this.cacheOpenSessionManager(this.sessionManager);
+      }
       this.subagentManager.disposeResumableSessions(this.activeWorkspace);
       this.sessionManager = null;
+      this.cachedProjection = null;
+      this.cachedTokenUsage = null;
     }
+  }
+
+  private static readonly SESSION_INDEX_FILENAME = '.session-index.v1.json';
+  private static readonly MAX_CACHED_SESSION_MANAGERS = 12;
+
+  private sessionCacheKey(filePath: string): string {
+    const resolved = path.resolve(filePath);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  }
+
+  private cacheOpenSessionManager(manager: SessionManager | null | undefined): void {
+    if (!manager || this.sessionMode !== 'persist') return;
+    const filePath = manager.getSessionFile?.();
+    if (!filePath || typeof filePath !== 'string') return;
+    try {
+      const stats = fs.statSync(filePath);
+      if (!stats.isFile()) return;
+      const key = this.sessionCacheKey(filePath);
+      this.sessionManagerCache.delete(key);
+      this.sessionManagerCache.set(key, {
+        mtimeMs: stats.mtimeMs,
+        size: stats.size,
+        manager,
+        filePath,
+      });
+      while (this.sessionManagerCache.size > WorkspaceAgentRuntime.MAX_CACHED_SESSION_MANAGERS) {
+        const oldestKey = this.sessionManagerCache.keys().next().value;
+        if (!oldestKey) break;
+        this.sessionManagerCache.delete(oldestKey);
+      }
+    } catch {
+      // Ignore stat error on transient/unflushed session file
+    }
+  }
+
+  private openSessionManagerCached(
+    filePath: string,
+    sessionDir: string,
+    workspacePath: string
+  ): SessionManager {
+    const key = this.sessionCacheKey(filePath);
+    let stats: fs.Stats | null = null;
+    try {
+      stats = fs.statSync(filePath);
+    } catch {
+      stats = null;
+    }
+    const cached = this.sessionManagerCache.get(key);
+    if (cached && stats && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
+      // Ensure no other active workspace runtime is currently bound to this exact instance
+      let inUseElsewhere = false;
+      for (const rt of this.shared.runtimes.values()) {
+        if (rt !== this && rt.sessionManager === cached.manager) {
+          inUseElsewhere = true;
+          break;
+        }
+      }
+      if (!inUseElsewhere) {
+        this.sessionManagerCache.delete(key);
+        this.sessionManagerCache.set(key, cached);
+        return cached.manager;
+      }
+    }
+    const opened = SessionManager.open(filePath, sessionDir, workspacePath);
+    this.cacheOpenSessionManager(opened);
+    return opened;
+  }
+
+  private hydrateSessionIndexDir(sessionDir: string): void {
+    const dirKey = this.sessionCacheKey(sessionDir);
+    if (this.loadedSessionIndexDirs.has(dirKey)) return;
+    this.loadedSessionIndexDirs.add(dirKey);
+    const indexPath = path.join(sessionDir, WorkspaceAgentRuntime.SESSION_INDEX_FILENAME);
+    try {
+      if (!fs.existsSync(indexPath)) return;
+      const raw = JSON.parse(fs.readFileSync(indexPath, 'utf8')) as {
+        schema?: number;
+        files?: Record<string, CachedSessionFileMeta>;
+      };
+      if (!raw || raw.schema !== 1 || !raw.files || typeof raw.files !== 'object') return;
+      for (const [fileName, entry] of Object.entries(raw.files)) {
+        if (!entry || typeof entry !== 'object' || !entry.summary?.id) continue;
+        const fullPath = path.join(sessionDir, fileName);
+        const key = this.sessionCacheKey(fullPath);
+        if (!this.sessionFileMetaCache.has(key)) {
+          this.sessionFileMetaCache.set(key, {
+            ...entry,
+            filePath: fullPath,
+          });
+        }
+      }
+    } catch {
+      // Corrupt or unreadable index is safely ignored and rebuilt on demand
+    }
+  }
+
+  private persistSessionIndexDir(sessionDir: string): void {
+    try {
+      if (!fs.existsSync(sessionDir)) return;
+      const dirPrefix = `${this.sessionCacheKey(sessionDir)}${path.sep}`;
+      const files: Record<string, CachedSessionFileMeta> = {};
+      for (const [key, meta] of this.sessionFileMetaCache.entries()) {
+        if (!key.startsWith(dirPrefix)) continue;
+        const base = path.basename(meta.filePath);
+        if (!base.endsWith('.jsonl')) continue;
+        files[base] = meta;
+      }
+      const indexPath = path.join(sessionDir, WorkspaceAgentRuntime.SESSION_INDEX_FILENAME);
+      const tmpPath = `${indexPath}.tmp-${process.pid}-${Date.now()}`;
+      fs.writeFileSync(tmpPath, JSON.stringify({ schema: 1, files }), 'utf8');
+      fs.renameSync(tmpPath, indexPath);
+    } catch {
+      // Non-fatal best-effort cache persistence
+    }
+  }
+
+  private readSessionHeaderIdFast(filePath: string): { id?: string; cwd?: string } | null {
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(filePath, 'r');
+      const buf = Buffer.alloc(4096);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      if (bytesRead <= 0) return null;
+      const chunk = buf.toString('utf8', 0, bytesRead);
+      const nl = chunk.indexOf('\n');
+      const firstLine = (nl >= 0 ? chunk.slice(0, nl) : chunk).trim();
+      if (!firstLine) return null;
+      const parsed = JSON.parse(firstLine);
+      if (parsed && typeof parsed === 'object' && parsed.type === 'session' && typeof parsed.id === 'string') {
+        return { id: parsed.id, cwd: typeof parsed.cwd === 'string' ? parsed.cwd : undefined };
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  private findSessionFileByIdFast(
+    workspacePath: string,
+    sessionId: string,
+    sessionDir: string
+  ): string | undefined {
+    this.hydrateSessionIndexDir(sessionDir);
+    const dirPrefix = `${this.sessionCacheKey(sessionDir)}${path.sep}`;
+    // 1) O(1) lookup via hydrated metadata cache
+    for (const [key, meta] of this.sessionFileMetaCache.entries()) {
+      if (
+        key.startsWith(dirPrefix) &&
+        meta.cwdMatches &&
+        meta.summary.id === sessionId &&
+        fs.existsSync(meta.filePath)
+      ) {
+        return meta.filePath;
+      }
+    }
+    // 2) Fast filename suffix probe (`<timestamp>_<id>.jsonl` or `<id>.jsonl`)
+    try {
+      if (fs.existsSync(sessionDir)) {
+        const suffix = `_${sessionId}.jsonl`;
+        const exact = `${sessionId}.jsonl`;
+        for (const file of fs.readdirSync(sessionDir)) {
+          if (file === exact || file.endsWith(suffix)) {
+            const candidate = path.join(sessionDir, file);
+            const hdr = this.readSessionHeaderIdFast(candidate);
+            if (hdr?.id === sessionId && this.sessionHeaderCwdMatches(hdr.cwd, workspacePath)) {
+              return candidate;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to SessionManager.findById
+    }
+    // 3) Fallback for arbitrary legacy filenames
+    return SessionManager.findById(workspacePath, sessionId, sessionDir);
   }
 
   private bumpSessionFileMtime(filePath: string, sessionDir: string): void {
@@ -1310,6 +1567,17 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     const nextDate = new Date(Math.max(Date.now() + 20, maxMtimeMs + 20));
     try {
       fs.utimesSync(filePath, nextDate, nextDate);
+      const updatedMtimeMs = fs.statSync(filePath).mtimeMs;
+      const cacheKey = this.sessionCacheKey(filePath);
+      const cachedMeta = this.sessionFileMetaCache.get(cacheKey);
+      if (cachedMeta) {
+        cachedMeta.mtimeMs = updatedMtimeMs;
+        this.persistSessionIndexDir(sessionDir);
+      }
+      const cachedMgr = this.sessionManagerCache.get(cacheKey);
+      if (cachedMgr) {
+        cachedMgr.mtimeMs = updatedMtimeMs;
+      }
     } catch {
       // Ignore filesystem timestamp update errors
     }
@@ -1422,12 +1690,28 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   private invalidateEngineeringStatusCache(workspace?: string, clearAll = false): void {
     if (clearAll) {
       this.engineeringStatusCache.clear();
+      this.workbenchStateCache.clear();
     } else {
-      this.engineeringStatusCache.delete(this.workspaceKey(workspace ?? this.activeWorkspace));
+      const key = this.workspaceKey(workspace ?? this.activeWorkspace);
+      this.engineeringStatusCache.delete(key);
+      this.workbenchStateCache.delete(key);
     }
   }
 
+  private runSessionSwitch<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.sessionSwitchChain;
+    let release!: () => void;
+    this.sessionSwitchChain = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return prev.then(fn, fn).finally(() => {
+      release();
+    });
+  }
+
   private async refreshLoadedSkills(): Promise<void> {
+    this.cachedSkillsKey = null;
+    this.cachedSkillsResult = null;
     if (!this.resourceLoader) {
       return;
     }
@@ -1447,6 +1731,26 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       }
     }
     return Array.from(names).sort();
+  }
+
+  private hasWorkspaceLegacySkills(): boolean {
+    const skillsDir = path.join(this.activeWorkspace, '.papercup', 'skills');
+    try {
+      const stat = fs.lstatSync(skillsDir);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+      const entries = fs.readdirSync(skillsDir, { withFileTypes: true });
+      return entries.some((ent) => {
+        if (ent.name.startsWith('.') || !ent.isDirectory()) return false;
+        const full = path.join(skillsDir, ent.name);
+        try {
+          return !fs.lstatSync(full).isSymbolicLink();
+        } catch {
+          return false;
+        }
+      });
+    } catch {
+      return false;
+    }
   }
 
   constructor(workspace: string, shared: SharedAgentContext) {
@@ -1473,7 +1777,10 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     this.memorySessions = shared.memorySessions;
     this.wrappedSessionManagers = shared.wrappedSessionManagers;
     this.engineeringStatusCache = shared.engineeringStatusCache;
+    this.workbenchStateCache = shared.workbenchStateCache;
     this.sessionFileMetaCache = shared.sessionFileMetaCache;
+    this.sessionManagerCache = shared.sessionManagerCache;
+    this.loadedSessionIndexDirs = shared.loadedSessionIndexDirs;
     // Inherit global defaults as initial per-workspace selection; subsequent changes stay isolated per workspace
     this.preferredModelKey = shared.defaultPreferredModelKey;
     this.preferredThinkingLevel = shared.defaultPreferredThinkingLevel;
@@ -1795,6 +2102,35 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     const state = this.getUiLocalizeConfigState();
     this.emitEvent('ui_localize_config_updated', state);
     this.shared.emitGlobal('global_ui_localize_config_updated', {
+      sourceWorkspace: this.activeWorkspace,
+    });
+    return state;
+  }
+
+  getSubagentModelsConfigState(cwd = this.activeWorkspace): SubagentModelsConfigState {
+    const wsOverride = loadWorkspaceSubagentModelsOverride(cwd);
+    const effective = mergeSubagentModelsConfig(this.subagentModelsConfig, wsOverride);
+    return {
+      global: cloneSubagentModelsConfig(this.subagentModelsConfig),
+      workspaceOverride: wsOverride,
+      effective,
+      roleDefaults: cloneSubagentRoleDefaults(),
+    };
+  }
+
+  updateSubagentModelsConfig(patch: SubagentModelsConfigPatch): SubagentModelsConfigState {
+    const next = normalizeSubagentModelsConfig(
+      patch as Record<string, unknown>,
+      this.subagentModelsConfig
+    );
+    this.subagentModelsConfig = next;
+    if (this.sessionMode === 'persist') {
+      saveGlobalSubagentModelsConfig(next, this.resolveGlobalConfigDir());
+    }
+    this.invalidateEngineeringStatusCache(undefined, true);
+    const state = this.getSubagentModelsConfigState();
+    this.emitEvent('subagent_models_config_updated', state);
+    this.shared.emitGlobal('global_subagent_models_config_updated', {
       sourceWorkspace: this.activeWorkspace,
     });
     return state;
@@ -2547,7 +2883,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     workspacePath: string,
     stats: fs.Stats
   ): Promise<CachedSessionFileMeta | null> {
-    const cacheKey = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+    const cacheKey = this.sessionCacheKey(filePath);
     const cached = this.sessionFileMetaCache.get(cacheKey);
     if (cached && cached.mtimeMs === stats.mtimeMs && cached.size === stats.size) {
       return cached;
@@ -2559,58 +2895,256 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     let name: string | undefined;
     let lastActivityTime: number | undefined;
 
-    const rl = readline.createInterface({
-      input: fs.createReadStream(filePath, { encoding: 'utf8' }),
-      crlfDelay: Infinity,
-    });
+    const recordTs = (tsMs: number) => {
+      if (Number.isFinite(tsMs) && tsMs > 0) {
+        lastActivityTime = Math.max(lastActivityTime ?? 0, tsMs);
+      }
+    };
 
-    try {
-      for await (const line of rl) {
-        if (!line.trim()) continue;
+    const HEAD_CAP = 640;
+    const TAIL_CAP = 256;
+    const FULL_CAP_STANDARD = 32 * 1024;
+    const FULL_CAP_FIRST_USER = 512 * 1024;
+    const READ_CHUNK = 256 * 1024;
+
+    const processScannedLine = (
+      headBuf: Buffer,
+      headLen: number,
+      tailBuf: Buffer,
+      tailLen: number,
+      fullChunks: Buffer[] | null
+    ): boolean => {
+      if (headLen === 0) return true;
+      const head = headBuf.toString('utf8', 0, headLen);
+      const trimmedHead = head.trimStart();
+      if (!trimmedHead) return true;
+
+      if (!header) {
+        const rawLine = fullChunks ? Buffer.concat(fullChunks).toString('utf8') : head;
         let entry: any;
         try {
-          entry = JSON.parse(line);
+          entry = JSON.parse(rawLine);
         } catch {
-          continue;
+          return true;
         }
-        if (!entry || typeof entry !== 'object') continue;
-        if (!header) {
-          if (entry.type !== 'session') {
+        if (!entry || typeof entry !== 'object') return true;
+        if (entry.type !== 'session') {
+          return false;
+        }
+        header = entry;
+        return true;
+      }
+
+      // Fast-path pre-filter on head/tail bytes: never decodes or JSON.parses multi-MB base64 lines
+      const typeMatch = head.match(/"type"\s*:\s*"([^"]+)"/);
+      const entryType = typeMatch ? typeMatch[1] : null;
+
+      if (entryType === 'session_info') {
+        if (fullChunks) {
+          try {
+            const entry = JSON.parse(Buffer.concat(fullChunks).toString('utf8'));
+            name = typeof entry?.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
+          } catch {
+            // ignore malformed line
+          }
+        }
+        return true;
+      }
+
+      if (entryType && entryType !== 'message') {
+        return true;
+      }
+
+      const tail = tailLen > 0 ? tailBuf.toString('utf8', 0, tailLen) : head;
+
+      if (entryType === 'message') {
+        const roleMatch = head.match(/"role"\s*:\s*"(user|assistant|toolResult|system)"/);
+        const role = roleMatch ? roleMatch[1] : null;
+
+        if (role === 'toolResult' || role === 'system') {
+          const numTs = tail.match(/"timestamp"\s*:\s*(\d{10,16})/);
+          if (numTs) {
+            recordTs(Number(numTs[1]));
+          } else {
+            const isoTs = head.match(/"timestamp"\s*:\s*"([^"]+)"/);
+            if (isoTs) recordTs(Date.parse(isoTs[1]));
+          }
+          return true;
+        }
+
+        if (role === 'assistant') {
+          messageCount++;
+          const numTs = tail.match(/"timestamp"\s*:\s*(\d{10,16})/);
+          if (numTs) {
+            recordTs(Number(numTs[1]));
+          } else {
+            const isoTs = head.match(/"timestamp"\s*:\s*"([^"]+)"/);
+            if (isoTs) recordTs(Date.parse(isoTs[1]));
+          }
+          return true;
+        }
+
+        if (role === 'user' && firstMessage) {
+          messageCount++;
+          const numTs = tail.match(/"timestamp"\s*:\s*(\d{10,16})/);
+          if (numTs) {
+            recordTs(Number(numTs[1]));
+          } else {
+            const isoTs = head.match(/"timestamp"\s*:\s*"([^"]+)"/);
+            if (isoTs) recordTs(Date.parse(isoTs[1]));
+          }
+          return true;
+        }
+
+        // Giant first user message (e.g., > 512 KB because of inline image): recover text preview without full parse
+        if (role === 'user' && !fullChunks) {
+          messageCount++;
+          const numTs = tail.match(/"timestamp"\s*:\s*(\d{10,16})/);
+          if (numTs) {
+            recordTs(Number(numTs[1]));
+          } else {
+            const isoTs = head.match(/"timestamp"\s*:\s*"([^"]+)"/);
+            if (isoTs) recordTs(Date.parse(isoTs[1]));
+          }
+          const textMatch = head.match(/"text"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+          if (textMatch) {
+            try {
+              const decoded = JSON.parse(`"${textMatch[1]}"`);
+              const preview = summarizeUserMessagePreview(decoded, decoded);
+              if (preview) firstMessage = preview;
+            } catch {
+              // ignore
+            }
+          }
+          if (!firstMessage && head.includes('"type":"image"')) {
+            firstMessage = '[图片]';
+          }
+          return true;
+        }
+      }
+
+      if (!fullChunks) {
+        return true;
+      }
+
+      // Full JSON.parse only needed for first user message preview or unusual line layouts
+      let entry: any;
+      try {
+        entry = JSON.parse(Buffer.concat(fullChunks).toString('utf8'));
+      } catch {
+        return true;
+      }
+      if (!entry || typeof entry !== 'object') return true;
+      if (entry.type === 'session_info') {
+        name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
+        return true;
+      }
+      if (entry.type !== 'message') return true;
+      const msg = entry.message;
+      if (!msg || typeof msg !== 'object') return true;
+      if (msg.role === 'user' || msg.role === 'assistant') {
+        messageCount++;
+      }
+      const msgTs =
+        typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
+          ? msg.timestamp
+          : typeof entry.timestamp === 'string'
+            ? Date.parse(entry.timestamp)
+            : NaN;
+      recordTs(msgTs);
+      if ((msg.role === 'user' || msg.role === 'assistant') && !firstMessage && msg.role === 'user') {
+        const preview = summarizeUserMessagePreview(msg.content, this.extractText(msg.content));
+        if (preview) {
+          firstMessage = preview;
+        }
+      }
+      return true;
+    };
+
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(filePath, 'r');
+      const chunkBuf = Buffer.allocUnsafe(READ_CHUNK);
+      const headBuf = Buffer.allocUnsafe(HEAD_CAP);
+      const tailBuf = Buffer.allocUnsafe(TAIL_CAP);
+      let headLen = 0;
+      let tailLen = 0;
+      let lineBytes = 0;
+      let fullChunks: Buffer[] | null = [];
+
+      const appendSegment = (buf: Buffer, start: number, end: number) => {
+        const segLen = end - start;
+        if (segLen <= 0) return;
+        if (headLen < HEAD_CAP) {
+          const take = Math.min(HEAD_CAP - headLen, segLen);
+          buf.copy(headBuf, headLen, start, start + take);
+          headLen += take;
+        }
+        if (segLen >= TAIL_CAP) {
+          buf.copy(tailBuf, 0, end - TAIL_CAP, end);
+          tailLen = TAIL_CAP;
+        } else {
+          const overflow = Math.max(0, tailLen + segLen - TAIL_CAP);
+          if (overflow > 0) {
+            tailBuf.copy(tailBuf, 0, overflow, tailLen);
+            tailLen -= overflow;
+          }
+          buf.copy(tailBuf, tailLen, start, end);
+          tailLen += segLen;
+        }
+        lineBytes += segLen;
+        if (fullChunks) {
+          const cap = !header || !firstMessage ? FULL_CAP_FIRST_USER : FULL_CAP_STANDARD;
+          if (lineBytes > cap) {
+            fullChunks = null;
+          } else {
+            fullChunks.push(Buffer.from(buf.subarray(start, end)));
+          }
+        }
+      };
+
+      const resetLine = () => {
+        headLen = 0;
+        tailLen = 0;
+        lineBytes = 0;
+        fullChunks = [];
+      };
+
+      let bytesRead = 0;
+      while ((bytesRead = fs.readSync(fd, chunkBuf, 0, READ_CHUNK, null)) > 0) {
+        let pos = 0;
+        while (pos < bytesRead) {
+          const nlIdx = chunkBuf.indexOf(0x0a, pos);
+          if (nlIdx === -1 || nlIdx >= bytesRead) {
+            appendSegment(chunkBuf, pos, bytesRead);
+            break;
+          }
+          const segEnd = nlIdx > pos && chunkBuf[nlIdx - 1] === 0x0d ? nlIdx - 1 : nlIdx;
+          appendSegment(chunkBuf, pos, segEnd);
+          const ok = processScannedLine(headBuf, headLen, tailBuf, tailLen, fullChunks);
+          resetLine();
+          if (!ok) {
             return null;
           }
-          header = entry;
-          continue;
+          pos = nlIdx + 1;
         }
-        if (entry.type === 'session_info') {
-          name = typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : undefined;
-          continue;
-        }
-        if (entry.type !== 'message') continue;
-        const msg = entry.message;
-        if (!msg || typeof msg !== 'object') continue;
-        if (msg.role === 'user' || msg.role === 'assistant') {
-          messageCount++;
-        }
-        const msgTs =
-          typeof msg.timestamp === 'number' && Number.isFinite(msg.timestamp)
-            ? msg.timestamp
-            : typeof entry.timestamp === 'string'
-              ? Date.parse(entry.timestamp)
-              : NaN;
-        if (Number.isFinite(msgTs)) {
-          lastActivityTime = Math.max(lastActivityTime ?? 0, msgTs);
-        }
-        if ((msg.role === 'user' || msg.role === 'assistant') && !firstMessage && msg.role === 'user') {
-          const preview = summarizeUserMessagePreview(msg.content, this.extractText(msg.content));
-          if (preview) {
-            firstMessage = preview;
-          }
+      }
+      if (lineBytes > 0) {
+        const ok = processScannedLine(headBuf, headLen, tailBuf, tailLen, fullChunks);
+        if (!ok) {
+          return null;
         }
       }
     } catch {
       return null;
     } finally {
-      rl.close();
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
     }
 
     if (!header || typeof header.id !== 'string' || !header.id) {
@@ -2674,6 +3208,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     sessionDir: string
   ): Promise<string | null> {
     if (!fs.existsSync(sessionDir)) return null;
+    this.hydrateSessionIndexDir(sessionDir);
     let files: string[] = [];
     try {
       files = fs.readdirSync(sessionDir).filter((file) => file.endsWith('.jsonl'));
@@ -2719,6 +3254,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     if (!fs.existsSync(sessionDir)) {
       return [];
     }
+    this.hydrateSessionIndexDir(sessionDir);
 
     let entries: string[] = [];
     try {
@@ -2727,13 +3263,14 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       return [];
     }
 
-    const dirPrefix = `${process.platform === 'win32' ? sessionDir.toLowerCase() : sessionDir}${path.sep}`;
+    const dirPrefix = `${this.sessionCacheKey(sessionDir)}${path.sep}`;
     const activeFiles = new Set<string>();
     const metas: CachedSessionFileMeta[] = [];
+    let indexDirty = false;
 
     const tasks = entries.map(async (file) => {
       const filePath = path.join(sessionDir, file);
-      const cacheKey = process.platform === 'win32' ? filePath.toLowerCase() : filePath;
+      const cacheKey = this.sessionCacheKey(filePath);
       activeFiles.add(cacheKey);
       let stats: fs.Stats;
       try {
@@ -2742,7 +3279,12 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       } catch {
         return;
       }
+      const prevCached = this.sessionFileMetaCache.get(cacheKey);
+      const wasHit = Boolean(prevCached && prevCached.mtimeMs === stats.mtimeMs && prevCached.size === stats.size);
       const meta = await this.readSessionFileMetaCached(filePath, workspacePath, stats);
+      if (!wasHit && meta) {
+        indexDirty = true;
+      }
       if (meta && meta.cwdMatches && meta.summary.messageCount > 0) {
         metas.push(meta);
       }
@@ -2752,7 +3294,12 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     for (const key of Array.from(this.sessionFileMetaCache.keys())) {
       if (key.startsWith(dirPrefix) && !activeFiles.has(key)) {
         this.sessionFileMetaCache.delete(key);
+        indexDirty = true;
       }
+    }
+
+    if (indexDirty) {
+      this.persistSessionIndexDir(sessionDir);
     }
 
     metas.sort((a, b) => b.modifiedMs - a.modifiedMs);
@@ -2817,6 +3364,26 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   getSessionTokenUsage(): SessionTokenUsageSnapshot {
     const sessionId = this.sessionManager?.getSessionId?.() ?? null;
     const entries: any[] = this.sessionManager?.getEntries?.() ?? [];
+    const leafId: string | null = this.sessionManager?.getLeafId?.() ?? null;
+    const translatorMode = this.getEffectiveTranslatorConfig().mode;
+    const modelKey = this.currentSession?.model
+      ? `${this.currentSession.model.provider}/${this.currentSession.model.id}`
+      : '';
+    if (
+      !this.isRunningTurn &&
+      this.cachedTokenUsage &&
+      this.cachedTokenUsage.sessionId === sessionId &&
+      this.cachedTokenUsage.entryCount === entries.length &&
+      this.cachedTokenUsage.leafId === leafId &&
+      this.cachedTokenUsage.turnUsageStartEntryIndex === this.turnUsageStartEntryIndex &&
+      this.cachedTokenUsage.translatorMode === translatorMode &&
+      this.cachedTokenUsage.modelKey === modelKey
+    ) {
+      return {
+        ...this.cachedTokenUsage.snapshot,
+        updatedAt: new Date().toISOString(),
+      };
+    }
 
     const total = createEmptyTokenBucket();
     const cloud = createEmptyTokenBucket();
@@ -2826,7 +3393,6 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       cloudTranslator: createEmptyTokenBucket(),
       cloudEscalation: createEmptyTokenBucket(),
       roleChecker: createEmptyTokenBucket(),
-      reverser: createEmptyTokenBucket(),
       smokeVision: createEmptyTokenBucket(),
       otherSubagents: createEmptyTokenBucket(),
       compaction: createEmptyTokenBucket(),
@@ -2877,13 +3443,11 @@ export class WorkspaceAgentRuntime extends EventEmitter {
                     kind === 'subagent:scene-summarizer' ||
                     kind === 'subagent:story-analyst'
                   ? breakdown.roleChecker
-                  : kind === 'subagent:reverser'
-                    ? breakdown.reverser
-                    : kind === 'cloud:smoke-vision'
-                      ? breakdown.smokeVision
-                      : kind === 'compaction'
-                        ? breakdown.compaction
-                        : breakdown.otherSubagents;
+                  : kind === 'cloud:smoke-vision'
+                    ? breakdown.smokeVision
+                    : kind === 'compaction'
+                      ? breakdown.compaction
+                      : breakdown.otherSubagents;
           recordCloud(target, entry.usage, isCurrentTurn);
         }
       }
@@ -2914,7 +3478,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       { sessionManager: this.sessionManager }
     );
 
-    return {
+    const snapshot: SessionTokenUsageSnapshot = {
       sessionId,
       total,
       cloud,
@@ -2927,10 +3491,22 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         live,
       },
       contextUsage,
-      translatorMode: this.getEffectiveTranslatorConfig().mode,
+      translatorMode,
       cloudCostUsd: Math.round(cloudCostUsd * 1e8) / 1e8,
       updatedAt: new Date().toISOString(),
     };
+    if (!this.isRunningTurn) {
+      this.cachedTokenUsage = {
+        sessionId,
+        entryCount: entries.length,
+        leafId,
+        turnUsageStartEntryIndex: this.turnUsageStartEntryIndex,
+        translatorMode,
+        modelKey,
+        snapshot,
+      };
+    }
+    return snapshot;
   }
 
   private recordSessionUsage(
@@ -2952,23 +3528,43 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   async getSessionHistory(): Promise<SessionHistoryState> {
     await this.initSession();
     const sessionId = this.sessionManager?.getSessionId?.() ?? null;
-    const branchEntries = this.sessionManager?.getBranch?.();
     const sessionEntries = this.sessionManager?.getEntries?.() ?? [];
-    const projected = Array.isArray(branchEntries)
-      ? this.projectMessages(branchEntries, {
-          markUnresolvedToolsInterrupted: true,
-          sessionId,
-          sessionEntries,
-          fromBranchEntries: true,
-        })
-      : this.projectMessages(this.sessionManager?.buildSessionContext?.().messages ?? [], {
-          markUnresolvedToolsInterrupted: true,
-          sessionId,
-          sessionEntries,
-        });
+    const leafId: string | null = this.sessionManager?.getLeafId?.() ?? null;
     const isActiveRunning = Boolean(
       this.isRunningTurn && this.activeTurnSnapshot && this.activeTurnSnapshot.sessionId === sessionId
     );
+    let projected: PersistedChatMessage[];
+    if (
+      !isActiveRunning &&
+      this.cachedProjection &&
+      this.cachedProjection.sessionId === sessionId &&
+      this.cachedProjection.entryCount === sessionEntries.length &&
+      this.cachedProjection.leafId === leafId
+    ) {
+      projected = this.cachedProjection.messages;
+    } else {
+      const branchEntries = this.sessionManager?.getBranch?.();
+      projected = Array.isArray(branchEntries)
+        ? this.projectMessages(branchEntries, {
+            markUnresolvedToolsInterrupted: true,
+            sessionId,
+            sessionEntries,
+            fromBranchEntries: true,
+          })
+        : this.projectMessages(this.sessionManager?.buildSessionContext?.().messages ?? [], {
+            markUnresolvedToolsInterrupted: true,
+            sessionId,
+            sessionEntries,
+          });
+      if (!isActiveRunning) {
+        this.cachedProjection = {
+          sessionId,
+          entryCount: sessionEntries.length,
+          leafId,
+          messages: projected,
+        };
+      }
+    }
     const activeCommitted =
       this.activeTurnCommittedMessages.length > 0
         ? this.activeTurnCommittedMessages.map((m) => ({
@@ -3083,21 +3679,23 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   }
 
   async createNewSession(): Promise<SessionHistoryState> {
-    if (this.isBusy()) {
-      throw new AppError('Cannot start a new session while a turn is in progress.', 409);
-    }
-    this.disposeCurrentSessionState(true);
-    if (this.sessionMode === 'memory') {
-      this.sessionManager = SessionManager.inMemory(this.activeWorkspace);
-    } else {
-      const sessionDir = this.resolveSessionDir(this.activeWorkspace);
-      this.sessionManager = SessionManager.create(this.activeWorkspace, sessionDir);
-    }
-    await this.initSession();
-    const state = await this.getSessionHistory();
-    this.emitEvent('session_changed', state);
-    this.emitEvent('session_reset', { workspace: this.activeWorkspace, sessionId: state.sessionId });
-    return state;
+    return this.runSessionSwitch(async () => {
+      if (this.isBusy()) {
+        throw new AppError('Cannot start a new session while a turn is in progress.', 409);
+      }
+      this.disposeCurrentSessionState(true);
+      if (this.sessionMode === 'memory') {
+        this.sessionManager = SessionManager.inMemory(this.activeWorkspace);
+      } else {
+        const sessionDir = this.resolveSessionDir(this.activeWorkspace);
+        this.sessionManager = SessionManager.create(this.activeWorkspace, sessionDir);
+      }
+      await this.initSession();
+      const state = await this.getSessionHistory();
+      this.emitEvent('session_changed', state);
+      this.emitEvent('session_reset', { workspace: this.activeWorkspace, sessionId: state.sessionId });
+      return state;
+    });
   }
 
   async resetSession(): Promise<SessionHistoryState> {
@@ -3105,91 +3703,96 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   }
 
   async selectSession(sessionId: string): Promise<SessionHistoryState> {
-    if (this.isBusy()) {
-      throw new AppError('Cannot switch session while a turn is in progress.', 409);
-    }
-    const targetId = sessionId.trim();
-    if (!targetId) {
-      throw new AppError('Session identifier cannot be empty.', 400);
-    }
-    if (this.sessionManager?.getSessionId?.() === targetId && this.currentSession) {
-      return this.getSessionHistory();
-    }
-
-    if (this.sessionMode === 'memory') {
-      const rec = this.getWorkspaceMemoryMap().get(targetId);
-      if (!rec) {
-        throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+    return this.runSessionSwitch(async () => {
+      if (this.isBusy()) {
+        throw new AppError('Cannot switch session while a turn is in progress.', 409);
       }
-      rec.updatedAtMs = Date.now();
-      rec.seq = ++this.memorySeq;
-      this.disposeCurrentSessionState(true);
-      this.sessionManager = rec.manager;
-    } else {
-      const sessionDir = this.resolveSessionDir(this.activeWorkspace);
-      const filePath = SessionManager.findById(this.activeWorkspace, targetId, sessionDir);
-      if (!filePath) {
-        throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+      const targetId = sessionId.trim();
+      if (!targetId) {
+        throw new AppError('Session identifier cannot be empty.', 400);
       }
-      this.bumpSessionFileMtime(filePath, sessionDir);
-      this.disposeCurrentSessionState(true);
-      this.sessionManager = SessionManager.open(filePath, sessionDir, this.activeWorkspace);
-    }
+      if (this.sessionManager?.getSessionId?.() === targetId && this.currentSession) {
+        return this.getSessionHistory();
+      }
 
-    await this.initSession();
-    const state = await this.getSessionHistory();
-    this.emitEvent('session_changed', state);
-    return state;
+      if (this.sessionMode === 'memory') {
+        const rec = this.getWorkspaceMemoryMap().get(targetId);
+        if (!rec) {
+          throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+        }
+        rec.updatedAtMs = Date.now();
+        rec.seq = ++this.memorySeq;
+        this.disposeCurrentSessionState(true);
+        this.sessionManager = rec.manager;
+      } else {
+        const sessionDir = this.resolveSessionDir(this.activeWorkspace);
+        const filePath = this.findSessionFileByIdFast(this.activeWorkspace, targetId, sessionDir);
+        if (!filePath) {
+          throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+        }
+        this.bumpSessionFileMtime(filePath, sessionDir);
+        this.disposeCurrentSessionState(true);
+        this.sessionManager = this.openSessionManagerCached(filePath, sessionDir, this.activeWorkspace);
+      }
+
+      await this.initSession();
+      const state = await this.getSessionHistory();
+      this.emitEvent('session_changed', state);
+      return state;
+    });
   }
 
   async deleteSession(sessionId: string): Promise<SessionHistoryState> {
-    if (this.isBusy()) {
-      throw new AppError('Cannot delete session while a turn is in progress.', 409);
-    }
-    const targetId = sessionId.trim();
-    if (!targetId) {
-      throw new AppError('Session identifier cannot be empty.', 400);
-    }
+    return this.runSessionSwitch(async () => {
+      if (this.isBusy()) {
+        throw new AppError('Cannot delete session while a turn is in progress.', 409);
+      }
+      const targetId = sessionId.trim();
+      if (!targetId) {
+        throw new AppError('Session identifier cannot be empty.', 400);
+      }
 
-    const isActive = this.sessionManager?.getSessionId?.() === targetId;
+      const isActive = this.sessionManager?.getSessionId?.() === targetId;
 
-    if (this.sessionMode === 'memory') {
-      const map = this.getWorkspaceMemoryMap();
-      if (!map.has(targetId)) {
-        throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+      if (this.sessionMode === 'memory') {
+        const map = this.getWorkspaceMemoryMap();
+        if (!map.has(targetId)) {
+          throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+        }
+        map.delete(targetId);
+        if (isActive) {
+          this.disposeCurrentSessionState(true);
+        }
+      } else {
+        const sessionDir = this.resolveSessionDir(this.activeWorkspace);
+        const filePath = this.findSessionFileByIdFast(this.activeWorkspace, targetId, sessionDir);
+        if (!filePath) {
+          throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
+        }
+        const resolvedDir = path.resolve(sessionDir);
+        const resolvedFile = path.resolve(filePath);
+        const sameDir =
+          process.platform === 'win32'
+            ? path.dirname(resolvedFile).toLowerCase() === resolvedDir.toLowerCase()
+            : path.dirname(resolvedFile) === resolvedDir;
+        if (!sameDir || !resolvedFile.endsWith('.jsonl')) {
+          throw new Error('Refusing to delete file outside workspace session directory.');
+        }
+        fs.unlinkSync(resolvedFile);
+        const deletedKey = this.sessionCacheKey(resolvedFile);
+        this.sessionFileMetaCache.delete(deletedKey);
+        this.sessionManagerCache.delete(deletedKey);
+        this.persistSessionIndexDir(sessionDir);
+        if (isActive) {
+          this.disposeCurrentSessionState(true);
+        }
       }
-      map.delete(targetId);
-      if (isActive) {
-        this.disposeCurrentSessionState(true);
-      }
-    } else {
-      const sessionDir = this.resolveSessionDir(this.activeWorkspace);
-      const filePath = SessionManager.findById(this.activeWorkspace, targetId, sessionDir);
-      if (!filePath) {
-        throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
-      }
-      const resolvedDir = path.resolve(sessionDir);
-      const resolvedFile = path.resolve(filePath);
-      const sameDir =
-        process.platform === 'win32'
-          ? path.dirname(resolvedFile).toLowerCase() === resolvedDir.toLowerCase()
-          : path.dirname(resolvedFile) === resolvedDir;
-      if (!sameDir || !resolvedFile.endsWith('.jsonl')) {
-        throw new Error('Refusing to delete file outside workspace session directory.');
-      }
-      fs.unlinkSync(resolvedFile);
-      this.sessionFileMetaCache.delete(
-        process.platform === 'win32' ? resolvedFile.toLowerCase() : resolvedFile
-      );
-      if (isActive) {
-        this.disposeCurrentSessionState(true);
-      }
-    }
 
-    await this.initSession();
-    const state = await this.getSessionHistory();
-    this.emitEvent('session_changed', state);
-    return state;
+      await this.initSession();
+      const state = await this.getSessionHistory();
+      this.emitEvent('session_changed', state);
+      return state;
+    });
   }
 
   getWorkspace(): string {
@@ -3293,7 +3896,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       }
     } else {
       nextPersistDir = this.resolveSessionDir(resolvedWs);
-      nextPersistFile = SessionManager.findById(resolvedWs, targetId, nextPersistDir);
+      nextPersistFile = this.findSessionFileByIdFast(resolvedWs, targetId, nextPersistDir);
       if (!nextPersistFile) {
         throw new AppError(`Session not found: ${targetId}`, 404, 'NOT_FOUND');
       }
@@ -3302,6 +3905,8 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     if (!sameWorkspace) {
       const switched = this.workspaceManager.switchWorkspace(resolvedWs);
       this.activeWorkspace = switched;
+      this.cachedSkillsKey = null;
+      this.cachedSkillsResult = null;
       this.invalidateEngineeringStatusCache();
       this.disposeCurrentSessionState(true);
       this.emitEvent('workspace_changed', { workspace: this.activeWorkspace });
@@ -3315,7 +3920,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       this.sessionManager = nextMemoryRecord.manager;
     } else if (nextPersistFile) {
       this.bumpSessionFileMtime(nextPersistFile, nextPersistDir);
-      this.sessionManager = SessionManager.open(nextPersistFile, nextPersistDir, this.activeWorkspace);
+      this.sessionManager = this.openSessionManagerCached(nextPersistFile, nextPersistDir, this.activeWorkspace);
     }
 
     await this.initSession();
@@ -3828,12 +4433,10 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     return undefined;
   }
 
-  private resolveQaEnhanceModel(requireEnabled = false): any {
-    const runtime = this.currentSession?.modelRuntime;
+  private resolveConfiguredModelById(spec: string): any {
+    const runtime = this.currentSession?.modelRuntime ?? this.sharedModelRuntime;
     if (!runtime) return undefined;
-    const effective = this.getQaEnhanceConfigState(this.activeWorkspace).effective;
-    if (requireEnabled && !effective.enabled) return undefined;
-    const configured = effective.model.trim();
+    const configured = spec.trim();
     if (!configured) return undefined;
     const available = this.getAvailableModels(runtime);
     const lower = configured.toLowerCase();
@@ -3841,15 +4444,87 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     if (exactAvailable) return exactAvailable;
     const bareAvailable = available.filter((m) => String(m.id).toLowerCase() === lower);
     if (bareAvailable.length === 1) return bareAvailable[0];
-    try {
-      const resolved = this.resolveModelFromRuntime(configured);
-      if (resolved && this.isProviderConfiguredInRuntime(runtime, String(resolved.provider))) {
-        return resolved;
+    if (this.currentSession?.modelRuntime) {
+      try {
+        const resolved = this.resolveModelFromRuntime(configured);
+        if (resolved && this.isProviderConfiguredInRuntime(runtime, String(resolved.provider))) {
+          return resolved;
+        }
+      } catch {
+        // Ignore missing or unavailable configured model
       }
-    } catch {
-      // Ignore missing or unavailable QA enhance model
+    } else {
+      const slash = configured.indexOf('/');
+      if (slash > 0 && slash < configured.length - 1 && typeof runtime.getModel === 'function') {
+        const provider = configured.slice(0, slash);
+        const modelId = configured.slice(slash + 1);
+        if (!this.clearedProviders.has(provider) && this.isProviderConfiguredInRuntime(runtime, provider)) {
+          try {
+            const direct = runtime.getModel(provider, modelId);
+            if (direct) return direct;
+          } catch {
+            // Ignore missing or unavailable configured model
+          }
+        }
+      }
     }
     return undefined;
+  }
+
+  private resolveSubagentExecutionConfig(
+    roleName: string,
+    cwd = this.activeWorkspace
+  ): { model: any; thinkingLevel?: ThinkingLevel } {
+    const mainModel = this.currentSession?.model;
+    const profile = this.subagentManager.getProfile(roleName);
+    const roleConfigKey = resolveSubagentRoleConfigKey(roleName);
+    const effective = this.getSubagentModelsConfigState(cwd).effective;
+    const roleCfg = effective.roles[roleConfigKey];
+
+    const resolveOrWarn = (spec: string | undefined, label: string): any => {
+      const trimmed = typeof spec === 'string' ? spec.trim() : '';
+      if (!trimmed) return undefined;
+      const resolved = this.resolveConfiguredModelById(trimmed);
+      if (!resolved) {
+        console.warn(
+          `[PaperCup] Subagent ${label} model "${trimmed}" could not be resolved in model registry; falling back safely.`
+        );
+      }
+      return resolved;
+    };
+
+    if (roleConfigKey === 'custom') {
+      const profileModel = resolveOrWarn(profile?.model, `role '${roleName}' profile`);
+      const customConfigModel = resolveOrWarn(roleCfg.model, `role 'custom' config`);
+      const thinkingLevel =
+        profile?.defaultThinkingLevel ??
+        (roleCfg.thinkingLevel !== 'default' ? roleCfg.thinkingLevel : undefined);
+      return {
+        model: profileModel ?? customConfigModel ?? mainModel,
+        ...(thinkingLevel ? { thinkingLevel } : {}),
+      };
+    }
+
+    const configModel = resolveOrWarn(roleCfg.model, `role '${roleConfigKey}' config`);
+    const qaFallbackModel =
+      roleConfigKey !== 'translator'
+        ? this.resolveQaEnhanceModel(roleConfigKey === 'role-checker')
+        : undefined;
+    const thinkingLevel = roleCfg.thinkingLevel !== 'default' ? roleCfg.thinkingLevel : undefined;
+    return {
+      model: configModel ?? qaFallbackModel ?? mainModel,
+      ...(thinkingLevel ? { thinkingLevel } : {}),
+    };
+  }
+
+  private resolveQaEnhanceModel(requireEnabled = false): any {
+    const runtime = this.currentSession?.modelRuntime;
+    if (!runtime) return undefined;
+    const effective = this.getQaEnhanceConfigState(this.activeWorkspace).effective;
+    if (requireEnabled && !effective.enabled) return undefined;
+    const configured = effective.model.trim();
+    if (!configured) return undefined;
+    return this.resolveConfiguredModelById(configured);
   }
 
   private buildProvidersList(runtime: any, available: readonly any[]): ProviderStatusInfo[] {
@@ -5059,7 +5734,10 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       });
 
       let boundSessionId: string | null = this.sessionManager?.getSessionId?.() ?? null;
+      const includeLegacyTools =
+        process.env.PAPERCUP_LEGACY_TOOLS === '1' || this.hasWorkspaceLegacySkills();
       const vnTools = createVnTools(() => this.activeWorkspace, {
+        includeLegacyTools,
         onSkillChanged: () => this.refreshLoadedSkills(),
         getTurnSignal: () => this.activeTurnAbortController?.signal,
         getKnownSecrets: () => this.getAllKnownSecrets(),
@@ -5067,6 +5745,9 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         subagentManager: this.subagentManager,
         getModel: () => this.currentSession?.model,
         getModelRuntime: () => this.currentSession?.modelRuntime,
+        resolveModelById: (spec) => this.resolveConfiguredModelById(spec),
+        getSubagentModelsConfig: (cwd) =>
+          this.getSubagentModelsConfigState(cwd ?? this.activeWorkspace).effective,
         getVisionFallbackModel: () => this.resolveSmokeVisionFallbackModel(),
         getQaEnhanceModel: (requireEnabled) => this.resolveQaEnhanceModel(Boolean(requireEnabled)),
         getSessionId: () => boundSessionId ?? (this.sessionManager?.getSessionId?.() ?? null),
@@ -5089,11 +5770,14 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         liveSmoke: {
           getState: () => this.getLiveSmokeState(),
           getLatestFrame: () => this.getLatestLiveSmokeFrame(),
+          getCapturedLedger: () => this.getLiveSmokeCapturedLedger(),
           start: (opts) => this.startLiveSmoke(opts),
           stop: () => this.stopLiveSmoke(),
           captureFrame: (opts) => this.captureLiveSmokeFrame(opts),
           waitForFrame: (opts) => this.waitLiveSmokeFrame(opts),
           sendInput: (action) => this.sendLiveSmokeInput(action),
+          advanceDialogue: (opts) => this.advanceLiveSmokeDialogue(opts),
+          runBatch: (steps, opts) => this.runLiveSmokeBatch(steps, opts),
           commitReport: async (opts) => {
             const committed = await this.commitLiveSmokeReport(opts);
             this.invalidateEngineeringStatusCache();
@@ -5153,6 +5837,10 @@ export class WorkspaceAgentRuntime extends EventEmitter {
           recordDiagnosticsProvider: () => this.sessionMode === 'persist',
           onTaskUpdated: handleSubagentTaskUpdated,
           onPostWriteNotice: buildAdapterResearchPostWriteNotice,
+          resolveModelById: (spec) => this.resolveConfiguredModelById(spec),
+          getSubagentModelsConfig: (cwd) => this.getSubagentModelsConfigState(cwd).effective,
+          getQaEnhanceFallbackModel: (roleName) =>
+            this.resolveQaEnhanceModel(roleName === 'role-checker'),
         }
       );
 
@@ -5172,7 +5860,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
             );
             if (isStale()) return;
             this.sessionManager = latestArchived
-              ? SessionManager.open(latestArchived, sessionDir, this.activeWorkspace)
+              ? this.openSessionManagerCached(latestArchived, sessionDir, this.activeWorkspace)
               : SessionManager.create(this.activeWorkspace, sessionDir);
           } catch (err) {
             console.warn(`Failed to resume session in ${sessionDir}, starting fresh:`, err);
@@ -5188,62 +5876,85 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         this.lastLiveUsageEmitMs = 0;
       }
 
-      const settingsManager = SettingsManager.inMemory();
-      this.settingsManager = settingsManager;
+      const wsKey = this.workspaceKey(this.activeWorkspace);
+      let settingsManager = this.settingsManager;
+      let resourceLoader = this.resourceLoader;
+      const canReuseResources = Boolean(
+        settingsManager && resourceLoader && this.resourceLoaderWorkspace === wsKey
+      );
+      if (!canReuseResources || !settingsManager || !resourceLoader) {
+        settingsManager = SettingsManager.inMemory();
+        this.settingsManager = settingsManager;
+        if (config.bashPath) {
+          settingsManager.setShellPath(config.bashPath);
+        }
+
+        resourceLoader = new DefaultResourceLoader({
+          cwd: this.activeWorkspace,
+          agentDir: this.activeWorkspace,
+          settingsManager,
+          noExtensions: true,
+          extensionFactories: [
+            createPaperCupCompactionExtension({
+              role: 'main',
+              cwd: this.activeWorkspace,
+              getKnownSecrets: () => this.getAllKnownSecrets(),
+              getModel: () => this.currentSession?.model,
+              getStreamFn: () => this.currentSession?.agent?.streamFunction,
+            }),
+          ],
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          skillsOverride: () => {
+            const skillPaths = this.collectSkillPaths();
+            if (skillPaths.length === 0) {
+              return { skills: [], diagnostics: [] };
+            }
+            const cacheKey = `${this.workspaceKey(this.activeWorkspace)}::${skillPaths.join('|')}`;
+            if (this.cachedSkillsKey === cacheKey && this.cachedSkillsResult) {
+              return this.cachedSkillsResult;
+            }
+            const loaded = loadSkills({
+              cwd: this.activeWorkspace,
+              agentDir: this.activeWorkspace,
+              skillPaths,
+              includeDefaults: false,
+            });
+            this.cachedSkillsKey = cacheKey;
+            this.cachedSkillsResult = loaded;
+            return loaded;
+          },
+          systemPrompt: PAPERCUP_SYSTEM_PROMPT,
+        });
+        this.resourceLoader = resourceLoader;
+        this.resourceLoaderWorkspace = wsKey;
+        await resourceLoader.reload();
+        if (isStale()) return;
+      }
       applyPaperCupQueueModes(settingsManager);
       applyCompactionSettingsForModel(settingsManager, undefined, 'main');
-      if (config.bashPath) {
-        settingsManager.setShellPath(config.bashPath);
-      }
-
-      const resourceLoader = new DefaultResourceLoader({
-        cwd: this.activeWorkspace,
-        agentDir: this.activeWorkspace,
-        settingsManager,
-        noExtensions: true,
-        extensionFactories: [
-          createPaperCupCompactionExtension({
-            role: 'main',
-            cwd: this.activeWorkspace,
-            getKnownSecrets: () => this.getAllKnownSecrets(),
-            getModel: () => this.currentSession?.model,
-            getStreamFn: () => this.currentSession?.agent?.streamFunction,
-          }),
-        ],
-        noSkills: true,
-        noPromptTemplates: true,
-        noThemes: true,
-        noContextFiles: true,
-        skillsOverride: () => {
-          const skillPaths = this.collectSkillPaths();
-          if (skillPaths.length === 0) {
-            return { skills: [], diagnostics: [] };
-          }
-          return loadSkills({
-            cwd: this.activeWorkspace,
-            agentDir: this.activeWorkspace,
-            skillPaths,
-            includeDefaults: false,
-          });
-        },
-        systemPrompt: PAPERCUP_SYSTEM_PROMPT,
-      });
-      this.resourceLoader = resourceLoader;
-      await resourceLoader.reload();
-      if (isStale()) return;
 
       const modelRuntime = await this.getOrCreateModelRuntime();
       if (isStale()) return;
 
       const researchCfg = readVnResearchConfig(this.activeWorkspace);
       const skillPaths = this.collectSkillPaths().filter((p) => typeof p === 'string' && p.trim().length > 0);
+      const repoAdaptersDir = resolveRepoAdaptersDir();
+      const extraAdapterDirs = resolveExtraAdapterDirs();
+      const readAllowRoots = [
+        ...skillPaths,
+        ...extraAdapterDirs,
+        ...(repoAdaptersDir && fs.existsSync(repoAdaptersDir) ? [repoAdaptersDir] : []),
+      ];
       const guardedBuiltins = createGuardedBuiltinToolDefinitions(
         this.activeWorkspace,
         ['read', 'bash', 'edit', 'write', 'ls', 'find'],
         {
           bashPath: config.bashPath,
           getKnownSecrets: () => this.getAllKnownSecrets(),
-          ...(skillPaths.length > 0 ? { skillReadRoots: skillPaths } : {}),
+          ...(readAllowRoots.length > 0 ? { skillReadRoots: readAllowRoots } : {}),
           defaultBashTimeoutSec: researchCfg.mainBashTimeoutSec,
           maxBashTimeoutSec: Math.max(researchCfg.mainBashTimeoutSec, DEFAULT_MAIN_BASH_MAX_TIMEOUT_SEC),
           agentRole: 'main',
@@ -6317,7 +7028,8 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       if (this.workspaceKey(this.activeWorkspace) !== this.workspaceKey(cwd)) {
         throw new AppError('工作区已切换，请重新打开子代理会话。', 409, 'CONFLICT');
       }
-      this.assertModelSupportsImages(this.currentSession?.model, images);
+      const subagentExecCfg = this.resolveSubagentExecutionConfig(priorSnap.role, cwd);
+      this.assertModelSupportsImages(subagentExecCfg.model ?? this.currentSession?.model, images);
 
       const safeRoleSlug = priorSnap.role.replace(/[^A-Za-z0-9_-]+/g, '_') || 'subagent';
       const nextTaskId = `subtask-${safeRoleSlug}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
@@ -6334,8 +7046,10 @@ export class WorkspaceAgentRuntime extends EventEmitter {
           const result = await this.subagentManager.runSubagentWithMetrics(priorSnap.role, effectiveMessage, {
             cwd,
             signal: controller.signal,
-            model: this.currentSession?.model,
+            model: subagentExecCfg.model,
             modelRuntime: this.currentSession?.modelRuntime,
+            resolveModelById: (spec) => this.resolveConfiguredModelById(spec),
+            ...(subagentExecCfg.thinkingLevel ? { thinkingLevel: subagentExecCfg.thinkingLevel } : {}),
             getKnownSecrets: () => this.getAllKnownSecrets(),
             sessionId,
             taskId: nextTaskId,
@@ -7024,6 +7738,17 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       releasePackage: string;
     };
   }> {
+    const cacheKey = this.workspaceKey(this.activeWorkspace);
+    if (!options?.forceRefresh) {
+      const cached = this.workbenchStateCache.get(cacheKey);
+      if (cached && Date.now() - cached.cachedAt < 30_000) {
+        return {
+          ...cached.value,
+          translateJob: this.getWorkbenchTranslateJobState(),
+        };
+      }
+    }
+
     const homeDir = this.resolveGlobalConfigDir();
     const detection = detectWorkbenchPipeline(this.activeWorkspace, { homeDir });
     const toolProviders = listWorkbenchToolProviders(this.activeWorkspace, { homeDir, detection });
@@ -7067,7 +7792,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     const releaseSummary = readWorkbenchReleaseSummary(this.activeWorkspace);
     const translateJob = this.getWorkbenchTranslateJobState();
 
-    return {
+    const result = {
       workspace: this.activeWorkspace,
       detection,
       toolProviders,
@@ -7091,6 +7816,8 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         }),
       },
     };
+    this.workbenchStateCache.set(cacheKey, { value: result, cachedAt: Date.now() });
+    return result;
   }
 
   prepareWorkbenchRoster() {
@@ -7158,6 +7885,9 @@ export class WorkspaceAgentRuntime extends EventEmitter {
             subagentManager: this.subagentManager,
             model: this.currentSession?.model,
             modelRuntime: this.currentSession?.modelRuntime,
+            resolveModelById: (spec) => this.resolveConfiguredModelById(spec),
+            subagentModelsConfig: this.getSubagentModelsConfigState(workspace).effective,
+            homeDir: this.resolveGlobalConfigDir(),
             signal: controller.signal,
             sessionId: originSessionId,
             recordDiagnostics: this.sessionMode === 'persist',
@@ -7351,6 +8081,9 @@ export class WorkspaceAgentRuntime extends EventEmitter {
     format?: 'png' | 'jpeg';
     saveToDisk?: boolean;
     alsoJpeg?: boolean;
+    annotateGrid?: boolean;
+    markerX?: number | null;
+    markerY?: number | null;
   }): Promise<LiveSmokeFrame> {
     const controller = this.getOrCreateLiveSmokeController();
     return controller.captureFrame(options);
@@ -7359,6 +8092,23 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   async waitLiveSmokeFrame(options?: LiveSmokeWaitOptions): Promise<LiveSmokeFrame> {
     const controller = this.getOrCreateLiveSmokeController();
     return controller.waitForFrame(options);
+  }
+
+  getLiveSmokeCapturedLedger(): LiveSmokeLedgerSummaryEntry[] {
+    return this.liveSmokeController?.getCapturedLedger() ?? [];
+  }
+
+  async advanceLiveSmokeDialogue(options?: LiveSmokeAdvanceOptions): Promise<LiveSmokeAdvanceResult> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.advanceDialogue(options);
+  }
+
+  async runLiveSmokeBatch(
+    steps: ReadonlyArray<LiveSmokeBatchStep>,
+    options?: { annotateGrid?: boolean }
+  ): Promise<LiveSmokeBatchResult> {
+    const controller = this.getOrCreateLiveSmokeController();
+    return controller.runBatch(steps, options);
   }
 
   async commitLiveSmokeReport(options: LiveSmokeCommitReportOptions): Promise<LiveSmokeCommitReportResult> {
@@ -7393,7 +8143,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       return this.getWorkspaceMemoryMap(this.activeWorkspace).has(targetId);
     }
     const sessionDir = this.resolveSessionDir(this.activeWorkspace);
-    return Boolean(SessionManager.findById(this.activeWorkspace, targetId, sessionDir));
+    return Boolean(this.findSessionFileByIdFast(this.activeWorkspace, targetId, sessionDir));
   }
 
   emitEvent(type: string, data: any): void {
@@ -7544,6 +8294,10 @@ export class AgentService extends EventEmitter {
         sessionMode === 'persist'
           ? loadGlobalUiLocalizeConfig(this.resolveGlobalConfigDir())
           : { ...DEFAULT_UI_LOCALIZE_CONFIG },
+      subagentModelsConfig:
+        sessionMode === 'persist'
+          ? loadGlobalSubagentModelsConfig(this.resolveGlobalConfigDir())
+          : cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG),
       pickFolderInFlight: null,
       pickOllamaInFlight: null,
       pickSmokeToolInFlight: null,
@@ -7567,7 +8321,10 @@ export class AgentService extends EventEmitter {
       memorySessions: new Map<string, Map<string, MemorySessionRecord>>(),
       wrappedSessionManagers: new WeakSet<SessionManager>(),
       engineeringStatusCache: new Map<string, { value: any; cachedAt: number }>(),
+      workbenchStateCache: new Map<string, { value: any; cachedAt: number }>(),
       sessionFileMetaCache: new Map<string, CachedSessionFileMeta>(),
+      sessionManagerCache: new Map<string, { mtimeMs: number; size: number; manager: SessionManager; filePath: string }>(),
+      loadedSessionIndexDirs: new Set<string>(),
       memorySeq: 0,
       runtimes,
       globalEvents,
@@ -7710,7 +8467,7 @@ export class AgentService extends EventEmitter {
 
   disposeAllRuntimes(): void {
     for (const rt of this.shared.runtimes.values()) {
-      rt.disposeCurrentSessionState(true);
+      rt.disposeCurrentSessionState(true, true);
     }
     this.shared.runtimes.clear();
   }
@@ -7838,7 +8595,7 @@ export class AgentService extends EventEmitter {
       throw new AppError('Cannot remove workspace while a turn is in progress.', 409);
     }
     if (existingRuntime) {
-      existingRuntime.disposeCurrentSessionState(true);
+      existingRuntime.disposeCurrentSessionState(true, true);
       this.shared.runtimes.delete(targetKey);
     }
     this.shared.workspaceManager.removeWorkspace(resolved);
@@ -7971,6 +8728,12 @@ export class AgentService extends EventEmitter {
   }
   updateUiLocalizeConfig(patch: Partial<UiLocalizeConfig>): UiLocalizeConfigState {
     return this.getActiveRuntime().updateUiLocalizeConfig(patch);
+  }
+  getSubagentModelsConfigState(cwd?: string): SubagentModelsConfigState {
+    return this.getActiveRuntime().getSubagentModelsConfigState(cwd ?? this.activeWorkspace);
+  }
+  updateSubagentModelsConfig(patch: SubagentModelsConfigPatch): SubagentModelsConfigState {
+    return this.getActiveRuntime().updateSubagentModelsConfig(patch);
   }
   async getLocalOllamaStatus(options?: {
     baseUrl?: string;

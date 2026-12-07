@@ -9,6 +9,7 @@ import { readVnResearchConfig } from '../security/guarded-tools.js';
 import { isPathInsideWorkspace, isRestrictedSecretPath, redactSecrets } from '../security/secrets.js';
 import { resolveBuiltinReverserSkillDir } from '../subagents/roles.js';
 import { patchWorkspaceFont } from '../vn/core.js';
+import { subsetWorkspaceFont } from '../vn/fonts.js';
 import { isSymlinkPath, realpathSafe } from '../vn/profile.js';
 import { prepareReadOnlyTraceSandbox, recordOverlayTraceUnlock } from '../vn/smoke.js';
 import { validatePublicHttpsUrl } from '../vn/toolbox.js';
@@ -526,6 +527,7 @@ export function createReverserTools(
         }
         const { stdout } = await execFileAsync(pythonExec, args, {
           cwd: ws,
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
           timeout: INSPECT_TIMEOUT_MS,
           maxBuffer: 2 * 1024 * 1024,
           signal,
@@ -1045,6 +1047,7 @@ export function createReverserTools(
 
         const { stdout } = await execFileAsync(pythonExec, args, {
           cwd: path.dirname(sandbox.exePath),
+          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
           timeout: (timeoutSec + 10) * 1000,
           maxBuffer: 2 * 1024 * 1024,
           signal,
@@ -1102,52 +1105,75 @@ export function createReverserTools(
 
   const vnPatchFont = defineTool({
     name: 'vn_patch_font',
-    label: 'VN Patch Bundled or System Font',
+    label: 'VN Patch or Subset Font',
     description:
-      'Patch a bundled game font (.ttf/.otf/.ttc), an unpacked archive font inside `.papercup/tmp/` (with explicit `installRel`), or a read-only OS system font (`baseFont="system:auto"` / `"system:msgothic.ttc"` / `"system:msmincho.ttc"`, auto-selected when no bundled font exists and `remapMode="sjis_fullwidth_slots"`) with missing target-language glyphs copied from a CJK fallback font. Bundled/unpacked fonts preserve original family name; system fonts are privatized as standalone `papercup_font.ttf` (`PCupFont`, `requires_proxy_load=true`) so Win32 Proxy DLL loads them via `AddFontResourceExW(FR_PRIVATE)` while preserving `OS/2` Shift-JIS bit, `isFixedPitch`, and CJK advance grid. With `remapMode="sjis_fullwidth_slots"`, `includeGb2312` defaults to `false` (target workspace chars + probe chars only) and `.papercup/data/vn/fonts/char_remap.json` writes `{ schema: 1, char_map: { ... } }` (`apply.py` MUST read `data["char_map"]`, not top-level keys). Outputs to `.papercup/data/vn/fonts/files/<install_rel>` and updates `.papercup/data/vn/fonts/manifest.json` (auto-bundled in smoke test and `vn_writeback`).',
+      'Build isolated CJK font assets under `.papercup/data/vn/fonts/` and update `.papercup/data/vn/fonts/manifest.json` (auto-bundled in smoke tests and `vn_writeback`). Three neutral modes: (1) `mode="subset"` generates a compact static CJK fallback TTF (default `familyName="PaperCupZh"`, auto-resolving a clean OS CJK font without requiring `baseFont`) for lightweight CSS/fallback chains (RPG Maker MV/MZ/Web) without overwriting original game fonts; (2) `mode="merge_inplace"` (default) merges missing target glyphs into a bundled, `.papercup/tmp/` unpacked (requires `installRel`), or OS system (`system:auto` -> `papercup_font.ttf` / `PCupFont`) font while preserving metrics; (3) `remap_sjis` (`remapMode="sjis_fullwidth_slots"`) remaps non-CP932 chars into JIS X 0208 fullwidth slots and writes `.papercup/data/vn/fonts/char_remap.json` (`data["char_map"]`) for Shift-JIS-only engines.',
     parameters: Type.Object({
+      mode: Type.Optional(
+        Type.Union([Type.Literal('merge_inplace'), Type.Literal('subset')], {
+          description:
+            'Font mode: "merge_inplace" (default, merge missing glyphs into baseFont) or "subset" (generate lightweight static CJK fallback TTF for CSS/fallback chains)',
+        })
+      ),
+      familyName: Type.Optional(
+        Type.String({
+          description:
+            'Optional SFNT/CSS family name for mode="subset" (default "PaperCupZh") to avoid colliding with game or OS font names',
+        })
+      ),
       baseFont: Type.Optional(
         Type.String({
           description:
-            'Optional workspace-relative path to a bundled game font or an unpacked font inside `.papercup/tmp/` (requires explicit `installRel`), OR `system:auto` / `system:msgothic.ttc` / `system:msmincho.ttc` / `system:<filename>` / allowlisted OS system font path (auto-selects bundled font when unique, or `system:auto` when none exist and `remapMode="sjis_fullwidth_slots"`)',
+            'Optional base font path: workspace-relative bundled font, `.papercup/tmp/` unpacked font (requires `installRel`), or `system:<name>` / `system:auto`. Optional in `mode="subset"` (auto-resolves NotoSansSC / msyh / simhei).',
         })
       ),
       installRel: Type.Optional(
         Type.String({
           description:
-            'Optional relative POSIX target path inside the game directory (e.g. "font/NotoSansJP-Medium.ttf"). Required when `baseFont` points to an unpacked font inside `.papercup/tmp/`; optional override for bundled or `system:` base fonts.',
+            'Optional relative POSIX target path inside the game directory (e.g. "font/NotoSansJP-Medium.ttf" or "www/fonts/PaperCupZh.ttf"). Required for `.papercup/tmp/` fonts; auto-defaulted in `mode="subset"` if omitted.',
         })
       ),
       fallbackFont: Type.Optional(
         Type.String({
           description:
-            'Optional workspace-relative path (resolved inside workspace first, rejecting symlinks/traversal) or absolute path to a fallback CJK font (.ttf/.otf/.ttc); defaults to OS CJK fonts such as simhei.ttf / msyh.ttc',
+            'Optional workspace-relative or absolute CJK source/fallback font (.ttf/.otf/.ttc); overrides auto-resolved OS CJK font (NotoSansSC / msyh / simhei)',
         })
       ),
       includeGb2312: Type.Optional(
         Type.Boolean({
           description:
-            'Include full GB2312 Level-1/2 Hanzi (~6,763 chars) and standard full-width Chinese punctuation in addition to target workspace chars (default `true` for standard mode, `false` when `remapMode="sjis_fullwidth_slots"` to prevent slot-pool overflow)',
+            'Include GB2312 Level-1/2 Hanzi (~6,763 chars) + standard Chinese punctuation alongside workspace chars (default `true` for merge_inplace/subset, `false` when `remapMode="sjis_fullwidth_slots"`)',
         })
       ),
       remapMode: Type.Optional(
         Type.Union([Type.Literal('none'), Type.Literal('sjis_fullwidth_slots')], {
           description:
-            'Optional CP932 slot remapping mode: "none" (default, standard Unicode cmap patching) or "sjis_fullwidth_slots" (remaps non-CP932 chars onto 2-tier JIS X 0208 Level-2 + unused Level-1 fullwidth Kanji slots and writes char_remap.json where mappings live in `data["char_map"]`)',
+            'CP932 slot remapping (`remap_sjis`, used with `mode="merge_inplace"`): "none" (default) or "sjis_fullwidth_slots" (writes char_remap.json `data["char_map"]`)',
         })
       ),
     }),
     execute: async (_toolCallId, params, signal) => {
       try {
         const ws = getWorkspace();
-        const text = await patchWorkspaceFont(ws, {
-          baseFont: params.baseFont?.trim() || undefined,
-          installRel: params.installRel?.trim() || undefined,
-          fallbackFont: params.fallbackFont?.trim() || undefined,
-          includeGb2312: params.includeGb2312,
-          remapMode: params.remapMode,
-          signal,
-        });
+        const text =
+          params.mode === 'subset'
+            ? await subsetWorkspaceFont(ws, {
+                baseFont: params.baseFont?.trim() || undefined,
+                installRel: params.installRel?.trim() || undefined,
+                fallbackFont: params.fallbackFont?.trim() || undefined,
+                familyName: params.familyName?.trim() || undefined,
+                includeGb2312: params.includeGb2312,
+                pythonPath: pythonExec,
+                signal,
+              })
+            : await patchWorkspaceFont(ws, {
+                baseFont: params.baseFont?.trim() || undefined,
+                installRel: params.installRel?.trim() || undefined,
+                fallbackFont: params.fallbackFont?.trim() || undefined,
+                includeGb2312: params.includeGb2312,
+                remapMode: params.remapMode,
+                signal,
+              });
         return {
           content: [{ type: 'text' as const, text: sanitize(text || 'Font patch completed.') }],
           details: { exitCode: 0 },

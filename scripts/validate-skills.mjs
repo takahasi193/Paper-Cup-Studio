@@ -1022,16 +1022,44 @@ export function validateAdapterDirectory(adapterDir, options = {}) {
     validateAdapterCommandSpec('extract', manifest.extract, errors);
     validateAdapterCommandSpec('build_patch', manifest.build_patch, errors);
 
+    if (manifest.version !== undefined && (typeof manifest.version !== 'string' || !manifest.version.trim())) {
+      errors.push('adapter.json "version" must be a non-empty string');
+    }
+    if (manifest.author !== undefined && (typeof manifest.author !== 'string' || !manifest.author.trim())) {
+      errors.push('adapter.json "author" must be a non-empty string');
+    }
+    if (manifest.license !== undefined && (typeof manifest.license !== 'string' || !manifest.license.trim())) {
+      errors.push('adapter.json "license" must be a non-empty string');
+    }
+    if (
+      manifest.homepage !== undefined &&
+      (typeof manifest.homepage !== 'string' || !/^https:\/\/\S+$/i.test(manifest.homepage.trim()))
+    ) {
+      errors.push('adapter.json "homepage" must be a valid https:// URL');
+    }
+    if (manifest.capabilities !== undefined) {
+      if (
+        !Array.isArray(manifest.capabilities) ||
+        !manifest.capabilities.every((c) => typeof c === 'string' && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(c.trim()))
+      ) {
+        errors.push('adapter.json "capabilities" must be an array of lowercase slugs (a-z, 0-9, _, -)');
+      }
+    }
+
     if (manifest.match !== undefined) {
       const m = manifest.match;
       if (!m || typeof m !== 'object' || Array.isArray(m)) {
         errors.push('adapter.json "match" must be an object');
       } else {
         const hasExts = Array.isArray(m.extensions) && m.extensions.length > 0;
+        const hasFilenames = Array.isArray(m.filenames) && m.filenames.length > 0;
         const hasMagic =
           typeof m.magic_hex === 'string' && /^[0-9a-fA-F]{2,64}$/.test(m.magic_hex) && m.magic_hex.length % 2 === 0;
-        if (!hasExts && !hasMagic) {
-          errors.push('adapter.json "match" must declare valid extensions and/or even-length magic_hex');
+        const hasMagicAny = Array.isArray(m.magic_hex_any) && m.magic_hex_any.length > 0;
+        if (!hasExts && !hasFilenames && !hasMagic && !hasMagicAny) {
+          errors.push(
+            'adapter.json "match" must declare valid extensions, filenames, magic_hex, and/or magic_hex_any'
+          );
         }
         if (hasExts) {
           for (const ext of m.extensions) {
@@ -1039,6 +1067,43 @@ export function validateAdapterDirectory(adapterDir, options = {}) {
               errors.push(`adapter.json match.extensions contains invalid extension: ${JSON.stringify(ext)}`);
             }
           }
+        }
+        if (m.filenames !== undefined) {
+          if (
+            !Array.isArray(m.filenames) ||
+            m.filenames.length === 0 ||
+            !m.filenames.every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f))
+          ) {
+            errors.push('adapter.json match.filenames must be a non-empty array of basenames without path separators');
+          }
+        }
+        if (m.magic_hex_any !== undefined) {
+          if (
+            !Array.isArray(m.magic_hex_any) ||
+            m.magic_hex_any.length === 0 ||
+            !m.magic_hex_any.every(
+              (h) => typeof h === 'string' && /^[0-9a-fA-F]{2,64}$/.test(h.trim()) && h.trim().length % 2 === 0
+            )
+          ) {
+            errors.push('adapter.json match.magic_hex_any must be a non-empty array of even-length hex strings');
+          }
+        }
+        if (m.companion_files !== undefined) {
+          if (
+            !Array.isArray(m.companion_files) ||
+            m.companion_files.length === 0 ||
+            !m.companion_files.every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f))
+          ) {
+            errors.push(
+              'adapter.json match.companion_files must be a non-empty array of basenames without path separators'
+            );
+          }
+        }
+        if (
+          m.priority !== undefined &&
+          (!Number.isInteger(m.priority) || m.priority < -100 || m.priority > 100)
+        ) {
+          errors.push('adapter.json match.priority must be an integer in -100..100');
         }
         if (
           m.magic_offset !== undefined &&
@@ -1200,12 +1265,12 @@ export function validateAdaptersRoot(adaptersDir = DEFAULT_ADAPTERS_DIR, options
     }
     if (ent.isDirectory()) {
       adapterDirs.push(full);
-    } else if (ent.isFile() && ent.name === 'README.md') {
+    } else if (ent.isFile() && ent.name.toLowerCase().endsWith('.md')) {
       const mdText = fs.readFileSync(full, 'utf8');
-      scanTextForSecretsAndPaths('adapters/README.md', mdText, rootErrors);
+      scanTextForSecretsAndPaths(`adapters/${ent.name}`, mdText, rootErrors);
       for (const rule of PRIVATE_DOC_REF_PATTERNS) {
         if (rule.re.test(mdText)) {
-          rootErrors.push(`adapters/README.md references private dev trace (${rule.label})`);
+          rootErrors.push(`adapters/${ent.name} references private dev trace (${rule.label})`);
         }
       }
     }

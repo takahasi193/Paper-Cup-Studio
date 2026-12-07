@@ -146,12 +146,15 @@ export function App() {
   const [models, setModels] = React.useState<ModelOption[]>([]);
   const [providers, setProviders] = React.useState<ProviderStatusInfo[]>([]);
   const [sessions, setSessions] = React.useState<SessionSummary[]>([]);
+  const sessionsRef = React.useRef<SessionSummary[]>(sessions);
+  sessionsRef.current = sessions;
   const [activeSessionId, setActiveSessionId] = React.useState<string | null>(null);
   const [selectedModel, setSelectedModel] = React.useState<string | null>(null);
   const [isSwitchingModel, setIsSwitchingModel] = React.useState(false);
   const [thinkingLevel, setThinkingLevel] = React.useState<ThinkingLevel>('low');
   const [availableThinkingLevels, setAvailableThinkingLevels] = React.useState<ThinkingLevel[]>([]);
   const [isSwitchingThinking, setIsSwitchingThinking] = React.useState(false);
+  const [isSwitchingSession, setIsSwitchingSession] = React.useState(false);
   const [translatorConfig, setTranslatorConfig] = React.useState<TranslatorConfigState | null>(null);
 
   const [isEngineeringPinned, setIsEngineeringPinned] = React.useState(readEngineeringPinned);
@@ -242,6 +245,47 @@ export function App() {
   const otherWorkspaceSessionsRef = React.useRef(otherWorkspaceSessions);
   otherWorkspaceSessionsRef.current = otherWorkspaceSessions;
   const inFlightOtherWsRef = React.useRef<Set<string>>(new Set());
+  const sessionSwitchSeqRef = React.useRef(0);
+  const sessionSwitchAbortRef = React.useRef<AbortController | null>(null);
+  const sessionHistoryCacheRef = React.useRef<Map<string, SessionHistoryState>>(new Map());
+  const hydratedMessageIdsRef = React.useRef<Set<string>>(new Set());
+
+  const makeSessionCacheKey = React.useCallback((wsPath: string, sessionId: string) => {
+    const wsKey = normalizeWorkspaceKey(wsPath);
+    return wsKey && sessionId ? `${wsKey}::${sessionId}` : '';
+  }, []);
+
+  const cacheSessionHistory = React.useCallback(
+    (state: SessionHistoryState | null | undefined) => {
+      if (!state?.workspace || !state?.sessionId) return;
+      const key = makeSessionCacheKey(state.workspace, state.sessionId);
+      if (!key) return;
+      const cache = sessionHistoryCacheRef.current;
+      cache.delete(key);
+      cache.set(key, state);
+      while (cache.size > 12) {
+        const oldest = cache.keys().next().value;
+        if (!oldest) break;
+        cache.delete(oldest);
+      }
+    },
+    [makeSessionCacheKey]
+  );
+
+  const lookupOtherWorkspaceState = React.useCallback(
+    (wsPath: string): OtherWorkspaceSessionsState | undefined => {
+      const map = otherWorkspaceSessionsRef.current;
+      if (map[wsPath]) return map[wsPath];
+      const key = normalizeWorkspaceKey(wsPath);
+      if (!key) return undefined;
+      if (map[key]) return map[key];
+      for (const [k, v] of Object.entries(map)) {
+        if (normalizeWorkspaceKey(k) === key) return v;
+      }
+      return undefined;
+    },
+    []
+  );
 
   const refreshEngineeringStatus = React.useCallback((forceRefresh = false) => {
     const epoch = workspaceFetchEpochRef.current;
@@ -453,6 +497,7 @@ export function App() {
     upsertChatForm,
     appendCompactionResult,
     hydrateSessionState,
+    clearSessionForSwitch,
     subscribeSubagentStream,
     subscribeSubagentQueue,
     subscribeSubagentQueueRestored,
@@ -520,6 +565,12 @@ export function App() {
 
   const applySessionState = React.useCallback(
     (state: SessionHistoryState) => {
+      if (Array.isArray(state.messages)) {
+        hydratedMessageIdsRef.current = new Set(state.messages.map((m) => m.id));
+      } else {
+        hydratedMessageIdsRef.current = new Set();
+      }
+      cacheSessionHistory(state);
       hydrateSessionState(state);
       if (state.workspace && !activeWorkspaceRef.current) {
         bindActiveWorkspace(state.workspace);
@@ -529,7 +580,7 @@ export function App() {
         setSessions(state.sessions);
       }
     },
-    [bindActiveWorkspace, hydrateSessionState]
+    [bindActiveWorkspace, cacheSessionHistory, hydrateSessionState]
   );
 
   const beginWorkspaceFetchBatch = React.useCallback(() => {
@@ -544,6 +595,7 @@ export function App() {
   React.useEffect(() => {
     return () => {
       workspaceFetchAbortRef.current?.abort();
+      sessionSwitchAbortRef.current?.abort();
     };
   }, []);
 
@@ -589,13 +641,34 @@ export function App() {
 
   const fetchCurrentWorkspaceResources = React.useCallback(
     (epoch: number, signal: AbortSignal, forceRefreshEngineering = false) => {
+      const triggerWorkbench = () => {
+        if (workspaceFetchEpochRef.current !== epoch || signal.aborted) return;
+        fetchWorkbenchState(forceRefreshEngineering, signal)
+          .then((wb) => {
+            if (workspaceFetchEpochRef.current !== epoch) return;
+            setWorkbenchState(wb);
+            if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
+          })
+          .catch((err) => {
+            if (!isAbortError(err)) console.error('Failed to load workbench state:', err);
+          });
+      };
+
       fetchSessionHistory(signal)
         .then((state) => {
           if (workspaceFetchEpochRef.current !== epoch) return;
           applySessionState(state);
+          setIsSwitchingSession(false);
         })
         .catch((err) => {
-          if (!isAbortError(err)) console.error('Failed to load session history:', err);
+          if (!isAbortError(err)) {
+            console.error('Failed to load session history:', err);
+            setIsSwitchingSession(false);
+          }
+        })
+        .finally(() => {
+          // Defer heavy workbench detection/corpus scan until chat history has arrived so Node's event loop never blocks session loading
+          triggerWorkbench();
         });
 
       fetchModels(signal)
@@ -614,16 +687,6 @@ export function App() {
         })
         .catch((err) => {
           if (!isAbortError(err)) console.error('Failed to load translator config:', err);
-        });
-
-      fetchWorkbenchState(forceRefreshEngineering, signal)
-        .then((wb) => {
-          if (workspaceFetchEpochRef.current !== epoch) return;
-          setWorkbenchState(wb);
-          if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
-        })
-        .catch((err) => {
-          if (!isAbortError(err)) console.error('Failed to load workbench state:', err);
         });
     },
     [applyModelsState, applySessionState]
@@ -688,10 +751,13 @@ export function App() {
   const wasStreamingRef = React.useRef(false);
   React.useEffect(() => {
     if (wasStreamingRef.current && !isStreaming) {
+      // Drop cached snapshot for the active session so switching back always reflects fresh turn output
+      const key = makeSessionCacheKey(activeWorkspaceRef.current, activeSessionId ?? '');
+      if (key) sessionHistoryCacheRef.current.delete(key);
       void refreshEngineeringStatus(false);
     }
     wasStreamingRef.current = isStreaming;
-  }, [isStreaming, refreshEngineeringStatus]);
+  }, [isStreaming, refreshEngineeringStatus, activeSessionId, makeSessionCacheKey]);
 
   React.useEffect(() => {
     if (latestModelsState) {
@@ -751,6 +817,14 @@ export function App() {
 
   React.useEffect(() => {
     if (latestSessionState) {
+      if (
+        latestSessionState.workspace &&
+        activeWorkspaceRef.current &&
+        normalizeWorkspaceKey(latestSessionState.workspace) !==
+          normalizeWorkspaceKey(activeWorkspaceRef.current)
+      ) {
+        return;
+      }
       applySessionState(latestSessionState);
     }
   }, [latestSessionState, applySessionState]);
@@ -804,12 +878,30 @@ export function App() {
     });
   }, []);
 
+  const seedOtherWorkspaceCache = React.useCallback((wsPath: string, list: SessionSummary[]) => {
+    if (!wsPath || list.length === 0) return;
+    const lower = wsPath.toLowerCase();
+    setOtherWorkspaceSessions((prev) => {
+      const next: Record<string, OtherWorkspaceSessionsState> = {};
+      for (const [key, val] of Object.entries(prev)) {
+        if (key.toLowerCase() === lower) continue;
+        next[key] = val;
+      }
+      next[wsPath] = { loading: false, loaded: true, sessions: list };
+      return next;
+    });
+  }, []);
+
   const handleWorkspaceChanged = (
     newActive: string,
     recent: string[],
     runtimes?: WorkspaceRuntimeStatus[]
   ) => {
     const prevWorkspace = activeWorkspaceRef.current;
+    const prevSessions = sessionsRef.current;
+    const cachedTargetSessions = lookupOtherWorkspaceState(newActive)?.sessions;
+    sessionSwitchAbortRef.current?.abort();
+    sessionSwitchSeqRef.current += 1;
     const { epoch, signal } = beginWorkspaceFetchBatch();
     bindActiveWorkspace(newActive);
     setRecentWorkspaces(recent);
@@ -822,52 +914,68 @@ export function App() {
     setMainDraftInjection(null);
     setEngineeringStatus(null);
     setWorkbenchState(null);
+    if (prevWorkspace && prevWorkspace.toLowerCase() !== newActive.toLowerCase()) {
+      clearSessionForSwitch();
+      setActiveSessionId(null);
+      setSessions(cachedTargetSessions && cachedTargetSessions.length > 0 ? cachedTargetSessions : []);
+      setIsSwitchingSession(true);
+    }
     invalidateOtherWorkspaceCache(newActive);
-    if (prevWorkspace) invalidateOtherWorkspaceCache(prevWorkspace);
+    if (prevWorkspace && prevWorkspace.toLowerCase() !== newActive.toLowerCase()) {
+      if (prevSessions.length > 0) {
+        seedOtherWorkspaceCache(prevWorkspace, prevSessions);
+      } else {
+        invalidateOtherWorkspaceCache(prevWorkspace);
+      }
+    }
     fetchCurrentWorkspaceResources(epoch, signal, false);
   };
 
-  const handleExpandOtherWorkspace = React.useCallback((wsPath: string, force = false) => {
-    const cur = otherWorkspaceSessionsRef.current[wsPath];
-    if (inFlightOtherWsRef.current.has(wsPath) || cur?.loading) return;
-    if (cur?.loaded && !cur.error && !force) return;
+  const handleExpandOtherWorkspace = React.useCallback(
+    (wsPath: string, force = false) => {
+      const wsKey = normalizeWorkspaceKey(wsPath) || wsPath;
+      const cur = lookupOtherWorkspaceState(wsPath);
+      if (inFlightOtherWsRef.current.has(wsKey) || cur?.loading) return;
+      if (cur?.loaded && !cur.error && !force) return;
 
-    inFlightOtherWsRef.current.add(wsPath);
-    setOtherWorkspaceSessions((prev) => ({
-      ...prev,
-      [wsPath]: {
-        loading: true,
-        loaded: false,
-        sessions: prev[wsPath]?.sessions ?? [],
-      },
-    }));
+      inFlightOtherWsRef.current.add(wsKey);
+      setOtherWorkspaceSessions((prev) => ({
+        ...prev,
+        [wsPath]: {
+          loading: true,
+          loaded: false,
+          sessions: cur?.sessions ?? prev[wsPath]?.sessions ?? [],
+        },
+      }));
 
-    fetchWorkspaceSessions(wsPath)
-      .then((res) => {
-        setOtherWorkspaceSessions((prev) => ({
-          ...prev,
-          [wsPath]: {
-            loading: false,
-            loaded: true,
-            sessions: res.sessions,
-          },
-        }));
-      })
-      .catch((err) => {
-        setOtherWorkspaceSessions((prev) => ({
-          ...prev,
-          [wsPath]: {
-            loading: false,
-            loaded: false,
-            error: err instanceof Error ? err.message : '加载失败',
-            sessions: [],
-          },
-        }));
-      })
-      .finally(() => {
-        inFlightOtherWsRef.current.delete(wsPath);
-      });
-  }, []);
+      fetchWorkspaceSessions(wsPath)
+        .then((res) => {
+          setOtherWorkspaceSessions((prev) => ({
+            ...prev,
+            [wsPath]: {
+              loading: false,
+              loaded: true,
+              sessions: res.sessions,
+            },
+          }));
+        })
+        .catch((err) => {
+          setOtherWorkspaceSessions((prev) => ({
+            ...prev,
+            [wsPath]: {
+              loading: false,
+              loaded: false,
+              error: err instanceof Error ? err.message : '加载失败',
+              sessions: [],
+            },
+          }));
+        })
+        .finally(() => {
+          inFlightOtherWsRef.current.delete(wsKey);
+        });
+    },
+    [lookupOtherWorkspaceState]
+  );
 
   const handleOpenWorkspaceSession = async (wsPath: string, sessionId: string) => {
     const targetRuntime = workspaceRuntimes[normalizeWorkspaceKey(wsPath)];
@@ -883,10 +991,46 @@ export function App() {
       });
       return;
     }
+    sessionSwitchAbortRef.current?.abort();
+    const switchController = new AbortController();
+    sessionSwitchAbortRef.current = switchController;
+    const reqSeq = ++sessionSwitchSeqRef.current;
+
+    const prevWorkspace = activeWorkspaceRef.current;
+    const prevSessions = sessionsRef.current;
+    const cachedTargetSessions = lookupOtherWorkspaceState(wsPath)?.sessions;
+    const cachedHistory = sessionHistoryCacheRef.current.get(makeSessionCacheKey(wsPath, sessionId));
+
+    // Immediate optimistic switch so the user gets 0ms visual feedback on click
+    const { epoch, signal } = beginWorkspaceFetchBatch();
+    bindActiveWorkspace(wsPath);
+    setActiveSubagentView(null);
+    setMainDraftInjection(null);
+    setEngineeringStatus(null);
+    setWorkbenchState(null);
+    if (cachedHistory) {
+      applySessionState(cachedHistory);
+      setIsSwitchingSession(false);
+    } else {
+      clearSessionForSwitch();
+      setActiveSessionId(sessionId);
+      if (cachedTargetSessions && cachedTargetSessions.length > 0) {
+        setSessions(cachedTargetSessions);
+      }
+      setIsSwitchingSession(true);
+    }
+    invalidateOtherWorkspaceCache(wsPath);
+    if (prevWorkspace && prevWorkspace.toLowerCase() !== wsPath.toLowerCase()) {
+      if (prevSessions.length > 0) {
+        seedOtherWorkspaceCache(prevWorkspace, prevSessions);
+      } else {
+        invalidateOtherWorkspaceCache(prevWorkspace);
+      }
+    }
+
     try {
-      const prevWorkspace = activeWorkspaceRef.current;
-      const res = await openWorkspaceSession(wsPath, sessionId);
-      const { epoch, signal } = beginWorkspaceFetchBatch();
+      const res = await openWorkspaceSession(wsPath, sessionId, switchController.signal);
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       bindActiveWorkspace(res.workspaces.active);
       setRecentWorkspaces(res.workspaces.recent || [res.workspaces.active]);
       if (Array.isArray(res.workspaces.runtimes)) {
@@ -894,22 +1038,29 @@ export function App() {
         prevWorkspaceRuntimesRef.current = nextMap;
         setWorkspaceRuntimes(nextMap);
       }
-      setActiveSubagentView(null);
-      setMainDraftInjection(null);
-      setEngineeringStatus(null);
-      setWorkbenchState(null);
       invalidateOtherWorkspaceCache(res.workspaces.active);
-      if (prevWorkspace) invalidateOtherWorkspaceCache(prevWorkspace);
+      if (prevWorkspace && prevWorkspace.toLowerCase() !== res.workspaces.active.toLowerCase()) {
+        if (prevSessions.length > 0) {
+          seedOtherWorkspaceCache(prevWorkspace, prevSessions);
+        } else {
+          invalidateOtherWorkspaceCache(prevWorkspace);
+        }
+      }
       applySessionState(res.session);
-      fetchWorkbenchState(false, signal)
-        .then((wb) => {
-          if (workspaceFetchEpochRef.current !== epoch) return;
-          setWorkbenchState(wb);
-          if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
-        })
-        .catch((err) => {
-          if (!isAbortError(err)) console.error(err);
-        });
+      setIsSwitchingSession(false);
+      // Defer heavy workbench state scan slightly so the switched conversation paints immediately
+      window.setTimeout(() => {
+        if (workspaceFetchEpochRef.current !== epoch || signal.aborted) return;
+        fetchWorkbenchState(false, signal)
+          .then((wb) => {
+            if (workspaceFetchEpochRef.current !== epoch) return;
+            setWorkbenchState(wb);
+            if (wb.engineeringStatus) setEngineeringStatus(wb.engineeringStatus);
+          })
+          .catch((err) => {
+            if (!isAbortError(err)) console.error(err);
+          });
+      }, 0);
       fetchModels(signal)
         .then((state) => {
           if (workspaceFetchEpochRef.current !== epoch) return;
@@ -927,6 +1078,14 @@ export function App() {
           if (!isAbortError(err)) console.error(err);
         });
     } catch (err) {
+      if (isAbortError(err) || sessionSwitchSeqRef.current !== reqSeq) return;
+      setIsSwitchingSession(false);
+      if (prevWorkspace && prevWorkspace.toLowerCase() !== wsPath.toLowerCase()) {
+        bindActiveWorkspace(prevWorkspace);
+        if (prevSessions.length > 0) {
+          setSessions(prevSessions);
+        }
+      }
       console.error('Failed to open workspace session:', err);
       pushToast({
         tone: 'warning',
@@ -937,10 +1096,14 @@ export function App() {
   };
 
   const handleQuickSwitchWorkspace = async (wsPath: string) => {
+    sessionSwitchAbortRef.current?.abort();
+    const reqSeq = ++sessionSwitchSeqRef.current;
     try {
       const res = await selectWorkspace(wsPath);
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       handleWorkspaceChanged(res.active, res.recent, res.runtimes);
     } catch (err) {
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       console.error('Failed to switch workspace:', err);
       pushToast({
         tone: 'warning',
@@ -952,12 +1115,19 @@ export function App() {
 
   const handleNewSession = async () => {
     if (isStreaming || isCompacting || Boolean(activeDirectSubagentTaskId)) return;
+    sessionSwitchAbortRef.current?.abort();
+    const reqSeq = ++sessionSwitchSeqRef.current;
     try {
       setActiveSubagentView(null);
+      setIsSwitchingSession(true);
       const fresh = await resetSession();
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       applySessionState(fresh);
+      setIsSwitchingSession(false);
       if (activeWorkspace) invalidateOtherWorkspaceCache(activeWorkspace);
     } catch (err) {
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
+      setIsSwitchingSession(false);
       console.error('Error resetting session:', err);
       addErrorMessage(err instanceof Error ? err.message : '新建对话失败');
     }
@@ -965,12 +1135,33 @@ export function App() {
 
   const handleSelectSession = async (sessionId: string) => {
     if (isStreaming || isCompacting || Boolean(activeDirectSubagentTaskId)) return;
+    setActiveSubagentView(null);
+    if (sessionId === activeSessionId && !isSwitchingSession) return;
+
+    sessionSwitchAbortRef.current?.abort();
+    const controller = new AbortController();
+    sessionSwitchAbortRef.current = controller;
+    const reqSeq = ++sessionSwitchSeqRef.current;
+
+    const cached = sessionHistoryCacheRef.current.get(
+      makeSessionCacheKey(activeWorkspaceRef.current, sessionId)
+    );
+    setActiveSessionId(sessionId);
+    if (cached) {
+      applySessionState(cached);
+      setIsSwitchingSession(false);
+    } else {
+      setIsSwitchingSession(true);
+    }
+
     try {
-      setActiveSubagentView(null);
-      if (sessionId === activeSessionId) return;
-      const next = await selectSession(sessionId);
+      const next = await selectSession(sessionId, controller.signal);
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       applySessionState(next);
+      setIsSwitchingSession(false);
     } catch (err) {
+      if (isAbortError(err) || sessionSwitchSeqRef.current !== reqSeq) return;
+      setIsSwitchingSession(false);
       console.error('Error switching session:', err);
       addErrorMessage(err instanceof Error ? err.message : '切换对话失败');
     }
@@ -978,11 +1169,18 @@ export function App() {
 
   const handleDeleteSession = async (sessionId: string) => {
     if (isStreaming || isCompacting || Boolean(activeDirectSubagentTaskId)) return;
+    sessionSwitchAbortRef.current?.abort();
+    const reqSeq = ++sessionSwitchSeqRef.current;
+    const deletedKey = makeSessionCacheKey(activeWorkspaceRef.current, sessionId);
+    if (deletedKey) sessionHistoryCacheRef.current.delete(deletedKey);
     try {
       const next = await deleteSession(sessionId);
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       applySessionState(next);
+      setIsSwitchingSession(false);
       if (activeWorkspace) invalidateOtherWorkspaceCache(activeWorkspace);
     } catch (err) {
+      if (sessionSwitchSeqRef.current !== reqSeq) return;
       console.error('Error deleting session:', err);
       addErrorMessage(err instanceof Error ? err.message : '删除对话失败');
     }
@@ -1059,9 +1257,9 @@ export function App() {
     });
   };
 
-  const handleOpenSubagentTask = (taskId: string, role?: string) => {
+  const handleOpenSubagentTask = React.useCallback((taskId: string, role?: string) => {
     setActiveSubagentView({ taskId, roleFilter: role });
-  };
+  }, []);
 
   const handleOpenSubagentRole = (role: string) => {
     const roleMatches = subagentTasks.filter((t) => t.role === role);
@@ -1722,7 +1920,16 @@ export function App() {
               data-scrolled-up={(!isAtBottom && !isChatEmpty) || undefined}
               className="pc-stage-scroll pc-scroller relative flex-1 overflow-y-auto"
             >
-              {isChatEmpty ? (
+              {isSwitchingSession && messages.length === 0 ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="flex h-full items-center justify-center gap-2.5 text-sm text-ink-3"
+                >
+                  <PixelCupLoader className="text-string" />
+                  <span>正在加载对话…</span>
+                </div>
+              ) : isChatEmpty ? (
                 <EmptyState
                   onSelectPrompt={(prompt) => void handleSend(prompt)}
                   motionAllowed={motionAllowed}
@@ -1732,6 +1939,16 @@ export function App() {
                 />
               ) : (
                 <div className="mx-auto w-full max-w-[48rem] px-4 pt-6 pb-16 sm:px-6">
+                  {isSwitchingSession && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="mb-3 flex items-center justify-center gap-2 rounded-xl border border-line bg-well/65 px-3 py-1.5 text-xs text-ink-2"
+                    >
+                      <PixelCupLoader className="text-string" />
+                      <span>正在切换对话…</span>
+                    </div>
+                  )}
                   <div role="log" aria-label="对话记录" className="space-y-6">
                     {messages.map((m) => (
                       <MessageItem
@@ -1739,6 +1956,7 @@ export function App() {
                         message={m}
                         isTurnBusy={isAnyTurnBusy}
                         motionAllowed={motionAllowed}
+                        skipEntranceAnimation={hydratedMessageIdsRef.current.has(m.id)}
                         subagentTasks={subagentTasks}
                         onOpenSubagentTask={handleOpenSubagentTask}
                         chatForms={chatForms}

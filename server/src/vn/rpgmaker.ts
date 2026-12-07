@@ -26,7 +26,7 @@ import {
   type TextLine,
   type TrackName,
 } from './classify.js';
-import { loadPatchedFontManifest, resolvePatchedFontFile } from './fonts.js';
+import { loadPatchedFontManifest, resolvePatchedFontFile, type PatchedFontEntry } from './fonts.js';
 import {
   LAST_PATCH_META_REL,
   buildInstallBatchScripts,
@@ -49,6 +49,7 @@ import {
   stripControls,
   type QaFinding,
 } from './qa.js';
+import { loadUiLocalizeManifest, resolveLocalizedUiAssetFile } from './ui-localize-config.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
 export { RPGMAKER_CONTROL_PATTERN };
@@ -59,8 +60,28 @@ export const RPGMAKER_ARCHIVE_KIND = 'rpgmaker-json';
 export const RPGMAKER_ENGINE_IDS = new Set<string>([RPGMAKER_MV_ENGINE, RPGMAKER_MZ_ENGINE]);
 
 const MAX_JSON_FILE_BYTES = 64 * 1024 * 1024;
+const MAX_CUSTOM_JSON_SCAN_FILES = 256;
+const MAX_CUSTOM_JSON_SCAN_DEPTH = 2;
+const MAX_CUSTOM_JSON_READ_BYTES = 8 * 1024 * 1024;
+const CUSTOM_JSON_HEAD_READ_BYTES = 512 * 1024;
 const MAX_PLUGINS_JS_BYTES = 16 * 1024 * 1024;
 const MAP_FILE_RE = /^Map(\d{3,})\.json$/i;
+const STANDARD_DATA_JSON_NAMES = new Set<string>([
+  'system.json',
+  'actors.json',
+  'classes.json',
+  'skills.json',
+  'items.json',
+  'weapons.json',
+  'armors.json',
+  'enemies.json',
+  'states.json',
+  'commonevents.json',
+  'troops.json',
+  'mapinfos.json',
+  'animations.json',
+  'tilesets.json',
+]);
 const FONT_EXT_RE = /\.(?:ttf|otf|ttc|woff|woff2)$/i;
 const MV_INLINE_NAME_TAG_RE = /^(\\(?:n|nc|nr|N|NC|NR)<)([^>\r\n]+)(>)/;
 const NON_ASCII_TEXT_RE = /[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
@@ -145,6 +166,19 @@ export interface RpgMakerPluginTextClues {
   inlineScriptNonAsciiCount: number;
 }
 
+export interface RpgMakerCustomJsonSchemaPreview {
+  rootType: 'object' | 'array';
+  entryCount: number;
+  topKeys?: string[];
+  nonAsciiFields?: string[];
+}
+
+export interface RpgMakerUncoveredCustomJsonItem {
+  file: string;
+  bytes: number;
+  schemaPreview?: RpgMakerCustomJsonSchemaPreview;
+}
+
 export interface RpgMakerDetectionResult {
   engine: typeof RPGMAKER_MV_ENGINE | typeof RPGMAKER_MZ_ENGINE;
   variant: RpgMakerVariant;
@@ -167,6 +201,7 @@ export interface RpgMakerDetectionResult {
   woffFontFiles: string[];
   defaultExe: string | null;
   pluginClues: RpgMakerPluginTextClues;
+  uncoveredCustomJson?: RpgMakerUncoveredCustomJsonItem[];
 }
 
 export interface PackedRpgMakerHint {
@@ -357,6 +392,174 @@ function resolveDefaultExe(gameDir: string): string | null {
   } catch {
     return null;
   }
+}
+
+function isStandardRpgMakerDataJson(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return STANDARD_DATA_JSON_NAMES.has(lower) || MAP_FILE_RE.test(fileName);
+}
+
+function customJsonContainsNonAsciiText(absPath: string, size: number): boolean {
+  if (size <= 0 || size > MAX_JSON_FILE_BYTES) return false;
+  let text = '';
+  try {
+    if (size <= MAX_CUSTOM_JSON_READ_BYTES) {
+      text = fs.readFileSync(absPath, 'utf8');
+    } else {
+      const fd = fs.openSync(absPath, 'r');
+      try {
+        const buf = Buffer.allocUnsafe(Math.min(size, CUSTOM_JSON_HEAD_READ_BYTES));
+        const readBytes = fs.readSync(fd, buf, 0, buf.length, 0);
+        text = buf.subarray(0, readBytes).toString('utf8');
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {
+    return false;
+  }
+  const cleaned = text.replace(/^\uFEFF/, '');
+  const trimmedStart = cleaned.trimStart();
+  if (!trimmedStart.startsWith('{') && !trimmedStart.startsWith('[')) {
+    return false;
+  }
+  if (NON_ASCII_TEXT_RE.test(cleaned)) {
+    return true;
+  }
+  if (cleaned.includes('\\u')) {
+    const decoded = cleaned.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
+      String.fromCharCode(Number.parseInt(hex, 16))
+    );
+    if (NON_ASCII_TEXT_RE.test(decoded)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MAX_CUSTOM_JSON_PREVIEW_BYTES = 8 * 1024 * 1024;
+const MAX_CUSTOM_JSON_PREVIEW_NODES = 1500;
+
+function inspectCustomJsonSchemaPreview(filePath: string, sizeBytes: number): RpgMakerCustomJsonSchemaPreview | undefined {
+  if (sizeBytes <= 0 || sizeBytes > MAX_CUSTOM_JSON_PREVIEW_BYTES) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    return undefined;
+  }
+  if (!parsed || typeof parsed !== 'object') return undefined;
+
+  const rootType: 'object' | 'array' = Array.isArray(parsed) ? 'array' : 'object';
+  let entryCount = 0;
+  let topKeys: string[] = [];
+
+  if (Array.isArray(parsed)) {
+    entryCount = parsed.length;
+    const firstObj = parsed.find((el): el is Record<string, unknown> => Boolean(el && typeof el === 'object' && !Array.isArray(el)));
+    if (firstObj) {
+      topKeys = Object.keys(firstObj).slice(0, 8);
+    }
+  } else {
+    const keys = Object.keys(parsed as Record<string, unknown>);
+    entryCount = keys.length;
+    topKeys = keys.slice(0, 8);
+  }
+
+  const nonAsciiFieldSet = new Set<string>();
+  let visited = 0;
+  const walk = (node: unknown, depth: number) => {
+    if (visited >= MAX_CUSTOM_JSON_PREVIEW_NODES || nonAsciiFieldSet.size >= 8 || depth > 4) return;
+    if (!node || typeof node !== 'object') return;
+    visited += 1;
+    if (Array.isArray(node)) {
+      const cap = Math.min(node.length, 40);
+      for (let i = 0; i < cap; i++) {
+        walk(node[i], depth + 1);
+        if (visited >= MAX_CUSTOM_JSON_PREVIEW_NODES || nonAsciiFieldSet.size >= 8) break;
+      }
+      return;
+    }
+    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
+      if (typeof v === 'string') {
+        if (/[^\x00-\x7f]/.test(v)) {
+          nonAsciiFieldSet.add(k);
+          if (nonAsciiFieldSet.size >= 8) break;
+        }
+      } else if (v && typeof v === 'object') {
+        walk(v, depth + 1);
+        if (visited >= MAX_CUSTOM_JSON_PREVIEW_NODES || nonAsciiFieldSet.size >= 8) break;
+      }
+    }
+  };
+  walk(parsed, 0);
+
+  return {
+    rootType,
+    entryCount,
+    ...(topKeys.length > 0 ? { topKeys } : {}),
+    ...(nonAsciiFieldSet.size > 0 ? { nonAsciiFields: Array.from(nonAsciiFieldSet) } : {}),
+  };
+}
+
+function scanUncoveredCustomJsonInDataDir(
+  workspaceRoot: string,
+  wsDataDirRel: string
+): RpgMakerUncoveredCustomJsonItem[] {
+  const dataDirAbs = path.join(workspaceRoot, ...wsDataDirRel.split('/'));
+  if (!safeIsDir(dataDirAbs)) return [];
+  const candidates: Array<RpgMakerUncoveredCustomJsonItem & { _abs: string }> = [];
+  let scannedFiles = 0;
+
+  const walk = (curAbs: string, curRel: string, depth: number) => {
+    if (depth > MAX_CUSTOM_JSON_SCAN_DEPTH || scannedFiles >= MAX_CUSTOM_JSON_SCAN_FILES) return;
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(curAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (scannedFiles >= MAX_CUSTOM_JSON_SCAN_FILES) break;
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(curAbs, ent.name);
+      if (isSymlinkPath(full)) continue;
+      const relInData = curRel ? `${curRel}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        if (depth < MAX_CUSTOM_JSON_SCAN_DEPTH) {
+          walk(full, relInData, depth + 1);
+        }
+        continue;
+      }
+      if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.json')) continue;
+      if (depth === 0 && isStandardRpgMakerDataJson(ent.name)) continue;
+      scannedFiles += 1;
+      try {
+        const st = fs.statSync(full);
+        if (!st.isFile() || st.size <= 0) continue;
+        if (customJsonContainsNonAsciiText(full, st.size)) {
+          candidates.push({
+            file: joinPosixRel(wsDataDirRel, relInData),
+            bytes: st.size,
+            _abs: full,
+          });
+        }
+      } catch {
+        // ignore unreadable custom json
+      }
+    }
+  };
+
+  walk(dataDirAbs, '', 0);
+  candidates.sort((a, b) => b.bytes - a.bytes || a.file.localeCompare(b.file));
+  return candidates.slice(0, 5).map((item, idx) => {
+    const schemaPreview = idx < 3 ? inspectCustomJsonSchemaPreview(item._abs, item.bytes) : undefined;
+    return {
+      file: item.file,
+      bytes: item.bytes,
+      ...(schemaPreview ? { schemaPreview } : {}),
+    };
+  });
 }
 
 function listMapFilesSorted(dataDirAbs: string): string[] {
@@ -705,6 +908,7 @@ function detectRpgMakerProjectAtDir(
     const dataDirAbs = path.join(workspaceRoot, ...wsDataDirRel.split('/'));
     const mapFiles = listMapFilesSorted(dataDirAbs);
     const bundledFonts = scanBundledFontsInDir(workspaceRoot, wsFontsDirRel);
+    const uncoveredCustomJson = scanUncoveredCustomJsonInDataDir(workspaceRoot, wsDataDirRel);
 
     let mainFontFilename: string | null = null;
     let fallbackFonts: string | null = null;
@@ -755,6 +959,7 @@ function detectRpgMakerProjectAtDir(
       woffFontFiles: bundledFonts.woff,
       defaultExe: wsExe,
       pluginClues,
+      uncoveredCustomJson,
     };
   }
 
@@ -836,7 +1041,7 @@ function detectPackedRpgMakerHintAtDir(workspaceRoot: string, gameRootRel: strin
     gameRootRel,
     evidence,
     reason:
-      '检测到 NW.js / RPG Maker 运行时特征，但磁盘上缺少明文 data/System.json 或 www/data/System.json（可能使用 Enigma Virtual Box 单 EXE 封包或自定义资源加密）；请委派 reverser 先解包/动态定位虚拟文件系统后再处理。',
+      '检测到 NW.js / RPG Maker 运行时特征，但磁盘上缺少明文 data/System.json 或 www/data/System.json（可能使用 Enigma Virtual Box 单 EXE 封包或自定义资源加密）；请先通过逆向工具解包或动态定位虚拟文件系统后再处理。',
   };
 }
 
@@ -932,6 +1137,182 @@ function readRpgMakerEncryptionKeyFromSystemJson(workspaceRoot: string, systemJs
   if (typeof rawKey !== 'string') return null;
   const trimmed = rawKey.trim();
   return /^[0-9a-fA-F]{32}$/.test(trimmed) ? trimmed : null;
+}
+
+function buildRpgMakerImgCandidateRels(
+  cleanInstall: string,
+  contentRootRel: string,
+  imgPrefixRel: string
+): string[] {
+  const candidates: string[] = [];
+  const pushUnique = (rel: string) => {
+    const normalized = toPosix(rel).replace(/^\/+/, '');
+    if (!normalized) return;
+    try {
+      staysInside('.', normalized);
+    } catch {
+      return;
+    }
+    if (!candidates.some((c) => c.toLowerCase() === normalized.toLowerCase())) {
+      candidates.push(normalized);
+    }
+  };
+
+  pushUnique(cleanInstall);
+  const lowerClean = cleanInstall.toLowerCase();
+  const lowerImgPrefix = imgPrefixRel.toLowerCase();
+  if (lowerImgPrefix && !lowerClean.startsWith(`${lowerImgPrefix}/`)) {
+    let stripped = cleanInstall.replace(/^img\//i, '');
+    if (lowerImgPrefix.endsWith('/www/img') && /^www\/img\//i.test(stripped)) {
+      stripped = stripped.replace(/^www\/img\//i, '');
+    }
+    pushUnique(joinPosixRel(imgPrefixRel, stripped));
+  }
+  if (contentRootRel && !lowerClean.startsWith(`${contentRootRel.toLowerCase()}/`)) {
+    pushUnique(joinPosixRel(contentRootRel, cleanInstall));
+  }
+  return candidates;
+}
+
+/**
+ * Shared RPG Maker MV/MZ localized UI asset merger used by both built-in `buildRpgMakerPatchBundle`
+ * and v2/composed adapters (`adapter.ts`):
+ * - Resolves `<contentRootRel>/img/...` prefixes without duplicating leading `img/` segments.
+ * - Transparently re-encrypts `.png` -> `.rpgmvp`/`.png_` when the target project uses encrypted images.
+ * - Deduplicates against already-emitted plaintext OR encrypted `.rpgmvp`/`.png_` artifacts so a
+ *   duplicate plaintext `.png` is never written alongside an adapter-emitted encrypted image.
+ */
+export function mergeRpgMakerLocalizedUiAssets(
+  workspace: string,
+  patchDir: string,
+  existingArtifacts: readonly PatchArtifactEntry[],
+  options: {
+    gameDir?: string;
+    detection?: RpgMakerDetectionResult | null;
+  } = {}
+): PatchArtifactEntry[] {
+  const ws = realpathSafe(workspace);
+  const gameDir = options.gameDir ? realpathSafe(path.resolve(ws, options.gameDir)) : ws;
+  const detection =
+    options.detection !== undefined
+      ? options.detection
+      : detectRpgMakerProject(gameDir, { scanPluginClues: false });
+  if (!detection) {
+    return mergeLocalizedUiAssetsIntoPatchDir(ws, patchDir, existingArtifacts);
+  }
+
+  const uiManifest = loadUiLocalizeManifest(ws);
+  if (!uiManifest.entries.length) return [];
+
+  const encKeyHex = detection.hasEncryptedImages
+    ? readRpgMakerEncryptionKeyFromSystemJson(gameDir, detection.systemJsonRel)
+    : null;
+  const primaryEncExt = detection.variant === 'mz' ? '.png_' : '.rpgmvp';
+  const altEncExt = detection.variant === 'mz' ? '.rpgmvp' : '.png_';
+  const imgPrefixRel = joinPosixRel(detection.contentRootRel, 'img');
+  const existingKeys = new Set(
+    existingArtifacts.map((a) => toPosix(a.install_rel).replace(/^\/+/, '').toLowerCase())
+  );
+  const added: PatchArtifactEntry[] = [];
+
+  for (const entry of uiManifest.entries) {
+    const cleanInstall = toPosix(entry.install_rel).replace(/^\/+/, '');
+    if (!cleanInstall) continue;
+    try {
+      staysInside('.', cleanInstall);
+    } catch {
+      continue;
+    }
+
+    const srcFile = resolveLocalizedUiAssetFile(ws, entry);
+    if (!srcFile) continue;
+
+    const candidateBases = buildRpgMakerImgCandidateRels(
+      cleanInstall,
+      detection.contentRootRel,
+      imgPrefixRel
+    );
+
+    let alreadyEmitted = false;
+    for (const base of candidateBases) {
+      if (existingKeys.has(base.toLowerCase())) {
+        alreadyEmitted = true;
+        break;
+      }
+      if (base.toLowerCase().endsWith('.png')) {
+        for (const ext of [primaryEncExt, altEncExt]) {
+          if (existingKeys.has(base.replace(/\.png$/i, ext).toLowerCase())) {
+            alreadyEmitted = true;
+            break;
+          }
+        }
+        if (alreadyEmitted) break;
+      }
+    }
+    if (alreadyEmitted) continue;
+
+    if (encKeyHex && cleanInstall.toLowerCase().endsWith('.png')) {
+      let matchedEncInstallRel: string | null = null;
+      for (const base of candidateBases) {
+        for (const ext of [primaryEncExt, altEncExt]) {
+          const cand = base.replace(/\.png$/i, ext);
+          if (safeIsFile(path.join(gameDir, ...cand.split('/')))) {
+            matchedEncInstallRel = cand;
+            break;
+          }
+        }
+        if (matchedEncInstallRel) break;
+      }
+      if (matchedEncInstallRel) {
+        const encKey = matchedEncInstallRel.toLowerCase();
+        if (existingKeys.has(encKey)) continue;
+        const encPatchRel = `files/${matchedEncInstallRel}`;
+        const encPatchAbs = staysInside(patchDir, encPatchRel);
+        if (isSymlinkPath(encPatchAbs)) continue;
+        const plainBuf = fs.readFileSync(srcFile);
+        const encBuf = encryptRpgMakerAssetBuffer(plainBuf, encKeyHex);
+        atomicWriteFile(encPatchAbs, encBuf);
+        existingKeys.add(encKey);
+        added.push({
+          kind: 'ui_asset',
+          patch_rel: encPatchRel,
+          install_rel: matchedEncInstallRel,
+          action: 'replace',
+          sha256: sha256Hex(encBuf),
+          bytes: encBuf.length,
+        });
+        continue;
+      }
+    }
+
+    let resolvedPlainInstallRel: string | null = null;
+    for (const base of candidateBases) {
+      if (safeIsFile(path.join(gameDir, ...base.split('/')))) {
+        resolvedPlainInstallRel = base;
+        break;
+      }
+    }
+    const targetInstallRel = resolvedPlainInstallRel ?? cleanInstall;
+    const targetKey = targetInstallRel.toLowerCase();
+    if (existingKeys.has(targetKey)) continue;
+
+    const patchRel = `files/${targetInstallRel}`;
+    const dstAbs = staysInside(patchDir, patchRel);
+    if (isSymlinkPath(dstAbs)) continue;
+    const buf = fs.readFileSync(srcFile);
+    atomicWriteFile(dstAbs, buf);
+    existingKeys.add(targetKey);
+    added.push({
+      kind: 'ui_asset',
+      patch_rel: patchRel,
+      install_rel: targetInstallRel,
+      action: resolvedPlainInstallRel ? 'replace' : 'add',
+      sha256: sha256Hex(buf),
+      bytes: buf.length,
+    });
+  }
+
+  return added;
 }
 
 /**
@@ -1565,6 +1946,219 @@ export function auditRpgMakerDialogueLayout(
   return warnings;
 }
 
+const MV_SUBSET_BRIDGE_PLUGIN_NAME = 'PaperCupZhFontBridge';
+
+function sanitizeCssFontFamily(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/[^A-Za-z0-9 _-]+/g, '')
+    .trim();
+  return cleaned && /[A-Za-z0-9]/.test(cleaned) ? cleaned.slice(0, 64) : 'PaperCupZh';
+}
+
+function prependMzSubsetFallbackFonts(
+  sysObj: Record<string, unknown>,
+  families: readonly string[]
+): boolean {
+  const cleanFamilies = Array.from(new Set(families.map((f) => sanitizeCssFontFamily(f))));
+  if (cleanFamilies.length === 0) return false;
+  const adv = sysObj.advanced;
+  if (!adv || typeof adv !== 'object' || Array.isArray(adv)) return false;
+  const advRec = adv as Record<string, unknown>;
+  const current = typeof advRec.fallbackFonts === 'string' ? advRec.fallbackFonts.trim() : '';
+  const existingParts = current
+    ? current
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean)
+    : [];
+  const lowerClean = new Set(cleanFamilies.map((f) => f.toLowerCase()));
+  const keptExisting = existingParts.filter((p) => !lowerClean.has(p.replace(/^["']|["']$/g, '').toLowerCase()));
+  const nextVal = [...cleanFamilies, ...(keptExisting.length > 0 ? keptExisting : ['Verdana', 'sans-serif'])].join(', ');
+  if (nextVal === current) return false;
+  advRec.fallbackFonts = nextVal;
+  return true;
+}
+
+function patchGameFontCssWithSubsetFaces(
+  existingCss: string,
+  faces: ReadonlyArray<{ cssFamily: string; relUrl: string }>
+): string {
+  const eol = existingCss.includes('\r\n') ? '\r\n' : '\n';
+  const stripped = existingCss.replace(/\/\*[\s\S]*?\*\//g, ' ');
+  const blocksToAppend: string[] = [];
+
+  for (const face of faces) {
+    const familyRe = new RegExp(
+      `font-family\\s*:\\s*["']?${face.cssFamily.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']?\\s*;`,
+      'i'
+    );
+    if (familyRe.test(stripped)) continue;
+    blocksToAppend.push(
+      `@font-face {${eol}    font-family: '${face.cssFamily}';${eol}    src: url('${face.relUrl}');${eol}}`
+    );
+  }
+
+  if (blocksToAppend.length === 0) {
+    return existingCss;
+  }
+  const base = existingCss.replace(/(?:\r?\n)+$/, '');
+  if (!base) {
+    return blocksToAppend.join(eol + eol) + eol;
+  }
+  return `${base}${eol}${eol}${blocksToAppend.join(eol + eol)}${eol}`;
+}
+
+function buildMvFontBridgePluginJs(families: readonly string[]): string {
+  const cleanFamilies = Array.from(new Set(families.map((f) => sanitizeCssFontFamily(f))));
+  const primary = cleanFamilies[0] || 'PaperCupZh';
+  const familyPrefix = cleanFamilies.join(', ');
+  const targetStack = `${familyPrefix}, GameFont, Verdana`;
+
+  return [
+    '/*:',
+    ` * @plugindesc Paper Cup CJK subset font fallback bridge (${familyPrefix})`,
+    ' * @author Paper Cup',
+    ' */',
+    '(function() {',
+    "    'use strict';",
+    `    var primaryFamily = '${primary}';`,
+    `    var familyPrefix = '${familyPrefix}';`,
+    `    var targetStack = '${targetStack}';`,
+    '',
+    '    if (typeof Yanfly !== "undefined" && Yanfly.Param && typeof Yanfly.Param.MSGFontName === "string") {',
+    '        var yFont = Yanfly.Param.MSGFontName.trim();',
+    '        if (yFont.indexOf(primaryFamily) === -1) {',
+    '            Yanfly.Param.MSGFontName = (!yFont || yFont === "GameFont")',
+    '                ? targetStack',
+    '                : familyPrefix + ", " + yFont + ", Verdana";',
+    '        }',
+    '    }',
+    '',
+    '    if (typeof Window_Base !== "undefined" && Window_Base.prototype) {',
+    '        var _pcup_standardFontFace = Window_Base.prototype.standardFontFace;',
+    '        Window_Base.prototype.standardFontFace = function() {',
+    '            var base = typeof _pcup_standardFontFace === "function" ? _pcup_standardFontFace.call(this) : "";',
+    '            if (typeof base !== "string") {',
+    '                return targetStack;',
+    '            }',
+    '            var trimmed = base.trim();',
+    '            if (!trimmed || trimmed === "GameFont") {',
+    '                return targetStack;',
+    '            }',
+    '            if (trimmed.indexOf(primaryFamily) !== -1) {',
+    '                return base;',
+    '            }',
+    '            return familyPrefix + ", " + trimmed + ", Verdana";',
+    '        };',
+    '    }',
+    '})();',
+    '',
+  ].join('\n');
+}
+
+function findMatchingArrayCloseBracket(src: string, openIdx: number): number {
+  let depth = 0;
+  let inString: '"' | "'" | null = null;
+  let inLineComment = false;
+  let inBlockComment = false;
+
+  for (let i = openIdx; i < src.length; i++) {
+    const ch = src[i];
+    const next = i + 1 < src.length ? src[i + 1] : '';
+    if (inLineComment) {
+      if (ch === '\n') inLineComment = false;
+      continue;
+    }
+    if (inBlockComment) {
+      if (ch === '*' && next === '/') {
+        inBlockComment = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (inString) {
+      if (ch === '\\') {
+        i += 1;
+        continue;
+      }
+      if (ch === inString) {
+        inString = null;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      inLineComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      inBlockComment = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inString = ch;
+      continue;
+    }
+    if (ch === '[') {
+      depth += 1;
+    } else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function patchPluginsJsWithBridgePlugin(existingJs: string, pluginName: string): string {
+  const eol = existingJs.includes('\r\n') ? '\r\n' : '\n';
+  const entryJson = JSON.stringify({
+    name: pluginName,
+    status: true,
+    description: 'Paper Cup CJK subset font fallback bridge',
+    parameters: {},
+  });
+
+  if (!existingJs.trim()) {
+    return `// Generated by RPG Maker.${eol}var $plugins =${eol}[${eol}${entryJson}${eol}];${eol}`;
+  }
+
+  const alreadyRe = new RegExp(
+    `["']name["']\\s*:\\s*["']${pluginName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["']`
+  );
+  if (alreadyRe.test(existingJs)) {
+    return existingJs;
+  }
+
+  const pluginsDeclIdx = existingJs.search(/\$plugins\b/);
+  const searchFrom = pluginsDeclIdx >= 0 ? pluginsDeclIdx : 0;
+  const openIdx = existingJs.indexOf('[', searchFrom);
+  if (openIdx < 0) {
+    return `${existingJs.replace(/(?:\r?\n)+$/, '')}${eol}if (Array.isArray($plugins)) { $plugins.push(${entryJson}); }${eol}`;
+  }
+  const closeIdx = findMatchingArrayCloseBracket(existingJs, openIdx);
+  if (closeIdx < 0) {
+    return `${existingJs.replace(/(?:\r?\n)+$/, '')}${eol}if (Array.isArray($plugins)) { $plugins.push(${entryJson}); }${eol}`;
+  }
+
+  // Find last non-whitespace char inside the array before closeIdx
+  let lastNonWs = closeIdx - 1;
+  while (lastNonWs > openIdx && /\s/.test(existingJs[lastNonWs])) {
+    lastNonWs -= 1;
+  }
+  const isEmpty = lastNonWs === openIdx;
+  const hasTrailingComma = !isEmpty && existingJs[lastNonWs] === ',';
+
+  if (isEmpty) {
+    return `${existingJs.slice(0, openIdx + 1)}${eol}${entryJson}${eol}${existingJs.slice(closeIdx)}`;
+  }
+
+  const beforeLast = existingJs.slice(0, lastNonWs + 1);
+  const commaPart = hasTrailingComma ? '' : ',';
+  const afterClose = existingJs.slice(closeIdx);
+  return `${beforeLast}${commaPart}${eol}${entryJson}${eol}${afterClose}`;
+}
+
 function ensureMzCjkFallbackFonts(
   sysObj: Record<string, unknown>,
   targetLang: string
@@ -2018,6 +2612,22 @@ export function buildRpgMakerPatchBundle(
     }
   }
 
+  // Load staged patched fonts manifest early so MZ System.json can prepend subset css_family
+  const patchedFontManifest = loadPatchedFontManifest(ws);
+  const validSubsetFontEntries: Array<{ entry: PatchedFontEntry; srcAbs: string; cssFamily: string }> = [];
+  if (patchedFontManifest?.entries?.length) {
+    for (const entry of patchedFontManifest.entries) {
+      if (entry.mode !== 'subset') continue;
+      const srcAbs = resolvePatchedFontFile(ws, entry);
+      if (!srcAbs || !safeIsFile(srcAbs)) continue;
+      validSubsetFontEntries.push({
+        entry,
+        srcAbs,
+        cssFamily: sanitizeCssFontFamily(entry.css_family || entry.base_family || 'PaperCupZh'),
+      });
+    }
+  }
+
   // 6) System.json fields + MZ CJK fallbackFonts
   const sysRec = jsonObjects.get(sysRel) as Record<string, unknown> | undefined;
   if (sysRec) {
@@ -2072,8 +2682,17 @@ export function buildRpgMakerPatchBundle(
         }
       }
     }
-    if (detection.variant === 'mz' && ensureMzCjkFallbackFonts(sysRec, profile.targetLang)) {
-      dirtyFiles.add(sysRel);
+    if (detection.variant === 'mz') {
+      const ensuredCjk = ensureMzCjkFallbackFonts(sysRec, profile.targetLang);
+      const prependedSubset =
+        validSubsetFontEntries.length > 0 &&
+        prependMzSubsetFallbackFonts(
+          sysRec,
+          validSubsetFontEntries.map((s) => s.cssFamily)
+        );
+      if (ensuredCjk || prependedSubset) {
+        dirtyFiles.add(sysRel);
+      }
     }
   }
 
@@ -2117,7 +2736,22 @@ export function buildRpgMakerPatchBundle(
     const obj = jsonObjects.get(rel);
     if (obj === undefined) continue;
     const outAbs = staysInside(patchDir, rel);
-    const content = Buffer.from(JSON.stringify(obj), 'utf8');
+    let hadBom = false;
+    try {
+      const origAbs = staysInside(gameDir, rel);
+      const fd = fs.openSync(origAbs, 'r');
+      try {
+        const head = Buffer.alloc(3);
+        const n = fs.readSync(fd, head, 0, 3, 0);
+        hadBom = n === 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      hadBom = false;
+    }
+    const serialized = (hadBom ? '\uFEFF' : '') + JSON.stringify(obj);
+    const content = Buffer.from(serialized, 'utf8');
     atomicWriteFile(outAbs, content);
     changedFiles.push(rel);
     artifacts.push({
@@ -2131,13 +2765,139 @@ export function buildRpgMakerPatchBundle(
   }
 
   // Include staged patched fonts from vn_patch_font if present.
-  // If `entry.install_rel` omitted the game subdirectory or `www/` prefix (e.g. `fonts/foo.ttf`
-  // instead of `SubGame/www/fonts/foo.ttf`), resolve against `detection.bundledFontFiles`
-  // (preferring exact `base_sha256` match, then unique basename match under `fontsDirRel`).
-  const patchedFontManifest = loadPatchedFontManifest(ws);
+  // - `mode === 'subset'`: package as action="add" without overwriting original game fonts,
+  //   patch `gamefont.css`, and wire MV bridge plugin (`PaperCupZhFontBridge.js` + `plugins.js`)
+  //   or MZ `System.json.advanced.fallbackFonts` (already prepended above).
+  // - `mode !== 'subset'` (`merge_inplace` / `remap_sjis` / legacy): preserve existing in-place behavior.
   if (patchedFontManifest?.entries?.length) {
     const existingInstalls = new Set(artifacts.map((a) => a.install_rel.toLowerCase()));
+
+    // A) Lightweight subset fallback chain entries
+    const stagedSubsetFaces: Array<{ cssFamily: string; installRel: string }> = [];
+    for (const item of validSubsetFontEntries) {
+      const rawInstallRel = toPosix(item.entry.install_rel).replace(/^\/+/, '');
+      const baseName = path.posix.basename(rawInstallRel || `${item.cssFamily.replace(/[^A-Za-z0-9_-]+/g, '') || 'PaperCupZh'}.ttf`);
+      const fontsPrefixLower = `${detection.fontsDirRel.toLowerCase()}/`;
+      let installRel = rawInstallRel.toLowerCase().startsWith(fontsPrefixLower)
+        ? rawInstallRel
+        : joinPosixRel(detection.fontsDirRel, baseName);
+
+      // Never overwrite an existing original bundled game font file in subset mode
+      if (safeIsFile(path.join(ws, ...installRel.split('/')))) {
+        const safeStem = item.cssFamily.replace(/[^A-Za-z0-9_-]+/g, '') || 'PaperCupZh';
+        let cand = joinPosixRel(detection.fontsDirRel, `${safeStem}.ttf`);
+        let suffix = 1;
+        while (safeIsFile(path.join(ws, ...cand.split('/'))) || existingInstalls.has(cand.toLowerCase())) {
+          cand = joinPosixRel(detection.fontsDirRel, `${safeStem}_subset${suffix}.ttf`);
+          suffix += 1;
+        }
+        installRel = cand;
+      }
+
+      if (existingInstalls.has(installRel.toLowerCase())) continue;
+      const dstAbs = staysInside(patchDir, installRel);
+      const buf = fs.readFileSync(item.srcAbs);
+      atomicWriteFile(dstAbs, buf);
+      artifacts.push({
+        kind: 'font_patch',
+        patch_rel: installRel,
+        install_rel: installRel,
+        action: 'add',
+        sha256: sha256Hex(buf),
+        bytes: buf.length,
+      });
+      existingInstalls.add(installRel.toLowerCase());
+      stagedSubsetFaces.push({ cssFamily: item.cssFamily, installRel });
+    }
+
+    if (stagedSubsetFaces.length > 0) {
+      // Patch gamefont.css (always for MV; when present for MZ)
+      const fontsCssRel = joinPosixRel(detection.fontsDirRel, 'gamefont.css');
+      const rootCssRel = joinPosixRel(detection.contentRootRel, 'css/gamefont.css');
+      const hasFontsCss = safeIsFile(path.join(ws, ...fontsCssRel.split('/')));
+      const hasRootCss = safeIsFile(path.join(ws, ...rootCssRel.split('/')));
+      const targetCssRel = hasFontsCss
+        ? fontsCssRel
+        : hasRootCss
+          ? rootCssRel
+          : detection.variant === 'mv'
+            ? fontsCssRel
+            : null;
+
+      if (targetCssRel && !existingInstalls.has(targetCssRel.toLowerCase())) {
+        const cssAbsInWs = path.join(ws, ...targetCssRel.split('/'));
+        const cssExists = safeIsFile(cssAbsInWs);
+        const existingCss = cssExists ? fs.readFileSync(cssAbsInWs, 'utf8') : '';
+        const cssDirRel = path.posix.dirname(targetCssRel);
+        const facesWithRelUrls = stagedSubsetFaces.map((f) => ({
+          cssFamily: f.cssFamily,
+          relUrl: path.posix.relative(cssDirRel, f.installRel),
+        }));
+        const patchedCss = patchGameFontCssWithSubsetFaces(existingCss, facesWithRelUrls);
+        const cssBuf = Buffer.from(patchedCss, 'utf8');
+        const dstCssAbs = staysInside(patchDir, targetCssRel);
+        atomicWriteFile(dstCssAbs, cssBuf);
+        changedFiles.push(targetCssRel);
+        artifacts.push({
+          kind: 'replace_file',
+          patch_rel: targetCssRel,
+          install_rel: targetCssRel,
+          action: cssExists ? 'replace' : 'add',
+          sha256: sha256Hex(cssBuf),
+          bytes: cssBuf.length,
+        });
+        existingInstalls.add(targetCssRel.toLowerCase());
+      }
+
+      // MV: emit minimal last-loaded bridge plugin + append enabled entry to js/plugins.js
+      if (detection.variant === 'mv') {
+        const bridgeRel = joinPosixRel(detection.jsDirRel, `plugins/${MV_SUBSET_BRIDGE_PLUGIN_NAME}.js`);
+        if (!existingInstalls.has(bridgeRel.toLowerCase())) {
+          const bridgeExists = safeIsFile(path.join(ws, ...bridgeRel.split('/')));
+          const bridgeContent = Buffer.from(
+            buildMvFontBridgePluginJs(stagedSubsetFaces.map((f) => f.cssFamily)),
+            'utf8'
+          );
+          const dstBridgeAbs = staysInside(patchDir, bridgeRel);
+          atomicWriteFile(dstBridgeAbs, bridgeContent);
+          changedFiles.push(bridgeRel);
+          artifacts.push({
+            kind: 'replace_file',
+            patch_rel: bridgeRel,
+            install_rel: bridgeRel,
+            action: bridgeExists ? 'replace' : 'add',
+            sha256: sha256Hex(bridgeContent),
+            bytes: bridgeContent.length,
+          });
+          existingInstalls.add(bridgeRel.toLowerCase());
+        }
+
+        const pluginsJsRel = joinPosixRel(detection.jsDirRel, 'plugins.js');
+        if (!existingInstalls.has(pluginsJsRel.toLowerCase())) {
+          const pluginsJsAbs = path.join(ws, ...pluginsJsRel.split('/'));
+          const pluginsJsExists = safeIsFile(pluginsJsAbs);
+          const existingPluginsJs = pluginsJsExists ? fs.readFileSync(pluginsJsAbs, 'utf8') : '';
+          const patchedPluginsJs = patchPluginsJsWithBridgePlugin(existingPluginsJs, MV_SUBSET_BRIDGE_PLUGIN_NAME);
+          const pluginsBuf = Buffer.from(patchedPluginsJs, 'utf8');
+          const dstPluginsAbs = staysInside(patchDir, pluginsJsRel);
+          atomicWriteFile(dstPluginsAbs, pluginsBuf);
+          changedFiles.push(pluginsJsRel);
+          artifacts.push({
+            kind: 'replace_file',
+            patch_rel: pluginsJsRel,
+            install_rel: pluginsJsRel,
+            action: pluginsJsExists ? 'replace' : 'add',
+            sha256: sha256Hex(pluginsBuf),
+            bytes: pluginsBuf.length,
+          });
+          existingInstalls.add(pluginsJsRel.toLowerCase());
+        }
+      }
+    }
+
+    // B) Standard in-place / remap font entries (100% existing behavior)
     for (const entry of patchedFontManifest.entries) {
+      if (entry.mode === 'subset') continue;
       let installRel = toPosix(entry.install_rel).replace(/^\/+/, '');
       if (!installRel) continue;
       if (!safeIsFile(path.join(ws, ...installRel.split('/')))) {
@@ -2191,64 +2951,12 @@ export function buildRpgMakerPatchBundle(
 
   // Merge localized UI assets if enabled/staged; transparently re-encrypt `.png` -> `.rpgmvp`/`.png_`
   // when the target RPG Maker project uses encrypted images (`hasEncryptedImages=true`).
-  const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, patchDir, artifacts);
+  const addedUiAssets = mergeRpgMakerLocalizedUiAssets(ws, patchDir, artifacts, {
+    gameDir,
+    detection,
+  });
   if (addedUiAssets.length > 0) {
-    const encKeyHex = detection.hasEncryptedImages
-      ? readRpgMakerEncryptionKeyFromSystemJson(ws, detection.systemJsonRel)
-      : null;
-    const primaryEncExt = detection.variant === 'mz' ? '.png_' : '.rpgmvp';
-    const altEncExt = detection.variant === 'mz' ? '.rpgmvp' : '.png_';
-    const imgPrefixRel = joinPosixRel(detection.contentRootRel, 'img');
-    const existingKeys = new Set(artifacts.map((a) => a.install_rel.toLowerCase()));
-
-    for (const uiArt of addedUiAssets) {
-      let finalArt = uiArt;
-      if (encKeyHex && uiArt.install_rel.toLowerCase().endsWith('.png')) {
-        const cleanInstall = toPosix(uiArt.install_rel);
-        const candidateBases = [cleanInstall];
-        if (!cleanInstall.toLowerCase().startsWith(`${imgPrefixRel.toLowerCase()}/`)) {
-          candidateBases.push(joinPosixRel(imgPrefixRel, cleanInstall));
-        }
-        let matchedEncInstallRel: string | null = null;
-        for (const base of candidateBases) {
-          for (const ext of [primaryEncExt, altEncExt]) {
-            const cand = base.replace(/\.png$/i, ext);
-            if (safeIsFile(path.join(ws, ...cand.split('/')))) {
-              matchedEncInstallRel = cand;
-              break;
-            }
-          }
-          if (matchedEncInstallRel) break;
-        }
-        if (matchedEncInstallRel && !existingKeys.has(matchedEncInstallRel.toLowerCase())) {
-          const plainPatchAbs = staysInside(patchDir, uiArt.patch_rel);
-          const plainBuf = fs.readFileSync(plainPatchAbs);
-          const encBuf = encryptRpgMakerAssetBuffer(plainBuf, encKeyHex);
-          const encPatchRel = `files/${matchedEncInstallRel}`;
-          const encPatchAbs = staysInside(patchDir, encPatchRel);
-          atomicWriteFile(encPatchAbs, encBuf);
-          try {
-            if (plainPatchAbs !== encPatchAbs && fs.existsSync(plainPatchAbs)) {
-              fs.rmSync(plainPatchAbs, { force: true });
-            }
-          } catch {
-            // ignore best-effort cleanup of temp plaintext copy
-          }
-          finalArt = {
-            kind: 'ui_asset',
-            patch_rel: encPatchRel,
-            install_rel: matchedEncInstallRel,
-            action: 'replace',
-            sha256: sha256Hex(encBuf),
-            bytes: encBuf.length,
-          };
-        }
-      }
-      if (!existingKeys.has(finalArt.install_rel.toLowerCase())) {
-        existingKeys.add(finalArt.install_rel.toLowerCase());
-        artifacts.push(finalArt);
-      }
-    }
+    artifacts.push(...addedUiAssets);
   }
 
   if (artifacts.length === 0) {

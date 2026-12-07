@@ -83,6 +83,22 @@ function formatOutput(result: unknown): string {
         )
         .map((c) => c.text);
       if (texts.length > 0 && texts.some((t) => t.trim() !== '')) return texts.join('\n');
+      const images = content.filter(
+        (c): c is { type: string; mimeType?: string; approxBytes?: number; omittedInHistory?: boolean } =>
+          Boolean(c) && typeof c === 'object' && (c as any).type === 'image'
+      );
+      if (images.length > 0) {
+        return images
+          .map((img, i) => {
+            const kb =
+              typeof img.approxBytes === 'number' && img.approxBytes > 0
+                ? `，约 ${Math.max(1, Math.round(img.approxBytes / 1024))} KB`
+                : '';
+            const mime = typeof img.mimeType === 'string' && img.mimeType ? img.mimeType : 'image/png';
+            return `[图片输出 #${i + 1}（${mime}${kb}，历史预览已省略原始像素数据）]`;
+          })
+          .join('\n');
+      }
     }
   }
   return formatValue(result);

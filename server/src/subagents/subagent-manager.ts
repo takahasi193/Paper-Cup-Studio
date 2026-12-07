@@ -50,6 +50,11 @@ import {
 } from '../security/guarded-tools.js';
 import { redactSecrets, redactUnknownValue } from '../security/secrets.js';
 import { readWorkspaceTomlSection } from '../vn/profile.js';
+import {
+  getSubagentModelsConfigState,
+  resolveSubagentRoleConfigKey,
+  type SubagentModelsConfig,
+} from '../vn/subagent-config.js';
 import { WORKSPACE_TMP_RESERVED_SUBDIRS, resolveWorkspacePaths } from '../vn/workspace-paths.js';
 
 export interface SubagentToolCallStat {
@@ -104,12 +109,17 @@ export const DYNAMIC_SUBAGENT_ALLOWED_TOOLS = new Set([
   'vn_status',
   'vn_qa',
   'vn_learn_skill',
+  'vn_oss_tool',
+  'vn_adapter_verify',
+  'vn_re_inspect',
+  'vn_re_lookup',
+  'vn_re_trace',
+  'vn_patch_font',
 ]);
 
 const GUARDED_EXECUTION_TOOLS = new Set(['bash', 'write', 'edit', 'vn_learn_skill', 'vn_patch_font']);
 
-export function requiresResearchGuardrails(roleName: string, allowedTools?: readonly string[]): boolean {
-  if (roleName === 'reverser') return true;
+export function requiresResearchGuardrails(_roleName: string, allowedTools?: readonly string[]): boolean {
   return Boolean(allowedTools?.some((tool) => GUARDED_EXECUTION_TOOLS.has(tool)));
 }
 
@@ -426,7 +436,9 @@ export type SubagentUsageListener = (event: SubagentUsageDeltaEvent) => void;
 export interface SubagentSessionOptions {
   cwd: string;
   model?: any;
+  modelSpec?: string;
   modelRuntime?: any;
+  resolveModelById?: (spec: string) => any;
   thinkingLevel?: ThinkingLevel;
   customTools?: ToolDefinition[];
   getKnownSecrets?: () => Iterable<string>;
@@ -542,6 +554,7 @@ interface ActiveSubagentRunContext {
   emitQueueUpdate: () => void;
   lastPersistAtMs: number;
   finalized: boolean;
+  researchGuardrailsEnabled?: boolean;
   budgetMaxToolCalls?: number;
   budgetHardStopFailures?: number;
   budgetMaxStallCalls?: number;
@@ -918,24 +931,6 @@ function extractBashScriptTargetPaths(command: string): string[] {
   return matches.map((m) => m.replace(/^[\s"'=]+/, ''));
 }
 
-function buildReverserGatekeeperNotice(
-  canResume: boolean,
-  nextNoDeliverableRounds: number,
-  nextResumeCount: number,
-  hitNoDeliverableLimit: boolean,
-  hitResumeLimit: boolean,
-  suppress: boolean
-): string | undefined {
-  if (suppress) return undefined;
-  if (!canResume && (hitNoDeliverableLimit || hitResumeLimit)) {
-    return `\n[reverser_gatekeeper resumable=false] 本线程已连续 ${nextNoDeliverableRounds} 轮未产出新的交付脚本或通过 vn_learn_skill（续跑次数 ${nextResumeCount}/${MAX_RESUMES_PER_TASK}），已关闭续跑。请停止继续委派并直接向用户汇报已验证事实、已证伪假设、精确阻塞点与所需外部条件（或建议切换更强模型）。`;
-  }
-  if (canResume && nextNoDeliverableRounds >= 2) {
-    return `\n[reverser_gatekeeper] 本线程已连续 ${nextNoDeliverableRounds} 轮未产出新的交付脚本或通过 vn_learn_skill；请勿注入猜测性编码假说，仅在存在明确未验证的字节突破口时再续跑，否则请直接向用户汇报阻塞点。`;
-  }
-  return undefined;
-}
-
 function inferSubagentStage(roleName: string, toolName?: string, args?: unknown): string {
   if (roleName === 'translator') return 'translate';
   if (roleName === 'role-checker') return 'review';
@@ -969,8 +964,7 @@ function readSessionContextUsage(
   session: any,
   roleName?: string
 ): { tokens: number | null; contextWindow: number; percent: number | null; triggerTokens?: number } | null {
-  const compactRole: CompactionRole | null =
-    roleName && roleName !== 'translator' ? (roleName === 'reverser' ? 'reverser' : 'subagent') : null;
+  const compactRole: CompactionRole | null = roleName && roleName !== 'translator' ? 'subagent' : null;
   return resolveSessionContextUsage(session, compactRole);
 }
 
@@ -1486,18 +1480,6 @@ function appendPivotNoticeToResult(res: any, notice: string): any {
   };
 }
 
-function ensureReverserAllowedTools(allowedTools?: readonly string[]): string[] {
-  const copy = [...(allowedTools ?? [])];
-  if (copy.includes('web_search')) return copy;
-  const fetchIdx = copy.indexOf('web_fetch');
-  if (fetchIdx >= 0) {
-    copy.splice(fetchIdx + 1, 0, 'web_search');
-  } else {
-    copy.push('web_search');
-  }
-  return copy;
-}
-
 export class SubagentManager {
   private profiles = new Map<string, SubagentProfile>();
   private customToolsProvider: (() => ToolDefinition[]) | null = null;
@@ -1518,14 +1500,7 @@ export class SubagentManager {
 
   constructor() {
     for (const [name, profile] of Object.entries(BUILTIN_SUBAGENTS)) {
-      if (name === 'reverser') {
-        this.profiles.set(name, {
-          ...profile,
-          allowedTools: ensureReverserAllowedTools(profile.allowedTools),
-        });
-      } else {
-        this.profiles.set(name, profile);
-      }
+      this.profiles.set(name, profile);
     }
   }
 
@@ -1715,7 +1690,7 @@ export class SubagentManager {
     }
   }
 
-  private triggerReverserStop(
+  private triggerGuardrailStop(
     run: ActiveSubagentRunContext,
     toolCallId: string,
     toolName: string,
@@ -1776,7 +1751,7 @@ export class SubagentManager {
         if (preRun && !preRun.finalized && preRun.budgetMaxToolCalls && preRun.budgetMaxToolCalls > 0) {
           const priorCalls = preRun.snapshot.toolCalls.filter((t) => t.callId !== toolCallId).length;
           if (priorCalls >= preRun.budgetMaxToolCalls) {
-            const budgetMsg = `Reverser 达到单轮工具调用上限（${preRun.budgetMaxToolCalls} 次），已强制停止并交回主 Agent 汇报进展与阻碍。`;
+            const budgetMsg = `子代理 ${preRun.snapshot.role} 达到单轮工具调用上限（${preRun.budgetMaxToolCalls} 次），已强制停止并交回主 Agent 汇报进展与阻碍。`;
             preRun.budgetAbortReason = budgetMsg;
             preRun.budgetResumable = true;
             preRun.snapshot.interruptKind = 'aborted';
@@ -1932,9 +1907,9 @@ export class SubagentManager {
             snap.consecutiveHypothesisFailures += 1;
             const hardStopFailures = run.budgetHardStopFailures;
             if (hardStopFailures && hardStopFailures > 0 && snap.consecutiveHypothesisFailures >= hardStopFailures) {
-              const hardMsg = `Reverser 连续无效探索已达硬熔断阈值（${snap.consecutiveHypothesisFailures} 次，最近工具: ${def.name}），已强制停止并交回主 Agent 汇报进展与阻碍。`;
+              const hardMsg = `子代理 ${snap.role} 连续无效探索已达硬熔断阈值（${snap.consecutiveHypothesisFailures} 次，最近工具: ${def.name}），已强制停止并交回主 Agent 汇报进展与阻碍。`;
               pivotNotice = `[硬熔断 / HARD STOP] ${hardMsg}`;
-              this.triggerReverserStop(
+              this.triggerGuardrailStop(
                 run,
                 toolCallId,
                 def.name,
@@ -1990,9 +1965,9 @@ export class SubagentManager {
             run.budgetMaxStallCalls > 0 &&
             run.callsSinceProgress >= run.budgetMaxStallCalls
           ) {
-            const stallMsg = `Reverser 连续 ${run.callsSinceProgress} 次工具调用未产生新的研究记录或交付脚本（停滞熔断阈值 ${run.budgetMaxStallCalls} 次），已强制停止并交回主 Agent 汇报进展与阻碍。`;
+            const stallMsg = `子代理 ${snap.role} 连续 ${run.callsSinceProgress} 次工具调用未产生新的研究记录或交付脚本（停滞熔断阈值 ${run.budgetMaxStallCalls} 次），已强制停止并交回主 Agent 汇报进展与阻碍。`;
             pivotNotice = [pivotNotice, `[停滞熔断 / STALL STOP] ${stallMsg}`].filter(Boolean).join('\n\n');
-            this.triggerReverserStop(
+            this.triggerGuardrailStop(
               run,
               toolCallId,
               def.name,
@@ -2036,7 +2011,7 @@ export class SubagentManager {
             } else if (
               !budgetNotice &&
               !isFailure &&
-              snap.role === 'reverser' &&
+              run.researchGuardrailsEnabled &&
               shouldEmitSoftStallNotice(run.callsSinceProgress, run.lastSoftStallRemindAt)
             ) {
               run.lastSoftStallRemindAt = run.callsSinceProgress;
@@ -2044,7 +2019,7 @@ export class SubagentManager {
             }
             if (
               !isFailure &&
-              snap.role === 'reverser' &&
+              run.researchGuardrailsEnabled &&
               shouldEmitNoDeliverableNotice(run.callsSinceDeliverable, run.lastNoDeliverableRemindAt)
             ) {
               run.lastNoDeliverableRemindAt = run.callsSinceDeliverable;
@@ -2056,7 +2031,7 @@ export class SubagentManager {
               run.pendingCompactionWarning = undefined;
               budgetNotice = budgetNotice ? `${budgetNotice}\n\n${cw}` : cw;
             }
-            if (!isFailure && snap.role === 'reverser' && run.knownEngineHintDetected && !run.recallLoggedInRun && !run.recallFirstNoticed) {
+            if (!isFailure && run.researchGuardrailsEnabled && run.knownEngineHintDetected && !run.recallLoggedInRun && !run.recallFirstNoticed) {
               const isProbeWrite =
                 (def.name === 'write' || def.name === 'edit') &&
                 Boolean(producedArtifact && isTmpScratchScriptPath(producedArtifact));
@@ -2069,7 +2044,7 @@ export class SubagentManager {
                 efficiencyNotice = efficiencyNotice ? `${efficiencyNotice}\n\n${recallMsg}` : recallMsg;
               }
             }
-            if (!isFailure && snap.role === 'reverser' && def.name === 'read') {
+            if (!isFailure && run.researchGuardrailsEnabled && def.name === 'read') {
               const readRel = resolveRelativeArtifact(cwd, paramObj.path);
               if (readRel && isTmpScratchTextReadPath(readRel)) {
                 run.tmpTextReadCount += 1;
@@ -2080,7 +2055,7 @@ export class SubagentManager {
             }
             if (
               !isFailure &&
-              snap.role === 'reverser' &&
+              run.researchGuardrailsEnabled &&
               (def.name === 'write' || def.name === 'edit') &&
               producedArtifact &&
               isTmpScratchScriptPath(producedArtifact)
@@ -2646,6 +2621,49 @@ export class SubagentManager {
     }
   }
 
+  private resolveModelSpec(
+    spec: string | undefined,
+    resolvers: { resolveModelById?: (spec: string) => any; modelRuntime?: any },
+    contextLabel: string
+  ): any {
+    const trimmed = typeof spec === 'string' ? spec.trim() : '';
+    if (!trimmed) return undefined;
+    if (resolvers.resolveModelById) {
+      try {
+        const resolved = resolvers.resolveModelById(trimmed);
+        if (resolved) return resolved;
+      } catch {
+        // Fall through to warning & safe fallback
+      }
+      console.warn(
+        `[PaperCup] Subagent ${contextLabel} model "${trimmed}" could not be resolved in model registry; falling back to default.`
+      );
+      return undefined;
+    }
+    const runtime = resolvers.modelRuntime;
+    if (runtime) {
+      const lower = trimmed.toLowerCase();
+      const available: readonly any[] = runtime.getAvailableSnapshot?.() ?? [];
+      const exact = available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
+      if (exact) return exact;
+      const bare = available.filter((m) => String(m.id).toLowerCase() === lower);
+      if (bare.length === 1) return bare[0];
+      const slash = trimmed.indexOf('/');
+      if (slash > 0 && slash < trimmed.length - 1 && typeof runtime.getModel === 'function') {
+        try {
+          const direct = runtime.getModel(trimmed.slice(0, slash), trimmed.slice(slash + 1));
+          if (direct) return direct;
+        } catch {
+          // Ignore lookup error and fall back safely
+        }
+      }
+    }
+    console.warn(
+      `[PaperCup] Subagent ${contextLabel} model "${trimmed}" could not be resolved in model registry; falling back to default.`
+    );
+    return undefined;
+  }
+
   /**
    * サブエージェント用の隔離された Pi AgentSession を構築する（ResourceLoader で専用プロンプトとツール権限・Thinking レベルを適用）。
    */
@@ -2655,6 +2673,15 @@ export class SubagentManager {
       throw new Error(`Subagent role '${roleName}' not found. Available roles: ${Array.from(this.profiles.keys()).join(', ')}`);
     }
 
+    const resolvedModel =
+      (options.modelSpec
+        ? this.resolveModelSpec(options.modelSpec, options, `role '${roleName}'`)
+        : undefined) ??
+      options.model ??
+      (profile.model
+        ? this.resolveModelSpec(profile.model, options, `role '${roleName}' profile`)
+        : undefined);
+
     const sessionManager = SessionManager.inMemory();
     const settingsManager = SettingsManager.inMemory();
     applyPaperCupQueueModes(settingsManager);
@@ -2663,12 +2690,12 @@ export class SubagentManager {
     }
 
     const isInteractiveRole = roleName !== 'translator';
-    const compactionRole: CompactionRole = roleName === 'reverser' ? 'reverser' : 'subagent';
+    const compactionRole: CompactionRole = 'subagent';
     const activeSessionRef: { current: any } = { current: null };
     if (!isInteractiveRole) {
       settingsManager.setCompactionEnabled(false);
     } else {
-      applyCompactionSettingsForModel(settingsManager, options.model, compactionRole);
+      applyCompactionSettingsForModel(settingsManager, resolvedModel, compactionRole);
     }
 
     const skillPaths = (profile.skillPaths ?? []).filter((p) => fs.existsSync(p));
@@ -2684,7 +2711,7 @@ export class SubagentManager {
                 role: compactionRole,
                 cwd: options.cwd,
                 getKnownSecrets: options.getKnownSecrets,
-                getModel: () => activeSessionRef.current?.model ?? options.model,
+                getModel: () => activeSessionRef.current?.model ?? resolvedModel,
                 getStreamFn: () => activeSessionRef.current?.agent?.streamFunction,
               }),
             ],
@@ -2702,8 +2729,7 @@ export class SubagentManager {
 
     const trackerRef: { current: ActiveSubagentRunContext | null } = { current: null };
 
-    const allowedTools =
-      roleName === 'reverser' ? ensureReverserAllowedTools(profile.allowedTools) : (profile.allowedTools ?? []);
+    const allowedTools = profile.allowedTools ?? [];
     const availableCustomTools = options.customTools ?? this.customToolsProvider?.() ?? [];
     const allowedCustomTools =
       allowedTools.length > 0
@@ -2743,7 +2769,7 @@ export class SubagentManager {
       settingsManager,
       resourceLoader,
       cwd: options.cwd,
-      ...(options.model ? { model: options.model } : {}),
+      ...(resolvedModel ? { model: resolvedModel } : {}),
       ...(modelRuntime ? { modelRuntime } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
       ...toolConfig,
@@ -2754,7 +2780,7 @@ export class SubagentManager {
 
     activeSessionRef.current = session;
     if (isInteractiveRole) {
-      applyCompactionSettingsForModel(settingsManager, session.model ?? options.model, compactionRole);
+      applyCompactionSettingsForModel(settingsManager, session.model ?? resolvedModel, compactionRole);
     }
 
     this.sessionTrackerRefs.set(session, trackerRef);
@@ -2768,7 +2794,7 @@ export class SubagentManager {
       }
     }
 
-    return { session, profile };
+    return { session, profile, resolvedModel, resolvedThinkingLevel: thinkingLevel };
   }
 
   async createManagedSubagentSession(roleName: string, options: SubagentSessionOptions): Promise<ManagedSubagentSession> {
@@ -2777,18 +2803,20 @@ export class SubagentManager {
       throw new Error(`Subagent role '${roleName}' not found. Available roles: ${Array.from(this.profiles.keys()).join(', ')}`);
     }
 
-    const { session } = await this.createSubagentSession(roleName, options);
+    const { session, resolvedModel, resolvedThinkingLevel } = await this.createSubagentSession(roleName, options);
     const resolvedThinking = String(
       (session.model && typeof session.thinkingLevel === 'string' ? session.thinkingLevel : undefined) ??
+        resolvedThinkingLevel ??
         options.thinkingLevel ??
         profile.defaultThinkingLevel ??
         'medium'
     );
+    const effectiveModel = session.model ?? resolvedModel ?? options.model;
     const resolvedModelKey =
-      session.model?.provider && session.model?.id
-        ? `${session.model.provider}/${session.model.id}`
-        : options.model?.provider && options.model?.id
-          ? `${options.model.provider}/${options.model.id}`
+      effectiveModel?.provider && effectiveModel?.id
+        ? `${effectiveModel.provider}/${effectiveModel.id}`
+        : typeof effectiveModel?.id === 'string' && effectiveModel.id
+          ? effectiveModel.id
           : null;
 
     return {
@@ -3331,7 +3359,8 @@ export class SubagentManager {
     };
 
     if (requiresResearchGuardrails(roleName, profile.allowedTools)) {
-      const roleLabel = roleName === 'reverser' ? 'Reverser' : `子代理 ${roleName}`;
+      const roleLabel = `子代理 ${roleName}`;
+      runCtx.researchGuardrailsEnabled = true;
       runCtx.budgetMaxToolCalls =
         researchConfig.maxReverserToolCalls > 0 ? researchConfig.maxReverserToolCalls : undefined;
       runCtx.budgetHardStopFailures =
@@ -3876,13 +3905,13 @@ export class SubagentManager {
             usage: normalizedUsage.usage,
           });
           if (
-            roleName === 'reverser' &&
+            runCtx.researchGuardrailsEnabled &&
             !runCtx.finalized &&
             runCtx.budgetMaxTokens &&
             runCtx.budgetMaxTokens > 0 &&
             usage.totalTokens >= runCtx.budgetMaxTokens
           ) {
-            const tokenMsg = `Reverser 本轮累计 Token 已达上限（${usage.totalTokens} / ${runCtx.budgetMaxTokens}），已强制收尾并交回主 Agent 决断。`;
+            const tokenMsg = `子代理 ${roleName} 本轮累计 Token 已达上限（${usage.totalTokens} / ${runCtx.budgetMaxTokens}），已强制收尾并交回主 Agent 决断。`;
             snapshot.pivotWarnings.push(tokenMsg);
             runCtx.budgetAbortReason = tokenMsg;
             runCtx.budgetResumable = true;
@@ -3985,12 +4014,12 @@ export class SubagentManager {
             });
           }
 
-          if (roleName === 'reverser' && !runCtx.finalized) {
+          if (runCtx.researchGuardrailsEnabled && !runCtx.finalized) {
             runCtx.compactionsSinceDeliverable += 1;
             const maxNoDelivCompactions = runCtx.budgetMaxNoDeliverableCompactions;
             if (maxNoDelivCompactions && maxNoDelivCompactions > 0) {
               if (runCtx.compactionsSinceDeliverable >= maxNoDelivCompactions) {
-                const compactStopMsg = `Reverser 单轮已历经 ${runCtx.compactionsSinceDeliverable} 次上下文压缩仍未产出交付脚本或通过 vn_learn_skill（阈值 ${maxNoDelivCompactions} 次），已强制收尾并交回主 Agent 决断。`;
+                const compactStopMsg = `子代理 ${roleName} 单轮已历经 ${runCtx.compactionsSinceDeliverable} 次上下文压缩仍未产出交付脚本或通过 vn_learn_skill（阈值 ${maxNoDelivCompactions} 次），已强制收尾并交回主 Agent 决断。`;
                 snapshot.pivotWarnings.push(compactStopMsg);
                 runCtx.budgetAbortReason = compactStopMsg;
                 runCtx.budgetResumable = true;
@@ -4015,7 +4044,7 @@ export class SubagentManager {
               runCtx.budgetMaxTokens > 0 &&
               usage.totalTokens >= runCtx.budgetMaxTokens
             ) {
-              const tokenMsg = `Reverser 本轮累计 Token 已达上限（${usage.totalTokens} / ${runCtx.budgetMaxTokens}），已强制收尾并交回主 Agent 决断。`;
+              const tokenMsg = `子代理 ${roleName} 本轮累计 Token 已达上限（${usage.totalTokens} / ${runCtx.budgetMaxTokens}），已强制收尾并交回主 Agent 决断。`;
               snapshot.pivotWarnings.push(tokenMsg);
               runCtx.budgetAbortReason = tokenMsg;
               runCtx.budgetResumable = true;
@@ -4352,9 +4381,17 @@ export class SubagentManager {
     const isInteractiveRole = roleName !== 'translator';
     const requestedResumeId = (options.resumeTaskId || '').trim();
     const resolvedTaskId = options.taskId || generateTaskId(roleName);
+    const effectiveRequestedModel =
+      (options.modelSpec
+        ? this.resolveModelSpec(options.modelSpec, options, `role '${roleName}'`)
+        : undefined) ??
+      options.model ??
+      (profile.model
+        ? this.resolveModelSpec(profile.model, options, `role '${roleName}' profile`)
+        : undefined);
     const requestedModelKey =
-      options.model?.provider && options.model?.id
-        ? `${options.model.provider}/${options.model.id}`
+      effectiveRequestedModel?.provider && effectiveRequestedModel?.id
+        ? `${effectiveRequestedModel.provider}/${effectiveRequestedModel.id}`
         : null;
 
     let priorSnap =
@@ -4385,7 +4422,12 @@ export class SubagentManager {
 
     const resumed = Boolean(resumedEntry);
     const resumeFallback = Boolean(isInteractiveRole && requestedResumeId && !resumedEntry);
-    const managed = resumedEntry ? resumedEntry.managed : await this.createManagedSubagentSession(roleName, options);
+    const sessionOptions: SubagentRunOptions = {
+      ...options,
+      model: effectiveRequestedModel,
+      modelSpec: undefined,
+    };
+    const managed = resumedEntry ? resumedEntry.managed : await this.createManagedSubagentSession(roleName, sessionOptions);
     const nextResumeCount = resumedEntry ? resumedEntry.resumeCount + 1 : 0;
     const threadId = priorSnap?.threadId || priorSnap?.taskId || resumedEntry?.taskId || resolvedTaskId;
     const priorMessages = priorSnap
@@ -4422,18 +4464,12 @@ export class SubagentManager {
         onUsage: options.onUsage,
       });
 
-      const isReverser = roleName === 'reverser';
-      const deliveredThisRun = Boolean(result.deliveredSkillOrScript);
-      const priorNoDeliverable = isReverser ? (resumedEntry?.noDeliverableRounds ?? 0) : 0;
-      const nextNoDeliverableRounds = isReverser ? (deliveredThisRun ? 0 : priorNoDeliverable + 1) : 0;
-      const hitNoDeliverableLimit = isReverser && nextNoDeliverableRounds >= MAX_REVERSER_NO_DELIVERABLE_ROUNDS;
       const hitResumeLimit = nextResumeCount >= MAX_RESUMES_PER_TASK;
 
       const canSaveForResume =
         isInteractiveRole &&
         !options.signal?.aborted &&
         !hitResumeLimit &&
-        !hitNoDeliverableLimit &&
         (managed.canResume?.() ?? true);
       if (canSaveForResume) {
         this.storeResumableSession(result.taskId, {
@@ -4444,23 +4480,12 @@ export class SubagentManager {
           modelKey: result.snapshot.model || managed.model || requestedModelKey,
           managed,
           resumeCount: nextResumeCount,
-          noDeliverableRounds: nextNoDeliverableRounds,
+          noDeliverableRounds: 0,
           createdAtMs: Date.now(),
         });
       } else {
         managed.dispose();
       }
-
-      const gatekeeperNotice = isReverser
-        ? buildReverserGatekeeperNotice(
-            canSaveForResume,
-            nextNoDeliverableRounds,
-            nextResumeCount,
-            hitNoDeliverableLimit,
-            hitResumeLimit,
-            Boolean(options.signal?.aborted)
-          )
-        : undefined;
 
       return {
         ...result,
@@ -4468,17 +4493,10 @@ export class SubagentManager {
         ...(resumed && resumedEntry ? { resumedFromTaskId: resumedEntry.taskId } : {}),
         resumeFallback,
         resumable: canSaveForResume,
-        ...(isReverser ? { noDeliverableRounds: nextNoDeliverableRounds } : {}),
-        ...(gatekeeperNotice ? { gatekeeperNotice } : {}),
       };
     } catch (error: any) {
       const resolvedId = String(error?.taskId || resolvedTaskId);
       const interruptKind = error?.interruptKind ?? error?.metrics?.interruptKind;
-      const isReverser = roleName === 'reverser';
-      const deliveredThisRun = Boolean(error?.deliveredSkillOrScript);
-      const priorNoDeliverable = isReverser ? (resumedEntry?.noDeliverableRounds ?? 0) : 0;
-      const nextNoDeliverableRounds = isReverser ? (deliveredThisRun ? 0 : priorNoDeliverable + 1) : 0;
-      const hitNoDeliverableLimit = isReverser && nextNoDeliverableRounds >= MAX_REVERSER_NO_DELIVERABLE_ROUNDS;
       const hitResumeLimit = nextResumeCount >= MAX_RESUMES_PER_TASK;
 
       const canSaveOnAbort =
@@ -4488,8 +4506,7 @@ export class SubagentManager {
         !options.signal?.aborted &&
         interruptKind !== 'quota_exhausted' &&
         interruptKind !== 'auth_error' &&
-        !hitResumeLimit &&
-        !hitNoDeliverableLimit;
+        !hitResumeLimit;
 
       let savedForResume = false;
       if (canSaveOnAbort) {
@@ -4507,7 +4524,7 @@ export class SubagentManager {
             modelKey: error?.snapshot?.model || managed.model || requestedModelKey,
             managed,
             resumeCount: nextResumeCount,
-            noDeliverableRounds: nextNoDeliverableRounds,
+            noDeliverableRounds: 0,
             createdAtMs: Date.now(),
           });
           savedForResume = true;
@@ -4520,28 +4537,10 @@ export class SubagentManager {
           // Ignore disposal error
         }
       }
-      const gatekeeperNotice = isReverser
-        ? buildReverserGatekeeperNotice(
-            savedForResume,
-            nextNoDeliverableRounds,
-            nextResumeCount,
-            hitNoDeliverableLimit,
-            hitResumeLimit,
-            Boolean(options.signal?.aborted) ||
-              interruptKind === 'quota_exhausted' ||
-              interruptKind === 'auth_error'
-          )
-        : undefined;
       if (error && typeof error === 'object') {
         error.resumable = savedForResume;
         error.resumed = resumed;
         error.resumeFallback = resumeFallback;
-        if (isReverser) {
-          error.noDeliverableRounds = nextNoDeliverableRounds;
-        }
-        if (gatekeeperNotice) {
-          error.gatekeeperNotice = gatekeeperNotice;
-        }
         if (resumed && resumedEntry) {
           error.resumedFromTaskId = resumedEntry.taskId;
         }
@@ -4569,6 +4568,9 @@ export class SubagentManager {
       onTaskUpdated?: SubagentTaskUpdatedListener;
       onUsage?: SubagentUsageListener;
       onPostWriteNotice?: (relPosix: string) => string | null;
+      resolveModelById?: (spec: string) => any;
+      getSubagentModelsConfig?: (cwd: string) => SubagentModelsConfig;
+      getQaEnhanceFallbackModel?: (roleName: string) => any;
     }
   ) {
     if (customToolsProvider) {
@@ -4583,16 +4585,36 @@ export class SubagentManager {
     const delegateTaskTool = defineTool({
       name: 'delegate_task',
       label: 'Delegate Task to Subagent',
-      description: `Delegate a scoped task to a specialized subagent (e.g., translator, role-checker, reverser).
+      description: `Delegate a scoped task to a specialized subagent (e.g., translator, role-checker, or custom dynamic subagent roles).
 The subagent runs in an isolated context and returns its final answer without polluting this conversation.`,
       parameters: Type.Object({
-        role: Type.String({ description: 'Specialist role name: translator, role-checker, reverser, etc.' }),
+        role: Type.String({ description: 'Specialist role name: translator, role-checker, or custom role.' }),
         task: Type.String({ description: 'The task assignment including all required text or JSONL' }),
         resumeTaskId: Type.Optional(
           Type.String({
             description:
-              'Optional prior resumable reverser taskId to continue in-place with its existing session context and KV cache.',
+              'Optional prior resumable subagent taskId to continue in-place with its existing session context and KV cache.',
           })
+        ),
+        model: Type.Optional(
+          Type.String({
+            description:
+              'Optional model override for this delegated task (e.g. "provider/model-id" or "model-id").',
+          })
+        ),
+        thinkingLevel: Type.Optional(
+          Type.Union(
+            [
+              Type.Literal('off'),
+              Type.Literal('minimal'),
+              Type.Literal('low'),
+              Type.Literal('medium'),
+              Type.Literal('high'),
+              Type.Literal('xhigh'),
+              Type.Literal('max'),
+            ],
+            { description: 'Optional thinking level override for this delegated task.' }
+          )
         ),
       }),
       execute: async (toolCallId, params, signal, _onUpdate, _ctx) => {
@@ -4600,11 +4622,60 @@ The subagent runs in an isolated context and returns its final answer without po
         const taskId = generateTaskId(params.role);
         try {
           const cwd = cwdProvider();
+          const modelRuntime = modelRuntimeProvider?.();
+          const mainModel = modelProvider?.();
+          const profile = this.getProfile(params.role);
+          const roleConfigKey = resolveSubagentRoleConfigKey(params.role);
+          const effectiveCfg =
+            options?.getSubagentModelsConfig?.(cwd) ?? getSubagentModelsConfigState(cwd).effective;
+          const roleCfg = effectiveCfg.roles[roleConfigKey];
+          const resolverCtx = {
+            resolveModelById: options?.resolveModelById,
+            modelRuntime,
+          };
+
+          const resolvedCallModel = params.model?.trim()
+            ? this.resolveModelSpec(params.model, resolverCtx, `delegate_task '${params.role}'`)
+            : undefined;
+
+          let resolvedModel: any;
+          let resolvedThinkingLevel: ThinkingLevel | undefined;
+
+          if (roleConfigKey === 'custom') {
+            const resolvedProfileModel = profile?.model?.trim()
+              ? this.resolveModelSpec(profile.model, resolverCtx, `role '${params.role}' profile`)
+              : undefined;
+            const resolvedConfigModel = roleCfg.model.trim()
+              ? this.resolveModelSpec(roleCfg.model, resolverCtx, `role 'custom' config`)
+              : undefined;
+            resolvedModel =
+              resolvedCallModel ?? resolvedProfileModel ?? resolvedConfigModel ?? mainModel;
+            resolvedThinkingLevel =
+              params.thinkingLevel ??
+              profile?.defaultThinkingLevel ??
+              (roleCfg.thinkingLevel !== 'default' ? roleCfg.thinkingLevel : undefined);
+          } else {
+            const resolvedConfigModel = roleCfg.model.trim()
+              ? this.resolveModelSpec(roleCfg.model, resolverCtx, `role '${roleConfigKey}' config`)
+              : undefined;
+            const qaFallbackModel =
+              roleConfigKey !== 'translator'
+                ? options?.getQaEnhanceFallbackModel?.(roleConfigKey)
+                : undefined;
+            resolvedModel =
+              resolvedCallModel ?? resolvedConfigModel ?? qaFallbackModel ?? mainModel;
+            resolvedThinkingLevel =
+              params.thinkingLevel ??
+              (roleCfg.thinkingLevel !== 'default' ? roleCfg.thinkingLevel : undefined);
+          }
+
           const result = await this.runSubagentWithMetrics(params.role, params.task, {
             cwd,
             signal: combined.signal,
-            model: modelProvider?.(),
-            modelRuntime: modelRuntimeProvider?.(),
+            model: resolvedModel,
+            modelRuntime,
+            resolveModelById: options?.resolveModelById,
+            ...(resolvedThinkingLevel ? { thinkingLevel: resolvedThinkingLevel } : {}),
             getKnownSecrets: options?.getKnownSecrets,
             sessionId: options?.sessionIdProvider?.(),
             parentCallId: toolCallId,
@@ -4616,14 +4687,9 @@ The subagent runs in an isolated context and returns its final answer without po
             onUsage: options?.onUsage,
             ...(options?.onPostWriteNotice ? { onPostWriteNotice: options.onPostWriteNotice } : {}),
           });
-          const sessionNote =
-            params.role === 'reverser' && result.resumable
-              ? `\n[reverser_session taskId=${result.taskId} resumable=true (pass resumeTaskId="${result.taskId}" to continue in-place with warm cache)]`
-              : '';
-          const gatekeeperNote = params.role === 'reverser' && result.gatekeeperNotice ? result.gatekeeperNotice : '';
           const steerNote = formatUserSteeredSubagentNote(result.userSteeredNotes, options?.getKnownSecrets);
           return {
-            content: [{ type: 'text', text: `${result.text}${steerNote}${sessionNote}${gatekeeperNote}` }],
+            content: [{ type: 'text', text: `${result.text}${steerNote}` }],
             details: {
               taskId: result.taskId,
               role: params.role,
@@ -4633,9 +4699,6 @@ The subagent runs in an isolated context and returns its final answer without po
               resumed: Boolean(result.resumed),
               resumable: Boolean(result.resumable),
               resumeFallback: Boolean(result.resumeFallback),
-              ...(typeof result.noDeliverableRounds === 'number'
-                ? { noDeliverableRounds: result.noDeliverableRounds }
-                : {}),
               ...(result.resumable ? { resumeTaskId: result.taskId } : {}),
               ...(result.resumedFromTaskId ? { resumedFromTaskId: result.resumedFromTaskId } : {}),
               ...(result.userSteeredNotes && result.userSteeredNotes.length > 0
@@ -4661,10 +4724,6 @@ The subagent runs in an isolated context and returns its final answer without po
             ? (error.userSteeredNotes as SubagentUserSteerNote[])
             : undefined;
           const steerNote = formatUserSteeredSubagentNote(errSteeredNotes, options?.getKnownSecrets);
-          const gatekeeperNote =
-            params.role === 'reverser' && typeof error?.gatekeeperNotice === 'string'
-              ? error.gatekeeperNotice
-              : '';
           const text = `${formatSubagentFailureText(
             params.role,
             status,
@@ -4673,7 +4732,7 @@ The subagent runs in an isolated context and returns its final answer without po
             resolvedTaskId,
             snap,
             isResumable
-          )}${steerNote}${gatekeeperNote}`;
+          )}${steerNote}`;
           return {
             content: [{ type: 'text', text }],
             details: {
@@ -4723,6 +4782,11 @@ The subagent runs in an isolated context and returns its final answer without po
             description: 'Optional tool allowlist for this role (e.g. ["read", "bash"]); defaults to no tools.',
           })
         ),
+        model: Type.Optional(
+          Type.String({
+            description: 'Optional default model for this role (e.g. "provider/model-id" or "model-id").',
+          })
+        ),
         thinkingLevel: Type.Optional(
           Type.Union([
             Type.Literal('off'),
@@ -4744,16 +4808,24 @@ The subagent runs in an isolated context and returns its final answer without po
             isError: true,
           };
         }
+        const normalizedModel =
+          typeof params.model === 'string' && params.model.trim() ? params.model.trim() : undefined;
         this.registerProfile({
           name: validated.name,
           description: params.description,
           systemPrompt: params.instructions,
           allowedTools: validated.allowedTools,
+          ...(normalizedModel ? { model: normalizedModel } : {}),
           ...(params.thinkingLevel ? { defaultThinkingLevel: params.thinkingLevel } : {}),
         });
         return {
           content: [{ type: 'text', text: `Created subagent role '${validated.name}'. You can now delegate work to it with delegate_task.` }],
-          details: { name: validated.name, allowedTools: validated.allowedTools },
+          details: {
+            name: validated.name,
+            allowedTools: validated.allowedTools,
+            ...(normalizedModel ? { model: normalizedModel } : {}),
+            ...(params.thinkingLevel ? { thinkingLevel: params.thinkingLevel } : {}),
+          },
         };
       },
     });

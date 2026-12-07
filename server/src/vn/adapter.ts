@@ -33,10 +33,15 @@ import {
   type TrackName,
 } from './classify.js';
 import { classifyVnScripts, unpackVnArchives, writebackVnCopy } from './core.js';
-import { resolveFontPatchScriptPath } from './fonts.js';
+import {
+  loadPatchedFontManifest,
+  resolveFontPatchScriptPath,
+  resolvePatchedFontFile,
+} from './fonts.js';
 import {
   buildInstallBatchScripts,
   mergeLocalizedUiAssetsIntoPatchDir,
+  mergePatchedFontsIntoPatchDir,
   type PatchArtifactEntry,
   type PatchManifest,
 } from './patch.js';
@@ -48,18 +53,27 @@ import {
   realpathSafe,
   resolveHomeDir,
   resolveWorkspaceControlPattern,
+  type LocalizationProfile,
+  type ProjectMemory,
 } from './profile.js';
 import { qaReport } from './qa.js';
 import {
   RPGMAKER_ARCHIVE_KIND,
+  buildRpgMakerPatchBundle,
   detectRpgMakerProject,
+  extractRpgMakerCorpus,
   extractRpgMakerToWorkspace,
+  isRpgMakerEngine,
+  mergeRpgMakerLocalizedUiAssets,
+  type RpgMakerDetectionResult,
+  type RpgMakerOverrideRow,
 } from './rpgmaker.js';
 import {
   auditExportDirectorySafety,
   discoverSkillPackages,
   isSafeSkillName,
 } from './skill-registry.js';
+import { hasPopulatedUiLocalizeManifest } from './ui-localize-config.js';
 import { resolveReadyDirectSkill } from './workflow.js';
 import {
   WORKSPACE_BUILD_REL,
@@ -82,23 +96,45 @@ export interface GameAdapterCommandSpec {
 
 export interface GameAdapterMatchRule {
   extensions?: string[];
+  filenames?: string[];
   magic_hex?: string;
+  magic_hex_any?: string[];
   magic_offset?: number;
+  companion_files?: string[];
+  priority?: number;
 }
 
 export interface GameAdapterManifest {
   schema: 2;
   name: string;
   engine: string;
+  version?: string;
+  author?: string;
+  license?: string;
+  homepage?: string;
+  capabilities?: string[];
+  extends?: string;
   description?: string;
   match?: GameAdapterMatchRule;
   extract: GameAdapterCommandSpec;
   build_patch: GameAdapterCommandSpec;
   control_pattern?: string;
   default_exe?: string;
+  custom_installer?: boolean;
   notes?: string;
   sha256_files?: Record<string, string>;
 }
+
+export type AdapterRowOwner = 'base' | 'extension';
+
+export interface AdapterOwnersManifest {
+  schema: 1;
+  adapter: string;
+  base: string;
+  owners: Record<string, AdapterRowOwner>;
+}
+
+export const ADAPTER_OWNERS_FILENAME = 'adapter-owners.json';
 
 export interface ResolvedGameAdapter {
   kind: AdapterKind;
@@ -245,6 +281,39 @@ function atomicWriteFile(targetPath: string, content: string | Buffer, encoding:
     }
     throw err;
   }
+}
+
+const ADAPTER_CAPABILITY_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const ADAPTER_MAGIC_HEX_RE = /^[0-9a-fA-F]{2,64}$/;
+
+export function resolveExtraAdapterDirs(override?: readonly string[] | null): string[] {
+  const rawList =
+    override !== undefined
+      ? override ?? []
+      : (process.env.PAPERCUP_ADAPTER_DIRS || '')
+          .split(path.delimiter)
+          .map((s) => s.trim())
+          .filter(Boolean);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    const resolved = path.resolve(trimmed);
+    if (isSymlinkPath(resolved) || !fs.existsSync(resolved)) continue;
+    try {
+      if (!fs.statSync(resolved).isDirectory()) continue;
+      const real = realpathSafe(resolved);
+      const key = process.platform === 'win32' ? real.toLowerCase() : real;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(real);
+      }
+    } catch {
+      // ignore unreadable extra plugin dir
+    }
+  }
+  return out;
 }
 
 export function resolveRepoAdaptersDir(override?: string | null): string | null {
@@ -409,6 +478,111 @@ export function validateAdapterManifestDetailed(
     errors
   );
 
+  if (parsed.custom_installer !== undefined && typeof parsed.custom_installer !== 'boolean') {
+    errors.push('custom_installer 必须是布尔值（true 或 false）');
+  }
+
+  if (parsed.control_pattern !== undefined) {
+    if (typeof parsed.control_pattern !== 'string') {
+      const actualKind = Array.isArray(parsed.control_pattern)
+        ? 'array'
+        : parsed.control_pattern === null
+          ? 'null'
+          : typeof parsed.control_pattern;
+      errors.push(
+        `control_pattern 必须是单个正则表达式字符串（当前类型为 ${actualKind}，不可为数组、对象或其他非字符串类型；如需匹配多种控制符请使用 "|" 合并为单个正则字符串，例如 "\\\\[[^\\\\]]+\\\\]|^[@^\\\\\\\\].*"）`
+      );
+    } else if (parsed.control_pattern.trim()) {
+      try {
+        new RegExp(parsed.control_pattern);
+      } catch (err) {
+        errors.push(`control_pattern 不是合法的正则表达式字符串：${(err as Error).message}`);
+      }
+    }
+  }
+
+  for (const metaField of ['version', 'author', 'license'] as const) {
+    if (parsed[metaField] !== undefined && (typeof parsed[metaField] !== 'string' || !String(parsed[metaField]).trim())) {
+      errors.push(`${metaField} 必须是非空字符串`);
+    }
+  }
+  if (parsed.homepage !== undefined) {
+    if (typeof parsed.homepage !== 'string' || !/^https:\/\/\S+$/i.test(parsed.homepage.trim())) {
+      errors.push('homepage 必须是合法的 https:// URL');
+    }
+  }
+  if (parsed.capabilities !== undefined) {
+    if (
+      !Array.isArray(parsed.capabilities) ||
+      !parsed.capabilities.every((c) => typeof c === 'string' && ADAPTER_CAPABILITY_RE.test(c.trim()))
+    ) {
+      errors.push('capabilities 必须是仅含小写字母/数字/下划线/连字符的字符串数组');
+    }
+  }
+  if (parsed.match !== undefined) {
+    const m = parsed.match as Record<string, unknown>;
+    if (!m || typeof m !== 'object' || Array.isArray(m)) {
+      errors.push('match 必须是对象');
+    } else {
+      if (m.filenames !== undefined) {
+        if (
+          !Array.isArray(m.filenames) ||
+          m.filenames.length === 0 ||
+          !m.filenames.every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f))
+        ) {
+          errors.push('match.filenames 必须是不含路径分隔符的非空文件名数组');
+        }
+      }
+      if (m.companion_files !== undefined) {
+        if (
+          !Array.isArray(m.companion_files) ||
+          m.companion_files.length === 0 ||
+          !m.companion_files.every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f))
+        ) {
+          errors.push('match.companion_files 必须是不含路径分隔符的非空文件名数组');
+        }
+      }
+      if (m.magic_hex_any !== undefined) {
+        if (
+          !Array.isArray(m.magic_hex_any) ||
+          m.magic_hex_any.length === 0 ||
+          !m.magic_hex_any.every(
+            (h) => typeof h === 'string' && ADAPTER_MAGIC_HEX_RE.test(h.trim()) && h.trim().length % 2 === 0
+          )
+        ) {
+          errors.push('match.magic_hex_any 必须是偶数长度十六进制魔数非空数组');
+        }
+      }
+      if (
+        m.priority !== undefined &&
+        (typeof m.priority !== 'number' || !Number.isInteger(m.priority) || m.priority < -100 || m.priority > 100)
+      ) {
+        errors.push('match.priority 必须是 -100..100 范围内的整数');
+      }
+    }
+  }
+
+  let normalizedExtends: string | undefined;
+  if (parsed.extends !== undefined) {
+    if (typeof parsed.extends !== 'string' || !parsed.extends.trim()) {
+      errors.push('extends 必须是非空字符串（基础适配器或内置引擎名）');
+    } else {
+      const rawExt = parsed.extends.trim();
+      if (rawExt.includes('/') || rawExt.includes('\\') || rawExt.includes('..')) {
+        errors.push(`extends 不得包含路径分隔符或 ..：${rawExt}`);
+      } else {
+        const lowerExt = rawExt.toLowerCase();
+        if (!isSafeSkillName(lowerExt)) {
+          errors.push(`extends 名称不合法（仅允许小写字母、数字和连字符，例如 rpgmaker-mv 或 artemis-pfs）：${rawExt}`);
+        } else if (rawName && lowerExt === rawName) {
+          errors.push(`适配器不能继承自身（extends="${lowerExt}" 与 name 相同）`);
+        } else {
+          normalizedExtends = lowerExt;
+        }
+      }
+    }
+  }
+
   if (errors.length > 0) {
     return { manifest: null, errors };
   }
@@ -419,6 +593,7 @@ export function validateAdapterManifestDetailed(
       schema: 2,
       name: rawName,
       engine,
+      ...(normalizedExtends ? { extends: normalizedExtends } : {}),
     },
     errors: [],
   };
@@ -538,6 +713,9 @@ export function inspectGameAdapters(
   const homeDir = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
   if (homeDir && homeDir.trim()) {
     tierRoots.push({ tier: 'global', dir: path.join(path.resolve(homeDir.trim()), 'adapters') });
+  }
+  for (const extraDir of resolveExtraAdapterDirs()) {
+    tierRoots.push({ tier: 'global', dir: extraDir });
   }
   const repoDir = resolveRepoAdaptersDir(options.repoAdaptersDir);
   if (repoDir) {
@@ -672,12 +850,34 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
     ],
     required_fields: ['schema', 'name', 'engine', 'extract', 'build_patch'],
     optional_fields: [
+      'extends',
+      'version',
+      'author',
+      'license',
+      'homepage',
+      'capabilities',
       'description',
       'match',
       'control_pattern',
       'default_exe',
+      'custom_installer',
       'notes',
       'sha256_files',
+    ],
+    match_fields: {
+      extensions: 'Optional list of lowercase file extensions (e.g. [".int"])',
+      filenames: 'Optional list of exact case-insensitive basenames (e.g. ["nscript.dat", "0.txt"])',
+      magic_hex: 'Optional single even-length hex magic bytes at magic_offset',
+      magic_hex_any: 'Optional list of alternative even-length hex magics at magic_offset',
+      magic_offset: 'Optional non-negative byte offset for magic check (default 0)',
+      companion_files: 'Optional list of marker basenames; at least one must co-exist in workspace to prevent false positives',
+      priority: 'Optional integer (-100..100, default 0) to break ties within the same tier',
+    },
+    plugin_discovery_tiers: [
+      '1. <workspace>/.papercup/adapters/<name>/ (workspace override, editable)',
+      '2. <homeDir>/adapters/<name>/ (global user plugins, SHA-256 verified)',
+      '3. PAPERCUP_ADAPTER_DIRS (optional path-delimited external plugin dirs, SHA-256 verified)',
+      '4. <repo>/adapters/<name>/ (community PR built-in plugins, SHA-256 verified)',
     ],
     minimal_adapter_json: {
       schema: 2,
@@ -720,6 +920,18 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
       PAPERCUP_PYTHON: 'Configured Python path',
       PAPERCUP_WIN32_PROXY_DIR: 'Directory containing prebuilt x86/x64 win32-proxy DLLs',
       PAPERCUP_FONT_PATCH_SCRIPT: 'Path to patch_font.py',
+      PAPERCUP_BASE_CORPUS:
+        'When adapter declares "extends", read-only path to Base adapter extracted JSONL corpus during extension extract (emit ONLY delta rows — do NOT echo unchanged Base rows)',
+      PAPERCUP_BASE_PATCH_DIR:
+        'When adapter declares "extends" and Base produced patch files, path to isolated Base patch dir (contains patch_manifest.json mapping install_rel -> patch_rel) so extension build_patch can layer edits without clobbering',
+    },
+    extends_composition: {
+      max_depth: 2,
+      targets: 'builtin engines (e.g. rpgmaker-mv, rpgmaker-mz, kirikiri, renpy) or v2 adapters across workspace/global/repo',
+      extract_merge:
+        'Base extracts first; extension receives read-only PAPERCUP_BASE_CORPUS and should emit ONLY delta rows (new IDs, modified overrides, explicit {"_override":true} writeback takeovers, or {"id":"<base-id>","_exclude":true}). Do not echo unchanged Base rows without "_override":true (unchanged echoes keep base ownership). Ownership is persisted to .papercup/data/build/adapter-owners.json.',
+      build_patch_merge:
+        'Translated rows are partitioned by ownership (base vs extension). Base runs into isolated basePatchDir when it has >=1 row; extension receives PAPERCUP_BASE_PATCH_DIR when Base ran; artifacts merge deterministically with extension overriding Base on identical install_rel.',
     },
     extract_jsonl_row_contract: {
       required_fields: ['id', 'file', 'line', 'kind', 'source'],
@@ -730,7 +942,7 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
         'id must be unique and non-empty across the corpus',
         'file must be a relative POSIX path inside the game/unpacked root (no .. or absolute path)',
         'line must be a positive integer >= 1',
-        'source must be non-empty, single-line (newlines escaped as \\n), and free of NUL/control garbage',
+        'source must be non-empty and free of NUL/binary control chars (real multiline strings JSON-encoded as \\n or \\r\\n inside one JSONL line, as well as literal \\\\n tokens, are both allowed)',
       ],
     },
     patch_manifest_json_contract: {
@@ -739,7 +951,9 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
       required_fields: ['schema', 'format', 'artifacts'],
       artifact_fields: ['kind', 'patch_rel', 'install_rel', 'action', 'sha256', 'bytes'],
       compatible_artifact_fields: ['size_bytes'],
-      note: 'format must be "papercup-delta-patch" (omitted format is normalized; mismatched non-empty strings are rejected). patch_rel must point inside out_patch_dir (e.g. files/...); install_rel is relative to game root; "bytes" is canonical ("size_bytes" also accepted).',
+      action_rule:
+        'Use action="replace" ONLY when the target file already exists as a loose file on disk at install_rel; use action="add" for newly added files or loose-file overrides of files that originally live inside an archive.',
+      note: 'format must be "papercup-delta-patch" (omitted format is normalized; mismatched non-empty strings are rejected). patch_rel must point inside out_patch_dir (e.g. files/...); install_rel is relative to game root; "bytes" is canonical ("size_bytes" also accepted). Unless custom_installer=true, Paper Cup automatically generates safe SHA-256-verified install_patch.bat and uninstall_patch.bat.',
     },
     patched_fonts_manifest: {
       path: '.papercup/data/vn/fonts/manifest.json',
@@ -1079,9 +1293,6 @@ export function parseAndValidateCorpusJsonl(corpusPath: string): AdapterCorpusRo
     if (!source.trim()) {
       throw new AdapterError(`extract 输出第 ${idx + 1} 行 (${id}) source 为空`);
     }
-    if (source.includes('\n') || source.includes('\r')) {
-      throw new AdapterError(`extract 输出第 ${idx + 1} 行 (${id}) source 包含未转义换行`);
-    }
     if (CONTROL_GARBAGE_RE.test(source)) {
       throw new AdapterError(`extract 输出第 ${idx + 1} 行 (${id}) source 包含 NUL 或二进制控制字符`);
     }
@@ -1162,19 +1373,947 @@ function countNonEmptyJsonlRows(filePath: string): number {
     .filter((l) => l.trim()).length;
 }
 
+function defaultFallbackLocalizationProfile(): LocalizationProfile {
+  return {
+    narrativePov: 'third',
+    playerAddress: '',
+    mixedRules: '',
+    sourceLang: 'ja',
+    targetLang: 'zh-CN',
+    maxLenRatio: 0,
+    maxLenAbs: 0,
+    requireGlossary: false,
+    residueCheck: false,
+    glossaryFile: '',
+    personaFile: '',
+  };
+}
+
+function defaultFallbackProjectMemory(): ProjectMemory {
+  return {
+    glossary: {},
+    persona: {},
+    lessons: [],
+    personaErrors: [],
+  };
+}
+
+function normInstallRelKey(rel: string): string {
+  const cleaned = toPosix(rel);
+  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+}
+
+function parseSingleCorpusRecord(
+  rec: Record<string, unknown>,
+  lineNo: number,
+  label: string
+): AdapterCorpusRow {
+  const id =
+    typeof rec.id === 'string'
+      ? rec.id.trim()
+      : typeof rec.id === 'number' && Number.isFinite(rec.id)
+        ? String(rec.id)
+        : '';
+  if (!id) {
+    throw new AdapterError(`${label} 第 ${lineNo} 行缺少非空 id`);
+  }
+
+  const source = typeof rec.source === 'string' ? rec.source : '';
+  if (!source.trim()) {
+    throw new AdapterError(`${label} 第 ${lineNo} 行 (${id}) source 为空`);
+  }
+  if (CONTROL_GARBAGE_RE.test(source)) {
+    throw new AdapterError(`${label} 第 ${lineNo} 行 (${id}) source 包含 NUL 或二进制控制字符`);
+  }
+
+  const rawKind = typeof rec.kind === 'string' ? rec.kind.trim().toLowerCase() : '';
+  if (!rawKind) {
+    throw new AdapterError(`${label} 第 ${lineNo} 行 (${id}) 缺少非空 kind`);
+  }
+
+  const rawTrack = typeof rec.track === 'string' ? rec.track.trim().toLowerCase() : '';
+  const track: TrackName =
+    rawTrack === 'scenario' || rawTrack === 'ui'
+      ? rawTrack
+      : rawKind === 'say'
+        ? 'scenario'
+        : 'ui';
+
+  const lineNum = rec.line;
+  if (typeof lineNum !== 'number' || !Number.isInteger(lineNum) || lineNum < 1) {
+    throw new AdapterError(`${label} 第 ${lineNo} 行 (${id}) 缺少有效的正整数 line 字段`);
+  }
+
+  const relFile = typeof rec.file === 'string' ? toPosix(rec.file.trim()) : '';
+  if (
+    !relFile ||
+    relFile.includes('\x00') ||
+    /^[A-Za-z]:/.test(relFile) ||
+    relFile.startsWith('/') ||
+    relFile.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+  ) {
+    throw new AdapterError(`${label} 第 ${lineNo} 行 (${id}) file 路径不合法：${String(rec.file ?? '')}`);
+  }
+
+  const speaker = typeof rec.speaker === 'string' ? rec.speaker : '';
+  const scene = typeof rec.scene === 'string' ? rec.scene : '';
+  const cleanedRec: Record<string, unknown> = { ...rec };
+  delete cleanedRec._exclude;
+  return {
+    ...cleanedRec,
+    id,
+    file: relFile,
+    line: lineNum,
+    scene,
+    speaker,
+    kind: rawKind,
+    source,
+    track,
+  };
+}
+
+function parseExtensionOverlayJsonl(corpusPath: string): {
+  rows: AdapterCorpusRow[];
+  excludedIds: Set<string>;
+  explicitOverrideIds: Set<string>;
+} {
+  if (isSymlinkPath(corpusPath) || !fs.existsSync(corpusPath) || !fs.statSync(corpusPath).isFile()) {
+    throw new AdapterError(`扩展适配器语料文件不存在或是符号链接：${corpusPath}`);
+  }
+  const st = fs.statSync(corpusPath);
+  if (st.size > MAX_CORPUS_BYTES) {
+    throw new AdapterError(`扩展适配器语料文件超过大小上限：${corpusPath}`);
+  }
+  if (st.size === 0) {
+    return { rows: [], excludedIds: new Set<string>(), explicitOverrideIds: new Set<string>() };
+  }
+
+  const raw = fs.readFileSync(corpusPath, 'utf8').replace(/^\uFEFF/, '');
+  const rows: AdapterCorpusRow[] = [];
+  const excludedIds = new Set<string>();
+  const explicitOverrideIds = new Set<string>();
+  const seenIds = new Set<string>();
+
+  raw.split(/\r?\n/).forEach((line, idx) => {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      throw new AdapterError(`extension extract 输出第 ${idx + 1} 行不是合法 JSON：${(err as Error).message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AdapterError(`extension extract 输出第 ${idx + 1} 行必须是 JSON 对象`);
+    }
+    const rec = parsed as Record<string, unknown>;
+    const id =
+      typeof rec.id === 'string'
+        ? rec.id.trim()
+        : typeof rec.id === 'number' && Number.isFinite(rec.id)
+          ? String(rec.id)
+          : '';
+    if (!id) {
+      throw new AdapterError(`extension extract 输出第 ${idx + 1} 行缺少非空 id`);
+    }
+    if (seenIds.has(id)) {
+      throw new AdapterError(`extension extract 输出存在重复 id：${id}`);
+    }
+    seenIds.add(id);
+
+    if (rec._exclude !== undefined && typeof rec._exclude !== 'boolean') {
+      throw new AdapterError(`extension extract 输出第 ${idx + 1} 行 (${id}) _exclude 必须是布尔值`);
+    }
+    if (rec._exclude === true) {
+      excludedIds.add(id);
+      return;
+    }
+    if (rec._override !== undefined && typeof rec._override !== 'boolean') {
+      throw new AdapterError(`extension extract 输出第 ${idx + 1} 行 (${id}) _override 必须是布尔值`);
+    }
+    if (rec._override === true) {
+      explicitOverrideIds.add(id);
+    }
+    const cleanRec = rec._override !== undefined ? { ...rec } : rec;
+    if ('_override' in cleanRec) delete cleanRec._override;
+
+    rows.push(parseSingleCorpusRecord(cleanRec, idx + 1, 'extension extract 输出'));
+  });
+
+  return { rows, excludedIds, explicitOverrideIds };
+}
+
+function resolveBuiltinAdapterByName(
+  baseName: string,
+  gameDir: string,
+  homeDir?: string | null
+): ResolvedGameAdapter | null {
+  const wanted = baseName.trim().toLowerCase();
+  const realGame = realpathSafe(gameDir);
+
+  if (
+    wanted === 'rpgmaker-mv' ||
+    wanted === 'rpgmaker-mz' ||
+    wanted === 'rpgmaker' ||
+    wanted === RPGMAKER_ARCHIVE_KIND
+  ) {
+    const rpgm = detectRpgMakerProject(realGame, { scanPluginClues: false });
+    if (
+      rpgm &&
+      (wanted === 'rpgmaker' || wanted === RPGMAKER_ARCHIVE_KIND || wanted === rpgm.engine.toLowerCase())
+    ) {
+      return {
+        kind: 'builtin',
+        tier: 'builtin',
+        name: rpgm.engine,
+        engine: rpgm.engine,
+        directory: realGame,
+        verified: true,
+        builtinEngine: {
+          engine: rpgm.engine,
+          archiveKind: RPGMAKER_ARCHIVE_KIND,
+          archivePaths: [rpgm.systemJsonRel],
+        },
+      };
+    }
+    return null;
+  }
+
+  const scan = scanWorkspace(realGame, homeDir ?? null);
+  const builtinHits = scan.hits.filter(
+    (h) =>
+      BUILTIN_ARCHIVE_KINDS.has(h.kind) &&
+      (h.engine.toLowerCase() === wanted || h.kind.toLowerCase() === wanted)
+  );
+  if (builtinHits.length > 0) {
+    const primary = builtinHits[0];
+    return {
+      kind: 'builtin',
+      tier: 'builtin',
+      name: primary.engine,
+      engine: primary.engine,
+      directory: realGame,
+      verified: true,
+      builtinEngine: {
+        engine: primary.engine,
+        archiveKind: primary.kind,
+        archivePaths: builtinHits.map((h) => h.path),
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolve the base adapter declared by `adapter.manifest.extends` across
+ * `workspace` / `global` / `repo` v2 tiers and `builtin` engines.
+ * Enforces: no self-inheritance, no cycles, missing base rejected, max inheritance depth 2 (Base + Extension).
+ */
+export function resolveAdapterBase(
+  workspace: string,
+  adapter: ResolvedGameAdapter,
+  options: {
+    gameDir?: string;
+    homeDir?: string | null;
+    repoAdaptersDir?: string | null;
+  } = {}
+): ResolvedGameAdapter | null {
+  if (adapter.kind !== 'v2' || !adapter.manifest?.extends) {
+    return null;
+  }
+  const rawExtends = adapter.manifest.extends.trim();
+  if (!rawExtends || rawExtends.includes('/') || rawExtends.includes('\\') || rawExtends.includes('..')) {
+    throw new AdapterError(`适配器 ${adapter.name} 的 extends 配置不合法：${adapter.manifest.extends}`);
+  }
+  const baseName = rawExtends.toLowerCase();
+  if (!isSafeSkillName(baseName)) {
+    throw new AdapterError(`适配器 ${adapter.name} 的 extends 名称不合法：${rawExtends}`);
+  }
+  const selfName = adapter.name.trim().toLowerCase();
+  if (baseName === selfName) {
+    throw new AdapterError(`适配器 ${adapter.name} 不能继承自身（extends="${baseName}"）`);
+  }
+
+  const ws = realpathSafe(workspace);
+  const gameDir = options.gameDir ? realpathSafe(path.resolve(ws, options.gameDir)) : ws;
+  const homeDir = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
+
+  const { adapters: v2Adapters, invalidAdapters } = inspectGameAdapters(ws, {
+    homeDir,
+    repoAdaptersDir: options.repoAdaptersDir,
+  });
+
+  const findV2ByNameOrEngine = (target: string, excludeName?: string): ResolvedGameAdapter | undefined => {
+    const exactName = v2Adapters.find(
+      (a) => a.name.toLowerCase() === target && (!excludeName || a.name.toLowerCase() !== excludeName)
+    );
+    if (exactName) return exactName;
+    return v2Adapters.find(
+      (a) => a.engine.toLowerCase() === target && (!excludeName || a.name.toLowerCase() !== excludeName)
+    );
+  };
+
+  const baseV2 = findV2ByNameOrEngine(baseName, selfName);
+  if (baseV2) {
+    if (!baseV2.verified) {
+      throw new AdapterError(
+        `基础适配器 ${baseV2.name} (${baseV2.tier}) SHA-256 完整性校验失败：${(baseV2.verificationErrors || []).join('；')}`
+      );
+    }
+    if (baseV2.manifest?.extends) {
+      // Walk chain to distinguish cyclic inheritance vs depth > 2 (Base + Extension max)
+      const chain: string[] = [selfName, baseV2.name.toLowerCase()];
+      const visited = new Set<string>(chain);
+      let nextName: string | undefined = baseV2.manifest.extends.trim().toLowerCase();
+      while (nextName) {
+        if (visited.has(nextName)) {
+          chain.push(nextName);
+          throw new AdapterError(`检测到适配器循环继承：${chain.join(' -> ')}`);
+        }
+        chain.push(nextName);
+        visited.add(nextName);
+        const hop = findV2ByNameOrEngine(nextName);
+        nextName = hop?.manifest?.extends?.trim().toLowerCase();
+        if (chain.length > 16) break;
+      }
+      throw new AdapterError(
+        `适配器继承层级超过上限（最多支持 2 层：Base + Extension）：${chain.join(' -> ')}`
+      );
+    }
+    return baseV2;
+  }
+
+  const baseBuiltin = resolveBuiltinAdapterByName(baseName, gameDir, homeDir);
+  if (baseBuiltin) {
+    return baseBuiltin;
+  }
+
+  const matchedInvalid = invalidAdapters.filter(
+    (inv) =>
+      inv.name.toLowerCase() === baseName || path.basename(inv.directory).toLowerCase() === baseName
+  );
+  if (matchedInvalid.length > 0) {
+    throw new AdapterError(
+      formatInvalidAdaptersMessage(matchedInvalid, `基础适配器 "${baseName}" 配置无效，无法加载：`)
+    );
+  }
+
+  throw new AdapterError(
+    `找不到基础适配器 "${baseName}"（已检索 workspace / global / repo v2 适配器及目标目录匹配的内置引擎）`
+  );
+}
+
+function stageGameDirForIsolatedBaseWork(sourceDir: string, destDir: string): void {
+  const realSrc = realpathSafe(sourceDir);
+  fs.mkdirSync(destDir, { recursive: true });
+  const walk = (cur: string, depth: number): void => {
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+      const full = path.join(cur, ent.name);
+      if (isSymlinkPath(full)) continue;
+      const low = ent.name.toLowerCase();
+      if (ent.isDirectory()) {
+        if (MATCH_SKIP_DIRS.has(low) || (depth === 0 && ent.name.startsWith('.'))) continue;
+        walk(full, depth + 1);
+      } else if (ent.isFile()) {
+        if (low.endsWith('.bak')) continue;
+        const rel = path.relative(realSrc, full);
+        const dst = path.join(destDir, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(full, dst);
+      }
+    }
+  };
+  walk(realSrc, 0);
+}
+
+function readBuildCorpusRowsFromDir(dirPath: string): AdapterCorpusRow[] {
+  const paths = resolveWorkspacePaths(dirPath);
+  const rows: AdapterCorpusRow[] = [];
+  for (const track of TRACKS) {
+    const fp = paths.buildTrackFile(track);
+    if (isSymlinkPath(fp) || !fs.existsSync(fp) || !fs.statSync(fp).isFile()) continue;
+    const raw = fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, '');
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const rec = JSON.parse(line) as Record<string, unknown>;
+      rows.push({
+        ...rec,
+        id: String(rec.id || ''),
+        file: String(rec.file || ''),
+        line: Number(rec.line || 1),
+        scene: String(rec.scene || ''),
+        speaker: String(rec.speaker || ''),
+        kind: String(rec.kind || 'system'),
+        source: String(rec.source || ''),
+        track,
+      });
+    }
+  }
+  return rows;
+}
+
+async function extractSingleBaseAdapterRows(params: {
+  workspace: string;
+  baseAdapter: ResolvedGameAdapter;
+  gameDir: string;
+  outBaseCorpusPath: string;
+  homeDir?: string | null;
+  oracleHomeDir?: string;
+  extraEnv?: Record<string, string>;
+  signal?: AbortSignal;
+}): Promise<AdapterCorpusRow[]> {
+  const { workspace, baseAdapter, gameDir, outBaseCorpusPath, homeDir, oracleHomeDir, extraEnv, signal } = params;
+
+  if (baseAdapter.kind === 'v2') {
+    await runAdapterCommand({
+      workspace,
+      adapter: baseAdapter,
+      phase: 'extract',
+      gameDir,
+      outCorpus: outBaseCorpusPath,
+      homeDir,
+      extraEnv,
+      signal,
+    });
+    return parseAndValidateCorpusJsonl(outBaseCorpusPath);
+  }
+
+  if (baseAdapter.kind === 'builtin' && baseAdapter.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND) {
+    const extracted = extractRpgMakerCorpus(gameDir);
+    const rows: AdapterCorpusRow[] = extracted.rows.map((r) => ({
+      ...r,
+      track: r.track === 'scenario' || r.track === 'ui' ? r.track : r.kind === 'say' ? 'scenario' : 'ui',
+    }));
+    atomicWriteFile(outBaseCorpusPath, renderJsonl(rows));
+    return rows;
+  }
+
+  // Other builtin archive engines (xp3/rpa/nsa/pe-zip/rgss): run in isolated temp work dir so gameDir is never mutated
+  const baseWorkDir = path.join(path.dirname(outBaseCorpusPath), 'base_extract_work');
+  stageGameDirForIsolatedBaseWork(gameDir, baseWorkDir);
+  const effectiveHome = oracleHomeDir ?? homeDir;
+  await unpackVnArchives(baseWorkDir, { engine: baseAdapter.engine, homeDir: effectiveHome }, signal);
+  await classifyVnScripts(baseWorkDir, {
+    engine: baseAdapter.engine,
+    homeDir: effectiveHome,
+    extraEnv,
+  });
+  const rows = readBuildCorpusRowsFromDir(baseWorkDir);
+  atomicWriteFile(outBaseCorpusPath, renderJsonl(rows));
+  return rows;
+}
+
+export interface ComposedExtractRowsResult {
+  baseAdapter: ResolvedGameAdapter;
+  baseRows: AdapterCorpusRow[];
+  mergedRows: AdapterCorpusRow[];
+  owners: Record<string, AdapterRowOwner>;
+  excludedCount: number;
+}
+
+/**
+ * Execute composed extraction for an adapter declaring `extends`:
+ *   1) Run Base extract into isolated temp `base_corpus.jsonl`
+ *   2) Run Extension extract with `PAPERCUP_BASE_CORPUS` (preserving `PAPERCUP_EXTRACT_MODE` / extraEnv)
+ *   3) Deterministically merge `Base + Extension overrides/additions - _exclude` and compute per-ID ownership
+ */
+export async function extractComposedCorpusRows(params: {
+  workspace: string;
+  adapterSearchWorkspace?: string;
+  adapter: ResolvedGameAdapter;
+  gameDir: string;
+  homeDir?: string | null;
+  repoAdaptersDir?: string | null;
+  oracleHomeDir?: string;
+  extraEnv?: Record<string, string>;
+  signal?: AbortSignal;
+}): Promise<ComposedExtractRowsResult> {
+  const searchWs = realpathSafe(params.adapterSearchWorkspace ?? params.workspace);
+  const baseAdapter = resolveAdapterBase(searchWs, params.adapter, {
+    gameDir: params.gameDir,
+    homeDir: params.homeDir,
+    repoAdaptersDir: params.repoAdaptersDir,
+  });
+  if (!baseAdapter) {
+    throw new AdapterError(`适配器 ${params.adapter.name} 未声明 extends`);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-compose-ext-'));
+  const baseCorpusPath = path.join(tmpDir, 'base_corpus.jsonl');
+  const extCorpusPath = path.join(tmpDir, 'ext_corpus.jsonl');
+
+  try {
+    const baseRows = await extractSingleBaseAdapterRows({
+      workspace: params.workspace,
+      baseAdapter,
+      gameDir: params.gameDir,
+      outBaseCorpusPath: baseCorpusPath,
+      homeDir: params.homeDir,
+      oracleHomeDir: params.oracleHomeDir,
+      extraEnv: params.extraEnv,
+      signal: params.signal,
+    });
+
+    await runAdapterCommand({
+      workspace: params.workspace,
+      adapter: params.adapter,
+      phase: 'extract',
+      gameDir: params.gameDir,
+      outCorpus: extCorpusPath,
+      homeDir: params.homeDir,
+      extraEnv: {
+        ...(params.extraEnv ?? {}),
+        PAPERCUP_BASE_CORPUS: baseCorpusPath,
+      },
+      signal: params.signal,
+    });
+
+    const { rows: extRows, excludedIds, explicitOverrideIds } = parseExtensionOverlayJsonl(extCorpusPath);
+    const baseById = new Map(baseRows.map((r) => [r.id, r]));
+    const extOverrideById = new Map<string, AdapterCorpusRow>();
+    const extAdditions: AdapterCorpusRow[] = [];
+
+    const isUnchangedBaseEcho = (bRow: AdapterCorpusRow, eRow: AdapterCorpusRow): boolean =>
+      bRow.file === eRow.file &&
+      bRow.line === eRow.line &&
+      bRow.kind === eRow.kind &&
+      bRow.source === eRow.source &&
+      String(bRow.speaker ?? '') === String(eRow.speaker ?? '') &&
+      bRow.track === eRow.track;
+
+    for (const extRow of extRows) {
+      const bRow = baseById.get(extRow.id);
+      if (bRow) {
+        if (explicitOverrideIds.has(extRow.id) || !isUnchangedBaseEcho(bRow, extRow)) {
+          extOverrideById.set(extRow.id, extRow);
+        }
+      } else {
+        extAdditions.push(extRow);
+      }
+    }
+
+    const mergedRows: AdapterCorpusRow[] = [];
+    const owners: Record<string, AdapterRowOwner> = {};
+    let excludedCount = 0;
+
+    for (const bRow of baseRows) {
+      if (excludedIds.has(bRow.id)) {
+        excludedCount += 1;
+        continue;
+      }
+      const overrideRow = extOverrideById.get(bRow.id);
+      if (overrideRow) {
+        mergedRows.push(overrideRow);
+        owners[bRow.id] = 'extension';
+      } else {
+        mergedRows.push(bRow);
+        owners[bRow.id] = 'base';
+      }
+    }
+    for (const addRow of extAdditions) {
+      mergedRows.push(addRow);
+      owners[addRow.id] = 'extension';
+    }
+
+    if (mergedRows.length === 0) {
+      throw new AdapterError('组合适配器 extract 合并后未输出任何有效文本行');
+    }
+
+    return {
+      baseAdapter,
+      baseRows,
+      mergedRows,
+      owners,
+      excludedCount,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+export function readAdapterOwnersManifest(workspace: string): AdapterOwnersManifest | null {
+  const ws = realpathSafe(workspace);
+  const wsPaths = resolveWorkspacePaths(ws);
+  const ownersPath = path.join(wsPaths.buildDir, ADAPTER_OWNERS_FILENAME);
+  if (isSymlinkPath(ownersPath) || !fs.existsSync(ownersPath)) return null;
+  try {
+    const st = fs.statSync(ownersPath);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_CORPUS_BYTES) return null;
+    const raw = JSON.parse(fs.readFileSync(ownersPath, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
+    if (
+      !raw ||
+      typeof raw !== 'object' ||
+      raw.schema !== 1 ||
+      typeof raw.adapter !== 'string' ||
+      typeof raw.base !== 'string' ||
+      !raw.owners ||
+      typeof raw.owners !== 'object' ||
+      Array.isArray(raw.owners)
+    ) {
+      return null;
+    }
+    const owners: Record<string, AdapterRowOwner> = {};
+    for (const [k, v] of Object.entries(raw.owners as Record<string, unknown>)) {
+      if (v === 'base' || v === 'extension') {
+        owners[k] = v;
+      }
+    }
+    return {
+      schema: 1,
+      adapter: raw.adapter,
+      base: raw.base,
+      owners,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function runComposedAdapterBuildPatch(params: {
+  workspace: string;
+  adapterSearchWorkspace?: string;
+  adapter: ResolvedGameAdapter;
+  gameDir: string;
+  trackRows: ReadonlyArray<Record<string, unknown>>;
+  outPatchDir: string;
+  homeDir?: string | null;
+  repoAdaptersDir?: string | null;
+  oracleHomeDir?: string;
+  explicitOwners?: Readonly<Record<string, AdapterRowOwner>>;
+  profileForBase?: LocalizationProfile | null;
+  memoryForBase?: ProjectMemory | null;
+  extraEnv?: Record<string, string>;
+  signal?: AbortSignal;
+}): Promise<{ baseAdapter: ResolvedGameAdapter; baseRowCount: number; extensionRowCount: number }> {
+  const ws = realpathSafe(params.workspace);
+  const searchWs = realpathSafe(params.adapterSearchWorkspace ?? ws);
+  const baseAdapter = resolveAdapterBase(searchWs, params.adapter, {
+    gameDir: params.gameDir,
+    homeDir: params.homeDir,
+    repoAdaptersDir: params.repoAdaptersDir,
+  });
+  if (!baseAdapter) {
+    throw new AdapterError(`适配器 ${params.adapter.name} 未声明 extends`);
+  }
+
+  let owners: Record<string, AdapterRowOwner> | null = null;
+  if (params.explicitOwners) {
+    owners = { ...params.explicitOwners };
+  } else {
+    const persisted = readAdapterOwnersManifest(ws);
+    if (
+      persisted &&
+      persisted.adapter.toLowerCase() === params.adapter.name.toLowerCase() &&
+      persisted.base.toLowerCase() === baseAdapter.name.toLowerCase()
+    ) {
+      owners = persisted.owners;
+    }
+  }
+  if (!owners) {
+    const extracted = await extractComposedCorpusRows({
+      workspace: ws,
+      adapterSearchWorkspace: searchWs,
+      adapter: params.adapter,
+      gameDir: params.gameDir,
+      homeDir: params.homeDir,
+      repoAdaptersDir: params.repoAdaptersDir,
+      oracleHomeDir: params.oracleHomeDir,
+      extraEnv: { PAPERCUP_EXTRACT_MODE: 'source' },
+      signal: params.signal,
+    });
+    owners = extracted.owners;
+  }
+
+  const baseRows: Array<Record<string, unknown>> = [];
+  const extRows: Array<Record<string, unknown>> = [];
+  for (const row of params.trackRows) {
+    const id = String(row.id ?? '').trim();
+    if (owners[id] === 'base') {
+      baseRows.push(row);
+    } else {
+      extRows.push(row);
+    }
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-compose-patch-'));
+  const basePatchDir = path.join(tmpDir, 'base_patch');
+  const extPatchDir = path.join(tmpDir, 'ext_patch');
+
+  try {
+    let baseValidated: ReturnType<typeof validatePatchManifestBundle> | null = null;
+    if (baseRows.length > 0) {
+      fs.mkdirSync(basePatchDir, { recursive: true });
+      if (baseAdapter.kind === 'v2') {
+        const baseTranslatedPath = path.join(tmpDir, 'base_translated.jsonl');
+        atomicWriteFile(baseTranslatedPath, renderJsonl(baseRows));
+        await runAdapterCommand({
+          workspace: ws,
+          adapter: baseAdapter,
+          phase: 'build_patch',
+          gameDir: params.gameDir,
+          translatedJsonl: baseTranslatedPath,
+          outPatchDir: basePatchDir,
+          homeDir: params.homeDir,
+          extraEnv: params.extraEnv,
+          signal: params.signal,
+        });
+      } else if (
+        baseAdapter.kind === 'builtin' &&
+        baseAdapter.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND
+      ) {
+        const effectiveProfile = params.profileForBase ?? defaultFallbackLocalizationProfile();
+        const effectiveMemory = params.memoryForBase ?? defaultFallbackProjectMemory();
+        const overrideRows: RpgMakerOverrideRow[] = baseRows.map((r) => {
+          const rawTarget = String(r.target ?? '');
+          const escapedTarget = rawTarget.replace(/\r\n/g, '\\n').replace(/\r|\n/g, '\\n');
+          const track: TrackName = r.track === 'ui' ? 'ui' : 'scenario';
+          return {
+            id: String(r.id ?? ''),
+            file: String(r.file ?? ''),
+            source: String(r.source ?? ''),
+            target: escapedTarget,
+            kind: typeof r.kind === 'string' ? r.kind : undefined,
+            track,
+          };
+        });
+        buildRpgMakerPatchBundle(ws, effectiveProfile, effectiveMemory, {
+          gameDir: params.gameDir,
+          dest: basePatchDir,
+          force: true,
+          overrideRows,
+          skipLastPatchMeta: true,
+        });
+      } else {
+        // Other builtin archive engines: build isolated patch in temp stage
+        const baseWorkDir = path.join(tmpDir, 'base_patch_work');
+        stageGameDirForIsolatedBaseWork(params.gameDir, baseWorkDir);
+        const effectiveHome = params.oracleHomeDir ?? params.homeDir;
+        await unpackVnArchives(baseWorkDir, { engine: baseAdapter.engine, homeDir: effectiveHome }, params.signal);
+        await classifyVnScripts(baseWorkDir, {
+          engine: baseAdapter.engine,
+          homeDir: effectiveHome,
+          extraEnv: { PAPERCUP_EXTRACT_MODE: 'source' },
+        });
+        const workPaths = resolveWorkspacePaths(baseWorkDir);
+        const allBaseRows = readBuildCorpusRowsFromDir(baseWorkDir);
+        const byId = new Map(baseRows.map((r) => [String(r.id ?? ''), r]));
+        fs.mkdirSync(workPaths.resultsDir, { recursive: true });
+        for (const tr of TRACKS) {
+          const trRows = allBaseRows.filter((r) => r.track === tr);
+          if (!trRows.length) continue;
+          const outTrRows = trRows.map((r) => byId.get(r.id) ?? { ...r, target: r.source, ok: true });
+          atomicWriteFile(workPaths.resultsTrackFile(tr), renderJsonl(outTrRows));
+        }
+        const effectiveProfile = params.profileForBase ?? defaultFallbackLocalizationProfile();
+        atomicWriteFile(
+          workPaths.papercupTomlFile,
+          [
+            '[vn.localization]',
+            `narrative_pov = ${JSON.stringify(effectiveProfile.narrativePov)}`,
+            `source_lang = ${JSON.stringify(effectiveProfile.sourceLang)}`,
+            `target_lang = ${JSON.stringify(effectiveProfile.targetLang)}`,
+            'max_len_ratio = 0',
+            'max_len_abs = 0',
+            'require_glossary = false',
+            'residue_check = false',
+            '',
+          ].join('\n')
+        );
+        await writebackVnCopy(
+          baseWorkDir,
+          { dest: basePatchDir, force: true, homeDir: effectiveHome },
+          params.signal
+        );
+      }
+      baseValidated = validatePatchManifestBundle(basePatchDir);
+    }
+
+    let extValidated: ReturnType<typeof validatePatchManifestBundle> | null = null;
+    if (extRows.length > 0 || baseRows.length === 0) {
+      fs.mkdirSync(extPatchDir, { recursive: true });
+      const extTranslatedPath = path.join(tmpDir, 'ext_translated.jsonl');
+      atomicWriteFile(extTranslatedPath, renderJsonl(extRows));
+      const extEnv: Record<string, string> = {
+        ...(params.extraEnv ?? {}),
+        ...(baseValidated ? { PAPERCUP_BASE_PATCH_DIR: basePatchDir } : {}),
+      };
+      await runAdapterCommand({
+        workspace: ws,
+        adapter: params.adapter,
+        phase: 'build_patch',
+        gameDir: params.gameDir,
+        translatedJsonl: extTranslatedPath,
+        outPatchDir: extPatchDir,
+        homeDir: params.homeDir,
+        extraEnv: Object.keys(extEnv).length > 0 ? extEnv : undefined,
+        signal: params.signal,
+      });
+      extValidated = validatePatchManifestBundle(extPatchDir);
+    }
+
+    // Deterministically merge Base + Extension artifacts (Extension overrides Base on identical normalized install_rel)
+    interface StagedArtifact {
+      sourceDir: string;
+      entry: PatchArtifactEntry;
+    }
+    const mergedByInstallKey = new Map<string, StagedArtifact>();
+    const orderedKeys: string[] = [];
+
+    const addLayer = (layerDir: string, layerArtifacts: readonly PatchArtifactEntry[]) => {
+      for (const entry of layerArtifacts) {
+        const key = normInstallRelKey(entry.install_rel);
+        if (!mergedByInstallKey.has(key)) {
+          orderedKeys.push(key);
+        }
+        mergedByInstallKey.set(key, { sourceDir: layerDir, entry });
+      }
+    };
+    if (baseValidated && extValidated) {
+      // Detect base vs extension nested-root install_rel prefix mismatch early
+      const basePrefixes = new Set<string>();
+      for (const ba of baseValidated.artifacts) {
+        if (ba.action !== 'replace') continue;
+        const parts = ba.install_rel.replace(/\\/g, '/').split('/').filter(Boolean);
+        for (let i = 1; i < parts.length; i++) {
+          basePrefixes.add(parts.slice(0, i).join('/'));
+        }
+      }
+      if (basePrefixes.size > 0) {
+        for (const ea of extValidated.artifacts) {
+          if (ea.action !== 'replace') continue;
+          const eRel = ea.install_rel.replace(/\\/g, '/').replace(/^\/+/, '');
+          const atGameDir = path.join(params.gameDir, ...eRel.split('/'));
+          if (fs.existsSync(atGameDir)) continue;
+          for (const pref of basePrefixes) {
+            const prefixed = `${pref}/${eRel}`;
+            const cand = path.join(params.gameDir, ...prefixed.split('/'));
+            if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+              throw new AdapterError(
+                `组合适配器前后层 install_rel 前缀不一致：扩展层产物「${eRel}」缺少基座使用的嵌套目录前缀，实际原文件位于「${prefixed}」；请修正扩展适配器输出的 install_rel 前缀与基座保持一致。`
+              );
+            }
+          }
+        }
+      }
+    }
+    if (baseValidated) addLayer(basePatchDir, baseValidated.artifacts);
+    if (extValidated) addLayer(extPatchDir, extValidated.artifacts);
+
+    if (orderedKeys.length === 0) {
+      throw new AdapterError('组合适配器未产生任何补丁产物');
+    }
+
+    fs.mkdirSync(params.outPatchDir, { recursive: true });
+    const finalArtifacts: PatchArtifactEntry[] = [];
+    for (const key of orderedKeys) {
+      const item = mergedByInstallKey.get(key)!;
+      const srcAbs = staysInside(item.sourceDir, item.entry.patch_rel);
+      const canonicalPatchRel = item.entry.patch_rel.startsWith('files/')
+        ? item.entry.patch_rel
+        : `files/${item.entry.install_rel}`;
+      const dstAbs = staysInside(params.outPatchDir, canonicalPatchRel);
+      const buf = fs.readFileSync(srcAbs);
+      atomicWriteFile(dstAbs, buf);
+      finalArtifacts.push({
+        ...item.entry,
+        patch_rel: canonicalPatchRel,
+        sha256: sha256Hex(buf),
+        bytes: buf.length,
+      });
+    }
+
+    // Preserve custom installer scripts from extension patch dir when custom_installer === true
+    if (params.adapter.manifest?.custom_installer === true && extValidated) {
+      for (const batName of ['install_patch.bat', 'uninstall_patch.bat']) {
+        const srcBat = path.join(extPatchDir, batName);
+        if (!isSymlinkPath(srcBat) && fs.existsSync(srcBat) && fs.statSync(srcBat).isFile()) {
+          atomicWriteFile(path.join(params.outPatchDir, batName), fs.readFileSync(srcBat));
+        }
+      }
+    }
+
+    const baseManifestMeta = baseValidated?.manifest ?? {};
+    const extManifestMeta = extValidated?.manifest ?? {};
+    const unionStringLists = (a: unknown, b: unknown): string[] | undefined => {
+      const merged = new Set<string>();
+      for (const list of [a, b]) {
+        if (!Array.isArray(list)) continue;
+        for (const item of list) {
+          if (typeof item === 'string' && item.trim()) merged.add(item.trim());
+        }
+      }
+      return merged.size > 0 ? Array.from(merged).sort() : undefined;
+    };
+    const mergedUiConsumed = unionStringLists(baseManifestMeta.ui_localize_consumed, extManifestMeta.ui_localize_consumed);
+    const mergedUiRels = unionStringLists(baseManifestMeta.merged_ui_install_rels, extManifestMeta.merged_ui_install_rels);
+    const mergedFontsConsumed = unionStringLists(baseManifestMeta.fonts_consumed, extManifestMeta.fonts_consumed);
+    const mergedManifest: Record<string, unknown> = {
+      ...baseManifestMeta,
+      ...extManifestMeta,
+      ...(baseManifestMeta.ui_localize_handled === true || extManifestMeta.ui_localize_handled === true
+        ? { ui_localize_handled: true }
+        : {}),
+      ...(mergedUiConsumed ? { ui_localize_consumed: mergedUiConsumed } : {}),
+      ...(mergedUiRels ? { merged_ui_install_rels: mergedUiRels } : {}),
+      ...(baseManifestMeta.fonts_handled === true || extManifestMeta.fonts_handled === true
+        ? { fonts_handled: true }
+        : {}),
+      ...(mergedFontsConsumed ? { fonts_consumed: mergedFontsConsumed } : {}),
+      schema: 1,
+      format: 'papercup-delta-patch',
+      engine: params.adapter.engine,
+      created_at:
+        (typeof extManifestMeta.created_at === 'string' && extManifestMeta.created_at.trim()
+          ? extManifestMeta.created_at
+          : typeof baseManifestMeta.created_at === 'string' && baseManifestMeta.created_at.trim()
+            ? baseManifestMeta.created_at
+            : new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')),
+      artifacts: finalArtifacts,
+    };
+    atomicWriteFile(
+      path.join(params.outPatchDir, 'patch_manifest.json'),
+      JSON.stringify(mergedManifest, null, 2) + '\n'
+    );
+
+    return {
+      baseAdapter,
+      baseRowCount: baseRows.length,
+      extensionRowCount: extRows.length,
+    };
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 export async function runAdapterExtractToWorkspace(
   workspace: string,
   adapter: ResolvedGameAdapter,
-  options: { gameDir?: string; homeDir?: string | null; extraEnv?: Record<string, string>; signal?: AbortSignal } = {}
+  options: {
+    gameDir?: string;
+    homeDir?: string | null;
+    repoAdaptersDir?: string | null;
+    extraEnv?: Record<string, string>;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<AdapterExtractResult> {
   const ws = realpathSafe(workspace);
   const wsPaths = resolveWorkspacePaths(ws);
+  const ownersPath = path.join(wsPaths.buildDir, ADAPTER_OWNERS_FILENAME);
+  const removeStaleOwners = () => {
+    if (!isSymlinkPath(ownersPath) && fs.existsSync(ownersPath)) {
+      try {
+        if (fs.statSync(ownersPath).isFile()) fs.rmSync(ownersPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  };
   const effectiveExtraEnv: Record<string, string> = {
     PAPERCUP_EXTRACT_MODE: 'source',
     ...(options.extraEnv ?? {}),
   };
 
   if (adapter.kind === 'legacy_skill' || adapter.kind === 'builtin') {
+    removeStaleOwners();
     if (adapter.kind === 'builtin' && adapter.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND) {
       const extracted = extractRpgMakerToWorkspace(ws, { gameDir: options.gameDir });
       return {
@@ -1220,71 +2359,97 @@ export async function runAdapterExtractToWorkspace(
   }
 
   const gameDir = options.gameDir ? path.resolve(ws, options.gameDir) : ws;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-extract-'));
-  const corpusPath = path.join(tmpDir, 'corpus.jsonl');
+  let rows: AdapterCorpusRow[];
+  let ownersManifest: AdapterOwnersManifest | null = null;
 
-  try {
-    await runAdapterCommand({
+  if (adapter.manifest?.extends) {
+    const composed = await extractComposedCorpusRows({
       workspace: ws,
       adapter,
-      phase: 'extract',
       gameDir,
-      outCorpus: corpusPath,
       homeDir: options.homeDir,
+      repoAdaptersDir: options.repoAdaptersDir,
       extraEnv: effectiveExtraEnv,
       signal: options.signal,
     });
-
-    const rows = parseAndValidateCorpusJsonl(corpusPath);
-    const scenarioRows = rows.filter((r) => r.track === 'scenario');
-    const uiRows = rows.filter((r) => r.track === 'ui');
-
-    const scenarioText = renderJsonl(scenarioRows);
-    const uiText = renderJsonl(uiRows);
-    const scenarioPath = wsPaths.buildTrackFile('scenario');
-    const uiPath = wsPaths.buildTrackFile('ui');
-    const manifestPath = wsPaths.textManifestFile;
-
-    atomicWriteFile(scenarioPath, scenarioText);
-    atomicWriteFile(uiPath, uiText);
-
-    const payload = Buffer.concat([
-      Buffer.from(scenarioText, 'utf8'),
-      Buffer.from('\n', 'utf8'),
-      Buffer.from(uiText, 'utf8'),
-    ]);
-    const digest = sha256Hex(payload);
-    const files = Array.from(new Set(rows.map((r) => r.file))).sort((a, b) =>
-      a < b ? -1 : a > b ? 1 : 0
-    );
-
-    const manifestPayload: Record<string, unknown> = {
-      classifier: CLASSIFIER_VERSION,
-      digest,
-      engine: adapter.engine,
-      files,
-      profile: adapter.name,
-      scenario: scenarioRows.length,
-      ui: uiRows.length,
-      warnings: [],
+    rows = composed.mergedRows;
+    ownersManifest = {
+      schema: 1,
+      adapter: adapter.name,
+      base: composed.baseAdapter.name,
+      owners: composed.owners,
     };
-    atomicWriteFile(manifestPath, stableJsonPretty(manifestPayload));
-
-    return {
-      adapter,
-      engine: adapter.engine,
-      scenarioCount: scenarioRows.length,
-      uiCount: uiRows.length,
-      totalCount: rows.length,
-      files,
-      digest,
-      scenarioPath,
-      uiPath,
-      manifestPath,
-    };
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } else {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-extract-'));
+    const corpusPath = path.join(tmpDir, 'corpus.jsonl');
+    try {
+      await runAdapterCommand({
+        workspace: ws,
+        adapter,
+        phase: 'extract',
+        gameDir,
+        outCorpus: corpusPath,
+        homeDir: options.homeDir,
+        extraEnv: effectiveExtraEnv,
+        signal: options.signal,
+      });
+      rows = parseAndValidateCorpusJsonl(corpusPath);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
+
+  const scenarioRows = rows.filter((r) => r.track === 'scenario');
+  const uiRows = rows.filter((r) => r.track === 'ui');
+
+  const scenarioText = renderJsonl(scenarioRows);
+  const uiText = renderJsonl(uiRows);
+  const scenarioPath = wsPaths.buildTrackFile('scenario');
+  const uiPath = wsPaths.buildTrackFile('ui');
+  const manifestPath = wsPaths.textManifestFile;
+
+  atomicWriteFile(scenarioPath, scenarioText);
+  atomicWriteFile(uiPath, uiText);
+  if (ownersManifest) {
+    atomicWriteFile(ownersPath, JSON.stringify(ownersManifest, null, 2) + '\n');
+  } else {
+    removeStaleOwners();
+  }
+
+  const payload = Buffer.concat([
+    Buffer.from(scenarioText, 'utf8'),
+    Buffer.from('\n', 'utf8'),
+    Buffer.from(uiText, 'utf8'),
+  ]);
+  const digest = sha256Hex(payload);
+  const files = Array.from(new Set(rows.map((r) => r.file))).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+
+  const manifestPayload: Record<string, unknown> = {
+    classifier: CLASSIFIER_VERSION,
+    digest,
+    engine: adapter.engine,
+    files,
+    profile: adapter.name,
+    scenario: scenarioRows.length,
+    ui: uiRows.length,
+    warnings: [],
+  };
+  atomicWriteFile(manifestPath, stableJsonPretty(manifestPayload));
+
+  return {
+    adapter,
+    engine: adapter.engine,
+    scenarioCount: scenarioRows.length,
+    uiCount: uiRows.length,
+    totalCount: rows.length,
+    files,
+    digest,
+    scenarioPath,
+    uiPath,
+    manifestPath,
+  };
 }
 
 export function validatePatchManifestBundle(patchDir: string): {
@@ -1371,15 +2536,480 @@ export function validatePatchManifestBundle(patchDir: string): {
   return { manifestPath, manifest, artifacts };
 }
 
+function resolveWorkspaceTranslatedJsonl(ws: string, rawInput: string): string {
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.includes('\x00')) {
+    throw new AdapterError(`translatedJsonl 路径不合法：${rawInput}`);
+  }
+  const lexicalTarget = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(ws, trimmed);
+  const lexicalRel = path.relative(ws, lexicalTarget);
+  if (!lexicalRel || lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) {
+    throw new AdapterError(`translatedJsonl 必须位于工作区内且不得越界：${rawInput}`);
+  }
+  let cur = ws;
+  for (const seg of lexicalRel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg);
+    if (isSymlinkPath(cur)) {
+      throw new AdapterError(`translatedJsonl 不能包含符号链接：${rawInput}`);
+    }
+  }
+  let resolved: string;
+  try {
+    resolved = staysInside(ws, lexicalRel);
+  } catch {
+    throw new AdapterError(`translatedJsonl 必须位于工作区内且不得越界：${rawInput}`);
+  }
+  if (isSymlinkPath(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    throw new AdapterError(`translatedJsonl 文件不存在或是符号链接：${rawInput}`);
+  }
+  const st = fs.statSync(resolved);
+  if (st.size <= 0 || st.size > MAX_CORPUS_BYTES) {
+    throw new AdapterError(`translatedJsonl 文件为空或超过大小上限：${rawInput}`);
+  }
+  return resolved;
+}
+
+function readCustomPartialTranslatedJsonl(filePath: string): Array<Record<string, unknown>> {
+  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  const rows: Array<Record<string, unknown>> = [];
+  raw.split(/\r?\n/).forEach((line, idx) => {
+    if (!line.trim()) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch (err) {
+      throw new AdapterError(`translatedJsonl 第 ${idx + 1} 行不是合法 JSON：${(err as Error).message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AdapterError(`translatedJsonl 第 ${idx + 1} 行必须是 JSON 对象`);
+    }
+    rows.push(parsed as Record<string, unknown>);
+  });
+  return rows;
+}
+
+function expandEncryptedUiDedupeArtifacts(
+  existingArtifacts: readonly PatchArtifactEntry[]
+): PatchArtifactEntry[] {
+  let extras: PatchArtifactEntry[] | null = null;
+  for (const art of existingArtifacts) {
+    const clean = toPosix(art.install_rel);
+    if (!/\.(?:rpgmvp|png_)$/i.test(clean)) continue;
+    const pngRel = clean.replace(/\.(?:rpgmvp|png_)$/i, '.png');
+    const aliases = new Set<string>([pngRel]);
+    const imgMatch = /(?:^|\/)(img\/.+)$/i.exec(pngRel);
+    if (imgMatch && imgMatch[1]) {
+      aliases.add(imgMatch[1]);
+      const withoutImg = imgMatch[1].replace(/^img\//i, '');
+      if (withoutImg) aliases.add(withoutImg);
+    }
+    if (!extras) extras = [...existingArtifacts];
+    for (const alias of aliases) {
+      extras.push({ ...art, install_rel: alias });
+    }
+  }
+  return extras ?? (existingArtifacts as PatchArtifactEntry[]);
+}
+
+function hasWorkspaceStagedPatchAssets(
+  workspace: string,
+  options: { includeSubsetFonts?: boolean } = {}
+): boolean {
+  try {
+    if (hasPopulatedUiLocalizeManifest(workspace).ready) return true;
+  } catch {
+    // ignore unreadable ui manifest
+  }
+  try {
+    const fontManifest = loadPatchedFontManifest(workspace);
+    for (const entry of fontManifest.entries) {
+      if (!options.includeSubsetFonts && entry.mode === 'subset') continue;
+      if (resolvePatchedFontFile(workspace, entry)) return true;
+    }
+  } catch {
+    // ignore unreadable font manifest
+  }
+  return false;
+}
+
+function hasLeadingRelPrefix(rel: string, prefix: string): boolean {
+  if (!prefix) return false;
+  const cleanRel = toPosix(rel);
+  const cleanPref = toPosix(prefix).replace(/\/+$/g, '');
+  if (!cleanPref) return false;
+  const r = process.platform === 'win32' ? cleanRel.toLowerCase() : cleanRel;
+  const p = process.platform === 'win32' ? cleanPref.toLowerCase() : cleanPref;
+  return r === p || r.startsWith(`${p}/`);
+}
+
+function prependRelPrefixIfMissing(rel: string, prefix: string): string {
+  const cleanRel = toPosix(rel);
+  const cleanPref = toPosix(prefix).replace(/\/+$/g, '');
+  if (!cleanPref || hasLeadingRelPrefix(cleanRel, cleanPref)) return cleanRel;
+  return `${cleanPref}/${cleanRel}`;
+}
+
+/**
+ * Shared helper for prefixing workspace-root-relative `manifest.hook.target_exe` and
+ * `manifest.hook.config_file` when an adapter ran against a subdirectory `gameDir` (`sourceGameRel`).
+ */
+export function prefixManifestHookPathsForGameRel(
+  manifest: Record<string, unknown>,
+  sourceGameRel: string,
+  workspace: string,
+  gameDir: string
+): void {
+  const cleanPref = toPosix(sourceGameRel).replace(/\/+$/g, '');
+  if (!cleanPref) return;
+  const hookObj = manifest.hook;
+  if (!hookObj || typeof hookObj !== 'object' || Array.isArray(hookObj)) return;
+  const hookRec = hookObj as Record<string, unknown>;
+
+  if (typeof hookRec.target_exe === 'string' && hookRec.target_exe.trim()) {
+    const rawExe = toPosix(hookRec.target_exe.trim());
+    if (
+      !hasLeadingRelPrefix(rawExe, cleanPref) &&
+      !fs.existsSync(path.join(workspace, ...rawExe.split('/'))) &&
+      fs.existsSync(path.join(gameDir, ...rawExe.split('/')))
+    ) {
+      hookRec.target_exe = prependRelPrefixIfMissing(rawExe, cleanPref);
+    }
+  }
+
+  if (typeof hookRec.config_file === 'string' && hookRec.config_file.trim()) {
+    const rawCfg = toPosix(hookRec.config_file.trim());
+    if (!hasLeadingRelPrefix(rawCfg, cleanPref)) {
+      const existsAtWsRoot = fs.existsSync(path.join(workspace, ...rawCfg.split('/')));
+      const existsInGameDir = fs.existsSync(path.join(gameDir, ...rawCfg.split('/')));
+      if (!existsAtWsRoot || existsInGameDir) {
+        hookRec.config_file = prependRelPrefixIfMissing(rawCfg, cleanPref);
+      }
+    }
+  }
+}
+
+function collectManifestConsumedUiRels(manifest: Record<string, unknown> | null | undefined): string[] {
+  if (!manifest || typeof manifest !== 'object') return [];
+  const out = new Set<string>();
+  for (const field of ['ui_localize_consumed', 'merged_ui_install_rels'] as const) {
+    const raw = manifest[field];
+    if (!Array.isArray(raw)) continue;
+    for (const item of raw) {
+      if (typeof item === 'string' && item.trim()) {
+        out.add(toPosix(item.trim()));
+      }
+    }
+  }
+  return Array.from(out);
+}
+
+/**
+ * Shared post-`build_patch` font + UI asset auto-merge pipeline used identically by both
+ * `runAdapterBuildPatchForWorkspace` (`adapter.ts`) and `verifyAdapterStatic` (`oracles.ts`).
+ *
+ * Honors adapter opt-out / consumed contracts (`ui_localize_handled`, `ui_localize_consumed`,
+ * `merged_ui_install_rels`, `fonts_handled`, `fonts_consumed`), resolves nested `engineRootRel`
+ * prefixes, and routes RPG Maker MV/MZ projects through `.rpgmvp`/`.png_` encryption + dedup.
+ */
+export function mergePostBuildPatchAssets(params: {
+  workspace: string;
+  patchDir: string;
+  gameDir: string;
+  manifest: Record<string, unknown>;
+  artifacts: PatchArtifactEntry[];
+  adapterEngine?: string;
+  resolvedBase?: ResolvedGameAdapter | null;
+  engineRootRel?: string;
+  origCheckDir?: string;
+  stripInstallPrefix?: string;
+}): {
+  addedFonts: PatchArtifactEntry[];
+  addedUiAssets: PatchArtifactEntry[];
+  addedCount: number;
+} {
+  const ws = realpathSafe(params.workspace);
+  const addedFonts = mergePatchedFontsIntoPatchDir(ws, params.patchDir, params.artifacts, {
+    gameDir: params.gameDir,
+    engineRootRel: params.engineRootRel,
+    manifest: params.manifest,
+    origCheckDir: params.origCheckDir,
+    stripInstallPrefix: params.stripInstallPrefix,
+  });
+  if (addedFonts.length > 0) {
+    params.artifacts.push(...addedFonts);
+  }
+
+  let addedUiAssets: PatchArtifactEntry[] = [];
+  if (params.manifest.ui_localize_handled !== true) {
+    const isRpgMakerComposedOrTarget =
+      (params.resolvedBase?.kind === 'builtin' &&
+        params.resolvedBase.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND) ||
+      isRpgMakerEngine(params.resolvedBase?.engine) ||
+      isRpgMakerEngine(params.adapterEngine);
+    let rpgmDetection: RpgMakerDetectionResult | null = null;
+    try {
+      rpgmDetection = detectRpgMakerProject(params.gameDir, { scanPluginClues: false });
+    } catch {
+      rpgmDetection = null;
+    }
+    const useRpgMakerUiMerge = Boolean(
+      rpgmDetection && (isRpgMakerComposedOrTarget || rpgmDetection.hasEncryptedImages)
+    );
+
+    if (useRpgMakerUiMerge) {
+      const consumedRels = collectManifestConsumedUiRels(params.manifest);
+      const dedupArtifacts: PatchArtifactEntry[] = [...params.artifacts];
+      const prefixToStrip = params.engineRootRel || params.stripInstallPrefix || '';
+      if (prefixToStrip) {
+        for (const art of params.artifacts) {
+          if (hasLeadingRelPrefix(art.install_rel, prefixToStrip)) {
+            const stripped = toPosix(art.install_rel).slice(prefixToStrip.replace(/\/+$/g, '').length + 1);
+            if (stripped) dedupArtifacts.push({ ...art, install_rel: stripped });
+          }
+        }
+      }
+      for (const rel of consumedRels) {
+        dedupArtifacts.push({
+          kind: 'ui_asset',
+          patch_rel: `files/${rel}`,
+          install_rel: rel,
+          action: 'add',
+          sha256: '',
+          bytes: 0,
+        });
+        if (prefixToStrip && hasLeadingRelPrefix(rel, prefixToStrip)) {
+          const stripped = toPosix(rel).slice(prefixToStrip.replace(/\/+$/g, '').length + 1);
+          if (stripped) {
+            dedupArtifacts.push({
+              kind: 'ui_asset',
+              patch_rel: `files/${stripped}`,
+              install_rel: stripped,
+              action: 'add',
+              sha256: '',
+              bytes: 0,
+            });
+          }
+        }
+      }
+      const rawRpgmUi = mergeRpgMakerLocalizedUiAssets(ws, params.patchDir, dedupArtifacts, {
+        gameDir: params.gameDir,
+        detection: rpgmDetection,
+      });
+      if (params.engineRootRel && !params.stripInstallPrefix) {
+        addedUiAssets = rawRpgmUi.map((art) => ({
+          ...art,
+          install_rel: prependRelPrefixIfMissing(art.install_rel, params.engineRootRel!),
+        }));
+      } else {
+        addedUiAssets = rawRpgmUi;
+      }
+    } else {
+      addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(
+        ws,
+        params.patchDir,
+        expandEncryptedUiDedupeArtifacts(params.artifacts),
+        {
+          gameDir: params.gameDir,
+          engineRootRel: params.engineRootRel,
+          manifest: params.manifest,
+          origCheckDir: params.origCheckDir,
+          stripInstallPrefix: params.stripInstallPrefix,
+        }
+      );
+    }
+  }
+
+  if (addedUiAssets.length > 0) {
+    params.artifacts.push(...addedUiAssets);
+  }
+  return {
+    addedFonts,
+    addedUiAssets,
+    addedCount: addedFonts.length + addedUiAssets.length,
+  };
+}
+
 export async function runAdapterBuildPatchForWorkspace(
   workspace: string,
   adapter: ResolvedGameAdapter,
-  options: { gameDir?: string; outPatchDir?: string; homeDir?: string | null; signal?: AbortSignal } = {}
+  options: {
+    gameDir?: string;
+    outPatchDir?: string;
+    homeDir?: string | null;
+    repoAdaptersDir?: string | null;
+    partial?: boolean;
+    translatedJsonl?: string;
+    skipLengthQa?: boolean;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<AdapterBuildPatchResult> {
   const ws = realpathSafe(workspace);
   const wsPaths = resolveWorkspacePaths(ws);
+  const isPartial = options.partial === true;
+  const rawTranslatedJsonl = options.translatedJsonl?.trim() || '';
+
+  if (rawTranslatedJsonl && !isPartial) {
+    throw new AdapterError('指定 translatedJsonl 需要同时设置 partial=true');
+  }
 
   if (adapter.kind === 'legacy_skill' || adapter.kind === 'builtin') {
+    const isBuiltinRpgMaker =
+      adapter.kind === 'builtin' && adapter.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND;
+    if (isPartial) {
+      if (!isBuiltinRpgMaker) {
+        throw new AdapterError('partial=true 局部补丁构建仅支持 v2 适配器或内置 RPG Maker MV/MZ 引擎');
+      }
+      const homeDirForBuiltin = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
+      let manifestTotalCountBuiltin: number | undefined;
+      let hasManifestCountsBuiltin = false;
+      let sumManifestExpectedBuiltin = 0;
+      for (const track of TRACKS) {
+        const expected = manifestTrackCount(ws, track);
+        if (expected !== null && expected >= 0) {
+          hasManifestCountsBuiltin = true;
+          sumManifestExpectedBuiltin += expected;
+        }
+      }
+      if (hasManifestCountsBuiltin) {
+        manifestTotalCountBuiltin = sumManifestExpectedBuiltin;
+      }
+
+      const hasStagedAssetsBuiltin = hasWorkspaceStagedPatchAssets(ws, { includeSubsetFonts: true });
+      const rawBuiltinRows: Array<Record<string, unknown>> = [];
+      if (rawTranslatedJsonl) {
+        const customJsonlPath = resolveWorkspaceTranslatedJsonl(ws, rawTranslatedJsonl);
+        rawBuiltinRows.push(...readCustomPartialTranslatedJsonl(customJsonlPath));
+        if (!rawBuiltinRows.length && !hasStagedAssetsBuiltin) {
+          throw new AdapterError(`translatedJsonl 不包含任何有效译文行：${rawTranslatedJsonl}`);
+        }
+      } else {
+        for (const track of TRACKS) {
+          const resPath = wsPaths.resultsTrackFile(track);
+          if (!isSymlinkPath(resPath) && fs.existsSync(resPath) && fs.statSync(resPath).isFile()) {
+            const rows = readResultsJsonl(resPath);
+            rawBuiltinRows.push(...rows.map((r) => ({ ...r, track: r.track || track })));
+          }
+        }
+        if (!rawBuiltinRows.length && !hasStagedAssetsBuiltin) {
+          throw new AdapterError(`${WORKSPACE_RESULTS_REL}/ 目录下没有任何译文，无法构建补丁`);
+        }
+      }
+
+      const loadedProfBuiltin = loadProfile(ws);
+      const profileBuiltin = loadedProfBuiltin.configured && loadedProfBuiltin.profile
+        ? loadedProfBuiltin.profile
+        : defaultFallbackLocalizationProfile();
+      const memoryBuiltin = loadedProfBuiltin.configured && loadedProfBuiltin.profile
+        ? loadProfileMemory(ws, homeDirForBuiltin, loadedProfBuiltin.profile)
+        : defaultFallbackProjectMemory();
+      const controlPatternBuiltin = resolveWorkspaceControlPattern(ws, homeDirForBuiltin, adapter.engine);
+
+      const overrideRows: RpgMakerOverrideRow[] = [];
+      for (const row of rawBuiltinRows) {
+        const rowId = String(row.id || '未知段落');
+        if (row.ok === false) {
+          throw new AdapterError(`${rowId} 标记 ok=false，拒绝构建补丁`);
+        }
+        const source = typeof row.source === 'string' ? row.source : '';
+        const target =
+          typeof row.target === 'string' && row.target.trim()
+            ? row.target
+            : typeof row.translated === 'string' && row.translated.trim()
+              ? row.translated
+              : typeof row.translation === 'string' && row.translation.trim()
+                ? row.translation
+                : typeof row.target === 'string'
+                  ? row.target
+                  : '';
+        if (CONTROL_GARBAGE_RE.test(source) || CONTROL_GARBAGE_RE.test(target)) {
+          throw new AdapterError(`${rowId} 的 target 包含 NUL 或二进制控制字符`);
+        }
+        // partial=true: skip untouched / empty / identity rows without running QA on them
+        if (!source.trim() || !target.trim() || target === source) {
+          continue;
+        }
+        if (loadedProfBuiltin.configured && loadedProfBuiltin.profile) {
+          const qaProfileBuiltin =
+            options.skipLengthQa === true
+              ? { ...loadedProfBuiltin.profile, maxLenRatio: 0, maxLenAbs: 0 }
+              : loadedProfBuiltin.profile;
+          const rep = qaReport(source, target, qaProfileBuiltin, memoryBuiltin.glossary, {
+            controlPattern: controlPatternBuiltin,
+          });
+          if (rep.blocked) {
+            throw new AdapterError(
+              `QA 拦截（${rowId}）：${rep.findings.filter((f) => f.severity === 'error').map((f) => f.message).join('；')}`
+            );
+          }
+        }
+        const escapedTarget = target.replace(/\r\n/g, '\\n').replace(/\r|\n/g, '\\n');
+        overrideRows.push({
+          id: rowId,
+          file: String(row.file ?? ''),
+          source,
+          target: escapedTarget,
+          kind: typeof row.kind === 'string' ? row.kind : undefined,
+          track: row.track === 'ui' ? 'ui' : 'scenario',
+        });
+      }
+      if (overrideRows.length === 0 && !hasStagedAssetsBuiltin) {
+        throw new AdapterError(
+          'partial=true 局部补丁构建失败：未检测到任何包含有效变更译文（target 非空且不等于 source）的行，且工作区没有可打包的 UI 图片或字体资产'
+        );
+      }
+
+      const outPatchDirBuiltin = options.outPatchDir ? path.resolve(ws, options.outPatchDir) : wsPaths.patchDir;
+      const gameDirBuiltin = options.gameDir ? path.resolve(ws, options.gameDir) : ws;
+      const builtBuiltin = buildRpgMakerPatchBundle(ws, profileBuiltin, memoryBuiltin, {
+        gameDir: gameDirBuiltin,
+        dest: outPatchDirBuiltin,
+        force: true,
+        overrideRows,
+        skipLastPatchMeta: true,
+      });
+
+      const builtManifestPath = String(builtBuiltin.manifest_path || path.join(outPatchDirBuiltin, 'patch_manifest.json'));
+      const builtPatchDir = String(builtBuiltin.patch_dir || outPatchDirBuiltin);
+      const manifestObj = JSON.parse(
+        fs.readFileSync(builtManifestPath, 'utf8').replace(/^\uFEFF/, '')
+      ) as PatchManifest;
+      manifestObj.scope = 'partial';
+      manifestObj.translated_count = overrideRows.length;
+      if (manifestTotalCountBuiltin !== undefined) {
+        manifestObj.total_count = manifestTotalCountBuiltin;
+      }
+      atomicWriteFile(builtManifestPath, JSON.stringify(manifestObj, null, 2) + '\n');
+
+      const manifestBytesBuiltin = fs.readFileSync(builtManifestPath);
+      const createdAtBuiltin =
+        typeof manifestObj.created_at === 'string' && manifestObj.created_at.trim()
+          ? manifestObj.created_at
+          : new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+      atomicWriteFile(
+        wsPaths.lastPatchFile,
+        JSON.stringify(
+          {
+            manifest_path: builtManifestPath,
+            patch_dir: builtPatchDir,
+            sha256: sha256Hex(manifestBytesBuiltin),
+            created_at: createdAtBuiltin,
+          },
+          null,
+          2
+        ) + '\n'
+      );
+
+      return {
+        adapter,
+        patchDir: builtPatchDir,
+        manifestPath: builtManifestPath,
+        manifest: manifestObj,
+        artifacts: Array.isArray(manifestObj.artifacts) ? manifestObj.artifacts : [],
+        installScript: String(builtBuiltin.install_script || path.join(builtPatchDir, 'install_patch.bat')),
+        uninstallScript: String(builtBuiltin.uninstall_script || path.join(builtPatchDir, 'uninstall_patch.bat')),
+        lastPatchPath: wsPaths.lastPatchFile,
+      };
+    }
     const res = await writebackVnCopy(ws, { dest: options.outPatchDir, homeDir: options.homeDir }, options.signal);
     const patchDir = String(res.patch_dir || wsPaths.patchDir);
     const manifestPath = String(res.manifest_path || path.join(patchDir, 'patch_manifest.json'));
@@ -1397,56 +3027,154 @@ export async function runAdapterBuildPatchForWorkspace(
   }
 
   const homeDir = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
-  const trackRows: Array<Record<string, unknown>> = [];
+  let manifestTotalCount: number | undefined;
+  let hasManifestCounts = false;
+  let sumManifestExpected = 0;
   for (const track of TRACKS) {
     const expected = manifestTrackCount(ws, track);
-    const resPath = wsPaths.resultsTrackFile(track);
-    if (expected !== null && expected > 0) {
-      if (isSymlinkPath(resPath) || !fs.existsSync(resPath)) {
-        throw new AdapterError(`${TRACK_LABELS[track]}需要 ${expected} 段译文，但缺少 ${WORKSPACE_RESULTS_REL}/${track}.jsonl`);
-      }
-      const rows = readResultsJsonl(resPath);
-      if (rows.length < expected) {
-        throw new AdapterError(`${TRACK_LABELS[track]}仅覆盖 ${rows.length}/${expected} 段，拒绝生成不完整补丁`);
-      }
-      trackRows.push(...rows.map((r) => ({ ...r, track: r.track || track })));
-    } else if (!isSymlinkPath(resPath) && fs.existsSync(resPath) && fs.statSync(resPath).isFile()) {
-      const rows = readResultsJsonl(resPath);
-      trackRows.push(...rows.map((r) => ({ ...r, track: r.track || track })));
+    if (expected !== null && expected >= 0) {
+      hasManifestCounts = true;
+      sumManifestExpected += expected;
     }
   }
-  if (!trackRows.length) {
-    throw new AdapterError(`${WORKSPACE_RESULTS_REL}/ 目录下没有任何译文，无法构建补丁`);
+  if (hasManifestCounts) {
+    manifestTotalCount = sumManifestExpected;
+  }
+
+  const gameDirForResolve = options.gameDir ? path.resolve(ws, options.gameDir) : ws;
+  const resolvedBase = adapter.manifest?.extends
+    ? resolveAdapterBase(ws, adapter, {
+        gameDir: gameDirForResolve,
+        homeDir,
+        repoAdaptersDir: options.repoAdaptersDir,
+      })
+    : null;
+  const isRpgMakerComposedOrTarget =
+    (resolvedBase?.kind === 'builtin' && resolvedBase.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND) ||
+    isRpgMakerEngine(resolvedBase?.engine) ||
+    isRpgMakerEngine(adapter.engine);
+  const hasStagedAssets =
+    isPartial && hasWorkspaceStagedPatchAssets(ws, { includeSubsetFonts: isRpgMakerComposedOrTarget });
+
+  const rawRows: Array<Record<string, unknown>> = [];
+  if (isPartial && rawTranslatedJsonl) {
+    const customJsonlPath = resolveWorkspaceTranslatedJsonl(ws, rawTranslatedJsonl);
+    rawRows.push(...readCustomPartialTranslatedJsonl(customJsonlPath));
+    if (!rawRows.length && !hasStagedAssets) {
+      throw new AdapterError(`translatedJsonl 不包含任何有效译文行：${rawTranslatedJsonl}`);
+    }
+  } else {
+    for (const track of TRACKS) {
+      const expected = manifestTrackCount(ws, track);
+      const resPath = wsPaths.resultsTrackFile(track);
+      if (!isPartial && expected !== null && expected > 0) {
+        if (isSymlinkPath(resPath) || !fs.existsSync(resPath)) {
+          throw new AdapterError(`${TRACK_LABELS[track]}需要 ${expected} 段译文，但缺少 ${WORKSPACE_RESULTS_REL}/${track}.jsonl`);
+        }
+        const rows = readResultsJsonl(resPath);
+        if (rows.length < expected) {
+          throw new AdapterError(`${TRACK_LABELS[track]}仅覆盖 ${rows.length}/${expected} 段，拒绝生成不完整补丁`);
+        }
+        rawRows.push(...rows.map((r) => ({ ...r, track: r.track || track })));
+      } else if (!isSymlinkPath(resPath) && fs.existsSync(resPath) && fs.statSync(resPath).isFile()) {
+        const rows = readResultsJsonl(resPath);
+        rawRows.push(...rows.map((r) => ({ ...r, track: r.track || track })));
+      }
+    }
+    if (!rawRows.length && !hasStagedAssets) {
+      throw new AdapterError(`${WORKSPACE_RESULTS_REL}/ 目录下没有任何译文，无法构建补丁`);
+    }
   }
 
   const loadedProf = loadProfile(ws);
+  const rawAdapterControlPattern: unknown = adapter.manifest?.control_pattern;
+  if (rawAdapterControlPattern !== undefined && typeof rawAdapterControlPattern !== 'string') {
+    throw new AdapterError(
+      `适配器 ${adapter.name} 的 control_pattern 必须是单个正则表达式字符串（当前类型为 ${Array.isArray(rawAdapterControlPattern) ? 'array' : typeof rawAdapterControlPattern}；请使用 "|" 合并多个正则而非传数组或对象）`
+    );
+  }
+  const rawBaseControlPattern: unknown = resolvedBase?.manifest?.control_pattern;
+  if (rawBaseControlPattern !== undefined && typeof rawBaseControlPattern !== 'string') {
+    throw new AdapterError(
+      `基础适配器 ${resolvedBase?.name ?? 'base'} 的 control_pattern 必须是单个正则表达式字符串（当前类型为 ${Array.isArray(rawBaseControlPattern) ? 'array' : typeof rawBaseControlPattern}；请使用 "|" 合并多个正则而非传数组或对象）`
+    );
+  }
   const controlPattern =
-    adapter.manifest?.control_pattern ||
-    resolveWorkspaceControlPattern(ws, homeDir, adapter.engine);
+    (typeof rawAdapterControlPattern === 'string' && rawAdapterControlPattern.trim()
+      ? rawAdapterControlPattern
+      : undefined) ||
+    (typeof rawBaseControlPattern === 'string' && rawBaseControlPattern.trim()
+      ? rawBaseControlPattern
+      : undefined) ||
+    resolveWorkspaceControlPattern(ws, homeDir, resolvedBase?.engine || adapter.engine);
   const profileForQa = loadedProf.configured && loadedProf.profile ? loadedProf.profile : null;
   const memoryForQa = profileForQa ? loadProfileMemory(ws, homeDir, profileForQa) : null;
 
-  for (const row of trackRows) {
-    const rowId = String(row.id || '未知段落');
-    if (row.ok !== true) {
+  const trackRows: Array<Record<string, unknown>> = [];
+  for (let i = 0; i < rawRows.length; i++) {
+    const row = rawRows[i];
+    const rowId =
+      typeof row.id === 'string'
+        ? row.id.trim()
+        : typeof row.id === 'number' && Number.isFinite(row.id)
+          ? String(row.id)
+          : '';
+    if (!rowId) {
+      throw new AdapterError(`第 ${i + 1} 行缺少非空 id，拒绝构建补丁`);
+    }
+    if (isPartial) {
+      if (row.ok === false) {
+        throw new AdapterError(`${rowId} 显式标记 ok=false，拒绝构建补丁`);
+      }
+    } else if (row.ok !== true) {
       throw new AdapterError(`${rowId} 未标记 ok=true，拒绝构建补丁`);
     }
     const source = typeof row.source === 'string' ? row.source : '';
-    const target = typeof row.target === 'string' ? row.target : '';
-    if (!source.trim() || !target.trim()) {
+    const target =
+      typeof row.target === 'string' && row.target.trim()
+        ? row.target
+        : isPartial && typeof row.translated === 'string' && row.translated.trim()
+          ? row.translated
+          : isPartial && typeof row.translation === 'string' && row.translation.trim()
+            ? row.translation
+            : typeof row.target === 'string'
+              ? row.target
+              : '';
+    if (CONTROL_GARBAGE_RE.test(source) || CONTROL_GARBAGE_RE.test(target)) {
+      throw new AdapterError(`${rowId} 的 source 或 target 包含 NUL 或二进制控制字符`);
+    }
+    if (isPartial) {
+      // partial=true: filter strictly to rows carrying an actual changed translation and skip QA on untouched rows
+      if (!source.trim() || !target.trim() || target === source) {
+        continue;
+      }
+    } else if (!source.trim() || !target.trim()) {
       throw new AdapterError(`${rowId} 缺少非空 source 或 target`);
     }
-    if (target.includes('\n') || target.includes('\r')) {
-      throw new AdapterError(`${rowId} 的 target 包含未转义换行`);
-    }
     if (profileForQa && memoryForQa) {
-      const rep = qaReport(source, target, profileForQa, memoryForQa.glossary, { controlPattern });
+      const effectiveProfileForQa =
+        options.skipLengthQa === true
+          ? { ...profileForQa, maxLenRatio: 0, maxLenAbs: 0 }
+          : profileForQa;
+      const rep = qaReport(source, target, effectiveProfileForQa, memoryForQa.glossary, { controlPattern });
       if (rep.blocked) {
         throw new AdapterError(
           `QA 拦截（${rowId}）：${rep.findings.filter((f) => f.severity === 'error').map((f) => f.message).join('；')}`
         );
       }
     }
+    trackRows.push({
+      ...row,
+      id: rowId,
+      source,
+      target,
+      ok: row.ok === undefined ? true : row.ok,
+    });
+  }
+  if (isPartial && trackRows.length === 0 && !hasStagedAssets) {
+    throw new AdapterError(
+      'partial=true 局部补丁构建失败：未检测到任何包含有效变更译文（target 非空且不等于 source）的行，且工作区没有可打包的 UI 图片或字体资产'
+    );
   }
 
   const outPatchDir = options.outPatchDir ? path.resolve(ws, options.outPatchDir) : wsPaths.patchDir;
@@ -1456,31 +3184,82 @@ export async function runAdapterBuildPatchForWorkspace(
   fs.mkdirSync(outPatchDir, { recursive: true });
 
   const gameDir = options.gameDir ? path.resolve(ws, options.gameDir) : ws;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-patch-'));
-  const combinedPath = path.join(tmpDir, 'translated.jsonl');
+  const rawSourceGameRel = path.relative(ws, gameDir).replace(/\\/g, '/');
+  const sourceGameRel =
+    rawSourceGameRel &&
+    rawSourceGameRel !== '.' &&
+    !rawSourceGameRel.startsWith('..') &&
+    !path.isAbsolute(rawSourceGameRel)
+      ? rawSourceGameRel.replace(/^\/+|\/+$/g, '')
+      : '';
+  const gameRootExtraEnv = sourceGameRel ? { PAPERCUP_GAME_ROOT_REL: sourceGameRel } : undefined;
 
-  try {
-    atomicWriteFile(combinedPath, renderJsonl(trackRows));
-    await runAdapterCommand({
+  if (adapter.manifest?.extends) {
+    await runComposedAdapterBuildPatch({
       workspace: ws,
       adapter,
-      phase: 'build_patch',
       gameDir,
-      translatedJsonl: combinedPath,
+      trackRows,
       outPatchDir,
       homeDir,
+      repoAdaptersDir: options.repoAdaptersDir,
+      profileForBase: profileForQa,
+      memoryForBase: memoryForQa,
+      extraEnv: gameRootExtraEnv,
       signal: options.signal,
     });
-  } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } else {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-patch-'));
+    const combinedPath = path.join(tmpDir, 'translated.jsonl');
+
+    try {
+      atomicWriteFile(combinedPath, renderJsonl(trackRows));
+      await runAdapterCommand({
+        workspace: ws,
+        adapter,
+        phase: 'build_patch',
+        gameDir,
+        translatedJsonl: combinedPath,
+        outPatchDir,
+        homeDir,
+        extraEnv: gameRootExtraEnv,
+        signal: options.signal,
+      });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   }
 
   const validated = validatePatchManifestBundle(outPatchDir);
-  const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, outPatchDir, validated.artifacts);
-  if (addedUiAssets.length > 0) {
-    validated.artifacts.push(...addedUiAssets);
-    validated.manifest.artifacts = validated.artifacts;
-    atomicWriteFile(validated.manifestPath, JSON.stringify(validated.manifest, null, 2) + '\n');
+  let prefixedArtifactCount = 0;
+  if (sourceGameRel) {
+    for (const art of validated.artifacts) {
+      if (!hasLeadingRelPrefix(art.install_rel, sourceGameRel)) {
+        art.install_rel = prependRelPrefixIfMissing(art.install_rel, sourceGameRel);
+        prefixedArtifactCount += 1;
+      }
+    }
+    prefixManifestHookPathsForGameRel(validated.manifest, sourceGameRel, ws, gameDir);
+  }
+  const { addedCount: addedAssetsCount } = mergePostBuildPatchAssets({
+    workspace: ws,
+    patchDir: outPatchDir,
+    gameDir,
+    manifest: validated.manifest,
+    artifacts: validated.artifacts,
+    adapterEngine: adapter.engine,
+    resolvedBase,
+    engineRootRel: sourceGameRel || undefined,
+  });
+  const addedMergedCount = addedAssetsCount + prefixedArtifactCount;
+  // Always persist normalized artifacts (with sha256 & bytes) and format so install_patch.bat verification is guaranteed consistent.
+  validated.manifest.artifacts = validated.artifacts;
+  if (isPartial) {
+    validated.manifest.scope = 'partial';
+    validated.manifest.translated_count = trackRows.length;
+    if (manifestTotalCount !== undefined) {
+      validated.manifest.total_count = manifestTotalCount;
+    }
   }
 
   const installPath = path.join(outPatchDir, 'install_patch.bat');
@@ -1489,15 +3268,29 @@ export async function runAdapterBuildPatchForWorkspace(
   if (isSymlinkPath(installPath) || isSymlinkPath(uninstallPath)) {
     throw new AdapterError('install_patch.bat / uninstall_patch.bat 不能是符号链接');
   }
-  if (addedUiAssets.length > 0 || !fs.existsSync(installPath) || !fs.existsSync(uninstallPath)) {
+  const useCustomInstaller = adapter.manifest?.custom_installer === true;
+  if (
+    !useCustomInstaller ||
+    addedMergedCount > 0 ||
+    !fs.existsSync(installPath) ||
+    !fs.existsSync(uninstallPath)
+  ) {
     const { installBat, uninstallBat } = buildInstallBatchScripts(validated.artifacts);
-    if (addedUiAssets.length > 0 || !fs.existsSync(installPath)) {
+    if (!useCustomInstaller || addedMergedCount > 0 || !fs.existsSync(installPath)) {
       atomicWriteFile(installPath, installBat, 'ascii');
     }
-    if (addedUiAssets.length > 0 || !fs.existsSync(uninstallPath)) {
+    if (!useCustomInstaller || addedMergedCount > 0 || !fs.existsSync(uninstallPath)) {
       atomicWriteFile(uninstallPath, uninstallBat, 'ascii');
     }
   }
+  if (!useCustomInstaller || !validated.manifest.install_scripts) {
+    validated.manifest.install_scripts = {
+      windows_install: 'install_patch.bat',
+      windows_uninstall: 'uninstall_patch.bat',
+    };
+  }
+
+  atomicWriteFile(validated.manifestPath, JSON.stringify(validated.manifest, null, 2) + '\n');
 
   const manifestBytes = fs.readFileSync(validated.manifestPath);
   const createdAt =
@@ -1505,19 +3298,25 @@ export async function runAdapterBuildPatchForWorkspace(
       ? validated.manifest.created_at
       : new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 
-  atomicWriteFile(
-    wsPaths.lastPatchFile,
-    JSON.stringify(
-      {
-        manifest_path: validated.manifestPath,
-        patch_dir: outPatchDir,
-        sha256: sha256Hex(manifestBytes),
-        created_at: createdAt,
-      },
-      null,
-      2
-    ) + '\n'
+  const relOutToTmp = path.relative(wsPaths.tmpDir, path.resolve(outPatchDir));
+  const isOutUnderTmp = Boolean(
+    relOutToTmp && !relOutToTmp.startsWith('..') && !path.isAbsolute(relOutToTmp)
   );
+  if (!isOutUnderTmp) {
+    atomicWriteFile(
+      wsPaths.lastPatchFile,
+      JSON.stringify(
+        {
+          manifest_path: validated.manifestPath,
+          patch_dir: outPatchDir,
+          sha256: sha256Hex(manifestBytes),
+          created_at: createdAt,
+        },
+        null,
+        2
+      ) + '\n'
+    );
+  }
 
   return {
     adapter,
@@ -1531,24 +3330,65 @@ export async function runAdapterBuildPatchForWorkspace(
   };
 }
 
-function fileMatchesRule(filePath: string, rule: GameAdapterMatchRule): boolean {
-  const exts = Array.isArray(rule.extensions)
-    ? rule.extensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
-    : [];
-  const ext = path.extname(filePath).toLowerCase();
-  if (exts.length > 0 && !exts.includes(ext)) return false;
-
+function collectRuleMagicBuffers(rule: GameAdapterMatchRule): Buffer[] {
+  const rawHexes: string[] = [];
   if (rule.magic_hex && rule.magic_hex.trim()) {
-    const cleanHex = rule.magic_hex.trim().replace(/\s+/g, '').toLowerCase();
-    if (!/^[0-9a-f]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) return false;
-    const expected = Buffer.from(cleanHex, 'hex');
+    rawHexes.push(rule.magic_hex.trim());
+  }
+  if (Array.isArray(rule.magic_hex_any)) {
+    for (const h of rule.magic_hex_any) {
+      if (typeof h === 'string' && h.trim()) rawHexes.push(h.trim());
+    }
+  }
+  const buffers: Buffer[] = [];
+  for (const raw of rawHexes) {
+    const cleanHex = raw.replace(/\s+/g, '').toLowerCase();
+    if (!/^[0-9a-f]+$/.test(cleanHex) || cleanHex.length % 2 !== 0) continue;
+    buffers.push(Buffer.from(cleanHex, 'hex'));
+  }
+  return buffers;
+}
+
+function fileMatchesRule(
+  filePath: string,
+  rule: GameAdapterMatchRule,
+  precomputed?: { exts: string[]; filenames: Set<string>; magics: Buffer[]; maxMagicLen: number }
+): boolean {
+  const exts =
+    precomputed?.exts ??
+    (Array.isArray(rule.extensions)
+      ? rule.extensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
+      : []);
+  const filenames =
+    precomputed?.filenames ??
+    new Set(
+      Array.isArray(rule.filenames)
+        ? rule.filenames.map((f) => f.trim().toLowerCase()).filter(Boolean)
+        : []
+    );
+  const magics = precomputed?.magics ?? collectRuleMagicBuffers(rule);
+  const maxMagicLen = precomputed?.maxMagicLen ?? magics.reduce((m, b) => Math.max(m, b.length), 0);
+
+  if (exts.length === 0 && filenames.size === 0 && magics.length === 0) return false;
+
+  if (filenames.size > 0) {
+    const base = path.basename(filePath).toLowerCase();
+    if (!filenames.has(base)) return false;
+  }
+  if (exts.length > 0) {
+    const ext = path.extname(filePath).toLowerCase();
+    if (!exts.includes(ext)) return false;
+  }
+
+  if (magics.length > 0) {
     const offset = typeof rule.magic_offset === 'number' && rule.magic_offset >= 0 ? Math.floor(rule.magic_offset) : 0;
     let fd: number | null = null;
     try {
       fd = fs.openSync(filePath, 'r');
-      const buf = Buffer.alloc(expected.length);
-      const n = fs.readSync(fd, buf, 0, expected.length, offset);
-      if (n < expected.length || !buf.equals(expected)) return false;
+      const buf = Buffer.alloc(maxMagicLen);
+      const n = fs.readSync(fd, buf, 0, maxMagicLen, offset);
+      const matchedMagic = magics.some((expected) => n >= expected.length && buf.subarray(0, expected.length).equals(expected));
+      if (!matchedMagic) return false;
     } catch {
       return false;
     } finally {
@@ -1561,17 +3401,34 @@ function fileMatchesRule(filePath: string, rule: GameAdapterMatchRule): boolean 
       }
     }
   }
-  return exts.length > 0 || Boolean(rule.magic_hex && rule.magic_hex.trim());
+  return true;
 }
 
 function workspaceMatchesAdapterRule(workspace: string, rule: GameAdapterMatchRule): boolean {
-  const hasRule =
-    (Array.isArray(rule.extensions) && rule.extensions.length > 0) ||
-    Boolean(rule.magic_hex && rule.magic_hex.trim());
-  if (!hasRule) return false;
+  const exts = Array.isArray(rule.extensions)
+    ? rule.extensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
+    : [];
+  const filenames = new Set(
+    Array.isArray(rule.filenames)
+      ? rule.filenames.map((f) => f.trim().toLowerCase()).filter(Boolean)
+      : []
+  );
+  const magics = collectRuleMagicBuffers(rule);
+  const maxMagicLen = magics.reduce((m, b) => Math.max(m, b.length), 0);
+  if (exts.length === 0 && filenames.size === 0 && magics.length === 0) return false;
+
+  const companions = new Set(
+    Array.isArray(rule.companion_files)
+      ? rule.companion_files.map((f) => f.trim().toLowerCase()).filter(Boolean)
+      : []
+  );
+  const precomputed = { exts, filenames, magics, maxMagicLen };
 
   const MAX_SCAN = 2048;
   let seen = 0;
+  let fileMatched = false;
+  let companionMatched = companions.size === 0;
+
   const walk = (dir: string, depth: number): boolean => {
     if (depth > 6 || seen >= MAX_SCAN) return false;
     let entries: fs.Dirent[];
@@ -1589,7 +3446,13 @@ function workspaceMatchesAdapterRule(workspace: string, rule: GameAdapterMatchRu
         if (walk(full, depth + 1)) return true;
       } else if (ent.isFile()) {
         seen += 1;
-        if (fileMatchesRule(full, rule)) return true;
+        if (!companionMatched && companions.has(ent.name.toLowerCase())) {
+          companionMatched = true;
+        }
+        if (!fileMatched && fileMatchesRule(full, rule, precomputed)) {
+          fileMatched = true;
+        }
+        if (fileMatched && companionMatched) return true;
       }
     }
     return false;
@@ -1628,9 +3491,15 @@ export function resolveWorkspaceGameAdapter(
   });
 
   if (wanted) {
+    // Exact name match always wins; only match by engine when the v2 adapter does NOT declare `extends: wanted`
+    // (otherwise an explicit request for the base engine name would be hijacked by its extension).
     const exactV2 =
       v2Adapters.find((a) => a.name.toLowerCase() === wanted) ??
-      v2Adapters.find((a) => a.engine.toLowerCase() === wanted);
+      v2Adapters.find(
+        (a) =>
+          a.engine.toLowerCase() === wanted &&
+          a.manifest?.extends?.trim().toLowerCase() !== wanted
+      );
     if (exactV2) {
       if (!exactV2.verified) {
         throw new AdapterError(
@@ -1640,7 +3509,22 @@ export function resolveWorkspaceGameAdapter(
       return exactV2;
     }
   } else {
-    for (const candidate of v2Adapters) {
+    // Prefer extension adapters ahead of their base, preserving tier order (workspace > global > repo)
+    // and sorting by descending match.priority within each (tier, extends) bucket.
+    const tierRank = (tier: ResolvedGameAdapter['tier']): number =>
+      tier === 'workspace' ? 0 : tier === 'global' ? 1 : tier === 'repo' ? 2 : 3;
+    const orderedCandidates = [...v2Adapters].sort((a, b) => {
+      const aExt = a.manifest?.extends ? 0 : 1;
+      const bExt = b.manifest?.extends ? 0 : 1;
+      if (aExt !== bExt) return aExt - bExt;
+      const tDiff = tierRank(a.tier) - tierRank(b.tier);
+      if (tDiff !== 0) return tDiff;
+      const aPrio = typeof a.manifest?.match?.priority === 'number' ? a.manifest.match.priority : 0;
+      const bPrio = typeof b.manifest?.match?.priority === 'number' ? b.manifest.match.priority : 0;
+      if (aPrio !== bPrio) return bPrio - aPrio;
+      return a.name.localeCompare(b.name);
+    });
+    for (const candidate of orderedCandidates) {
       if (candidate.manifest?.match && workspaceMatchesAdapterRule(ws, candidate.manifest.match)) {
         if (!candidate.verified) {
           throw new AdapterError(
@@ -1650,10 +3534,27 @@ export function resolveWorkspaceGameAdapter(
         return candidate;
       }
     }
-    // Single workspace-local v2 adapter without explicit match rules still applies to its own workspace.
+    // Single workspace-local v2 adapter (or single leaf extension over another workspace adapter) applies to its workspace.
     const wsLocal = v2Adapters.filter((a) => a.tier === 'workspace');
     if (wsLocal.length === 1) {
       return wsLocal[0];
+    }
+    if (wsLocal.length > 1) {
+      const extendedTargets = new Set(
+        wsLocal
+          .map((a) => a.manifest?.extends?.trim().toLowerCase())
+          .filter((x): x is string => Boolean(x))
+      );
+      if (extendedTargets.size > 0) {
+        const leaves = wsLocal.filter(
+          (a) =>
+            !extendedTargets.has(a.name.toLowerCase()) &&
+            !extendedTargets.has(a.engine.toLowerCase())
+        );
+        if (leaves.length === 1) {
+          return leaves[0];
+        }
+      }
     }
   }
 

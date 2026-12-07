@@ -20,6 +20,8 @@ Use this skill whenever the user asks to localize rasterized UI art assets (PNG/
 3. **Require multimodal vision**: To read `som_sheets/*.png` and `preview/compare_*.png`, call the `read` tool on those image paths. If the active model does not support image input (`read` refuses images), stop immediately and tell the user to switch to a vision-capable model.
 4. **Never flatten stylized title logos**: Mark hand-drawn/artistic logo graphics (e.g. `logo*.png`) as `"action": "skip_artistic_logo"` instead of replacing them with plain system fonts.
 5. **Never inspect raw transparent RGBA PNGs directly or write custom preview scripts**: White or bright text on a transparent background (common in title menu buttons such as `Command_*.png` / `bt_*.png`) becomes completely invisible when multimodal encoders composite transparent PNGs onto a white background, causing false "blank plate" skips. ALWAYS run `ui_localize.py scan` first and inspect the dark-checkerboard numbered `som_sheets/*.png` outputs instead.
+6. **Proprietary UI image formats — evidence-first before skipping**: If a game's UI textures use an engine-proprietary image format (e.g., CatSystem2 `.hg3`, Kirikiri `.tlg`, BGI `.cbp`, Artemis `.ipt`) and generic converters (such as GARbro) are read-only, **NEVER skip UI localization based on a quick hexdump alone**. First use `vn_re_lookup` / `web_search` to check public format specs or open-source decoders/encoders (e.g., GARbro `ArcFormats` source or community repackers) and test whether the engine accepts loose files or incremental archive overrides. Only document infeasibility in `.papercup/data/vn/ui-localize/NOTES.md` after verifying genuine irreversible encryption or closed-source compression blockers.
+7. **Pre-translation stop-loss budget (no UI polish loops)**: Prioritize core main UI first (**Title + Config** screens; include Save/Load or secondary menus only when cleanly detected). Cap pre-translation UI refinement + `vn_smoke_live` re-verification at **at most 2 refine-and-re-smoke iterations per round**. For minor stray secondary labels, decorative corner badges, or elements that would require manual PIL cutouts, **defer them and record a brief note** in `.papercup/data/vn/ui-localize/NOTES.md` (and your summary) instead of looping. Once core Title + Config UI passes or reaches the 2-iteration cap, immediately prioritize **`direct_scene` Chinese dialogue verification (`vn_smoke_live` + `commit_report`)** before entering the character confirmation form.
 
 ---
 
@@ -100,15 +102,27 @@ python "<SKILL_DIR>/scripts/ui_localize.py" scan \
   - `"dx"`, `"dy"`: integer pixel offset (default `0`)
   - `"align"`: `"left" | "center" | "right"`
   - `"vertical"`: `true` for vertical Japanese button text
-- **`font_style`** (top-level): `"sans"` (default, modern/clean VN UI), `"serif"` (classical/traditional VN UI), or `"round"` (cute/soft rounded UI).
+  - `"weight"`: integer font weight (e.g. `500` / `650` / `700`, applied to variable fonts like NotoSansSC-VF)
+  - `"stroke_width"`: float override (default sampled automatically; `0` disables hard stroke)
+  - `"max_w"`: integer pixel width override when a translated label needs slightly wider horizontal breathing room
+- **Single-line `"zh"` contract**: Each numbered region (`<file>#<n>`) is rendered as a **single line** — never insert `\n` inside `"zh"` (`scan` automatically splits multi-line Japanese text into separate numbered region IDs). Do not inspect `ui_localize.py` source to check rendering options; everything supported is listed above.
+- **`font_style`** (top-level): `"sans"` (default, modern/clean VN UI), `"serif"` (classical/traditional VN UI), or `"round"` (cute/soft rounded UI); optional `"font_path"` overrides the font file directly.
 
 ### Step 3 — Run Deterministic `render`
 
 ```bash
 python "<SKILL_DIR>/scripts/ui_localize.py" render \
   --work ".papercup/tmp/ui_localize" \
-  --plan ".papercup/tmp/ui_localize/translations.json"
+  --plan ".papercup/tmp/ui_localize/translations.json" \
+  [--font-style sans|serif|round] \
+  [--font <style_or_font_path>] \
+  [--out <rendered_output_dir>] \
+  [--preview <preview_boards_dir>]
 ```
+
+- `--plan` also accepts `--translations` as an alias.
+- `--font-style` (or `--font`) optionally overrides the top-level `"font_style"` in `translations.json` (`sans` | `serif` | `round`, or an explicit `.ttf`/`.otf`/`.ttc` path for `--font`).
+- `--out` and `--preview` are optional overrides (defaulting to `<work>/output` and `<work>/preview`).
 
 Inspect the JSON stdout (and `.papercup/tmp/ui_localize/render_report.json`):
 - Verify `rendered_count > 0` and `warnings` is empty (if `warnings` mentions unknown region IDs, fix the typos in `translations.json` and re-run `render`).
@@ -121,21 +135,23 @@ Inspect the JSON stdout (and `.papercup/tmp/ui_localize/render_report.json`):
    - Are all Japanese target regions translated accurately (no mistranslated/swapped IDs, no leftover Japanese characters)?
    - Are all multi-state button frames (normal / hover / selected / disabled) consistent in position, color, and plate background?
    - Is any text clipped, overlapping adjacent elements, or visibly oversized/undersized?
-3. If you spot any issue, edit `.papercup/tmp/ui_localize/translations.json` (fix ID / shorten `zh` / tune `font_scale`, `dx`, `dy`) and re-run `render` + re-check the affected preview image (**maximum 2 refinement rounds**).
+3. If you spot any issue, edit `.papercup/tmp/ui_localize/translations.json` (fix ID / shorten `zh` / tune `font_scale`, `dx`, `dy`) and re-run `render` + re-check the affected preview image (**strict stop-loss: maximum 2 refine-and-re-smoke iterations per round**). Do **not** chase 100% perfection on minor stray labels or assets that would require manual PIL cutouts — defer them with a concise note in `.papercup/data/vn/ui-localize/NOTES.md`.
 4. Once visual QA passes, stage the localized PNGs and emit Paper Cup's persistent UI localization manifest so `vn_adapter_verify`, `build_patch`, `vn_writeback`, and `vn_smoke_test` automatically bundle and verify them (set `--install-prefix` to the game-root relative path prefix matching the unpacked archive layout, e.g. `pc/ja` when UI files live at `<unpacked_root>/pc/ja/title/*.png`, or omit `--install-prefix` if UI folders live directly at the archive root):
 
 ```bash
 python "<SKILL_DIR>/scripts/ui_localize.py" stage \
   --work ".papercup/tmp/ui_localize" \
   --dest ".papercup/data/vn/ui-localize/files" \
-  --install-prefix "<game_root_prefix_if_any>" \
-  --manifest-out ".papercup/data/vn/ui-localize/manifest.json"
+  [--install-prefix "<game_root_prefix_if_any>"] \
+  --manifest-out ".papercup/data/vn/ui-localize/manifest.json" \
+  [--workspace "<workspace_root>"] \
+  [--append]
 ```
 
-   - If you run multiple `scan`/`render` batches (e.g. different `font_style` presets for cards vs. nameplates), pass `--append` on subsequent `stage` calls to merge into the existing `manifest.json` by `install_rel` without hand-writing a merge script.
+   - Staged files are written 1:1 to `<dest>/<install_rel>` (including `--install-prefix`), and `manifest.json` records each entry's exact `staged_rel`. If you run multiple `scan`/`render` batches (e.g. different `font_style` presets or different `--install-prefix` folders with matching basenames), pass `--append` on subsequent `stage` calls to merge into the existing `manifest.json` by `install_rel` without colliding on disk or hand-writing a merge script.
 
 5. Present a concise final summary to the user listing:
    - Total localized UI image files and translated regions
    - Persistent manifest & staged output path (`.papercup/data/vn/ui-localize/manifest.json`, `.papercup/data/vn/ui-localize/files/`) and comparison preview paths (`.papercup/tmp/ui_localize/preview/`)
-   - Any skipped artistic logos (`skipped_artistic_logos`) or untouchable portrait-overlaid labels needing manual editing
-   - Confirm that zero original game files were modified, and proceed to `vn_smoke_test` / `vn_adapter_verify(runSmoke=true)` (which automatically verifies both Title and Config screens when `ui_localize.verifyInSmoke` is enabled).
+   - Any skipped artistic logos (`skipped_artistic_logos`) or deferred minor stray / portrait-overlaid labels needing manual editing (recorded in `.papercup/data/vn/ui-localize/NOTES.md`)
+   - Confirm that zero original game files were modified, and immediately proceed to `direct_scene` Chinese dialogue verification (`vn_smoke_live` + `commit_report`) / `vn_smoke_test` (which verifies Title and Config screens when `ui_localize.verifyInSmoke` is enabled) before entering the character confirmation form — never stall in extended UI polish loops.

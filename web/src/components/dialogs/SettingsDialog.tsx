@@ -1,6 +1,7 @@
 import * as React from 'react';
 import {
   AlertTriangle,
+  Bot,
   Check,
   CircleAlert,
   Cpu,
@@ -11,6 +12,7 @@ import {
   Package,
   Play,
   RefreshCw,
+  RotateCcw,
   RotateCw,
   ShieldCheck,
   SlidersHorizontal,
@@ -26,6 +28,7 @@ import {
   fetchModels,
   fetchQaEnhanceConfig,
   fetchSmokeConfig,
+  fetchSubagentModelsConfig,
   fetchUiLocalizeConfig,
   fetchWorkbenchState,
   installWorkbenchTool,
@@ -40,6 +43,12 @@ import {
   QaEnhanceConfigState,
   SmokeConfigState,
   startLocalOllama,
+  SUBAGENT_ROLE_CONFIG_KEYS,
+  SubagentModelsConfigState,
+  SubagentRoleConfigKey,
+  SubagentRoleModelConfig,
+  SubagentThinkingPreference,
+  ThinkingLevel,
   TranslatorConfigState,
   TranslatorConfigUpdateResponse,
   TranslatorMode,
@@ -48,6 +57,7 @@ import {
   unbindWorkbenchLocalTool,
   updateQaEnhanceConfig,
   updateSmokeConfig,
+  updateSubagentModelsConfig,
   updateTranslatorConfig,
   updateUiLocalizeConfig,
   WorkbenchToolProvider,
@@ -112,6 +122,105 @@ const FALLBACK_ENDPOINT_PRESETS: LocalEndpointPresetInfo[] = [
 ];
 
 const OSS_TOOL_IDS = ['garbro-cli', 'freemote-psb', 'vntextpatch', 'unrpyc'] as const;
+
+interface SubagentRoleMeta {
+  key: SubagentRoleConfigKey;
+  title: string;
+  description: string;
+  fallbackDefaultThinking: ThinkingLevel | null;
+  fallbackModelSource: 'main' | 'qa_enhance_or_main';
+}
+
+const SUBAGENT_ROLE_META_LIST: readonly SubagentRoleMeta[] = [
+  {
+    key: 'translator',
+    title: '翻译子 Agent',
+    description: '批量剧本与界面翻译；默认跟随主模型，思考强度 off；本地 MT 模式下仍走本地翻译设置',
+    fallbackDefaultThinking: 'off',
+    fallbackModelSource: 'main',
+  },
+  {
+    key: 'role-checker',
+    title: '人设质检',
+    description: '译后一致性 / 术语 / 人设审查；默认跟随质检增强或主模型，思考强度 low',
+    fallbackDefaultThinking: 'low',
+    fallbackModelSource: 'qa_enhance_or_main',
+  },
+  {
+    key: 'scene-summarizer',
+    title: '剧情摘要',
+    description: '故事树分片摘要；默认跟随质检增强或主模型，思考强度 low',
+    fallbackDefaultThinking: 'low',
+    fallbackModelSource: 'qa_enhance_or_main',
+  },
+  {
+    key: 'story-analyst',
+    title: '剧情分析与人设构建',
+    description: '故事树综合与人设卡生成；默认跟随质检增强或主模型，思考强度 max',
+    fallbackDefaultThinking: 'max',
+    fallbackModelSource: 'qa_enhance_or_main',
+  },
+  {
+    key: 'custom',
+    title: '自定义 / 其他子 Agent',
+    description: '通用委派与动态创建的子 Agent；默认跟随主模型与角色默认思考强度',
+    fallbackDefaultThinking: null,
+    fallbackModelSource: 'main',
+  },
+];
+
+const SUBAGENT_THINKING_OPTIONS: ReadonlyArray<{
+  value: Exclude<SubagentThinkingPreference, 'default'>;
+  label: string;
+}> = [
+  { value: 'off', label: '关闭 (off)' },
+  { value: 'minimal', label: '极低 (minimal)' },
+  { value: 'low', label: '低 (low)' },
+  { value: 'medium', label: '中 (medium)' },
+  { value: 'high', label: '高 (high)' },
+  { value: 'xhigh', label: '超高 (xhigh)' },
+  { value: 'max', label: '最高 (max)' },
+];
+
+function createDefaultSubagentRolesDraft(): Record<SubagentRoleConfigKey, SubagentRoleModelConfig> {
+  return {
+    translator: { model: '', thinkingLevel: 'default' },
+    'role-checker': { model: '', thinkingLevel: 'default' },
+    'scene-summarizer': { model: '', thinkingLevel: 'default' },
+    'story-analyst': { model: '', thinkingLevel: 'default' },
+    custom: { model: '', thinkingLevel: 'default' },
+  };
+}
+
+function cloneSubagentRolesConfig(
+  roles?: Partial<Record<SubagentRoleConfigKey, Partial<SubagentRoleModelConfig>>>
+): Record<SubagentRoleConfigKey, SubagentRoleModelConfig> {
+  const next = createDefaultSubagentRolesDraft();
+  if (!roles) return next;
+  for (const key of SUBAGENT_ROLE_CONFIG_KEYS) {
+    const item = roles[key];
+    if (!item) continue;
+    next[key] = {
+      model: typeof item.model === 'string' ? item.model : '',
+      thinkingLevel: item.thinkingLevel ?? 'default',
+    };
+  }
+  return next;
+}
+
+function countCustomizedSubagentRoles(
+  roles?: Record<SubagentRoleConfigKey, SubagentRoleModelConfig> | null
+): number {
+  if (!roles) return 0;
+  let count = 0;
+  for (const key of SUBAGENT_ROLE_CONFIG_KEYS) {
+    const item = roles[key];
+    if (item && (item.model.trim() !== '' || item.thinkingLevel !== 'default')) {
+      count += 1;
+    }
+  }
+  return count;
+}
 
 export function SettingsDialog({
   isOpen,
@@ -197,6 +306,18 @@ export function SettingsDialog({
   const [savingSmoke, setSavingSmoke] = React.useState(false);
   const [smokeMessage, setSmokeMessage] = React.useState('');
   const [smokeError, setSmokeError] = React.useState('');
+
+  // Subagent per-role model & thinking configuration state
+  const subagentModelsHeadingId = React.useId();
+  const subagentRoleFieldPrefix = React.useId();
+  const [subagentModelsState, setSubagentModelsState] =
+    React.useState<SubagentModelsConfigState | null>(null);
+  const [subagentRolesDraft, setSubagentRolesDraft] = React.useState<
+    Record<SubagentRoleConfigKey, SubagentRoleModelConfig>
+  >(createDefaultSubagentRolesDraft);
+  const [savingSubagentModels, setSavingSubagentModels] = React.useState(false);
+  const [subagentModelsMessage, setSubagentModelsMessage] = React.useState('');
+  const [subagentModelsError, setSubagentModelsError] = React.useState('');
 
   // QA Enhance (Story Tree & Persona QA) configuration state
   const qaEnhanceHeadingId = React.useId();
@@ -359,6 +480,17 @@ export function SettingsDialog({
       .catch(() => {
         // Ignore transient smoke config fetch errors on open
       });
+    fetchSubagentModelsConfig(controller.signal)
+      .then((cfg) => {
+        if (!active) return;
+        setSubagentModelsState(cfg);
+        setSubagentRolesDraft(cloneSubagentRolesConfig(cfg.global?.roles));
+        setSubagentModelsError('');
+        setSubagentModelsMessage('');
+      })
+      .catch(() => {
+        // Ignore transient subagent models config fetch errors on open
+      });
     fetchQaEnhanceConfig(controller.signal)
       .then((cfg) => {
         if (!active) return;
@@ -400,6 +532,108 @@ export function SettingsDialog({
       controller.abort();
     };
   }, [isOpen]);
+
+  const groupedAvailableModels = React.useMemo(() => {
+    const groups = new Map<string, ModelOption[]>();
+    for (const m of qaEnhanceAvailableModels) {
+      const providerKey = (m.provider || 'other').trim() || 'other';
+      const list = groups.get(providerKey);
+      if (list) list.push(m);
+      else groups.set(providerKey, [m]);
+    }
+    return Array.from(groups.entries()).map(([provider, models]) => ({ provider, models }));
+  }, [qaEnhanceAvailableModels]);
+
+  const availableModelKeySet = React.useMemo(
+    () => new Set(qaEnhanceAvailableModels.map((m) => m.key)),
+    [qaEnhanceAvailableModels]
+  );
+
+  const subagentWorkspaceOverrideEntries = React.useMemo(() => {
+    const ws = subagentModelsState?.workspaceOverride;
+    if (!ws) return [] as SubagentRoleConfigKey[];
+    return SUBAGENT_ROLE_CONFIG_KEYS.filter((role) => {
+      const item = ws[role];
+      return Boolean(item && (item.model !== undefined || item.thinkingLevel !== undefined));
+    });
+  }, [subagentModelsState]);
+
+  const handleSubagentRoleChange = (
+    role: SubagentRoleConfigKey,
+    patch: Partial<SubagentRoleModelConfig>
+  ) => {
+    setSubagentRolesDraft((prev) => ({
+      ...prev,
+      [role]: {
+        ...prev[role],
+        ...patch,
+      },
+    }));
+    if (subagentModelsError) setSubagentModelsError('');
+    if (subagentModelsMessage) setSubagentModelsMessage('');
+  };
+
+  const handleSaveSubagentModels = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (savingSubagentModels || busy) return;
+    setSavingSubagentModels(true);
+    setSubagentModelsError('');
+    setSubagentModelsMessage('');
+    try {
+      const normalizedRoles = cloneSubagentRolesConfig(subagentRolesDraft);
+      for (const key of SUBAGENT_ROLE_CONFIG_KEYS) {
+        normalizedRoles[key] = {
+          model: normalizedRoles[key].model.trim(),
+          thinkingLevel: normalizedRoles[key].thinkingLevel,
+        };
+      }
+      const next = await updateSubagentModelsConfig({ roles: normalizedRoles });
+      setSubagentModelsState(next);
+      setSubagentRolesDraft(cloneSubagentRolesConfig(next.global?.roles));
+      const customCount = countCustomizedSubagentRoles(next.global?.roles);
+      const msg =
+        customCount > 0
+          ? `已保存子 Agent 配置（共 ${customCount} 个角色启用了自定义模型或思考强度）。`
+          : '已保存子 Agent 配置（全部角色均跟随默认策略）。';
+      setSubagentModelsMessage(msg);
+      onShowToast?.({
+        tone: 'success',
+        title: '子 Agent 配置已保存',
+        message: msg,
+        durationMs: 6000,
+      });
+    } catch (err: unknown) {
+      setSubagentModelsError(err instanceof Error ? err.message : '保存子 Agent 配置失败');
+    } finally {
+      setSavingSubagentModels(false);
+    }
+  };
+
+  const handleResetSubagentModels = async () => {
+    if (savingSubagentModels || busy) return;
+    const defaults = createDefaultSubagentRolesDraft();
+    setSubagentRolesDraft(defaults);
+    setSavingSubagentModels(true);
+    setSubagentModelsError('');
+    setSubagentModelsMessage('');
+    try {
+      const next = await updateSubagentModelsConfig({ roles: defaults });
+      setSubagentModelsState(next);
+      setSubagentRolesDraft(cloneSubagentRolesConfig(next.global?.roles));
+      const msg = '已恢复全部子 Agent 为默认模型与默认思考强度。';
+      setSubagentModelsMessage(msg);
+      onShowToast?.({
+        tone: 'info',
+        title: '已恢复子 Agent 默认配置',
+        message: msg,
+        durationMs: 5500,
+      });
+    } catch (err: unknown) {
+      setSubagentModelsError(err instanceof Error ? err.message : '恢复子 Agent 默认配置失败');
+    } finally {
+      setSavingSubagentModels(false);
+    }
+  };
 
   const handleSaveQaEnhance = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -572,6 +806,8 @@ export function SettingsDialog({
       setClearApiKey(false);
       setStatusMessage('');
       setSubmitError('');
+      setSubagentModelsMessage('');
+      setSubagentModelsError('');
       setBaseUrlError('');
       setModelError('');
       setPacketLinesError('');
@@ -1676,6 +1912,231 @@ export function SettingsDialog({
                     : '保存中…'
                   : '保存翻译配置'}
               </span>
+            </button>
+          </div>
+        </form>
+
+        <form
+          onSubmit={(e) => void handleSaveSubagentModels(e)}
+          noValidate
+          aria-labelledby={subagentModelsHeadingId}
+          className="space-y-4 border-t border-line pt-5"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <h3 id={subagentModelsHeadingId} className="flex items-center gap-1.5 text-sm font-medium text-ink">
+                <Bot className="size-4 text-string" aria-hidden="true" />
+                <span>子 Agent 模型与思考强度</span>
+              </h3>
+              <p className="mt-0.5 text-xs text-ink-3">
+                按角色自由指定云端模型与思考强度；选择「跟随默认」时将完全保持原有策略。
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {subagentWorkspaceOverrideEntries.length > 0 && (
+                <span className="rounded-full border border-string/35 bg-string-soft px-2 py-0.5 text-[11px] font-medium text-string-ink">
+                  工作区覆写
+                </span>
+              )}
+              <span className="rounded-full border border-line bg-well px-2 py-0.5 font-mono text-[11px] text-ink-2">
+                {countCustomizedSubagentRoles(subagentModelsState?.effective?.roles ?? subagentRolesDraft) > 0
+                  ? `已自定义 ${countCustomizedSubagentRoles(subagentModelsState?.effective?.roles ?? subagentRolesDraft)} 项`
+                  : '全部默认'}
+              </span>
+            </div>
+          </div>
+
+          {subagentWorkspaceOverrideEntries.length > 0 && (
+            <div className="rounded-xl border border-line-strong bg-well px-3 py-2 text-xs text-ink-2">
+              当前工作区在 <code className="font-mono text-ink">papercup.toml [vn.subagents.&lt;role&gt;]</code> 中为{' '}
+              <span className="font-mono text-ink">{subagentWorkspaceOverrideEntries.join(', ')}</span> 配置了覆写项，将优先于下方全局设置生效。
+            </div>
+          )}
+
+          <div className="space-y-2.5">
+            {SUBAGENT_ROLE_META_LIST.map((roleMeta) => {
+              const role = roleMeta.key;
+              const draftRole = subagentRolesDraft[role];
+              const roleDefaultInfo = subagentModelsState?.roleDefaults?.[role];
+              const defaultThinking =
+                roleDefaultInfo !== undefined
+                  ? roleDefaultInfo.defaultThinkingLevel
+                  : roleMeta.fallbackDefaultThinking;
+              const fallbackModelSource =
+                roleDefaultInfo?.fallbackModelSource ?? roleMeta.fallbackModelSource;
+              const wsOverride = subagentModelsState?.workspaceOverride?.[role];
+              const hasWsOverride = Boolean(
+                wsOverride && (wsOverride.model !== undefined || wsOverride.thinkingLevel !== undefined)
+              );
+              const modelSelectId = `${subagentRoleFieldPrefix}-${role}-model`;
+              const thinkingSelectId = `${subagentRoleFieldPrefix}-${role}-thinking`;
+              const savedCustomModel =
+                draftRole.model.trim() !== '' && !availableModelKeySet.has(draftRole.model)
+                  ? draftRole.model
+                  : null;
+              const defaultModelOptionText =
+                fallbackModelSource === 'qa_enhance_or_main'
+                  ? '跟随默认（质检增强 / 主模型）'
+                  : '跟随默认（主模型）';
+              const defaultThinkingOptionText = defaultThinking
+                ? `跟随默认（当前：${defaultThinking}）`
+                : '跟随默认（当前：角色默认）';
+              const isLocalMtTranslator =
+                role === 'translator' && translatorConfig?.effective.mode === 'local_mt';
+
+              return (
+                <div
+                  key={role}
+                  className="space-y-2.5 rounded-2xl border border-line bg-sheet/65 p-3"
+                >
+                  <div className="space-y-0.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <span className="text-xs font-semibold text-ink">{roleMeta.title}</span>
+                        <code className="rounded bg-well px-1.5 py-0.5 font-mono text-[10.5px] text-ink-3">
+                          {role}
+                        </code>
+                        {isLocalMtTranslator && (
+                          <span className="rounded-full border border-line bg-well px-2 py-0.5 text-[10.5px] text-ink-2">
+                            当前本地 MT 生效
+                          </span>
+                        )}
+                      </div>
+                      {hasWsOverride && (
+                        <span
+                          className="rounded-full border border-string/35 bg-string-soft px-2 py-0.5 text-[10.5px] font-medium text-string-ink"
+                          title={`由 papercup.toml [vn.subagents.${role}] 覆写`}
+                        >
+                          papercup.toml 覆写
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] leading-4 text-ink-3">{roleMeta.description}</p>
+                  </div>
+
+                  <div className="grid gap-2.5 sm:grid-cols-[minmax(0,1.45fr)_minmax(0,1fr)]">
+                    <div className="space-y-1">
+                      <label htmlFor={modelSelectId} className="block text-[11px] font-medium text-ink-2">
+                        模型
+                      </label>
+                      <select
+                        id={modelSelectId}
+                        name={`subagentModel_${role}`}
+                        value={draftRole.model}
+                        disabled={savingSubagentModels || busy}
+                        aria-label={`${roleMeta.title}模型`}
+                        onChange={(e) => handleSubagentRoleChange(role, { model: e.target.value })}
+                        className="w-full rounded-xl border border-field bg-well px-2.5 py-1.5 text-xs text-ink outline-none focus:border-string disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <option value="">{defaultModelOptionText}</option>
+                        {savedCustomModel && (
+                          <option value={savedCustomModel}>当前已保存：{savedCustomModel}</option>
+                        )}
+                        {groupedAvailableModels.map((group) => (
+                          <optgroup key={group.provider} label={group.provider}>
+                            {group.models.map((m) => (
+                              <option key={m.key} value={m.key}>
+                                {m.name && m.name !== m.id ? `${m.name} (${m.id})` : m.id}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label htmlFor={thinkingSelectId} className="block text-[11px] font-medium text-ink-2">
+                        思考强度
+                      </label>
+                      <select
+                        id={thinkingSelectId}
+                        name={`subagentThinking_${role}`}
+                        value={draftRole.thinkingLevel}
+                        disabled={savingSubagentModels || busy}
+                        aria-label={`${roleMeta.title}思考强度`}
+                        onChange={(e) =>
+                          handleSubagentRoleChange(role, {
+                            thinkingLevel: e.target.value as SubagentThinkingPreference,
+                          })
+                        }
+                        className="w-full rounded-xl border border-field bg-well px-2.5 py-1.5 text-xs text-ink outline-none focus:border-string disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        <option value="default">{defaultThinkingOptionText}</option>
+                        {SUBAGENT_THINKING_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </div>
+
+                  {hasWsOverride && wsOverride && (
+                    <p className="rounded-lg border border-line bg-well/65 px-2.5 py-1.5 font-mono text-[11px] text-ink-2">
+                      工作区生效值：
+                      {wsOverride.model !== undefined
+                        ? `模型 ${wsOverride.model || '默认'}`
+                        : '模型未覆写'}
+                      {' · '}
+                      {wsOverride.thinkingLevel !== undefined
+                        ? `思考 ${wsOverride.thinkingLevel}`
+                        : '思考未覆写'}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {qaEnhanceAvailableModels.length === 0 && (
+            <p className="text-[11px] leading-4 text-ink-3">
+              尚未检测到可用云端模型列表；配置 API Key 后即可在此自由挑选各角色模型，思考强度仍可随时单独设置。
+            </p>
+          )}
+
+          {subagentModelsError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs text-danger"
+            >
+              <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{subagentModelsError}</span>
+            </div>
+          )}
+
+          {subagentModelsMessage && !subagentModelsError && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs text-ok"
+            >
+              <Check className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+              <span>{subagentModelsMessage}</span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={
+                savingSubagentModels ||
+                busy ||
+                (countCustomizedSubagentRoles(subagentRolesDraft) === 0 &&
+                  countCustomizedSubagentRoles(subagentModelsState?.global?.roles) === 0)
+              }
+              onClick={() => void handleResetSubagentModels()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-line-strong bg-sheet px-3 py-2 text-xs font-medium text-ink-2 transition-colors hover:border-string hover:text-ink disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              <RotateCcw className="size-3.5" aria-hidden="true" />
+              <span>恢复全部默认</span>
+            </button>
+            <button
+              type="submit"
+              disabled={savingSubagentModels || busy}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-string px-4 py-2 text-xs font-medium text-on-string transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+            >
+              {savingSubagentModels && <progress className="pc-spinner text-on-string" aria-hidden="true" />}
+              <span>{savingSubagentModels ? '保存中…' : '保存子 Agent 配置'}</span>
             </button>
           </div>
         </form>

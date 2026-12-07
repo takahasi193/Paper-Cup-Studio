@@ -169,7 +169,7 @@ export function isProtectedGameFontRel(relPosix: string): boolean {
 }
 
 const PROTECTED_GAME_ARCHIVE_EXT_RE =
-  /\.(?:xp3|rpa|nsa|pac|arc|pck|cpk|int|ypf|mpk|gar|sar|asar|pak|pfs)$/i;
+  /\.(?:(?:pfs|xp3|arc)(?:\.\d{3})?|rpa|nsa|pac|pck|cpk|int|ypf|mpk|gar|sar|asar|pak)$/i;
 
 export function isProtectedGameArchiveRel(relPosix: string): boolean {
   const clean = relPosix.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
@@ -1618,7 +1618,7 @@ export function createGuardedBuiltinToolDefinitions(
             if (secretReason) return `Security guard: ${secretReason}`;
             const hostReason = detectBlockedHostMutationCommand(cmd, cwd);
             if (hostReason) return `Security guard: ${hostReason}`;
-            const hostSearchReason = detectBlockedHostSearchCommand(cmd, cwd);
+            const hostSearchReason = detectBlockedHostSearchCommand(cmd, cwd, { skillReadRoots });
             if (hostSearchReason) return `Security guard: ${hostSearchReason}`;
             const heredocReason = detectBlockedBashHeredocCommand(cmd);
             if (heredocReason) return `Security guard: ${heredocReason}`;

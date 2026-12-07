@@ -166,6 +166,35 @@ export const SMOKE_HARNESS_ERROR_RULES = new Set([
   'capture.env_black_screen',
 ]);
 
+export const UNTRANSLATED_UI_VISION_DEFECT_KINDS = new Set([
+  'untranslated_ui',
+  'untranslated_ui_title',
+  'untranslated_ui_config',
+]);
+
+export function isUntranslatedUiVisionDefectKind(kind: unknown): boolean {
+  if (typeof kind !== 'string') return false;
+  return UNTRANSLATED_UI_VISION_DEFECT_KINDS.has(kind.trim().toLowerCase());
+}
+
+export function isUntranslatedUiVisionFinding(
+  finding: Pick<SmokeFinding, 'ruleId' | 'severity' | 'evidence'>
+): boolean {
+  if (finding.ruleId !== 'vision.defect') return false;
+  const kind =
+    finding.evidence && typeof finding.evidence === 'object'
+      ? (finding.evidence as Record<string, unknown>).kind
+      : undefined;
+  return isUntranslatedUiVisionDefectKind(kind);
+}
+
+export function isUntranslatedUiOnlyErrors(
+  findings: ReadonlyArray<Pick<SmokeFinding, 'ruleId' | 'severity' | 'evidence'>>
+): boolean {
+  const errors = findings.filter((f) => f.severity === 'error');
+  return errors.length > 0 && errors.every((f) => isUntranslatedUiVisionFinding(f));
+}
+
 let smokeRunSeq = 0;
 
 export function isHarnessOnlyErrors(errorRules: readonly string[]): boolean {
@@ -1192,6 +1221,15 @@ export function prepareSmokeSandbox(
   const wsPaths = resolveWorkspacePaths(ws);
   const absManifest = path.isAbsolute(patchManifestPath) ? path.resolve(patchManifestPath) : path.resolve(ws, patchManifestPath);
   if (isSymlinkPath(absManifest) || !fs.existsSync(absManifest) || !fs.statSync(absManifest).isFile()) {
+    const normalizedPath = patchManifestPath.replace(/\\/g, '/').toLowerCase();
+    const isEphemeralProbe =
+      /(?:^|\/)\.papercup\/tmp\/smoke\/live-probe-[^/]+(?:\/|$)/i.test(normalizedPath) ||
+      isPreTranslateProbeManifestPath(ws, absManifest);
+    if (isEphemeralProbe) {
+      throw new SmokeError(
+        `补丁清单不存在：${patchManifestPath}（该路径为 .papercup/tmp/smoke/live-probe-* 等临时探针清单，会在会话 start/stop 时自动清理；请勿手动传入临时探针路径，请改传 preTranslateProbe=true 或持久化的补丁清单路径）。`
+      );
+    }
     throw new SmokeError(`补丁清单不存在：${patchManifestPath}`);
   }
   const rawManifest = fs.readFileSync(absManifest);
@@ -1296,8 +1334,35 @@ export function prepareSmokeSandbox(
       }
       const overlaid = overlaySingleFileIntoSandbox(sandboxDir, srcArt, iRel);
       if (art.action === 'replace' && !overlaid.existedBefore) {
+        let suggestedRel: string | null = null;
+        const exeDirPosix = toPosix(path.posix.dirname(chosenExeRel));
+        const candPrefixes: string[] = [];
+        if (exeDirPosix && exeDirPosix !== '.') {
+          candPrefixes.push(exeDirPosix, `${exeDirPosix}/data`);
+        }
+        try {
+          for (const ent of fs.readdirSync(sandboxDir, { withFileTypes: true })) {
+            if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+            candPrefixes.push(ent.name, `${ent.name}/data`);
+          }
+        } catch {
+          // ignore scan error
+        }
+        const matchedTargets = new Set<string>();
+        for (const pref of new Set(candPrefixes)) {
+          const candRel = `${pref}/${iRel}`.replace(/\/+/g, '/');
+          const candAbs = path.join(sandboxDir, ...candRel.split('/'));
+          if (!isSymlinkPath(candAbs) && fs.existsSync(candAbs) && fs.statSync(candAbs).isFile()) {
+            matchedTargets.add(candRel);
+          }
+        }
+        if (matchedTargets.size === 1) {
+          suggestedRel = Array.from(matchedTargets)[0];
+        }
         throw new SmokeError(
-          `补丁清单产物「${iRel}」标记为 replace，但隔离沙箱中不存在同名原文件（游戏主程序位于 ${chosenExeRel}）；请核对 install_rel 是否缺少或多余游戏子目录前缀。`
+          `补丁清单产物「${iRel}」标记为 replace，但隔离沙箱中不存在同名原文件（游戏主程序位于 ${chosenExeRel}）；请核对 install_rel 是否缺少或多余游戏子目录前缀${
+            suggestedRel ? `（检测到同名原文件位于「${suggestedRel}」，请修正适配器 install_rel 前缀）` : ''
+          }；若目标文件原本位于封包内部而非磁盘散文件，使用散文件覆盖时请将其 action 设为 "add"。`
         );
       }
       if (art.action === 'replace' && art.kind === 'replace_archive' && overlaid.existedBefore) {
@@ -1329,7 +1394,11 @@ export function prepareSmokeSandbox(
     );
     if (bundledProxyArt) {
       usedProxyDll = path.posix.basename(toPosix(bundledProxyArt.install_rel));
-    } else if (manifest.hook?.needed && manifest.hook.mode !== 'none') {
+    } else if (
+      manifest.hook?.needed &&
+      manifest.hook.mode !== 'none' &&
+      manifest.hook.mode !== 'locale_emulator'
+    ) {
       const patchConfig = loadWorkspacePatchConfig(ws);
       const absChosenExe = path.join(ws, ...chosenExeRel.split('/'));
       const proxyDllName = manifest.hook.proxy_dll ?? chooseProxyDllName(absChosenExe, patchConfig.proxyDll);
@@ -3572,10 +3641,25 @@ namespace PaperCupSmoke {
       return false;
     }
 
+    private static bool HasConfirmTitle(string s) {
+      if (string.IsNullOrEmpty(s)) return false;
+      string low = s.ToLowerInvariant();
+      string[] keys = new string[] {
+        "confirm", "confirmation", "question", "notice", "information", "info", "setup", "config",
+        "\u78ba\u8a8d", "\u8cea\u554f", "\u304a\u77e5\u3089\u305b", "\u6ce8\u610f", "\u8a2d\u5b9a",
+        "\u786e\u8ba4", "\u63d0\u793a", "\u8be2\u95ee", "\u8bbe\u7f6e"
+      };
+      for (int i = 0; i < keys.Length; i++) {
+        if (low.IndexOf(keys[i], StringComparison.Ordinal) >= 0) return true;
+      }
+      return false;
+    }
+
     public static bool IsErrorDialog(IntPtr hwnd, string title, string text) {
       if (HasErrorKeyword(title) || HasErrorKeyword(text)) return true;
       if (string.IsNullOrWhiteSpace(text)) return false;
       bool hasConfigControl = false;
+      int pushBtnCount = 0;
       EnumChildWindows(hwnd, (child, l) => {
         var sbCls = new StringBuilder(128);
         GetClassNameW(child, sbCls, sbCls.Capacity);
@@ -3598,10 +3682,16 @@ namespace PaperCupSmoke {
             hasConfigControl = true;
             return false;
           }
+          pushBtnCount++;
         }
         return true;
       }, IntPtr.Zero);
-      return !hasConfigControl;
+      if (hasConfigControl) return false;
+      // Normal interactive confirmation dialogs (e.g. Yes/No, OK/Cancel, Japanese confirm U+78BA U+8A8D prompts without error keywords)
+      // must NOT be misclassified as fatal error dialogs.
+      if (pushBtnCount >= 2) return false;
+      if (HasConfirmTitle(title)) return false;
+      return true;
     }
 
     public static bool IsBitmapUniformColor(Bitmap bmp) {
@@ -5218,8 +5308,8 @@ try {
     foreach ($procExeName in $observedProcessNames) {
       if ([string]::IsNullOrWhiteSpace($procExeName)) { continue }
       if (($null -ne $ps -and $ps.Count -ge 1 -and ([string]$ps[0].Value -ieq $procExeName)) -or
-          ($null -ne $ps -and $ps.Count -ge 11 -and ([string]$ps[10].Value -like "*$procExeName*")) -or
-          ($null -ne $evt.Message -and $evt.Message -like "*$procExeName*")) {
+          ($null -ne $ps -and $ps.Count -ge 11 -and (([string]$ps[10].Value).IndexOf($procExeName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)) -or
+          ($null -ne $evt.Message -and (([string]$evt.Message).IndexOf($procExeName, [System.StringComparison]::OrdinalIgnoreCase) -ge 0))) {
         $hit = $true
         break
       }
@@ -6603,7 +6693,8 @@ export function prepareBuiltinRpgMakerPreTranslateProbe(
     });
 
     const emptyMemory: ProjectMemory = { glossary: {}, persona: {}, lessons: [], personaErrors: [] };
-    const built = buildRpgMakerPatchBundle(ws, profile, emptyMemory, {
+    const probeProfile: LocalizationProfile = { ...profile, maxLenRatio: 0, maxLenAbs: 0 };
+    const built = buildRpgMakerPatchBundle(ws, probeProfile, emptyMemory, {
       dest: patchDir,
       overrideRows,
       skipLastPatchMeta: true,
@@ -6936,7 +7027,8 @@ async function preparePreTranslateProbeOverlay(
       );
     } else {
       const permissiveMem: ProjectMemory = { glossary: {}, persona: {}, lessons: [], personaErrors: [] };
-      applyResults(ws, applyRoot, mutRows, profile, permissiveMem, track, {
+      const probeProfile: LocalizationProfile = { ...profile, maxLenRatio: 0, maxLenAbs: 0 };
+      applyResults(ws, applyRoot, mutRows, probeProfile, permissiveMem, track, {
         allowPartial: true,
         encoding: resolved.targetEncoding,
         controlPattern,
@@ -7657,9 +7749,10 @@ export async function runSmokeTest(
     const usedProxyDll = sandbox.mode === 'manifest' ? sandbox.usedProxyDll : probePrep?.usedProxyDll;
     const leProcPath = cfgState.tools.localeEmulator.leProcPath;
     const manifestHook = sandbox.mode === 'manifest' ? sandbox.manifest.hook : probePrep?.hook;
-    const defaultUseLe = usedProxyDll ? false : Boolean(manifestHook?.needed);
+    const canUseLeForArch = sandbox.exeArch !== 'x64';
+    const defaultUseLe = usedProxyDll || !canUseLeForArch ? false : Boolean(manifestHook?.needed);
     const leRequested = Boolean(
-      leProcPath && (options.useLocaleEmulator ?? defaultUseLe)
+      leProcPath && canUseLeForArch && (options.useLocaleEmulator ?? defaultUseLe)
     );
     const leTargetCodepage = manifestHook?.codepage ?? null;
     const leProfileGuid =
@@ -7910,30 +8003,39 @@ export async function runSmokeTest(
     });
 
     try {
-      const bundledFonts = scanWorkspaceBundledFonts(ws, profile.targetLang);
-      const unpatchedMissingFonts = bundledFonts.filter((f) => f.needsPatch && !f.alreadyPatched);
-      if (unpatchedMissingFonts.length > 0) {
-        const details = unpatchedMissingFonts
-          .slice(0, 3)
-          .map(
-            (f) =>
-              `${f.relPath}（缺 ${f.probeMissingCount}/${f.probeTotalCount} 字，如 ${f.missingSamples.slice(0, 6).join('')}）`
-          )
-          .join('；');
-        evaluated.findings.push({
-          ruleId: 'font.missing_glyphs',
-          severity: 'warning',
-          message: `检测到游戏内嵌字体缺少目标语言字形（尚未经 reverser 调用 vn_patch_font 修补）：${details}。`,
-          evidence: {
-            fonts: unpatchedMissingFonts.map((f) => ({
-              relPath: f.relPath,
-              familyName: f.familyName,
-              probeMissingCount: f.probeMissingCount,
-              probeTotalCount: f.probeTotalCount,
-              missingSamples: f.missingSamples,
-            })),
-          },
-        });
+      const patchedFontManifest = loadPatchedFontManifest(ws);
+      const hasSubsetFallback = Boolean(
+        patchedFontManifest?.entries?.some((e) => e.mode === 'subset')
+      );
+      if (!hasSubsetFallback) {
+        const bundledFonts = scanWorkspaceBundledFonts(ws, profile.targetLang);
+        const unpatchedMissingFonts = bundledFonts.filter(
+          (f) => f.needsPatch && !f.alreadyPatched && f.cssReferenced !== false
+        );
+        if (unpatchedMissingFonts.length > 0) {
+          const details = unpatchedMissingFonts
+            .slice(0, 3)
+            .map(
+              (f) =>
+                `${f.relPath}（缺 ${f.probeMissingCount}/${f.probeTotalCount} 字，如 ${f.missingSamples.slice(0, 6).join('')}）`
+            )
+            .join('；');
+          evaluated.findings.push({
+            ruleId: 'font.missing_glyphs',
+            severity: 'warning',
+            message: `[scope: static_font_file_scan_only] 检测到可能被引用的内嵌字体缺少目标语言探针字形：${details}（如已通过 CSS 回退链或子集字体覆盖，以真机截图为准）。`,
+            evidence: {
+              fonts: unpatchedMissingFonts.map((f) => ({
+                relPath: f.relPath,
+                familyName: f.familyName,
+                cssReferenced: f.cssReferenced ?? null,
+                probeMissingCount: f.probeMissingCount,
+                probeTotalCount: f.probeTotalCount,
+                missingSamples: f.missingSamples,
+              })),
+            },
+          });
+        }
       }
     } catch {
       // Best-effort font coverage scan

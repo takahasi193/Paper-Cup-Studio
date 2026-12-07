@@ -140,13 +140,41 @@ export function sha256Hex(data: Buffer | string): string {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
+const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
+
+export function hashFileSha256(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
+    let offset = 0;
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, offset);
+      if (n <= 0) break;
+      hash.update(n === buf.length ? buf : buf.subarray(0, n));
+      offset += n;
+    }
+    return hash.digest('hex');
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export function adler32Update(prev: number, data: Buffer): number {
   const MOD = 65521;
+  const NMAX = 3800; // Fits safely in signed 32-bit int without overflow
   let s1 = prev & 0xffff;
   let s2 = (prev >>> 16) & 0xffff;
-  for (let i = 0; i < data.length; i++) {
-    s1 = (s1 + data[i]) % MOD;
-    s2 = (s2 + s1) % MOD;
+  let i = 0;
+  const len = data.length;
+  while (i < len) {
+    const end = Math.min(i + NMAX, len);
+    for (; i < end; i++) {
+      s1 += data[i];
+      s2 += s1;
+    }
+    s1 %= MOD;
+    s2 %= MOD;
   }
   return ((s2 << 16) | s1) >>> 0;
 }
@@ -184,6 +212,34 @@ export function staysInside(root: string, name: string): string {
   return dest;
 }
 
+interface FlatFileEntry {
+  name: string;
+  abs: string;
+  size: number;
+}
+
+function collectFileEntriesFlat(root: string, ignoreManifest: string): FlatFileEntry[] {
+  const found: FlatFileEntry[] = [];
+  function walk(dir: string) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (isSymlinkPath(full)) continue;
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith('.')) continue;
+        walk(full);
+      } else if (entry.isFile()) {
+        if (entry.name === ignoreManifest) continue;
+        const rel = path.relative(root, full).replace(/\\/g, '/');
+        const st = fs.statSync(full);
+        found.push({ name: rel, abs: full, size: st.size });
+      }
+    }
+  }
+  walk(root);
+  found.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return found;
+}
+
 function collectFilesFlat(root: string, ignoreManifest: string): Array<[string, Buffer]> {
   const found: Array<[string, Buffer]> = [];
   function walk(dir: string) {
@@ -210,6 +266,23 @@ export function atomicWriteWithBackup(dest: string, data: Buffer): void {
   const tmp = path.join(path.dirname(dest), `${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`);
   try {
     fs.writeFileSync(tmp, data);
+    if (fs.existsSync(dest)) {
+      const bak = dest + '.bak';
+      if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
+      fs.renameSync(dest, bak);
+    }
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+export function atomicCopyWithBackup(srcPath: string, dest: string): void {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = path.join(path.dirname(dest), `${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.copyFileSync(srcPath, tmp);
     if (fs.existsSync(dest)) {
       const bak = dest + '.bak';
       if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
@@ -721,15 +794,15 @@ export function unpackRpa(archivePath: string, destDir: string): string[] {
       total += data.length;
       filesMeta.push({ name, size: data.length, sha256: sha256Hex(data) });
     }
-    const raw = fs.readFileSync(archivePath);
+    const archiveSize = fs.statSync(archivePath).size;
     const manifest = {
       version: hdr.version,
       engine: 'renpy',
       key: hdr.key,
       index_offset: hdr.offset,
       source: realpathSafe(archivePath),
-      archive_sha256: sha256Hex(raw),
-      archive_size: raw.length,
+      archive_sha256: hashFileSha256(archivePath),
+      archive_size: archiveSize,
       files: filesMeta,
     };
     fs.writeFileSync(path.join(destDir, RPA_MANIFEST), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -761,9 +834,9 @@ export function repackRpa(sourceDir: string, destArchive: string): void {
   if (unchanged) {
     const original = String(manifest.source || '');
     if (original && !isSymlinkPath(original) && fs.existsSync(original)) {
-      const origBuf = fs.readFileSync(original);
-      if (origBuf.length === Number(manifest.archive_size) && sha256Hex(origBuf) === manifest.archive_sha256) {
-        atomicWriteWithBackup(destArchive, origBuf);
+      const origSize = fs.statSync(original).size;
+      if (origSize === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
+        atomicCopyWithBackup(original, destArchive);
         return;
       }
     }
@@ -966,19 +1039,6 @@ export function loadXp3Index(archivePath: string, offset: number, metaOut?: Xp3I
       if (segments.length === 0) {
         entries.push({ name: info.name, flags: info.flags, origSize: info.orig, packedSize: info.packed, segments: [], adler: adlerVal, directory: true });
       } else {
-        if (info.flags !== 0) {
-          let verified = false;
-          try {
-            const check = readXp3Segments(fd, segments, MAX_FILE_BYTES, false);
-            verified = adlerVal === null || check.adler === adlerVal;
-          } catch {
-            verified = false;
-          }
-          if (!verified) {
-            throw new ArchiveError(`受保护的 XP3 条目（加密或校验失败）：${info.name}`);
-          }
-          dummyProtectedTolerated++;
-        }
         entries.push({ name: info.name, flags: info.flags, origSize: info.orig, packedSize: info.packed, segments, adler: adlerVal, directory: false });
       }
       if (entries.length > MAX_ENTRIES) throw new ArchiveError('XP3 索引不合法');
@@ -986,6 +1046,36 @@ export function loadXp3Index(archivePath: string, offset: number, metaOut?: Xp3I
     if (!sawFile) throw new ArchiveError('XP3 索引缺少 File 块');
     if (entries.length === 0 && skippedDecoys > 0) {
       throw new ArchiveError('XP3 索引无有效条目（全部为非法路径或防提取诱饵）');
+    }
+    const flaggedEntries = entries.filter((e) => !e.directory && e.flags !== 0);
+    if (flaggedEntries.length > 0) {
+      const XP3_SAMPLE_MAX_COUNT = 8;
+      const XP3_SAMPLE_MAX_BYTES = 256 * 1024;
+      const nonEmptyFlagged = flaggedEntries.filter((e) => e.origSize > 0 && e.segments.length > 0);
+      const pool = nonEmptyFlagged.length > 0 ? nonEmptyFlagged : flaggedEntries;
+      const sortedBySize = [...pool].sort(
+        (a, b) =>
+          (a.adler !== null ? 0 : 1) - (b.adler !== null ? 0 : 1) ||
+          a.origSize - b.origSize ||
+          a.packedSize - b.packedSize
+      );
+      const smallCandidates = sortedBySize.filter(
+        (e) => e.origSize <= XP3_SAMPLE_MAX_BYTES && e.packedSize <= XP3_SAMPLE_MAX_BYTES
+      );
+      const sample = (smallCandidates.length > 0 ? smallCandidates : sortedBySize).slice(0, XP3_SAMPLE_MAX_COUNT);
+      for (const entry of sample) {
+        let verified = false;
+        try {
+          const check = readXp3Segments(fd, entry.segments, MAX_FILE_BYTES, false);
+          verified = entry.adler === null || check.adler === entry.adler;
+        } catch {
+          verified = false;
+        }
+        if (!verified) {
+          throw new ArchiveError(`受保护的 XP3 条目（加密或校验失败）：${entry.name}`);
+        }
+      }
+      dummyProtectedTolerated = flaggedEntries.length;
     }
     if (metaOut) {
       const warnings: string[] = [];
@@ -1052,14 +1142,13 @@ export function unpackXp3(archivePath: string, destDir: string): string[] {
       total += data.length;
       filesMeta.push({ name: entry.name, size: data.length, sha256: sha256Hex(data), verified: entry.adler !== null });
     }
-    const raw = fs.readFileSync(archivePath);
     const manifest = {
       version: parsed.version,
       engine: 'kirikiri',
       index_offset: parsed.indexOffset,
       source: realpathSafe(archivePath),
-      archive_sha256: sha256Hex(raw),
-      archive_size: raw.length,
+      archive_sha256: hashFileSha256(archivePath),
+      archive_size: st.size,
       files: filesMeta,
       directories,
       skipped_decoys: indexMeta.skippedDecoys,
@@ -1073,11 +1162,146 @@ export function unpackXp3(archivePath: string, destDir: string): string[] {
   }
 }
 
+const XP3_STREAM_CHUNK_BYTES = 256 * 1024;
+
+function writeAllSync(fd: number, buf: Buffer, length = buf.length, position: number | null = null): void {
+  let written = 0;
+  while (written < length) {
+    const pos = position === null ? null : position + written;
+    const n = fs.writeSync(fd, buf, written, length - written, pos);
+    if (n <= 0) {
+      throw new ArchiveError('XP3 写入失败（磁盘写入中断）');
+    }
+    written += n;
+  }
+}
+
+function mkXp3Chunk(magic: string, body: Buffer): Buffer {
+  const hdr = Buffer.alloc(12);
+  hdr.write(magic, 0, 4, 'latin1');
+  hdr.writeBigUInt64LE(BigInt(body.length), 4);
+  return Buffer.concat([hdr, body]);
+}
+
+function buildXp3FileChunk(
+  name: string,
+  entryOffset: bigint,
+  origLen: bigint,
+  packedLen: bigint,
+  adlerVal: number
+): Buffer {
+  const encodedName = Buffer.from(name.replace(/\//g, '\\'), 'utf16le');
+  const info = Buffer.alloc(22 + encodedName.length);
+  info.writeUInt32LE(0, 0);
+  info.writeBigUInt64LE(origLen, 4);
+  info.writeBigUInt64LE(packedLen, 12);
+  info.writeUInt16LE(encodedName.length / 2, 20);
+  encodedName.copy(info, 22);
+
+  const segm = Buffer.alloc(28);
+  segm.writeUInt32LE(0, 0);
+  segm.writeBigUInt64LE(entryOffset, 4);
+  segm.writeBigUInt64LE(origLen, 12);
+  segm.writeBigUInt64LE(packedLen, 20);
+
+  const adlr = Buffer.alloc(4);
+  adlr.writeUInt32LE(adlerVal >>> 0, 0);
+
+  return mkXp3Chunk('File', Buffer.concat([mkXp3Chunk('info', info), mkXp3Chunk('segm', segm), mkXp3Chunk('adlr', adlr)]));
+}
+
+function buildXp3Header(indexOffset: bigint, extra: boolean): Buffer {
+  if (extra) {
+    const headerBuf = Buffer.alloc(40);
+    XP3_MAGIC.copy(headerBuf, 0);
+    headerBuf.writeBigUInt64LE(0x17n, 11);
+    headerBuf.writeUInt32LE(1, 19);
+    headerBuf.writeUInt32LE(0x80, 23);
+    headerBuf.writeBigUInt64LE(indexOffset, 32);
+    return headerBuf;
+  }
+  const headerBuf = Buffer.alloc(19);
+  XP3_MAGIC.copy(headerBuf, 0);
+  headerBuf.writeBigUInt64LE(indexOffset, 11);
+  return headerBuf;
+}
+
+function writeXp3ArchiveStreaming(entries: FlatFileEntry[], destArchive: string, extra: boolean): void {
+  fs.mkdirSync(path.dirname(destArchive), { recursive: true });
+  const tmp = path.join(path.dirname(destArchive), `${path.basename(destArchive)}.${process.pid}.${Date.now()}.tmp`);
+  let outFd: number | null = null;
+  try {
+    outFd = fs.openSync(tmp, 'w');
+    const headerLen = extra ? 40 : 19;
+    writeAllSync(outFd, Buffer.alloc(headerLen));
+
+    let cursor = BigInt(headerLen);
+    const fileChunks: Buffer[] = [];
+    const copyBuf = Buffer.allocUnsafe(XP3_STREAM_CHUNK_BYTES);
+
+    for (const entry of entries) {
+      staysInside('.', entry.name);
+      const entryOffset = cursor;
+      let runningAdler = 1;
+      let actualLen = 0n;
+      const inFd = fs.openSync(entry.abs, 'r');
+      try {
+        while (true) {
+          const n = fs.readSync(inFd, copyBuf, 0, copyBuf.length, null);
+          if (n <= 0) break;
+          const slice = n === copyBuf.length ? copyBuf : copyBuf.subarray(0, n);
+          runningAdler = adler32Update(runningAdler, slice);
+          writeAllSync(outFd, slice, n);
+          actualLen += BigInt(n);
+        }
+      } finally {
+        fs.closeSync(inFd);
+      }
+
+      fileChunks.push(buildXp3FileChunk(entry.name, entryOffset, actualLen, actualLen, runningAdler));
+      cursor += actualLen;
+    }
+
+    const indexBody = Buffer.concat(fileChunks);
+    const indexPacked = zlib.deflateSync(indexBody);
+    const indexMeta = Buffer.alloc(17);
+    indexMeta[0] = 1;
+    indexMeta.writeBigUInt64LE(BigInt(indexPacked.length), 1);
+    indexMeta.writeBigUInt64LE(BigInt(indexBody.length), 9);
+
+    writeAllSync(outFd, indexMeta);
+    writeAllSync(outFd, indexPacked);
+
+    const headerBuf = buildXp3Header(cursor, extra);
+    writeAllSync(outFd, headerBuf, headerBuf.length, 0);
+
+    fs.closeSync(outFd);
+    outFd = null;
+
+    if (fs.existsSync(destArchive)) {
+      const bak = destArchive + '.bak';
+      if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
+      fs.renameSync(destArchive, bak);
+    }
+    fs.renameSync(tmp, destArchive);
+  } catch (err) {
+    if (outFd !== null) {
+      try {
+        fs.closeSync(outFd);
+      } catch {
+        // ignore close error
+      }
+    }
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
 export function repackXp3(sourceDir: string, destArchive: string): void {
   const manifestPath = path.join(sourceDir, XP3_MANIFEST);
   if (!fs.existsSync(manifestPath)) throw new ArchiveError('缺少有效的 XP3 清单');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
-  const files = collectFilesFlat(sourceDir, XP3_MANIFEST);
+  const entries = collectFileEntriesFlat(sourceDir, XP3_MANIFEST);
   const expectedFiles = Array.isArray(manifest.files) ? (manifest.files as Array<Record<string, unknown>>) : [];
   for (const item of expectedFiles) {
     const p = staysInside(sourceDir, String(item.name));
@@ -1085,64 +1309,41 @@ export function repackXp3(sourceDir: string, destArchive: string): void {
       throw new ArchiveError(`清单中的文件已缺失: ${item.name}`);
     }
   }
-  const actualMap = new Map(files);
+  const actualMap = new Map(entries.map((entry) => [entry.name, entry]));
   const unchanged =
-    expectedFiles.length === files.length &&
+    expectedFiles.length === entries.length &&
     expectedFiles.every((item) => {
-      const d = actualMap.get(String(item.name));
-      return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
+      const entry = actualMap.get(String(item.name));
+      return entry && entry.size === Number(item.size) && hashFileSha256(entry.abs) === item.sha256;
     });
   if (unchanged) {
     const original = String(manifest.source || '');
     if (original && !isSymlinkPath(original) && fs.existsSync(original)) {
-      const origBuf = fs.readFileSync(original);
-      if (origBuf.length === Number(manifest.archive_size) && sha256Hex(origBuf) === manifest.archive_sha256) {
-        atomicWriteWithBackup(destArchive, origBuf);
+      const origSize = fs.statSync(original).size;
+      if (origSize === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
+        atomicCopyWithBackup(original, destArchive);
         return;
       }
     }
   }
 
   const extra = String(manifest.version) === 'extra';
-  atomicWriteWithBackup(destArchive, buildXp3ArchiveBuffer(files, extra));
+  writeXp3ArchiveStreaming(entries, destArchive, extra);
 }
 
 function buildXp3ArchiveBuffer(files: Array<[string, Buffer]>, extra: boolean): Buffer {
   const headerLen = extra ? 40 : 19;
-  let cursor = headerLen;
+  let cursor = BigInt(headerLen);
   const payloads: Buffer[] = [];
   const fileChunks: Buffer[] = [];
-
-  const mkChunk = (magic: string, body: Buffer): Buffer => {
-    const hdr = Buffer.alloc(12);
-    hdr.write(magic, 0, 4, 'latin1');
-    hdr.writeBigUInt64LE(BigInt(body.length), 4);
-    return Buffer.concat([hdr, body]);
-  };
 
   for (const [name, data] of files) {
     staysInside('.', name);
     const packed = data;
-    const encodedName = Buffer.from(name.replace(/\//g, '\\'), 'utf16le');
-    const info = Buffer.alloc(22 + encodedName.length);
-    info.writeUInt32LE(0, 0);
-    info.writeBigUInt64LE(BigInt(data.length), 4);
-    info.writeBigUInt64LE(BigInt(packed.length), 12);
-    info.writeUInt16LE(encodedName.length / 2, 20);
-    encodedName.copy(info, 22);
-
-    const segm = Buffer.alloc(28);
-    segm.writeUInt32LE(0, 0);
-    segm.writeBigUInt64LE(BigInt(cursor), 4);
-    segm.writeBigUInt64LE(BigInt(data.length), 12);
-    segm.writeBigUInt64LE(BigInt(packed.length), 20);
-
-    const adlr = Buffer.alloc(4);
-    adlr.writeUInt32LE(adler32(data), 0);
-
-    fileChunks.push(mkChunk('File', Buffer.concat([mkChunk('info', info), mkChunk('segm', segm), mkChunk('adlr', adlr)])));
+    const len = BigInt(data.length);
+    fileChunks.push(buildXp3FileChunk(name, cursor, len, BigInt(packed.length), adler32(data)));
     payloads.push(packed);
-    cursor += packed.length;
+    cursor += BigInt(packed.length);
   }
 
   const indexBody = Buffer.concat(fileChunks);
@@ -1152,19 +1353,7 @@ function buildXp3ArchiveBuffer(files: Array<[string, Buffer]>, extra: boolean): 
   indexMeta.writeBigUInt64LE(BigInt(indexPacked.length), 1);
   indexMeta.writeBigUInt64LE(BigInt(indexBody.length), 9);
 
-  let headerBuf: Buffer;
-  if (extra) {
-    headerBuf = Buffer.alloc(40);
-    XP3_MAGIC.copy(headerBuf, 0);
-    headerBuf.writeBigUInt64LE(0x17n, 11);
-    headerBuf.writeUInt32LE(1, 19);
-    headerBuf.writeUInt32LE(0x80, 23);
-    headerBuf.writeBigUInt64LE(BigInt(cursor), 32);
-  } else {
-    headerBuf = Buffer.alloc(19);
-    XP3_MAGIC.copy(headerBuf, 0);
-    headerBuf.writeBigUInt64LE(BigInt(cursor), 11);
-  }
+  const headerBuf = buildXp3Header(cursor, extra);
   return Buffer.concat([headerBuf, ...payloads, indexMeta, indexPacked]);
 }
 
@@ -1404,14 +1593,14 @@ export function unpackPeZip(archivePath: string, destDir: string): string[] {
         extra: entry.extra.toString('hex'),
       });
     }
-    const raw = fs.readFileSync(archivePath);
+    const archiveSize = fs.statSync(archivePath).size;
     const manifest = {
       version: 'pe-zip',
       engine: idx.engine,
       zip_offset: idx.zipOffset,
       source: realpathSafe(archivePath),
-      archive_sha256: sha256Hex(raw),
-      archive_size: raw.length,
+      archive_sha256: hashFileSha256(archivePath),
+      archive_size: archiveSize,
       archive_comment: idx.comment.toString('hex'),
       files: filesMeta,
       directories,
@@ -1434,8 +1623,8 @@ export function repackPeZip(sourceDir: string, destArchive: string): void {
   if (realpathSafe(original) === realpathSafe(destArchive)) {
     throw new ArchiveError('拒绝覆盖原 PE+ZIP 封包');
   }
-  const origData = fs.readFileSync(original);
-  if (origData.length !== Number(manifest.archive_size) || sha256Hex(origData) !== manifest.archive_sha256) {
+  const origSize = fs.statSync(original).size;
+  if (origSize !== Number(manifest.archive_size) || hashFileSha256(original) !== manifest.archive_sha256) {
     throw new ArchiveError('原 PE+ZIP 封包已变化，拒绝使用它的 PE 前缀');
   }
   const files = collectFilesFlat(sourceDir, PEZIP_MANIFEST);
@@ -1454,13 +1643,28 @@ export function repackPeZip(sourceDir: string, destArchive: string): void {
       return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
     });
   if (unchanged) {
-    atomicWriteWithBackup(destArchive, origData);
+    atomicCopyWithBackup(original, destArchive);
     return;
   }
 
   const offset = Number(manifest.zip_offset);
-  if (!Number.isInteger(offset) || offset < 2 || offset > origData.length || origData.subarray(0, 2).toString('ascii') !== 'MZ') {
+  if (!Number.isInteger(offset) || offset < 2 || offset > origSize) {
     throw new ArchiveError('清单中的 PE 前缀偏移无效');
+  }
+  const pePrefix = Buffer.alloc(offset);
+  const origFd = fs.openSync(original, 'r');
+  try {
+    let readTotal = 0;
+    while (readTotal < offset) {
+      const n = fs.readSync(origFd, pePrefix, readTotal, offset - readTotal, readTotal);
+      if (n <= 0) break;
+      readTotal += n;
+    }
+    if (readTotal !== offset || pePrefix.subarray(0, 2).toString('ascii') !== 'MZ') {
+      throw new ArchiveError('清单中的 PE 前缀偏移无效');
+    }
+  } finally {
+    fs.closeSync(origFd);
   }
 
   const listed = expectedFiles.map((f) => String(f.name));
@@ -1538,7 +1742,7 @@ export function repackPeZip(sourceDir: string, destArchive: string): void {
   eocd.writeUInt32LE(localOffset, 16);
   eocd.writeUInt16LE(archiveComment.length, 20);
 
-  const combined = Buffer.concat([origData.subarray(0, offset), ...lfhChunks, cdBlob, eocd, archiveComment]);
+  const combined = Buffer.concat([pePrefix, ...lfhChunks, cdBlob, eocd, archiveComment]);
   atomicWriteWithBackup(destArchive, combined);
 }
 
@@ -1754,7 +1958,7 @@ export function unpackNsa(archivePath: string, destDir: string): string[] {
       } else if (entry.compression === 1) {
         data = decodeNsaSpb(raw, MAX_FILE_BYTES);
       } else {
-        throw new ArchiveError('暂不支持 NBZ (bzip2) 压缩条目；可通过 reverser 脚本解包。');
+        throw new ArchiveError('暂不支持 NBZ (bzip2) 压缩条目；可通过自定义逆向脚本解包。');
       }
       if (data.length > MAX_FILE_BYTES || total + data.length > MAX_TOTAL_BYTES) {
         throw new ArchiveError('解压体积超出上限');
@@ -1773,13 +1977,13 @@ export function unpackNsa(archivePath: string, destDir: string): string[] {
         compression: entry.compression,
       });
     }
-    const rawArchive = fs.readFileSync(archivePath);
+    const archiveSize = fs.statSync(archivePath).size;
     const manifest = {
       version: 'nsa',
       engine: 'nscripter',
       source: realpathSafe(archivePath),
-      archive_sha256: sha256Hex(rawArchive),
-      archive_size: rawArchive.length,
+      archive_sha256: hashFileSha256(archivePath),
+      archive_size: archiveSize,
       files: filesMeta,
     };
     fs.writeFileSync(path.join(destDir, NSA_MANIFEST), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
@@ -1811,9 +2015,9 @@ export function repackNsa(sourceDir: string, destArchive: string): void {
       return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
     });
   if (unchanged && original && !isSymlinkPath(original) && fs.existsSync(original)) {
-    const origData = fs.readFileSync(original);
-    if (origData.length === Number(manifest.archive_size) && sha256Hex(origData) === manifest.archive_sha256) {
-      atomicWriteWithBackup(destArchive, origData);
+    const origSize = fs.statSync(original).size;
+    if (origSize === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
+      atomicCopyWithBackup(original, destArchive);
       return;
     }
   }

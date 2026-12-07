@@ -9,6 +9,7 @@ import { AgentService, AgentEvent, AppError, type WorkspaceAgentRuntime } from '
 import { parseSlashCompactCommand } from '../agent/compaction.js';
 import { validateAndNormalizeImageAttachments } from '../agent/image-attachments.js';
 import type { QueuedMessageMode } from '../agent/message-queue.js';
+import { validateSubagentModelsPatchPayload } from '../vn/subagent-config.js';
 import { registerWorkbenchRoutes } from './workbench-routes.js';
 
 export function resolveRequestWorkspace(c: any): string | undefined {
@@ -583,6 +584,33 @@ export function createApiRouter(agentService: AgentService): Hono {
         return c.json({ error: 'Cannot update UI localize configuration while a turn is in progress.' }, 409);
       }
       const state = runtime.updateUiLocalizeConfig(body);
+      return c.json({ ok: true, ...state });
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400);
+    }
+  });
+
+  app.get('/api/config/subagents', (c) => {
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      return c.json(runtime.getSubagentModelsConfigState());
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 500);
+    }
+  });
+
+  app.post('/api/config/subagents', async (c) => {
+    const body = await c.req.json().catch(() => null);
+    const validated = validateSubagentModelsPatchPayload(body);
+    if (!validated.ok) {
+      return c.json({ error: validated.error }, 400);
+    }
+    try {
+      const runtime = resolveRequestRuntime(c, agentService);
+      if (runtime.isBusy()) {
+        return c.json({ error: 'Cannot update subagent configuration while a turn is in progress.' }, 409);
+      }
+      const state = runtime.updateSubagentModelsConfig(validated.patch);
       return c.json({ ok: true, ...state });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);

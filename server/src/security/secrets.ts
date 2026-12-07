@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const SAFE_ENV_TEMPLATE_NAMES = new Set([
   '.env.example',
@@ -188,10 +189,56 @@ export function getPapercupToolAllowlistDirs(homeDir?: string | null): string[] 
   return Array.from(dirs);
 }
 
+function readBoundCustomToolDirs(toolsDirs: readonly string[]): string[] {
+  const out = new Set<string>();
+  for (const toolsDir of toolsDirs) {
+    if (!toolsDir || isSymlinkLeaf(toolsDir)) continue;
+    const filePath = path.join(toolsDir, 'custom-bindings.json');
+    if (isSymlinkLeaf(filePath) || !fs.existsSync(filePath)) continue;
+    try {
+      const st = fs.statSync(filePath);
+      if (!st.isFile() || st.size > 4 * 1024 * 1024) continue;
+      const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+      const parsed = JSON.parse(raw);
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        Array.isArray(parsed) ||
+        parsed.schema !== 1 ||
+        !parsed.bindings ||
+        typeof parsed.bindings !== 'object' ||
+        Array.isArray(parsed.bindings)
+      ) {
+        continue;
+      }
+      for (const val of Object.values(parsed.bindings as Record<string, unknown>)) {
+        if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+        const dir = (val as Record<string, unknown>).dir;
+        if (typeof dir !== 'string' || !dir.trim()) continue;
+        const absDir = path.resolve(dir.trim());
+        // Never allowlist a filesystem root, symlink, or restricted secret path.
+        if (path.dirname(absDir) === absDir) continue;
+        if (isSymlinkLeaf(absDir)) continue;
+        if (isResolvedRestrictedSecretPath(absDir)) continue;
+        if (fs.existsSync(absDir) && fs.statSync(absDir).isDirectory()) {
+          out.add(absDir);
+        }
+      }
+    } catch {
+      // Ignore unreadable or malformed custom-bindings.json
+    }
+  }
+  return Array.from(out);
+}
+
 export function getSystemReadAllowlistDirs(homeDir?: string | null): string[] {
   const dirs = [...getSystemFontAllowlistDirs()];
-  for (const toolsDir of getPapercupToolAllowlistDirs(homeDir)) {
+  const toolsDirs = getPapercupToolAllowlistDirs(homeDir);
+  for (const toolsDir of toolsDirs) {
     dirs.push(toolsDir, path.join(path.dirname(toolsDir), 'adapters'));
+  }
+  for (const boundDir of readBoundCustomToolDirs(toolsDirs)) {
+    dirs.push(boundDir);
   }
   return Array.from(new Set(dirs.map((d) => path.resolve(d))));
 }
@@ -225,7 +272,9 @@ function isAllowlistedHostReadPath(resolvedAbs: string, homeDir?: string | null)
 }
 
 function isAllowlistedToolsPath(resolvedAbs: string, homeDir?: string | null): boolean {
-  return isInsideAllowlistDirs(resolvedAbs, getPapercupToolAllowlistDirs(homeDir));
+  const toolsDirs = getPapercupToolAllowlistDirs(homeDir);
+  const allowDirs = [...toolsDirs, ...readBoundCustomToolDirs(toolsDirs)];
+  return isInsideAllowlistDirs(resolvedAbs, allowDirs);
 }
 
 export function isRestrictedSecretPath(rawPath: string, cwd: string): boolean {
@@ -673,7 +722,7 @@ function tokenizeShellSegment(seg: string): string[] {
       quote = ch;
       continue;
     }
-    if (/\s/.test(ch)) {
+    if (/[ \t\r\n]/.test(ch)) {
       if (cur) {
         out.push(cur);
         cur = '';
@@ -1519,6 +1568,15 @@ function visitShellCommandRecursive(
         rawEffectiveCwd = expanded;
         effectiveCwd = normalizeShellPath(expanded, effectiveCwd);
       }
+      const cdHit = visitor({
+        cmdTok,
+        cmdName,
+        args,
+        expandedArgs,
+        effectiveCwd,
+        rawEffectiveCwd,
+      });
+      if (cdHit) return cdHit;
       continue;
     }
 
@@ -1789,12 +1847,60 @@ function collectScriptVariableAssignments(code: string): Map<string, string[]> {
 
   for (const stmt of splitTopLevelStatements(code)) {
     const m = /^(?:(?:const|let|var)\s+)?(\$?[A-Za-z_][A-Za-z0-9_]*)\s*=([^=>][\s\S]*)$/.exec(stmt);
-    if (!m) continue;
-    const rawName = m[1];
-    const rhs = m[2].trim();
-    addBinding(rawName, rhs);
-    if (rawName.startsWith('$')) {
-      addBinding(rawName.slice(1), rhs);
+    if (m) {
+      const rawName = m[1];
+      const rhs = m[2].trim();
+      addBinding(rawName, rhs);
+      if (rawName.startsWith('$')) {
+        addBinding(rawName.slice(1), rhs);
+      }
+      continue;
+    }
+    // Bind Python `for var in expr:` and JS `for (const var of expr)` loop targets using
+    // quote/bracket-aware delimiters so Windows drive colons (`C:/...`) or parens inside
+    // string literals (e.g. `Program Files (x86)`) never truncate the iterable expression.
+    const pyForHead = /^for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+/.exec(stmt);
+    if (pyForHead) {
+      const maskedStmt = maskStringLiterals(stmt);
+      let colonIdx = -1;
+      let pDepth = 0;
+      let bDepth = 0;
+      let cDepth = 0;
+      for (let i = pyForHead[0].length; i < maskedStmt.length; i++) {
+        const ch = maskedStmt[i];
+        if (ch === '(') pDepth++;
+        else if (ch === ')' && pDepth > 0) pDepth--;
+        else if (ch === '[') bDepth++;
+        else if (ch === ']' && bDepth > 0) bDepth--;
+        else if (ch === '{') cDepth++;
+        else if (ch === '}' && cDepth > 0) cDepth--;
+        else if (ch === ':' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+          colonIdx = i;
+          break;
+        }
+      }
+      if (colonIdx > pyForHead[0].length) {
+        const iterExpr = stmt.slice(pyForHead[0].length, colonIdx).trim();
+        addBinding(pyForHead[1], iterExpr);
+        const bodyTail = stmt.slice(colonIdx + 1).trim();
+        if (bodyTail) {
+          const inlineAssign = /^(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=([^=>][\s\S]*)$/.exec(bodyTail);
+          if (inlineAssign) addBinding(inlineAssign[1], inlineAssign[2].trim());
+        }
+      }
+      continue;
+    }
+    const jsForHead = /^for\s*\(/.exec(stmt);
+    if (jsForHead) {
+      const openIdx = jsForHead[0].length - 1;
+      const closeIdx = findMatchingParenEnd(stmt, openIdx);
+      if (closeIdx > openIdx) {
+        const header = stmt.slice(openIdx + 1, closeIdx).trim();
+        const ofMatch = /^(?:(?:const|let|var)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s+of\s+([\s\S]+)$/.exec(header);
+        if (ofMatch) {
+          addBinding(ofMatch[1], ofMatch[2].trim());
+        }
+      }
     }
   }
 
@@ -2034,15 +2140,21 @@ function findExternalPathInScriptExpression(
       let inner = tok.slice(qIdx + 1, -1);
       if (!isRaw) inner = inner.replace(/\\\\/g, '\\');
       const cand = inner.trim();
-      if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand) && isExternalLiteralCandidate(cand, baseCwd, effectiveCwd)) {
+      if (
+        !isLikelyRegexOrEscapeLiteral(cand) &&
+        /(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand) &&
+        isExternalLiteralCandidate(cand, baseCwd, effectiveCwd)
+      ) {
         return cand;
       }
     }
 
     // Unquoted PowerShell path tokens (e.g. `..\outside.txt`, `~`, `C:\outside`)
-    if (isPowerShell && !/['"`()]/.test(cur) && !cur.startsWith('$')) {
+    if (isPowerShell && !/['"`()]/.test(cur) && !cur.startsWith('$') && !isLikelyRegexOrEscapeLiteral(cur)) {
       if (
-        /^(?:[A-Za-z]:[\\/]|\\\\[^\\]|~(?:$|[\\/])|\.\.(?:$|[\\/]))/.test(cur) &&
+        (hasValidDriveLetterPath(cur) ||
+          looksLikeWindowsUncPath(cur) ||
+          /^(?:~(?:$|[\\/])|\.\.(?:$|[\\/]))/.test(cur)) &&
         isExternalLiteralCandidate(cur, baseCwd, effectiveCwd)
       ) {
         return cur;
@@ -2431,7 +2543,7 @@ export function detectProcessControlInScriptContent(
       if (/^@?(?:start|kill|mklink)\b/i.test(trimmed)) {
         return 'Launching executables or terminating processes inside batch script is prohibited.';
       }
-      const exeMatches = trimmed.match(/[^\s"';&|]+\.(?:bat|cmd|exe|msi|vbs)\b/gi) ?? [];
+      const exeMatches = trimmed.match(/[^ \t\r\n"';&|]+\.(?:bat|cmd|exe|msi|vbs)\b/gi) ?? [];
       for (const m of exeMatches) {
         const base = cmdBasename(m);
         if (/\.(?:bat|cmd|msi|vbs)$/i.test(base) || !SAFE_CLI_BASENAMES.has(base)) {
@@ -2662,15 +2774,379 @@ function resolveStaticHostExprPaths(
   return segs.map((s) => normalizeShellPath(s, effectiveCwd));
 }
 
+export interface HostSearchGuardOptions {
+  hostRepoRoot?: string | null;
+  skillReadRoots?: readonly string[];
+}
+
+const HOST_REPO_PROTECTED_REL_DIRS = [
+  'server/src',
+  'server/dist',
+  'server/tests',
+  'server/bench',
+  'server/native',
+  'web/src',
+  'web/tests',
+  'web/dist',
+  'scripts',
+  'change',
+  '.github',
+] as const;
+
+const HOST_REPO_PROTECTED_REL_FILES = [
+  'package.json',
+  'TODO.md',
+  'AGENTS.md',
+  'CODEX_HANDOFF.md',
+  'server/package.json',
+  'server/tsconfig.json',
+  'web/package.json',
+] as const;
+
+interface HostRepoGuardContext {
+  repoRoot: string;
+  allowRoots: string[];
+  protectedDirs: string[];
+  protectedFiles: Set<string>;
+  searchAncestorDirs: Set<string>;
+}
+
 /**
- * Scan script file or inline script content for host process enumeration (Win32_Process / wmic process)
- * or out-of-workspace directory traversal (os.walk / Path.rglob / Get-ChildItem).
+ * Resolve Paper Cup's own host repository root (from this module's location unless overridden).
+ */
+export function resolveHostPaperCupRepoRoot(override?: string | null): string | null {
+  if (override === null) return null;
+  if (typeof override === 'string' && override.trim()) {
+    return realpathOrResolve(path.resolve(override.trim()));
+  }
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [path.resolve(here, '..', '..', '..'), path.resolve(here, '..', '..')];
+  for (const cand of candidates) {
+    try {
+      const hasServerPkg = fs.existsSync(path.join(cand, 'server', 'package.json'));
+      const hasServerCode =
+        fs.existsSync(path.join(cand, 'server', 'src')) || fs.existsSync(path.join(cand, 'server', 'dist'));
+      if (hasServerPkg && hasServerCode) {
+        return realpathOrResolve(cand);
+      }
+    } catch {
+      // ignore unreadable candidate
+    }
+  }
+  return null;
+}
+
+function getDefaultHostRepoAllowRoots(hostRepoRoot: string): string[] {
+  const roots: string[] = [];
+  const addIfRealDir = (dir: string) => {
+    try {
+      if (isSymlinkLeaf(dir)) return;
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        roots.push(realpathOrResolve(dir));
+      }
+    } catch {
+      // ignore unreadable directory
+    }
+  };
+  addIfRealDir(path.join(hostRepoRoot, 'adapters'));
+  addIfRealDir(path.join(hostRepoRoot, 'skills'));
+  for (const subagentsRel of ['server/src/subagents', 'server/dist/subagents']) {
+    const subDir = path.join(hostRepoRoot, subagentsRel);
+    try {
+      if (isSymlinkLeaf(subDir) || !fs.existsSync(subDir) || !fs.statSync(subDir).isDirectory()) continue;
+      for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+        const skillDir = path.join(subDir, ent.name);
+        if (isSymlinkLeaf(skillDir)) continue;
+        if (fs.existsSync(path.join(skillDir, 'SKILL.md'))) {
+          addIfRealDir(skillDir);
+        }
+      }
+    } catch {
+      // ignore unreadable subagents dir
+    }
+  }
+  return roots;
+}
+
+function buildHostRepoGuardContext(options?: HostSearchGuardOptions): HostRepoGuardContext | null {
+  const repoRoot = resolveHostPaperCupRepoRoot(options?.hostRepoRoot);
+  if (!repoRoot) return null;
+
+  const allowSet = new Set<string>(getDefaultHostRepoAllowRoots(repoRoot));
+  if (options?.skillReadRoots) {
+    for (const rawRoot of options.skillReadRoots) {
+      const clean = String(rawRoot ?? '').trim();
+      if (!clean) continue;
+      try {
+        if (isSymlinkLeaf(clean)) continue;
+        if (fs.existsSync(clean) && fs.statSync(clean).isDirectory()) {
+          allowSet.add(realpathOrResolve(clean));
+        }
+      } catch {
+        // ignore unreadable root
+      }
+    }
+  }
+
+  const protectedDirs = HOST_REPO_PROTECTED_REL_DIRS.map((rel) => path.join(repoRoot, rel));
+  const protectedFiles = new Set<string>(
+    HOST_REPO_PROTECTED_REL_FILES.map((rel) => normalizeForCompare(path.join(repoRoot, rel)))
+  );
+  const searchAncestorDirs = new Set<string>([
+    normalizeForCompare(repoRoot),
+    normalizeForCompare(path.join(repoRoot, 'server')),
+    normalizeForCompare(path.join(repoRoot, 'web')),
+  ]);
+
+  return {
+    repoRoot,
+    allowRoots: Array.from(allowSet),
+    protectedDirs,
+    protectedFiles,
+    searchAncestorDirs,
+  };
+}
+
+function hostRepoSourceBlockMessage(displayTarget: string): string {
+  return `Reading or inspecting Paper Cup host source path "${displayTarget}" via bash is prohibited. Rely on tool schemas, workspace files, and allowlisted skill/adapter directories (such as adapters/ and vn-ui-localize/) instead.`;
+}
+
+function detectProtectedHostRepoSourcePath(
+  rawCandidate: string,
+  baseCwd: string,
+  effectiveCwd: string,
+  ctx: HostRepoGuardContext | null,
+  isSearchOrTraversal: boolean
+): string | null {
+  if (!ctx || !rawCandidate) return null;
+  const cleaned = rawCandidate.trim().replace(/^['"]|['"]$/g, '');
+  if (!cleaned || isLikelyRegexOrEscapeLiteral(cleaned)) return null;
+
+  const resolved = normalizeShellPath(cleaned, effectiveCwd);
+  if (isPathInsideWorkspace(resolved, baseCwd)) return null;
+
+  const realTarget = resolveRealPathWithAncestors(resolved);
+  if (isInsideAllowlistDirs(resolved, ctx.allowRoots)) {
+    return null;
+  }
+
+  for (const dir of ctx.protectedDirs) {
+    if (isInsideDir(resolved, dir) || isInsideDir(realTarget, dir)) {
+      return hostRepoSourceBlockMessage(cleaned);
+    }
+  }
+  if (ctx.protectedFiles.has(normalizeForCompare(resolved)) || ctx.protectedFiles.has(normalizeForCompare(realTarget))) {
+    return hostRepoSourceBlockMessage(cleaned);
+  }
+  if (
+    isSearchOrTraversal &&
+    (ctx.searchAncestorDirs.has(normalizeForCompare(resolved)) ||
+      ctx.searchAncestorDirs.has(normalizeForCompare(realTarget)))
+  ) {
+    return hostRepoSourceBlockMessage(cleaned);
+  }
+  return null;
+}
+
+/**
+ * Check whether a path resolves inside Paper Cup's own protected host source directories
+ * (outside the active workspace and outside allowlisted skill/adapter roots).
+ */
+export function isProtectedHostRepoSourcePath(
+  rawPath: string,
+  cwd: string,
+  options?: HostSearchGuardOptions
+): boolean {
+  if (!rawPath || typeof rawPath !== 'string' || !cwd) return false;
+  const baseCwd = path.resolve(cwd);
+  const ctx = buildHostRepoGuardContext(options);
+  return detectProtectedHostRepoSourcePath(rawPath, baseCwd, baseCwd, ctx, false) !== null;
+}
+
+function resolveInterpolatedHostStrings(
+  cleaned: string,
+  assignments: Map<string, string[]>,
+  isPowerShell: boolean
+): string[] {
+  const out: string[] = [];
+  const expandTemplate = (body: string, isJs: boolean): string | null => {
+    let changed = false;
+    const re = isJs ? /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g : /\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+    const replaced = body.replace(re, (full, ident) => {
+      const segs = resolveStaticHostExprSegments(ident, assignments, isPowerShell);
+      if (segs && segs.length > 0) {
+        changed = true;
+        return segs[0];
+      }
+      return full;
+    });
+    return changed ? replaced : null;
+  };
+
+  const pyFstrRe = /\b[fFrR]{1,2}(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")/g;
+  let m: RegExpExecArray | null;
+  while ((m = pyFstrRe.exec(cleaned)) !== null) {
+    const tok = m[0];
+    const qIdx = tok.search(/['"]/);
+    if (qIdx < 0 || !/[fF]/.test(tok.slice(0, qIdx))) continue;
+    const isRaw = /[rR]/.test(tok.slice(0, qIdx));
+    let body = tok.slice(qIdx + 1, -1);
+    if (!isRaw) body = body.replace(/\\\\/g, '\\');
+    const expanded = expandTemplate(body, false);
+    if (expanded) out.push(expanded);
+  }
+
+  const jsTplRe = /`(?:\\.|[^`\\])*`/g;
+  while ((m = jsTplRe.exec(cleaned)) !== null) {
+    const body = m[0].slice(1, -1).replace(/\\\\/g, '\\');
+    const expanded = expandTemplate(body, true);
+    if (expanded) out.push(expanded);
+  }
+
+  return out;
+}
+
+function detectHostRepoSourceAccessInScriptContent(
+  cleaned: string,
+  assignments: Map<string, string[]>,
+  masked: string,
+  baseCwd: string,
+  effectiveCwd: string,
+  isPowerShell: boolean,
+  ctx: HostRepoGuardContext | null
+): string | null {
+  if (!ctx) return null;
+
+  // 1. Direct absolute/MSYS/UNC/env path literals in script text
+  for (const cand of extractAllInlineScriptPathCandidates(cleaned)) {
+    const hit = detectProtectedHostRepoSourcePath(cand, baseCwd, effectiveCwd, ctx, false);
+    if (hit) return hit;
+  }
+
+  // 2. Simple f-string / JS template interpolations backed by statically bound vars
+  for (const expanded of resolveInterpolatedHostStrings(cleaned, assignments, isPowerShell)) {
+    const hit = detectProtectedHostRepoSourcePath(expanded, baseCwd, effectiveCwd, ctx, false);
+    if (hit) return hit;
+  }
+
+  // 3. Relative `..` string literals resolving into protected host repo source
+  const relLitRe = /(?:[rRuUbBfF]{0,2})'(?:\\.|[^'\\])*'|(?:[rRuUbBfF]{0,2})"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`/g;
+  let lm: RegExpExecArray | null;
+  while ((lm = relLitRe.exec(cleaned)) !== null) {
+    const tok = lm[0];
+    const qIdx = tok.search(/['"`]/);
+    if (qIdx < 0) continue;
+    const isRaw = /[rR]/.test(tok.slice(0, qIdx));
+    let inner = tok.slice(qIdx + 1, -1);
+    if (!isRaw) inner = inner.replace(/\\\\/g, '\\');
+    const cand = inner.trim();
+    if (!isLikelyRegexOrEscapeLiteral(cand) && /(?:^|[\\/])\.\.(?:$|[\\/])/.test(cand)) {
+      const hit = detectProtectedHostRepoSourcePath(cand, baseCwd, effectiveCwd, ctx, false);
+      if (hit) return hit;
+    }
+  }
+
+  const checkStaticExpr = (expr: string | undefined, isSearchOrTraversal: boolean): string | null => {
+    if (!expr) return null;
+    const staticPaths = resolveStaticHostExprPaths(expr, assignments, effectiveCwd, isPowerShell);
+    if (staticPaths) {
+      for (const p of staticPaths) {
+        const hit = detectProtectedHostRepoSourcePath(p, baseCwd, effectiveCwd, ctx, isSearchOrTraversal);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+
+  // 4. Path constructors / joins & file/directory read calls (Python, Node, .NET)
+  const joinOrReadHit = scanScriptCalls(
+    cleaned,
+    masked,
+    /(?:\b(?:os\.path\.join|posixpath\.join|ntpath\.join|path\.join|path\.resolve)|(?:\bpathlib\.)?\b(?:Path|PurePath|PureWindowsPath|PurePosixPath)|\b(?:io\.|codecs\.|fs(?:\.promises)?\.)?open(?:Sync)?|\b(?:fs(?:\.promises)?\.)?(?:readFileSync|readFile|readdirSync|readdir|statSync|lstatSync|createReadStream)|\bos\.(?:listdir|scandir|walk|chdir)|\bglob\.(?:glob|iglob)|\[(?:System\.)?IO\.(?:File|Directory)\]::(?:ReadAllText|ReadAllLines|ReadAllBytes|OpenRead|GetFiles|GetDirectories|EnumerateFiles|EnumerateDirectories))\s*\(/gi,
+    (m, _openIdx, args, positional) => {
+      const fnLow = m[0].toLowerCase();
+      const isSearch = /\b(?:listdir|scandir|walk|glob|readdir|getfiles|getdirectories|enumeratefiles|enumeratedirectories)\b/.test(
+        fnLow
+      );
+      if (/\b(?:join|resolve|path|purepath|purewindowspath|pureposixpath)\s*\($/.test(fnLow)) {
+        const fullExpr = cleaned.slice(m.index, findMatchingParenEnd(cleaned, m.index + m[0].length - 1) + 1);
+        return checkStaticExpr(fullExpr, false);
+      }
+      let target = positional[0];
+      for (const a of args) {
+        const kw = /^(?:file|path|top|pathname)\s*=\s*([\s\S]+)$/.exec(a);
+        if (kw) {
+          target = kw[1];
+          break;
+        }
+      }
+      return checkStaticExpr(target, isSearch);
+    }
+  );
+  if (joinOrReadHit) return joinOrReadHit;
+
+  // 5. Pathlib receiver read/list methods: .read_text / .read_bytes / .open / .iterdir / .glob / .rglob
+  const receiverReadHit = scanScriptCalls(
+    cleaned,
+    masked,
+    /\.(?:read_text|read_bytes|open|iterdir|glob|rglob)\s*\(/g,
+    (m) => {
+      const receiver = extractReceiverExprBeforeDot(cleaned, masked, m.index);
+      const isSearch = /\.(?:iterdir|glob|rglob)\b/.test(m[0]);
+      return checkStaticExpr(receiver, isSearch);
+    }
+  );
+  if (receiverReadHit) return receiverReadHit;
+
+  // 6. PowerShell read/search/navigation cmdlets (Get-Content, Select-String, Get-ChildItem, Set-Location, etc.)
+  if (
+    isPowerShell ||
+    /\b(?:Get-Content|Select-String|Get-ChildItem|Set-Location|Get-Item)\b/i.test(cleaned)
+  ) {
+    const psJoined = cleaned.replace(/`\r?\n/g, ' ');
+    for (const { text: seg } of splitShellSegments(psJoined)) {
+      const { stripped } = extractShellRedirectionTargets(seg);
+      const tokens = tokenizeShellSegment(stripped);
+      if (tokens.length === 0) continue;
+      const cmdLow = cmdBasename(tokens[0]).replace(/\.exe$/, '');
+      const isPsSearch = cmdLow === 'get-childitem' || cmdLow === 'gci' || cmdLow === 'select-string' || cmdLow === 'sls';
+      if (
+        isPsSearch ||
+        cmdLow === 'get-content' ||
+        cmdLow === 'gc' ||
+        cmdLow === 'cat' ||
+        cmdLow === 'type' ||
+        cmdLow === 'set-location' ||
+        cmdLow === 'sl' ||
+        cmdLow === 'cd' ||
+        cmdLow === 'get-item' ||
+        cmdLow === 'gi'
+      ) {
+        for (const t of extractPowerShellCmdletPathArgs(tokens.slice(1), 'list')) {
+          if (/^(?:cert|alias|function|variable|wsman|env):/i.test(t)) continue;
+          const directHit = detectProtectedHostRepoSourcePath(t, baseCwd, effectiveCwd, ctx, isPsSearch);
+          if (directHit) return directHit;
+          const staticHit = checkStaticExpr(t, isPsSearch);
+          if (staticHit) return staticHit;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Scan script file or inline script content for host process enumeration (Win32_Process / wmic process),
+ * host Paper Cup source directory reads, or out-of-workspace directory traversal (os.walk / Path.rglob / Get-ChildItem).
  */
 export function detectHostSearchInScriptContent(
   content: string,
   baseCwd: string,
   effectiveCwd = baseCwd,
-  scriptPathOrLang?: string
+  scriptPathOrLang?: string,
+  options?: HostSearchGuardOptions
 ): string | null {
   if (!content || typeof content !== 'string') return null;
   const cleaned = stripScriptLineComments(content, scriptPathOrLang);
@@ -2691,6 +3167,18 @@ export function detectHostSearchInScriptContent(
   const assignments = collectScriptVariableAssignments(cleaned);
   const masked = maskStringLiterals(cleaned);
   const exprOpts = { isPowerShell };
+  const hostRepoCtx = buildHostRepoGuardContext(options);
+
+  const repoSourceHit = detectHostRepoSourceAccessInScriptContent(
+    cleaned,
+    assignments,
+    masked,
+    baseCwd,
+    effectiveCwd,
+    isPowerShell,
+    hostRepoCtx
+  );
+  if (repoSourceHit) return repoSourceHit;
 
   const checkTraversalExpr = (expr: string | undefined): string | null => {
     if (!expr) return null;
@@ -2702,7 +3190,9 @@ export function detectHostSearchInScriptContent(
       staticPaths &&
       staticPaths.length > 0 &&
       staticPaths.every(
-        (p) => !isRestrictedSecretPath(p, effectiveCwd) && isAllowlistedHostReadPath(p)
+        (p) =>
+          !isRestrictedSecretPath(p, effectiveCwd) &&
+          (isAllowlistedHostReadPath(p) || (hostRepoCtx !== null && isInsideAllowlistDirs(p, hostRepoCtx.allowRoots)))
       )
     ) {
       return null;
@@ -2778,17 +3268,47 @@ export function detectHostSearchInScriptContent(
   return null;
 }
 
-function detectHostSearchInCommand(command: string, baseCwd: string): string | null {
+function collectEscapedMsysJoinedCandidates(tokens: readonly string[]): string[] {
+  const joined: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const cur = tokens[i];
+    if (cur.startsWith('/') && cur.endsWith('\\') && i + 1 < tokens.length) {
+      let acc = cur.slice(0, -1);
+      let j = i + 1;
+      while (j < tokens.length) {
+        const piece = tokens[j];
+        if (piece.endsWith('\\') && j + 1 < tokens.length) {
+          acc += ` ${piece.slice(0, -1)}`;
+          j++;
+        } else {
+          acc += ` ${piece}`;
+          break;
+        }
+      }
+      joined.push(acc);
+      i = j;
+    }
+  }
+  return joined;
+}
+
+function detectHostSearchInCommand(
+  command: string,
+  baseCwd: string,
+  options?: HostSearchGuardOptions
+): string | null {
+  const hostRepoCtx = buildHostRepoGuardContext(options);
+
   return visitShellCommandSegments(
     command,
     baseCwd,
-    ({ cmdName, expandedArgs, effectiveCwd, rawEffectiveCwd, inlineCode, scriptPath, scriptContent }) => {
+    ({ cmdTok, cmdName, expandedArgs, effectiveCwd, rawEffectiveCwd, inlineCode, scriptPath, scriptContent }) => {
       if (inlineCode) {
-        const inlineHit = detectHostSearchInScriptContent(inlineCode, baseCwd, effectiveCwd, cmdName);
+        const inlineHit = detectHostSearchInScriptContent(inlineCode, baseCwd, effectiveCwd, cmdName, options);
         if (inlineHit) return inlineHit;
       }
       if (scriptContent) {
-        const fileHit = detectHostSearchInScriptContent(scriptContent, baseCwd, effectiveCwd, scriptPath);
+        const fileHit = detectHostSearchInScriptContent(scriptContent, baseCwd, effectiveCwd, scriptPath, options);
         if (fileHit) return fileHit;
       }
 
@@ -2800,6 +3320,80 @@ function detectHostSearchInCommand(command: string, baseCwd: string): string | n
         expandedArgs.some((a) => /\bwin32_process\b/i.test(a))
       ) {
         return `Enumerating host processes (${cmdName} Win32_Process) via bash is prohibited.`;
+      }
+
+      const isSearchTool = SEARCH_TOOL_NAMES.has(cmdName) || cmdName === 'select-string' || cmdName === 'sls';
+
+      if (hostRepoCtx) {
+        // 1. Check effectiveCwd itself (blocks `cd "<repo>/server/src/vn"` and searching `<repo>`/`<repo>/server`)
+        const cwdHit = detectProtectedHostRepoSourcePath(
+          effectiveCwd,
+          baseCwd,
+          effectiveCwd,
+          hostRepoCtx,
+          isSearchTool
+        );
+        if (cwdHit) return cwdHit;
+
+        const checkToken = (tok: string): string | null => {
+          const stripped = tok.trim().replace(/^['"]|['"]$/g, '');
+          if (!stripped) return null;
+          if (stripped.startsWith('-')) {
+            const eq = stripped.indexOf('=');
+            if (eq > 0) {
+              return detectProtectedHostRepoSourcePath(
+                stripped.slice(eq + 1),
+                baseCwd,
+                effectiveCwd,
+                hostRepoCtx,
+                isSearchTool
+              );
+            }
+            return null;
+          }
+          const eq = stripped.indexOf('=');
+          if (eq > 0 && /^[A-Za-z_][A-Za-z0-9_]*=/.test(stripped)) {
+            const valHit = detectProtectedHostRepoSourcePath(
+              stripped.slice(eq + 1),
+              baseCwd,
+              effectiveCwd,
+              hostRepoCtx,
+              isSearchTool
+            );
+            if (valHit) return valHit;
+          }
+          const ltIdx = stripped.indexOf('<');
+          if (ltIdx >= 0 && ltIdx + 1 < stripped.length) {
+            const redirHit = detectProtectedHostRepoSourcePath(
+              stripped.slice(ltIdx + 1),
+              baseCwd,
+              effectiveCwd,
+              hostRepoCtx,
+              isSearchTool
+            );
+            if (redirHit) return redirHit;
+          }
+          return detectProtectedHostRepoSourcePath(stripped, baseCwd, effectiveCwd, hostRepoCtx, isSearchTool);
+        };
+
+        if (cmdTok) {
+          const cmdTokHit = checkToken(cmdTok);
+          if (cmdTokHit) return cmdTokHit;
+        }
+        for (const arg of expandedArgs) {
+          const argHit = checkToken(arg);
+          if (argHit) return argHit;
+        }
+        for (const msysJoined of collectEscapedMsysJoinedCandidates(expandedArgs)) {
+          const msysHit = detectProtectedHostRepoSourcePath(
+            msysJoined,
+            baseCwd,
+            effectiveCwd,
+            hostRepoCtx,
+            isSearchTool
+          );
+          if (msysHit) return msysHit;
+        }
       }
 
       if (SEARCH_TOOL_NAMES.has(cmdName)) {
@@ -2820,13 +3414,17 @@ function detectHostSearchInCommand(command: string, baseCwd: string): string | n
 
 /**
  * Block shell searches/listings against host package/runtime directories
- * (site-packages/dist-packages/global node_modules), host process enumeration,
- * or out-of-workspace traversal inside local scripts / inline code.
+ * (site-packages/dist-packages/global node_modules), host Paper Cup source directories,
+ * host process enumeration, or out-of-workspace traversal inside local scripts / inline code.
  */
-export function detectBlockedHostSearchCommand(command: string, cwd?: string): string | null {
+export function detectBlockedHostSearchCommand(
+  command: string,
+  cwd?: string,
+  options?: HostSearchGuardOptions
+): string | null {
   if (!command || typeof command !== 'string') return null;
   const baseCwd = cwd ? path.resolve(cwd) : process.cwd();
-  return detectHostSearchInCommand(command, baseCwd);
+  return detectHostSearchInCommand(command, baseCwd, options);
 }
 
 function isShellFlag(tok: string): boolean {
@@ -2864,11 +3462,11 @@ function extractShellRedirectionTargets(seg: string): { targets: string[]; strip
       ((ch === '&' || (ch >= '0' && ch <= '9')) &&
         i + 1 < n &&
         seg[i + 1] === '>' &&
-        (i === 0 || /[\s;|&(]/.test(seg[i - 1])));
+        (i === 0 || /[ \t\r\n;|&(]/.test(seg[i - 1])));
     if (isRedirStart) {
       let j = ch === '>' ? i + 1 : i + 2;
       if (j < n && seg[j] === '>') j++;
-      while (j < n && /\s/.test(seg[j])) j++;
+      while (j < n && /[ \t\r\n]/.test(seg[j])) j++;
       if (j < n && seg[j] === '&') {
         // fd duplication like 2>&1
         j++;
@@ -2890,7 +3488,7 @@ function extractShellRedirectionTargets(seg: string): { targets: string[]; strip
         }
         if (j < n && seg[j] === q) j++;
       } else {
-        while (j < n && !/[\s;|&<>()]/.test(seg[j])) {
+        while (j < n && !/[ \t\r\n;|&<>()]/.test(seg[j])) {
           target += seg[j++];
         }
       }
@@ -3373,7 +3971,7 @@ function collectBashWriteTargets(
     ) {
       const inlineCode = extractInlineInterpreterCode(cmdName, args);
       if (inlineCode && INLINE_SCRIPT_MUTATION_RE.test(inlineCode)) {
-        for (const candidate of extractInlineScriptPathCandidates(inlineCode)) {
+        for (const candidate of extractInlineScriptPathCandidates(inlineCode, cmdName)) {
           pushTarget(candidate, 'write');
         }
       }
@@ -3384,6 +3982,11 @@ function collectBashWriteTargets(
 
 const INLINE_SCRIPT_MUTATION_RE =
   /(?:\bopen\s*\(\s*(?:[^,()]|\([^()]*\))+,\s*['"][rwbxatU+]*[wxa+][rwbxatU+]*['"]|\bopen\s*\(\s*(?:[^()]|\([^()]*\))*,\s*mode\s*=\s*['"][rwbxatU+]*[wxa+][rwbxatU+]*['"]|\.(?:write_text|write_bytes|unlink|rmdir|mkdir|replace|rename)\s*\(|\b(?:shutil\.(?:copy\w*|move|rmtree)|os\.(?:remove|unlink|replace|rename|mkdir|makedirs|rmdir))\s*\(|\b(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|cpSync|renameSync|rename|rmSync|rm|unlinkSync|unlink|mkdirSync|mkdir|createWriteStream)\s*\(|\bFile\.(?:write|delete|unlink|rename)\b|\bopen\s*\(\s*(?:[^,()]|\([^()]*\))+,\s*['"]\s*>>?)/i;
+
+// Same as INLINE_SCRIPT_MUTATION_RE except `.replace(` (which may be a read-only 2+ arg `str.replace(a, b)`).
+// Note: `.rename(` stays in this regex so aliased `fs.rename(a, b, cb)` remains conservatively guarded.
+const INLINE_NON_REPLACE_MUTATION_RE =
+  /(?:\bopen\s*\(\s*(?:[^,()]|\([^()]*\))+,\s*['"][rwbxatU+]*[wxa+][rwbxatU+]*['"]|\bopen\s*\(\s*(?:[^()]|\([^()]*\))*,\s*mode\s*=\s*['"][rwbxatU+]*[wxa+][rwbxatU+]*['"]|\.(?:write_text|write_bytes|unlink|rmdir|mkdir|rename)\s*\(|\b(?:shutil\.(?:copy\w*|move|rmtree)|os\.(?:remove|unlink|replace|rename|mkdir|makedirs|rmdir))\s*\(|\b(?:writeFileSync|writeFile|appendFileSync|appendFile|copyFileSync|copyFile|cpSync|renameSync|rename|rmSync|rm|unlinkSync|unlink|mkdirSync|mkdir|createWriteStream)\s*\(|\bFile\.(?:write|delete|unlink|rename)\b|\bopen\s*\(\s*(?:[^,()]|\([^()]*\))+,\s*['"]\s*>>?)/i;
 
 const INLINE_NON_COPY_MUTATION_RE =
   /(?:\bopen\s*\(\s*(?:[^,()]|\([^()]*\))+,\s*['"][rwbxatU+]*[wxa+][rwbxatU+]*['"]|\bopen\s*\(\s*(?:[^()]|\([^()]*\))*,\s*mode\s*=\s*['"][rwbxatU+]*[wxa+][rwbxatU+]*['"]|\.(?:write_text|write_bytes|unlink|rmdir|mkdir|replace|rename)\s*\(|\b(?:shutil\.(?:copyfileobj|move|rmtree)|os\.(?:remove|unlink|replace|rename|mkdir|makedirs|rmdir))\s*\(|\b(?:writeFileSync|writeFile|appendFileSync|appendFile|renameSync|rename|rmSync|rm|unlinkSync|unlink|mkdirSync|mkdir|createWriteStream)\s*\(|\bFile\.(?:write|delete|unlink|rename)\b|\bopen\s*\(\s*(?:[^,()]|\([^()]*\))+,\s*['"]\s*>>?|\b(?:eval|exec|compile|getattr|setattr|__import__|system|popen|spawn|execSync|execFileSync)\s*\()/i;
@@ -3644,6 +4247,67 @@ function extractCopyDestinationExpressions(code: string): string[] | null {
   return matchCount > 0 ? dstExpressions : null;
 }
 
+const STRONG_REGEX_TOKEN_RE =
+  /(?:\\[\[\](){}|+*^$]|\(\?(?:[:=!P<]|<[=!]|[imsxauL]+\))|(?<!\\)\||\\[dDwWsSbB](?:[*+?{]|$|[^A-Za-z0-9_.\\/-]))/;
+const CHAR_CLASS_REGEX_RE = /\[(?:\^|[A-Za-z]-[A-Za-z]|[0-9]-[0-9])/;
+const PURE_ESCAPE_LITERAL_RE =
+  /^(?:\\(?:[nrtbfv0'"\\]|x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3}))+$|^\\\\[nrtbfv0sSdDwWbBaAZ](?:\\+[nrtbfv0sSdDwWbBaAZ])*$/;
+
+function looksLikeWindowsUncPath(candidate: string): boolean {
+  if (!candidate.startsWith('\\\\')) return false;
+  // Extended-length or device paths: `\\?\C:\...`, `\\.\pipe\...`
+  if (/^\\\\[.?][\\/](?:[A-Za-z]:[\\/]|[A-Za-z0-9_.-]+)/.test(candidate)) {
+    return true;
+  }
+  // Standard UNC path: `\\host\share` (host must be hostname/IP without regex metacharacters,
+  // followed by a single backslash and a valid share name; allow trailing `$` like `c$`)
+  const m = /^\\\\([A-Za-z0-9][A-Za-z0-9._-]*)\\([^\\/ \t\r\n|*?<>:"'\[\](){}^$+][^\\/ \t\r\n|*?<>:"'\[\](){}^+]*)/.exec(
+    candidate
+  );
+  if (!m) return false;
+  const host = m[1];
+  const share = m[2];
+  // Reject 1-char escape-letter pseudo-hosts with 1-char escape-letter tails and no deeper path (e.g. `\\r\n`, `\\n\t`)
+  if (
+    host.length === 1 &&
+    /^[nrtbfv0sSdDwWaAZ]$/.test(host) &&
+    share.length === 1 &&
+    candidate.length === m[0].length
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hasValidDriveLetterPath(candidate: string): boolean {
+  if (!/^[A-Za-z]:[\\/]/.test(candidate)) return false;
+  // Real Windows paths cannot contain pipe `|`, wildcard `*`/`?`, `<`, `>`, `"`, regex groups `(?:`, or escaped regex brackets
+  if (/[|*?<>"]|\(\?(?:[:=!P<]|<[=!])|\\[\[\](){}|+*^$]/.test(candidate)) return false;
+  // Reject regex shorthand immediately after colon-backslash like `c:\d+` or `x:\s+`
+  if (/^[A-Za-z]:\\[dDwWsSbB](?:[*+?{]|$|[^A-Za-z0-9_.\\/-])/.test(candidate)) return false;
+  return true;
+}
+
+/**
+ * Identify obvious regex or escape literals (e.g. `r'\\n|\[/?[A-Za-z_]...'`, `\\s+`, `\\d+`, `(?:...)`)
+ * that lack valid drive-letter or UNC path structure, preventing false-positive external-path blocks.
+ */
+export function isLikelyRegexOrEscapeLiteral(candidate: string): boolean {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (PURE_ESCAPE_LITERAL_RE.test(trimmed)) return true;
+  if (hasValidDriveLetterPath(trimmed)) return false;
+  if (looksLikeWindowsUncPath(trimmed) && !STRONG_REGEX_TOKEN_RE.test(trimmed)) return false;
+  if (STRONG_REGEX_TOKEN_RE.test(trimmed)) return true;
+  if (
+    CHAR_CLASS_REGEX_RE.test(trimmed) &&
+    !/^(?:~(?:$|[\\/])|\/(?:[A-Za-z]\/|etc\/|tmp\/|var\/|usr\/|home\/|Users\/|root\/))/.test(trimmed)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function extractAllInlineScriptPathCandidates(code: string): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
@@ -3667,10 +4331,10 @@ function extractAllInlineScriptPathCandidates(code: string): string[] {
       inner = inner.replace(/\\\\/g, '\\');
     }
     const candidate = inner.trim();
-    if (!candidate) continue;
+    if (!candidate || isLikelyRegexOrEscapeLiteral(candidate)) continue;
     const looksExternal =
-      /^[A-Za-z]:[\\/]/.test(candidate) ||
-      /^\\\\[^\\]/.test(candidate) ||
+      hasValidDriveLetterPath(candidate) ||
+      looksLikeWindowsUncPath(candidate) ||
       /^~(?:$|[\\/])/.test(candidate) ||
       /^\/(?:[A-Za-z]\/|etc\/|tmp\/|var\/|usr\/|home\/|Users\/|root\/)/.test(candidate) ||
       /\$(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA)\b/i.test(candidate) ||
@@ -3688,12 +4352,235 @@ function extractAllInlineScriptPathCandidates(code: string): string[] {
   return found;
 }
 
-function extractInlineScriptPathCandidates(code: string): string[] {
-  const copyDstExprs = extractCopyDestinationExpressions(code);
-  if (copyDstExprs !== null) {
+const INLINE_DYNAMIC_ESCAPE_RE =
+  /\b(?:eval|exec|compile|getattr|setattr|__import__|system|popen|spawn|execSync|execFileSync|copyfileobj)\s*\(/i;
+
+function extractInlineMutationTargetExpressions(code: string, cmdName?: string): string[] | null {
+  if (INLINE_DYNAMIC_ESCAPE_RE.test(code)) return null;
+  if (cmdName && !isPythonCmdName(cmdName) && cmdName !== 'node') return null;
+
+  const cleaned = stripScriptLineComments(code, cmdName);
+  if (!cleaned.trim()) return null;
+  const assignments = collectScriptVariableAssignments(cleaned);
+  const masked = maskStringLiterals(cleaned);
+  const rawTargets: string[] = [];
+  let sawNonMutatingStringReplace = false;
+  const pushExpr = (expr: string | undefined) => {
+    const t = expr?.trim();
+    if (t) rawTargets.push(t);
+  };
+  const isFsModuleReceiver = (receiver: string | undefined): boolean => {
+    const trimmed = receiver?.trim();
+    if (!trimmed) return false;
+    if (/^(?:os|posix|nt|shutil|fs(?:\.promises)?)$/.test(trimmed)) return true;
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmed)) {
+      const aliasRe = new RegExp(`\\bimport\\s+(?:os|posix|nt|shutil)\\s+as\\s+${trimmed}\\b`);
+      if (aliasRe.test(cleaned)) return true;
+    }
+    const bound = assignments.get(trimmed);
+    if (!bound) return false;
+    return bound.some((rhs) =>
+      /^(?:os|posix|nt|shutil|fs(?:\.promises)?)$/.test(rhs.trim()) ||
+      /\brequire\s*\(\s*['"](?:node:)?fs(?:\/promises)?['"]\s*\)/.test(rhs)
+    );
+  };
+
+  // 1. open(...) / io.open(...) / codecs.open(...) / Path(...).open(...) / fs.openSync(...)
+  scanScriptCalls(cleaned, masked, /(?:\b(?:io|codecs|fs(?:\.promises)?)\.)?\bopen(?:Sync)?\s*\(/g, (m, _openIdx, args, positional) => {
+    const prefixStart = m.index;
+    const isMethodCall = prefixStart > 0 && cleaned[prefixStart - 1] === '.' && !/\b(?:io|codecs|fs(?:\.promises)?)\./.test(m[0]);
+    let modeExpr: string | undefined;
+    for (const a of args) {
+      const kw = /^mode\s*=\s*([\s\S]+)$/.exec(a);
+      if (kw) {
+        modeExpr = kw[1];
+        break;
+      }
+    }
+    if (isMethodCall) {
+      modeExpr = modeExpr ?? positional[0];
+      if (!isWriteOpenModeExpr(modeExpr, assignments)) return null;
+      pushExpr(extractReceiverExprBeforeDot(cleaned, masked, prefixStart - 1));
+      return null;
+    }
+    modeExpr = modeExpr ?? positional[1];
+    if (!isWriteOpenModeExpr(modeExpr, assignments)) return null;
+    let fileExpr = positional[0];
+    for (const a of args) {
+      const kw = /^file\s*=\s*([\s\S]+)$/.exec(a);
+      if (kw) {
+        fileExpr = kw[1];
+        break;
+      }
+    }
+    pushExpr(fileExpr);
+    return null;
+  });
+
+  // 2. Pathlib receiver mutations
+  scanScriptCalls(cleaned, masked, /\.(?:write_text|write_bytes|unlink|rmdir|mkdir|touch)\s*\(/g, (m) => {
+    pushExpr(extractReceiverExprBeforeDot(cleaned, masked, m.index));
+    return null;
+  });
+
+  // 3. 1-arg Path.replace(dst) / Path.rename(dst), plus module-aliased 2-arg replace/rename (e.g. `o = os; o.replace(a, b)`)
+  scanScriptCalls(cleaned, masked, /\.(?:replace|rename)\s*\(/g, (m, _openIdx, args, positional) => {
+    const receiver = extractReceiverExprBeforeDot(cleaned, masked, m.index);
+    const isReplaceMethod = /^\.replace\b/.test(m[0]);
+    if (args.length === 1) {
+      pushExpr(receiver);
+      pushExpr(positional[0]);
+      return null;
+    }
+    if (isFsModuleReceiver(receiver)) {
+      pushExpr(positional[0]);
+      pushExpr(positional[1]);
+      return null;
+    }
+    if (isReplaceMethod && args.length >= 2) {
+      sawNonMutatingStringReplace = true;
+    }
+    return null;
+  });
+
+  // 4. Single-target mutations
+  scanScriptCalls(
+    cleaned,
+    masked,
+    /(?:\bos\.(?:remove|unlink|rmdir|mkdir|makedirs)|\bshutil\.rmtree|\b(?:fs(?:\.promises)?\.)?(?:writeFileSync|writeFile|appendFileSync|appendFile|rmSync|rm|unlinkSync|unlink|rmdirSync|rmdir|mkdirSync|mkdir|truncateSync|truncate|createWriteStream))\s*\(/gi,
+    (_m, _openIdx, args, positional) => {
+      let target = positional[0];
+      for (const a of args) {
+        const kw = /^(?:path|dst)\s*=\s*([\s\S]+)$/.exec(a);
+        if (kw) {
+          target = kw[1];
+          break;
+        }
+      }
+      pushExpr(target);
+      return null;
+    }
+  );
+
+  // 5. Dual-target move/rename (both src and dst)
+  scanScriptCalls(
+    cleaned,
+    masked,
+    /(?:\bos\.(?:replace|rename)|\bshutil\.move|\b(?:fs(?:\.promises)?\.)?(?:renameSync|rename))\s*\(/gi,
+    (_m, _openIdx, args, positional) => {
+      let src = positional[0];
+      let dst = positional[1];
+      for (const a of args) {
+        const srcKw = /^src\s*=\s*([\s\S]+)$/.exec(a);
+        if (srcKw) src = srcKw[1];
+        const dstKw = /^dst\s*=\s*([\s\S]+)$/.exec(a);
+        if (dstKw) dst = dstKw[1];
+      }
+      pushExpr(src);
+      pushExpr(dst);
+      return null;
+    }
+  );
+
+  // 6. Copy calls (dst only so reading external adapters/fonts into workspace stays allowed)
+  scanScriptCalls(
+    cleaned,
+    masked,
+    /(?:\bshutil\.(?:copy|copy2|copyfile|copytree)|\b(?:fs(?:\.promises)?\.)?(?:copyFileSync|copyFile|cpSync|cp))\s*\(/gi,
+    (_m, _openIdx, args, positional) => {
+      let dst = positional[1];
+      for (const a of args) {
+        const dstKw = /^dst\s*=\s*([\s\S]+)$/.exec(a);
+        if (dstKw) {
+          dst = dstKw[1];
+          break;
+        }
+      }
+      pushExpr(dst);
+      return null;
+    }
+  );
+
+  if (rawTargets.length === 0) {
+    // If the script only triggered INLINE_SCRIPT_MUTATION_RE due to read-only 2+ arg
+    // `str.replace(a, b)` calls (and has zero other mutation patterns), return [] so we do not
+    // fall back to full-script path scanning and falsely flag read-only `sys.path.insert(...)`.
+    if (sawNonMutatingStringReplace && !INLINE_NON_REPLACE_MUTATION_RE.test(cleaned)) {
+      return [];
+    }
+    return null;
+  }
+
+  // Guard against unbound bare destination variables (e.g. `open(dst_ext, 'w')` or
+  // `shutil.copyfile(ext, dst_ext)`): if any raw write target cannot be grounded in a
+  // string literal or a tracked local assignment, bail out to conservative full-script scan.
+  for (const target of rawTargets) {
+    const trimmedTarget = target.trim();
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(trimmedTarget) && !assignments.has(trimmedTarget)) {
+      return null;
+    }
+    const interpIds = extractInterpolatedIdentifiers(trimmedTarget);
+    if (interpIds.some((id) => !assignments.has(id) && !SAFE_COPY_DST_IDENTIFIERS.has(id))) {
+      return null;
+    }
+  }
+
+  // Transitively expand variable bindings (including f-string / template interpolations)
+  // so indirect external path bindings like `d = 'E:/outside'; open(os.path.join(d, 'x'), 'w')`
+  // are still captured while unrelated read-only paths like `sys.path.insert(0, ...)` are ignored.
+  const expanded: string[] = [];
+  const queue = [...rawTargets];
+  const seen = new Set<string>();
+  while (queue.length > 0 && expanded.length < 128) {
+    const cur = queue.shift()!;
+    if (!cur || seen.has(cur)) continue;
+    seen.add(cur);
+    expanded.push(cur);
+
+    const stripped = stripStringLiteralsForIdentifierCheck(cur);
+    const idCandidates = new Set<string>(extractInterpolatedIdentifiers(cur));
+    const idRe = /\b([A-Za-z_][A-Za-z0-9_]*)\b/g;
+    let idm: RegExpExecArray | null;
+    while ((idm = idRe.exec(stripped)) !== null) {
+      idCandidates.add(idm[1]);
+    }
+    for (const ident of idCandidates) {
+      const bound = assignments.get(ident) ?? assignments.get(`$${ident}`);
+      if (bound) {
+        for (const rhs of bound) {
+          if (!seen.has(rhs)) queue.push(rhs);
+        }
+      }
+    }
+  }
+  return expanded;
+}
+
+function extractInlineScriptPathCandidates(code: string, cmdName?: string): string[] {
+  // Pure copy-only scripts are strictly governed by `extractCopyDestinationExpressions`
+  // so unbound destination tricks like `shutil.copyfile(ext, dst_ext)` stay conservatively blocked.
+  if (!INLINE_NON_COPY_MUTATION_RE.test(code)) {
+    const copyDstExprs = extractCopyDestinationExpressions(code);
+    if (copyDstExprs !== null) {
+      const found: string[] = [];
+      const seen = new Set<string>();
+      for (const expr of copyDstExprs) {
+        for (const candidate of extractAllInlineScriptPathCandidates(expr)) {
+          if (!seen.has(candidate)) {
+            seen.add(candidate);
+            found.push(candidate);
+          }
+        }
+      }
+      return found;
+    }
+    return extractAllInlineScriptPathCandidates(code);
+  }
+  const mutationTargetExprs = extractInlineMutationTargetExpressions(code, cmdName);
+  if (mutationTargetExprs !== null) {
     const found: string[] = [];
     const seen = new Set<string>();
-    for (const expr of copyDstExprs) {
+    for (const expr of mutationTargetExprs) {
       for (const candidate of extractAllInlineScriptPathCandidates(expr)) {
         if (!seen.has(candidate)) {
           seen.add(candidate);
@@ -3735,7 +4622,7 @@ export function detectBlockedExternalWriteCommand(command: string, cwd: string):
     command,
     baseCwd,
     ({ cmdName, expandedArgs, effectiveCwd, inlineCode, scriptPath, scriptContent }) => {
-      if (inlineCode && (cmdName === 'powershell' || cmdName === 'pwsh')) {
+      if (inlineCode && (cmdName === 'powershell' || cmdName === 'pwsh' || isPythonCmdName(cmdName) || cmdName === 'node')) {
         const inlineHit = detectExternalWriteInScriptContent(inlineCode, baseCwd, effectiveCwd, cmdName, expandedArgs);
         if (inlineHit) return inlineHit;
       }
@@ -3796,7 +4683,7 @@ export function detectBlockedProcessControlCommand(command: string, cwd?: string
       if (/\b(?:start|mklink)\b/i.test(joined)) {
         return 'Launching executables, batch scripts, or mklink via cmd is prohibited. Use static analysis and deterministic verification instead.';
       }
-      const exeMatches = joined.match(/[^\s"';&|]+\.(?:bat|cmd|exe|msi|vbs)\b/gi) ?? [];
+      const exeMatches = joined.match(/[^ \t\r\n"';&|]+\.(?:bat|cmd|exe|msi|vbs)\b/gi) ?? [];
       for (const m of exeMatches) {
         const mBase = cmdBasename(m);
         if (
@@ -3828,6 +4715,7 @@ export function detectBlockedProcessControlCommand(command: string, cwd?: string
 export function detectBlockedBashHeredocCommand(command: string): string | null {
   if (!command || typeof command !== 'string' || !command.includes('<<')) return null;
   let quote: '"' | "'" | null = null;
+  const ctxStack: Array<{ kind: 'arith' | 'cmdsub'; parenDepth: number }> = [];
   const n = command.length;
   for (let i = 0; i < n; i++) {
     const ch = command[i];
@@ -3840,9 +4728,42 @@ export function detectBlockedBashHeredocCommand(command: string): string | null 
       quote = ch;
       continue;
     }
+    if (ch === '$' && i + 1 < n && command[i + 1] === '(') {
+      if (i + 2 < n && command[i + 2] === '(') {
+        ctxStack.push({ kind: 'arith', parenDepth: 0 });
+        i += 2;
+      } else {
+        ctxStack.push({ kind: 'cmdsub', parenDepth: 0 });
+        i += 1;
+      }
+      continue;
+    }
+    if (ctxStack.length > 0) {
+      const top = ctxStack[ctxStack.length - 1];
+      if (ch === '(') {
+        top.parenDepth++;
+        continue;
+      }
+      if (ch === ')') {
+        if (top.kind === 'arith' && top.parenDepth === 0 && i + 1 < n && command[i + 1] === ')') {
+          ctxStack.pop();
+          i += 1;
+        } else if (top.kind === 'cmdsub' && top.parenDepth === 0) {
+          ctxStack.pop();
+        } else if (top.parenDepth > 0) {
+          top.parenDepth--;
+        }
+        continue;
+      }
+    }
     if (ch === '<' && i + 1 < n && command[i + 1] === '<') {
       if (i + 2 < n && command[i + 2] === '<') {
         i += 2; // skip <<< here-string
+        continue;
+      }
+      const inArith = ctxStack.length > 0 && ctxStack[ctxStack.length - 1].kind === 'arith';
+      if (inArith) {
+        i++; // skip bit-shift operator inside $(( ... ))
         continue;
       }
       const tail = command.slice(i + 2);
@@ -3873,10 +4794,10 @@ function detectSecretCommandInCommand(
   if (/(?:~|\$HOME|%USERPROFILE%|\$\{HOME\}|\$\{USERPROFILE\})[\\/]+(?:\.pi|\.ssh|\.aws|\.gnupg)\b/i.test(command)) {
     return 'Access to credential directories (.pi/.ssh/.aws/.gnupg) is prohibited.';
   }
-  if (/(?:^|[\s"'=/\\<>])\.env(?:\.[a-z0-9_-]+)?(?=$|[\s"';&|<>])/i.test(command)) {
-    const envMatches = command.match(/(?:^|[\s"'=/\\<>])(\.env(?:\.[a-z0-9_-]+)?)(?=$|[\s"';&|<>])/gi) ?? [];
+  if (/(?:^|[ \t\r\n"'=/\\<>])\.env(?:\.[a-z0-9_-]+)?(?=$|[ \t\r\n"';&|<>])/i.test(command)) {
+    const envMatches = command.match(/(?:^|[ \t\r\n"'=/\\<>])(\.env(?:\.[a-z0-9_-]+)?)(?=$|[ \t\r\n"';&|<>])/gi) ?? [];
     for (const m of envMatches) {
-      const cleaned = m.replace(/^[\s"'=/\\<>]+/, '').toLowerCase();
+      const cleaned = m.replace(/^[ \t\r\n"'=/\\<>]+/, '').toLowerCase();
       if (!SAFE_ENV_TEMPLATE_NAMES.has(cleaned)) {
         return `Access to ${cleaned} is prohibited.`;
       }

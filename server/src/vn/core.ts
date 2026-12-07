@@ -45,7 +45,11 @@ import {
   unpackXp3,
   type EngineFingerprintHint,
 } from './archives.js';
-import { inspectGameAdapters, resolveWorkspaceGameAdapter } from './adapter.js';
+import {
+  inspectGameAdapters,
+  resolveWorkspaceGameAdapter,
+  runAdapterBuildPatchForWorkspace,
+} from './adapter.js';
 import { detectRgssProject, RgssAmbiguousRootError } from './rgss.js';
 import {
   UnityAmbiguousRootError,
@@ -101,7 +105,7 @@ import {
   type TranslatorMode,
 } from './profile.js';
 import { buildPatchBundle, collectSkillCustomEncodings, inspectPrimaryGameExe } from './patch.js';
-import { verifyAdapterStatic } from './oracles.js';
+import { computeAdapterDirectoryFilesDigest, verifyAdapterStatic } from './oracles.js';
 import { qaReport } from './qa.js';
 import {
   cancelChatForm,
@@ -125,6 +129,7 @@ import {
   runSmokeTest,
   type SmokeExecutionDriver,
   type SmokeMode,
+  type SmokeReport,
   type SmokeVisionBridge,
 } from './smoke.js';
 import type { BatchRouteStats } from './translation-packet.js';
@@ -148,6 +153,7 @@ import {
   validateAcceptance,
   writeAcceptance,
   writeRelease,
+  type AcceptanceScope,
 } from './workflow.js';
 import {
   bindSkillToWorkspace,
@@ -345,6 +351,14 @@ export interface VnEngineSummary {
   text: string;
   bindings?: DynamicWorkspaceBinding[];
   engineHints?: EngineFingerprintHint[];
+  matchedAdapter?: {
+    name: string;
+    engine: string;
+    tier: string;
+    version?: string;
+    verified: boolean;
+    capabilities?: string[];
+  };
 }
 
 function findDirectSkillWorkspaceMatches(workspace: string, engineJson: Record<string, unknown>): string[] {
@@ -526,7 +540,7 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     const isOverrideBuiltin = Boolean(resolvedProf?.override_builtin === true && binding.overrideBuiltin);
     if (resolvedPipeline === 'direct' && binding.state === 'ready') {
       const boundRootNote = dyn?.boundDirectRoot ? ` @ ${dyn.boundDirectRoot}` : '';
-      status = `  ready  direct skill${tierTag}${boundRootNote} (skip vn_unpack -> vn_classify -> vn_writeback)`;
+      status = `  ready  direct skill${tierTag}${boundRootNote} (no archive unpack required)`;
     } else if (!BUILTIN_ARCHIVE_KINDS.has(hit.kind) || isOverrideBuiltin) {
       if (binding.state === 'ready') {
         status = `  ready  skill unpack${tierTag}${isOverrideBuiltin ? ' (override_builtin)' : ''}`;
@@ -554,13 +568,13 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
   if (projDirectReady && !hits.some((h) => h.engine === projEngName)) {
     const directRoot = String(projHarness?.direct_root || '.').trim() || '.';
     recordDynamicBinding(projEngName, [], projHarness);
-    lines.push(`${projEngName}  direct  -  ${directRoot}  ready  direct skill (skip vn_unpack -> vn_classify -> vn_writeback)`);
+    lines.push(`${projEngName}  direct  -  ${directRoot}  ready  direct skill (no archive unpack required)`);
   }
 
   for (const det of dynamicDirectDetections) {
     if (det.state === 'ready') {
       lines.push(
-        `${det.engine}  direct  -  ${det.directRoot}  ready  direct skill [${det.tier}] (skip vn_unpack -> vn_classify -> vn_writeback)`
+        `${det.engine}  direct  -  ${det.directRoot}  ready  direct skill [${det.tier}] (no archive unpack required)`
       );
     } else {
       lines.push(`${det.engine}  direct  -  ${det.directRoot}  mismatch  skill hash [${det.tier}]`);
@@ -585,7 +599,10 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
 
   if (rpgmDet) {
     lines.push(
-      `${rpgmDet.engine}  ${RPGMAKER_ARCHIVE_KIND}  ${rpgmDet.variant}  ${rpgmDet.dataDirRel}  ready  builtin json (skip vn_unpack -> vn_adapter_verify -> vn_adapter_run(action="extract") / vn_classify -> vn_smoke_test(preTranslateProbe=true))`
+      `${rpgmDet.engine}  ${RPGMAKER_ARCHIVE_KIND}  ${rpgmDet.variant}  ${rpgmDet.dataDirRel}  status=builtin_json_ready`
+    );
+    lines.push(
+      `rpgmaker_scope  covered=[System,Actors,Classes,Skills,Items,Weapons,Armors,Enemies,States,CommonEvents,Troops,MapXXX]  merge_401=consecutive_lines_joined_by_\\n  blind_spots=[custom_data_json,plugin_params_and_cmds,inline_js_scripts]`
     );
     const metaBits: string[] = [
       ...(rpgmDet.gameRootRel !== '.' ? [`gameRoot=${rpgmDet.gameRootRel}`] : []),
@@ -598,18 +615,41 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     if (metaBits.length) {
       lines.push(`rpgmaker_meta  ${metaBits.join('  ')}`);
     }
-    if (rpgmDet.hasEncryptedImages || rpgmDet.hasEncryptedAudio) {
-      const uiCryptoHint =
-        rpgmDet.hasEncryptedImages && rpgmDet.hasEncryptionKey
-          ? '（明文 data/*.json 文本本地化不受影响；如需 UI 美术汉化可直接调用 vn_unpack 透明解密 .rpgmvp/.png_ 至 .papercup/tmp/unpacked/rpgmaker_img/，构包时自动再加密）'
-          : '（明文 data/*.json 文本本地化不受影响；仅图片/音频资源受加密）';
+    if (rpgmDet.uncoveredCustomJson && rpgmDet.uncoveredCustomJson.length > 0) {
+      const topCustom = rpgmDet.uncoveredCustomJson
+        .slice(0, 5)
+        .map((c) => `${c.file}(${formatHumanBytes(c.bytes)})`)
+        .join(', ');
       lines.push(
-        `rpgmaker_crypto  encryptedImages=${rpgmDet.hasEncryptedImages}  encryptedAudio=${rpgmDet.hasEncryptedAudio}  hasKeyInSystemJson=${rpgmDet.hasEncryptionKey}${uiCryptoHint}`
+        `uncovered_custom_json  count=${rpgmDet.uncoveredCustomJson.length}  top5=[${topCustom}]  (non-standard data/*.json with non-ASCII text; not covered by builtin extractor)`
+      );
+      const schemaItems = rpgmDet.uncoveredCustomJson
+        .slice(0, 3)
+        .filter((c) => c.schemaPreview)
+        .map((c) => {
+          const sp = c.schemaPreview!;
+          const base = path.posix.basename(c.file);
+          const keysPart = sp.topKeys && sp.topKeys.length > 0 ? ` keys=[${sp.topKeys.join(',')}]` : '';
+          const textPart =
+            sp.nonAsciiFields && sp.nonAsciiFields.length > 0 ? ` textKeys=[${sp.nonAsciiFields.join(',')}]` : '';
+          return `${base}: ${sp.rootType}(${sp.entryCount}${keysPart}${textPart})`;
+        });
+      if (schemaItems.length > 0) {
+        lines.push(`custom_json_schema  ${schemaItems.join(' ; ')}`);
+      }
+    }
+    if (rpgmDet.hasEncryptedImages || rpgmDet.hasEncryptedAudio) {
+      const uiCryptoNote =
+        rpgmDet.hasEncryptedImages && rpgmDet.hasEncryptionKey
+          ? ' (data/*.json plaintext; encrypted img decryptable via key in System.json)'
+          : ' (data/*.json plaintext; media assets encrypted)';
+      lines.push(
+        `rpgmaker_crypto  encryptedImages=${rpgmDet.hasEncryptedImages}  encryptedAudio=${rpgmDet.hasEncryptedAudio}  hasKeyInSystemJson=${rpgmDet.hasEncryptionKey}${uiCryptoNote}`
       );
     }
     if (rpgmDet.woffFontFiles.length > 0) {
       lines.push(
-        `rpgmaker_woff_fonts  ${rpgmDet.woffFontFiles.join(', ')}（MZ 写回时会自动补齐 System.json advanced.fallbackFonts 中文字体回退栈）`
+        `rpgmaker_woff_fonts  ${rpgmDet.woffFontFiles.slice(0, 5).join(', ')} (MZ builtin patch appends CJK fallbackFonts in System.json)`
       );
     }
     const pc = rpgmDet.pluginClues;
@@ -619,11 +659,11 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
       pc.inlineScriptNonAsciiCount > 0
     ) {
       const pList = pc.pluginsWithNonAsciiParams
-        .slice(0, 6)
+        .slice(0, 5)
         .map((p) => `${p.name}(${p.nonAsciiParamCount})`)
         .join(', ');
       lines.push(
-        `rpgmaker_plugin_clues  enabledPlugins=${pc.enabledPluginCount}  nonAsciiParamPlugins=${pc.pluginsWithNonAsciiParams.length}${pList ? ` [${pList}]` : ''}  nonAsciiPluginCmds=${pc.pluginCommandNonAsciiCount}  nonAsciiInlineScripts=${pc.inlineScriptNonAsciiCount}（默认安全跳过未知插件/JS，无需全量正则扫描 js/libs/ 压缩库；若冒烟发现插件文本未译可写工作区 v2 adapter 覆盖）`
+        `rpgmaker_plugin_clues  enabledPlugins=${pc.enabledPluginCount}  nonAsciiParamPlugins=${pc.pluginsWithNonAsciiParams.length}${pList ? ` [${pList}]` : ''}  nonAsciiPluginCmds=${pc.pluginCommandNonAsciiCount}  nonAsciiInlineScripts=${pc.inlineScriptNonAsciiCount} (outside builtin extractor)`
       );
     }
   }
@@ -631,20 +671,20 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
   if (rgssDet) {
     if (rgssDet.layout === 'loose') {
       lines.push(
-        `${rgssDet.engine}  rgss-loose  rgss${rgssDet.rgssVersion}  ${rgssDet.dataDirRel || 'Data'}  ready  loose Ruby Marshal (vn_oss_tool(action="decode", tool="rvpacker-txt-rs") -> vn_classify -> vn_oss_tool(action="insert", tool="rvpacker-txt-rs"))`
+        `${rgssDet.engine}  rgss-loose  rgss${rgssDet.rgssVersion}  ${rgssDet.dataDirRel || 'Data'}  status=loose_ruby_marshal  oss_decoder=rvpacker-txt-rs`
       );
     } else {
       lines.push(
-        `rgss_pipeline  ${rgssDet.engine} (${rgssDet.displayName})  archive=${rgssDet.archiveRel}（RGSS 封包优先级高于散文件；请先 vn_unpack 解包 -> vn_oss_tool(action="decode", tool="rvpacker-txt-rs") -> 翻译 -> vn_oss_tool(action="insert", tool="rvpacker-txt-rs") -> vn_repack / vn_writeback 重打包封包）`
+        `rgss_pipeline  ${rgssDet.engine} (${rgssDet.displayName})  archive=${rgssDet.archiveRel}  oss_decoder=rvpacker-txt-rs`
       );
     }
-    const fontHint = rgssDet.supportsLocalFontsDir
+    const fontNote = rgssDet.supportsLocalFontsDir
       ? rgssDet.bundledFontFiles.length > 0
-        ? `fonts=[${rgssDet.bundledFontFiles.join(', ')}]（缺字可调用 vn_patch_font）`
-        : '支持 Fonts/ 随附字体（若缺中文字形需在 Scripts 中确认 Font.default_name 或随附中文字体）'
-      : 'RGSS1/2 不自动加载本地 Fonts/ 目录，依赖宿主机中文字体与 Font.default_name 设置';
+        ? `fonts=[${rgssDet.bundledFontFiles.slice(0, 5).join(', ')}]`
+        : 'local_fonts_dir=supported'
+      : 'local_fonts_dir=unsupported(host_font_dependent)';
     lines.push(
-      `rgss_meta  ${rgssDet.gameRootRel !== '.' ? `gameRoot=${rgssDet.gameRootRel}  ` : ''}title=${rgssDet.gameTitle || '-'}  dll=${rgssDet.libraryDll || '-'}  exe=${rgssDet.defaultExe || '-'}  ${fontHint}`
+      `rgss_meta  ${rgssDet.gameRootRel !== '.' ? `gameRoot=${rgssDet.gameRootRel}  ` : ''}title=${rgssDet.gameTitle || '-'}  dll=${rgssDet.libraryDll || '-'}  exe=${rgssDet.defaultExe || '-'}  ${fontNote}`
     );
   }
 
@@ -711,7 +751,7 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
 
   if (engineHints.length > 0) {
     lines.push('');
-    lines.push('引擎指纹线索（尚未配备内置解包器/技能，供 reverser 先回忆公开格式再逐字节验证）：');
+    lines.push('引擎指纹线索（尚未配备内置解包器/技能，请先回忆公开格式再逐字节验证）：');
     for (const hint of engineHints) {
       lines.push(
         `hint  ${hint.engine} (${hint.displayName})  confidence=${hint.confidence}  evidence=${hint.evidence.join('; ')}`
@@ -751,15 +791,23 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     const targetLang =
       locLoaded.profile?.targetLang ||
       (typeof locSection?.target_lang === 'string' && locSection.target_lang.trim() ? locSection.target_lang.trim() : 'zh-CN');
-    const fontCoverage = scanWorkspaceBundledFonts(workspace, targetLang).filter((f) => f.needsPatch);
+    const allBundledFonts = scanWorkspaceBundledFonts(workspace, targetLang);
+    const fontCoverage = allBundledFonts.filter((f) => f.needsPatch && f.cssReferenced !== false);
+    const cssUnreferencedCount = allBundledFonts.filter((f) => f.needsPatch && f.cssReferenced === false).length;
     if (fontCoverage.length > 0) {
       lines.push('');
-      lines.push(`字体缺字警告（检测到 ${fontCoverage.length} 个随附字体缺少目标语言字形，建议直接调用 vn_patch_font 补全字库，或按需委派 reverser 处理）：`);
-      for (const fc of fontCoverage) {
+      lines.push(
+        `bundled_fonts_missing_glyphs  [scope: static_font_file_scan_only]  count=${fontCoverage.length}${cssUnreferencedCount > 0 ? `  css_unreferenced_skipped=${cssUnreferencedCount}` : ''}`
+      );
+      for (const fc of fontCoverage.slice(0, 5)) {
         const samples = fc.missingSamples.slice(0, 8).join('');
+        const cssTag = fc.cssReferenced === true ? '  cssRef=true' : '';
         lines.push(
-          `font  ${fc.relPath}  family=${fc.familyName || '-'}  missing=${fc.probeMissingCount}/${fc.probeTotalCount}${samples ? `  samples=${samples}` : ''}`
+          `font  ${fc.relPath}  family=${fc.familyName || '-'}  missing=${fc.probeMissingCount}/${fc.probeTotalCount}${cssTag}${samples ? `  samples=${samples}` : ''}`
         );
+      }
+      if (fontCoverage.length > 5) {
+        lines.push(`... +${fontCoverage.length - 5} more bundled fonts`);
       }
     }
   } catch {
@@ -809,6 +857,7 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     // ignore unreadable archive scan
   }
 
+  let matchedAdapterSummary: VnEngineSummary['matchedAdapter'];
   try {
     const matchedV2 = resolveWorkspaceGameAdapter(workspace, { homeDir });
     if (
@@ -816,10 +865,22 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
       matchedV2.kind === 'v2' &&
       (!filterEngine || matchedV2.engine === filterEngine || matchedV2.name === filterEngine)
     ) {
+      const ver = matchedV2.manifest?.version?.trim();
+      const caps = matchedV2.manifest?.capabilities?.filter(Boolean);
+      matchedAdapterSummary = {
+        name: matchedV2.name,
+        engine: matchedV2.engine,
+        tier: matchedV2.tier,
+        verified: matchedV2.verified,
+        ...(ver ? { version: ver } : {}),
+        ...(caps && caps.length ? { capabilities: caps } : {}),
+      };
+      const verSuffix = ver ? `  version=${ver}` : '';
+      const capsSuffix = caps && caps.length ? `  capabilities=${caps.join(',')}` : '';
       lines.push('');
-      lines.push('已匹配 v2 GameAdapter（可直接跳过解包执行 vn_adapter_verify -> vn_adapter_run）：');
+      lines.push('已匹配 v2 GameAdapter：');
       lines.push(
-        `- ${matchedV2.name}  engine=${matchedV2.engine}  tier=${matchedV2.tier}  verified=${matchedV2.verified}  (vn_adapter_verify -> vn_adapter_run(action="extract") -> vn_adapter_run(action="build_patch"))`
+        `- ${matchedV2.name}  engine=${matchedV2.engine}  tier=${matchedV2.tier}  verified=${matchedV2.verified}${verSuffix}${capsSuffix}`
       );
     }
   } catch (err) {
@@ -854,6 +915,7 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     text: lines.join('\n'),
     ...(runtimeBindings.length ? { bindings: runtimeBindings } : {}),
     ...(engineHints.length ? { engineHints } : {}),
+    ...(matchedAdapterSummary ? { matchedAdapter: matchedAdapterSummary } : {}),
   };
 }
 
@@ -1020,7 +1082,8 @@ export function getVnStatus(cwd: string, options?: { homeDir?: string | null }):
   }
 
   const acc = acceptanceState(workspace, profile, memory);
-  lines.push(`验收：${acc.state === 'accepted' ? '已验收' : acc.state === 'stale' ? '已过期' : acc.state === 'invalid' ? '记录损坏' : '未验收'}`);
+  const accScopeSuffix = acc.state === 'accepted' && acc.record?.scope === 'partial' ? '（partial 范围）' : '';
+  lines.push(`验收：${acc.state === 'accepted' ? `已验收${accScopeSuffix}` : acc.state === 'stale' ? '已过期' : acc.state === 'invalid' ? '记录损坏' : '未验收'}`);
 
   const trackParts: string[] = [];
   for (const track of TRACKS) {
@@ -1714,6 +1777,7 @@ export function acceptVnRelease(
     report?: string;
     track?: string;
     input?: string;
+    scope?: AcceptanceScope;
     allowNoResidueCheck?: boolean;
     allowSkipSmoke?: boolean;
     json?: boolean;
@@ -1721,6 +1785,11 @@ export function acceptVnRelease(
 ): VnGateResult {
   const { workspace, homeDir } = resolveContext(cwd);
   if (!options.archive) throw new VnDispatchError('vn accept 需要 --archive。');
+  const rawScope = options.scope ?? 'full';
+  if (rawScope !== 'full' && rawScope !== 'partial') {
+    throw new VnDispatchError(`vn accept 的 scope 仅支持 full 或 partial：${String(rawScope)}`);
+  }
+  const scope: AcceptanceScope = rawScope;
   const { profile, memory, quality } = requireReadyLocalization(workspace, homeDir);
   const allowNoResidue = Boolean(options.allowNoResidueCheck);
   const allowSkipSmoke = Boolean(options.allowSkipSmoke);
@@ -1732,6 +1801,7 @@ export function acceptVnRelease(
   if (reportArg) {
     res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
       reportPath: reportArg,
+      scope,
       allowNoResidueCheck: allowNoResidue,
       allowSkipSmoke,
     });
@@ -1742,6 +1812,13 @@ export function acceptVnRelease(
     }
     res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
       report: rep,
+      scope,
+      allowNoResidueCheck: allowNoResidue,
+      allowSkipSmoke,
+    });
+  } else if (scope === 'partial') {
+    res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
+      scope: 'partial',
       allowNoResidueCheck: allowNoResidue,
       allowSkipSmoke,
     });
@@ -1789,22 +1866,25 @@ export function releaseVnPatch(
   if (state.state === 'stale') throw new VnDispatchError('验收记录已过期：profile 或记忆已变更，需重新翻译并验收。');
   if (state.state === 'invalid' || !state.record) throw new VnDispatchError(`验收记录读不了：检查 ${WORKSPACE_ACCEPTANCE_REL}。`);
 
+  const isPartialAcceptance = state.record.scope === 'partial';
   const tracks = (state.record.tracks && typeof state.record.tracks === 'object' ? state.record.tracks : {}) as Record<string, Record<string, unknown>>;
-  for (const [name, blk] of Object.entries(tracks)) {
-    if (blk?.partial === true) {
-      throw new VnDispatchError(`${TRACK_LABELS[name] || name}是部分落盘；发布被拒，补翻译后重新落盘并验收。`);
-    }
-    const expected = manifestTrackCount(workspace, name);
-    const segs = typeof blk?.segments === 'number' ? blk.segments : 0;
-    if (expected !== null && expected > 0 && segs < expected) {
-      throw new VnDispatchError(`${TRACK_LABELS[name] || name}仅验收 ${segs}/${expected} 段；发布被拒。`);
+  if (!isPartialAcceptance) {
+    for (const [name, blk] of Object.entries(tracks)) {
+      if (blk?.partial === true) {
+        throw new VnDispatchError(`${TRACK_LABELS[name] || name}是部分落盘；发布被拒，补翻译后重新落盘并验收。`);
+      }
+      const expected = manifestTrackCount(workspace, name);
+      const segs = typeof blk?.segments === 'number' ? blk.segments : 0;
+      if (expected !== null && expected > 0 && segs < expected) {
+        throw new VnDispatchError(`${TRACK_LABELS[name] || name}仅验收 ${segs}/${expected} 段；发布被拒。`);
+      }
     }
   }
   const selectedTrack = options.track ?? '';
-  if (selectedTrack && Object.keys(tracks).length && !tracks[selectedTrack]) {
+  if (!isPartialAcceptance && selectedTrack && Object.keys(tracks).length && !tracks[selectedTrack]) {
     throw new VnDispatchError(`验收记录没有${TRACK_LABELS[selectedTrack] || selectedTrack}；先验收该轨。`);
   }
-  if (!selectedTrack && Object.keys(tracks).length) {
+  if (!isPartialAcceptance && !selectedTrack && Object.keys(tracks).length) {
     const missing = TRACKS.filter((t) => (manifestTrackCount(workspace, t) || 0) > 0 && !tracks[t]);
     if (missing.length) {
       throw new VnDispatchError(`两轨齐才放行：缺少${missing.map((m) => TRACK_LABELS[m]).join('、')}验收。`);
@@ -2189,12 +2269,44 @@ export async function writebackVnCopy(
   const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
   const { profile, memory } = requireReadyLocalization(workspace, homeDir);
   const wsPaths = resolveWorkspacePaths(workspace);
-  const manifestEngine = String(readManifest(workspace)?.engine || '').trim().toLowerCase();
+  const manifestMeta = readManifest(workspace);
+  const manifestEngine = String(manifestMeta?.engine || '').trim().toLowerCase();
+  const manifestProfile = String(manifestMeta?.profile || '').trim();
   const hasExplicitUnpacked = Boolean(options.unpacked && options.unpacked.trim());
   const hasDefaultUnpacked =
     !isSymlinkPath(wsPaths.unpackedDir) &&
     fs.existsSync(wsPaths.unpackedDir) &&
     fs.statSync(wsPaths.unpackedDir).isDirectory();
+  if (!hasExplicitUnpacked) {
+    let activeV2: ReturnType<typeof resolveWorkspaceGameAdapter> = null;
+    try {
+      activeV2 = resolveWorkspaceGameAdapter(workspace, { homeDir });
+    } catch {
+      activeV2 = null;
+    }
+    if (
+      activeV2 &&
+      activeV2.kind === 'v2' &&
+      (manifestProfile === activeV2.name || !hasDefaultUnpacked)
+    ) {
+      const built = await runAdapterBuildPatchForWorkspace(workspace, activeV2, {
+        outPatchDir: options.dest || undefined,
+        homeDir,
+        signal,
+      });
+      return {
+        ok: true,
+        adapter: built.adapter.name,
+        engine: built.adapter.engine,
+        patch_dir: built.patchDir,
+        export_dir: built.patchDir,
+        manifest_path: built.manifestPath,
+        artifacts: built.artifacts,
+        install_script: built.installScript,
+        uninstall_script: built.uninstallScript,
+      };
+    }
+  }
   if (
     !hasExplicitUnpacked &&
     (isRpgMakerEngine(manifestEngine) ||
@@ -2261,17 +2373,80 @@ export async function runVnSmokeTest(
     if (!activeSkill) {
       const v2Adapter = resolveWorkspaceGameAdapter(workspace, { homeDir });
       if (v2Adapter && v2Adapter.kind === 'v2') {
-        const staticRes = await verifyAdapterStatic(workspace, v2Adapter, {
-          saveProbePatch: true,
-          homeDir,
-          signal,
-        });
-        if (!staticRes.savedProbePatchDir) {
-          throw new VnDispatchError('v2 适配器静态验证未产出探针补丁目录，无法执行前置冒烟。');
+        const wsPaths = resolveWorkspacePaths(workspace);
+        let reusedSavedManifest: string | null = null;
+        if (!isSymlinkPath(wsPaths.adapterVerifyFile) && fs.existsSync(wsPaths.adapterVerifyFile)) {
+          try {
+            const verifyData = JSON.parse(
+              fs.readFileSync(wsPaths.adapterVerifyFile, 'utf8').replace(/^\uFEFF/, '')
+            ) as {
+              ok?: unknown;
+              adapterName?: string;
+              adapterFilesDigest?: string;
+              savedProbePatchDir?: string;
+            };
+            const savedDir =
+              typeof verifyData.savedProbePatchDir === 'string' ? verifyData.savedProbePatchDir.trim() : '';
+            const adapterMatches =
+              verifyData.ok === true &&
+              String(verifyData.adapterName ?? '').trim().toLowerCase() === v2Adapter.name.toLowerCase();
+            const digestFresh =
+              !verifyData.adapterFilesDigest ||
+              !v2Adapter.directory ||
+              verifyData.adapterFilesDigest.trim() === computeAdapterDirectoryFilesDigest(v2Adapter.directory);
+            if (savedDir && adapterMatches && digestFresh) {
+              const wsReal = realpathSafe(workspace);
+              const savedDirAbs = path.resolve(workspace, savedDir);
+              const savedManifest = path.resolve(savedDirAbs, 'patch_manifest.json');
+              const relDir = path.relative(workspace, savedDirAbs);
+              const insideDir = Boolean(relDir && !relDir.startsWith('..') && !path.isAbsolute(relDir));
+              if (
+                insideDir &&
+                !isSymlinkPath(savedDirAbs) &&
+                !isSymlinkPath(savedManifest) &&
+                fs.existsSync(savedManifest)
+              ) {
+                const realManifest = realpathSafe(savedManifest);
+                const realRel = path.relative(wsReal, realManifest);
+                if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel)) {
+                  const manifestMtime = fs.statSync(savedManifest).mtimeMs;
+                  const fontManifest = path.join(wsPaths.vnDir, 'fonts', 'manifest.json');
+                  const uiManifest = path.join(wsPaths.vnDir, 'ui-localize', 'manifest.json');
+                  const fontsNewer =
+                    !isSymlinkPath(fontManifest) &&
+                    fs.existsSync(fontManifest) &&
+                    fs.statSync(fontManifest).mtimeMs > manifestMtime;
+                  const uiNewer =
+                    !isSymlinkPath(uiManifest) &&
+                    fs.existsSync(uiManifest) &&
+                    fs.statSync(uiManifest).mtimeMs > manifestMtime;
+                  if (!fontsNewer && !uiNewer) {
+                    reusedSavedManifest = savedManifest;
+                  }
+                }
+              }
+            }
+          } catch {
+            reusedSavedManifest = null;
+          }
         }
-        patchManifestPath = path.resolve(workspace, staticRes.savedProbePatchDir, 'patch_manifest.json');
-        preTranslateProbe = false;
-        probeModeOverride = 'pre_translate';
+        if (reusedSavedManifest) {
+          patchManifestPath = reusedSavedManifest;
+          preTranslateProbe = false;
+          probeModeOverride = 'pre_translate';
+        } else {
+          const staticRes = await verifyAdapterStatic(workspace, v2Adapter, {
+            saveProbePatch: true,
+            homeDir,
+            signal,
+          });
+          if (!staticRes.savedProbePatchDir) {
+            throw new VnDispatchError('v2 适配器静态验证未产出探针补丁目录，无法执行前置冒烟。');
+          }
+          patchManifestPath = path.resolve(workspace, staticRes.savedProbePatchDir, 'patch_manifest.json');
+          preTranslateProbe = false;
+          probeModeOverride = 'pre_translate';
+        }
       }
     }
   }
@@ -2351,15 +2526,28 @@ function assertWorkspaceV2Oracle1VerifiedForRoster(
         ok?: unknown;
         kind?: unknown;
         adapterName?: unknown;
+        adapterFilesDigest?: unknown;
       };
+      const matchedAdapter =
+        typeof parsed?.adapterName === 'string'
+          ? workspaceV2Adapters.find((a) => a.name === parsed.adapterName)
+          : undefined;
       if (
         parsed?.schema === 1 &&
         parsed?.ok === true &&
         parsed?.kind === 'v2' &&
-        typeof parsed?.adapterName === 'string' &&
-        adapterNames.includes(parsed.adapterName)
+        matchedAdapter
       ) {
-        verified = true;
+        if (typeof parsed.adapterFilesDigest === 'string' && parsed.adapterFilesDigest.trim()) {
+          const currentDigest = computeAdapterDirectoryFilesDigest(matchedAdapter.directory);
+          if (currentDigest !== parsed.adapterFilesDigest.trim()) {
+            failureDetail = `适配器 "${matchedAdapter.name}" 的源码文件在最近一次 vn_adapter_verify 之后已被修改（校验已过期）`;
+          } else {
+            verified = true;
+          }
+        } else {
+          verified = true;
+        }
       } else {
         failureDetail = `当前 adapter-verify.json 未满足 schema=1 / ok=true / kind="v2" 且匹配当前工作区适配器 (${adapterNames.join(', ')})`;
       }
@@ -2379,6 +2567,49 @@ function assertWorkspaceV2Oracle1VerifiedForRoster(
   }
 }
 
+function assertPreRosterSmokeVerified(
+  workspace: string,
+  homeDir: string | null | undefined,
+  skipSmokeReason?: string,
+  platform: NodeJS.Platform = process.platform
+): void {
+  if (skipSmokeReason && skipSmokeReason.trim()) return;
+  if (platform !== 'win32') return;
+  const smokeCfg = getSmokeConfigState(workspace, homeDir).effective;
+  if (!smokeCfg.enabled) return;
+  const primaryExe = inspectPrimaryGameExe(workspace, { homeDir: homeDir ?? null });
+  if (!primaryExe.exeRel) return;
+
+  const smokeReport = readSmokeReport(workspace) as SmokeReport | null;
+  if (smokeReport && smokeReport.ok && smokeReport.errorCount === 0) {
+    const hasDialogueFrame =
+      Array.isArray(smokeReport.screenshots) &&
+      smokeReport.screenshots.some(
+        (s) => s.label === 'dialogue_start' || s.label === 'dialogue_mid' || s.label === 'dialogue_end'
+      );
+    const hasDirectScenePass = Boolean(smokeReport.stages?.direct_scene?.ok);
+    const isBootOnlyWithoutDialogue =
+      smokeReport.smokeMode === 'boot' && !hasDirectScenePass && !hasDialogueFrame;
+    if (!isBootOnlyWithoutDialogue) {
+      return;
+    }
+    throw new VnDispatchError(
+      '发送角色确认表单已拦截（Pre-Roster 冒烟门禁）：当前 smoke/report.json 仅验证了启动与标题/设置界面（smokeMode="boot"），尚未验证正文对话框/动态中文文本的实际渲染（缺少 stages.direct_scene 通过记录或 dialogue_* 帧）。' +
+        '请通过 sceneJumpOverlay 启动一轮 direct_scene 抽检（或捕获含中文探针的正片对话帧并提交 commit_report）确认正文字库与编码正常后再发角色确认表；' +
+        '仅当目标引擎确实无法直达正片或已在设置预览框确认渲染且无法进一步推进时，才可显式传入 skipSmokeReason 说明原因放行。'
+    );
+  }
+
+  const detail = !smokeReport
+    ? '尚未落盘任何通过的 .papercup/data/vn/smoke/report.json'
+    : `最近一次冒烟报告未通过（ok=${smokeReport.ok}，errorCount=${smokeReport.errorCount}）`;
+  throw new VnDispatchError(
+    `发送角色确认表单已拦截（Pre-Roster 冒烟门禁）：当前工作区已启用运行时冒烟验证（smoke.enabled=true），但前置探针冒烟尚未通过（${detail}）。` +
+      '请先运行前置冒烟并落盘正式 smoke/report.json（多模态模型用 vn_smoke_live(action="start", preTranslateProbe=true, ...) + commit_report(autoStop=true)，或纯文本模型用 vn_smoke_test）验证补丁启动、字库与正片/UI 渲染后再发角色确认表；' +
+      '仅当当前环境或引擎确实无法启动游戏窗口时，才可显式传入 skipSmokeReason 说明原因放行。'
+  );
+}
+
 export function requestVnCharacterConfirmation(
   cwd: string,
   input: {
@@ -2387,15 +2618,14 @@ export function requestVnCharacterConfirmation(
     characters: CharacterConfirmationProposalItem[];
     excludedNames?: Array<string | { sourceName: string; reason?: string }>;
     skipOracle1Reason?: string;
+    skipSmokeReason?: string;
   },
-  options?: { sessionId?: string | null; homeDir?: string | null }
+  options?: { sessionId?: string | null; homeDir?: string | null; platform?: NodeJS.Platform }
 ): ChatFormRecord {
   const { workspace, homeDir } = resolveContext(cwd);
-  assertWorkspaceV2Oracle1VerifiedForRoster(
-    workspace,
-    options?.homeDir !== undefined ? options.homeDir : homeDir,
-    input.skipOracle1Reason
-  );
+  const effectiveHomeDir = options?.homeDir !== undefined ? options.homeDir : homeDir;
+  assertWorkspaceV2Oracle1VerifiedForRoster(workspace, effectiveHomeDir, input.skipOracle1Reason);
+  assertPreRosterSmokeVerified(workspace, effectiveHomeDir, input.skipSmokeReason, options?.platform);
   return createCharacterConfirmationForm(workspace, input, { sessionId: options?.sessionId ?? null });
 }
 
@@ -2649,12 +2879,12 @@ export async function patchWorkspaceFont(
   }
 
   const explicitFallback = (options.fallbackFont ?? '').trim();
-  const fallbackPath = findSystemFallbackCjkFont(explicitFallback || undefined, workspace);
+  const fallbackPath = findSystemFallbackCjkFont(explicitFallback || undefined, workspace, resolvedBase);
   if (!fallbackPath) {
     throw new VnDispatchError(
       explicitFallback
         ? `指定的回退字体不存在或不可用：${explicitFallback}`
-        : '未找到可用的系统 CJK 回退字体（如 simhei.ttf / msyh.ttc / NotoSansSC-VF.ttf / Deng.ttf / simsun.ttc）；请通过 fallbackFont 指定字体路径。'
+        : '未找到可用的系统 CJK 回退字体（如 NotoSansSC-VF.ttf / NotoSerifSC-VF.ttf / msyh.ttc / simhei.ttf / Deng.ttf / simsun.ttc）；请通过 fallbackFont 指定字体路径。'
     );
   }
 
@@ -2712,11 +2942,56 @@ export async function patchWorkspaceFont(
       throw new VnDispatchError('字体补全超时（超过 120 秒）：patch_font.py');
     }
     const detail = ((e.stderr || e.stdout || e.message || '') as string).trim();
-    if (e.code === 3 || /fonttools/i.test(detail)) {
-      throw new VnDispatchError(`字体补全需要 Python fontTools 库；请先执行 pip install fonttools。详情：${detail.slice(0, 240)}`);
+    const tailSnippet = detail.length > 320 ? `...${detail.slice(-320)}` : detail;
+    if (
+      e.code === 3 ||
+      /(?:ModuleNotFoundError|ImportError)[^\r\n]*fontTools|No module named ['"]?fontTools/i.test(detail)
+    ) {
+      throw new VnDispatchError(`字体补全需要 Python fontTools 库；请先执行 pip install fonttools。详情：${tailSnippet}`);
+    }
+    let structuredErr: {
+      code?: unknown;
+      error?: unknown;
+      current_glyphs?: unknown;
+      requested_additions?: unknown;
+      max_glyphs?: unknown;
+      recommended_mode?: unknown;
+    } | null = null;
+    const rawStderr = String(e.stderr || '').trim();
+    const lastStderrLine = rawStderr ? rawStderr.split(/\r?\n/).filter((l) => l.trim()).pop() || '' : '';
+    if (lastStderrLine.startsWith('{') && lastStderrLine.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(lastStderrLine) as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          structuredErr = parsed;
+        }
+      } catch {
+        structuredErr = null;
+      }
+    }
+    if (e.code === 4 || structuredErr?.code === 'GLYPH_LIMIT_EXCEEDED') {
+      const curGlyphs =
+        typeof structuredErr?.current_glyphs === 'number' && Number.isFinite(structuredErr.current_glyphs)
+          ? structuredErr.current_glyphs
+          : null;
+      const reqAdd =
+        typeof structuredErr?.requested_additions === 'number' && Number.isFinite(structuredErr.requested_additions)
+          ? structuredErr.requested_additions
+          : null;
+      const maxGlyphs =
+        typeof structuredErr?.max_glyphs === 'number' && Number.isFinite(structuredErr.max_glyphs)
+          ? structuredErr.max_glyphs
+          : 65535;
+      const countSummary =
+        curGlyphs !== null && reqAdd !== null
+          ? `当前已有 ${curGlyphs} 个字形，追加 ${reqAdd} 个后将达到 ${curGlyphs + reqAdd}，超出 OpenType maxp.numGlyphs 上限 ${maxGlyphs}`
+          : `追加字形后将超出 OpenType maxp.numGlyphs 上限 ${maxGlyphs}`;
+      throw new VnDispatchError(
+        `字体补全超出字形上限（GLYPH_LIMIT_EXCEEDED）：${countSummary}。请改用 vn_patch_font(mode="subset") 构建精简中文字体，或在原字体已覆盖目标字符时跳过字体补全。`
+      );
     }
     throw new VnDispatchError(
-      `字体补全脚本失败（退出码 ${e.code ?? 1}）：${detail.replace(/\s+/g, ' ').slice(0, 240)}`
+      `字体补全脚本失败（退出码 ${e.code ?? 1}）：${tailSnippet.replace(/\s+/g, ' ')}`
     );
   } finally {
     try {
@@ -2731,6 +3006,7 @@ export async function patchWorkspaceFont(
     still_missing_count?: number;
     base_family?: string;
     out_bytes?: number;
+    fallback_instantiated_wght?: number;
     remap_mode?: FontRemapMode;
     remapped_count?: number;
     remap_overflow_count?: number;
@@ -2801,9 +3077,13 @@ export async function patchWorkspaceFont(
     entries: filtered,
   });
 
+  const vfWghtNote =
+    typeof parsedOut.fallback_instantiated_wght === 'number' && Number.isFinite(parsedOut.fallback_instantiated_wght)
+      ? `（VF 自动匹配底字体字重 wght=${Math.round(parsedOut.fallback_instantiated_wght)}）`
+      : '';
   const summaryLines = [
     `字体补全完成：${installRel} -> .papercup/data/vn/fonts/${patchedRel}`,
-    `家族名：${newEntry.base_family || '(未知)'}；回退字体：${newEntry.fallback_font}`,
+    `家族名：${newEntry.base_family || '(未知)'}；回退字体：${newEntry.fallback_font}${vfWghtNote}`,
     `新增字形：${newEntry.added_glyphs} 个；仍缺字形：${newEntry.still_missing_count} 个；输出大小：${newEntry.bytes} B`,
   ];
   if (newEntry.requires_proxy_load) {

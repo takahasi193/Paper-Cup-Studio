@@ -875,7 +875,7 @@ export function buildUnpackNoMatchGuidance(params: {
         .slice(0, 5)
         .map((u) => `${u.path} (${u.reason})`)
         .join('、');
-      return `检测到内置格式变体/受保护封包但内置解包器不支持：${desc}。请先通过 vn_detect 查看详情并委派 reverser 逆向注册项目级覆盖技能（vn_learn_skill），再运行 vn_unpack。`;
+      return `检测到内置格式变体/受保护封包但内置解包器不支持：${desc}。请先通过 vn_detect 查看详情并分析注册项目级适配器或覆盖技能（vn_learn_skill），再运行 vn_unpack。`;
     }
     return '没有可解包的 RPA、XP3、PE+ZIP、NSA 或已就绪自定义技能封包。';
   }
@@ -2168,6 +2168,8 @@ export async function rollbackCheckpoint(workspace: string, commitRef: string): 
 
 /* ========================= Acceptance & Release ========================= */
 
+export type AcceptanceScope = 'full' | 'partial';
+
 export interface AcceptanceFinding {
   rule: string;
   severity: 'error' | 'warning';
@@ -2262,77 +2264,170 @@ export function validateAcceptance(
   profile: LocalizationProfile,
   memory: ProjectMemory,
   archivePath: string,
-  options: { report?: Record<string, unknown> | null; reportPath?: string | null; allowNoResidueCheck?: boolean; allowSkipSmoke?: boolean } = {}
+  options: {
+    report?: Record<string, unknown> | null;
+    reportPath?: string | null;
+    scope?: AcceptanceScope;
+    allowNoResidueCheck?: boolean;
+    allowSkipSmoke?: boolean;
+  } = {}
 ): AcceptanceResult {
   const ws = realpathSafe(workspace);
+  const scope: AcceptanceScope = options.scope === 'partial' ? 'partial' : 'full';
+  const isPartialScope = scope === 'partial';
   const findings: AcceptanceFinding[] = [];
   const add = (rule: string, severity: 'error' | 'warning', message: string) => findings.push({ rule, severity, message });
 
   let report = options.report ?? null;
   if (!report) {
     if (!options.reportPath) {
-      add('accept.report.missing', 'error', '验收需要翻译报告，或 --track 与 translator 的结果 JSONL。');
-      return { ok: false, blocked: true, findings, record: null };
-    }
-    const rp = insideWorkspace(ws, options.reportPath);
-    if (!rp || isSymlinkPath(rp) || !fs.existsSync(rp) || !fs.statSync(rp).isFile()) {
-      add('accept.report.missing', 'error', `翻译报告必须在工作区内且为普通文件：${options.reportPath}`);
-      return { ok: false, blocked: true, findings, record: null };
-    }
-    report = JSON.parse(fs.readFileSync(rp, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-  }
-
-  if (report.schema !== 2) {
-    add('accept.report.invalid', 'error', '翻译报告 schema 必须是 2。');
-    return { ok: false, blocked: true, findings, record: null };
-  }
-  const track = String(report.track || '');
-  if (!TRACKS.includes(track as TrackName)) {
-    add('accept.track.invalid', 'error', '翻译报告是混轨或未标注轨道。');
-    return { ok: false, blocked: true, findings, record: null };
-  }
-  if (report.profile_digest !== profileDigest(profile)) add('accept.profile.stale', 'error', '报告生成后本地化 profile 已变更；先重新翻译。');
-  if (report.memory_digest !== memoryDigest(memory)) add('accept.memory.stale', 'error', '报告生成后术语表、人设或教训已变更；先重新翻译。');
-  if (report.persona_digest !== personaDigest(memory.persona)) add('accept.persona.stale', 'error', '报告生成后人设的阶段或转折已变更；先重新翻译。');
-  const reportQuality = String(report.quality || '');
-  if (reportQuality === 'degraded') {
-    add('accept.quality', 'error', '翻译质量标记为 degraded；修复 profile 或记忆错误后重新翻译。');
-  } else if (reportQuality === 'unreviewed') {
-    add('accept.quality.unreviewed', 'warning', '当前未配置术语表或人设记忆（quality=unreviewed），建议补充以提升一致性。');
-  } else if (reportQuality !== 'ok') {
-    add('accept.quality', 'error', `翻译质量标记无效：${reportQuality || '(空)'}；补齐术语表与记忆后重新翻译。`);
-  }
-  if (!profile.residueCheck) {
-    if (!options.allowNoResidueCheck) {
-      add('accept.residue.disabled', 'error', 'profile 设置了 residue_check=false；请恢复或传 --allow-no-residue-check。');
+      if (!isPartialScope) {
+        add('accept.report.missing', 'error', '验收需要翻译报告，或 --track 与 translator 的结果 JSONL。');
+        return { ok: false, blocked: true, findings, record: null };
+      }
     } else {
-      add('accept.residue.disabled_override', 'warning', '已显式绕过 residue_check=false 门禁。');
+      const rp = insideWorkspace(ws, options.reportPath);
+      if (!rp || isSymlinkPath(rp) || !fs.existsSync(rp) || !fs.statSync(rp).isFile()) {
+        if (!isPartialScope) {
+          add('accept.report.missing', 'error', `翻译报告必须在工作区内且为普通文件：${options.reportPath}`);
+          return { ok: false, blocked: true, findings, record: null };
+        }
+        add('accept.report.partial_skipped', 'warning', `partial 范围验收跳过不可用翻译报告路径：${options.reportPath}`);
+      } else if (isPartialScope) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(rp, 'utf8').replace(/^\uFEFF/, '')) as unknown;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            report = parsed as Record<string, unknown>;
+          } else {
+            add('accept.report.partial_skipped', 'warning', `partial 范围验收跳过非对象格式翻译报告：${options.reportPath}`);
+          }
+        } catch {
+          add('accept.report.partial_skipped', 'warning', `partial 范围验收跳过无法解析的翻译报告：${options.reportPath}`);
+        }
+      } else {
+        report = JSON.parse(fs.readFileSync(rp, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
+      }
     }
   }
 
-  const segs = (report.segments && typeof report.segments === 'object' ? report.segments : {}) as Record<string, unknown>;
-  const total = Number(segs.total ?? 0);
-  const passed = Number(segs.passed ?? 0);
-  const failed = Number(segs.failed ?? 0);
-  if (total < 1 || passed + failed !== total) add('accept.segments.invalid', 'error', '报告的段落统计不完整或不合法。');
-  else if (failed > 0) add('accept.segments.failed', 'error', `${failed} 段译文未通过；先修好并重新生成报告。`);
+  const hasSchema2Report = Boolean(report && report.schema === 2);
+  let track = '';
+  let reportQuality = '';
+  let total = 0;
+  let expectedTotal: number | null = null;
+  let outRel = '';
+  let expectedDigest = '';
+  let expectedBytes = 0;
 
-  const expectedTotal = manifestTrackCount(ws, track);
-  if (expectedTotal !== null && expectedTotal > 0 && total > 0 && total < expectedTotal) {
-    add('accept.coverage.incomplete', 'error', `${TRACK_LABELS[track]}仅覆盖 ${total}/${expectedTotal} 段。`);
-  }
+  if (!isPartialScope) {
+    if (!report || report.schema !== 2) {
+      add('accept.report.invalid', 'error', '翻译报告 schema 必须是 2。');
+      return { ok: false, blocked: true, findings, record: null };
+    }
+    track = String(report.track || '');
+    if (!TRACKS.includes(track as TrackName)) {
+      add('accept.track.invalid', 'error', '翻译报告是混轨或未标注轨道。');
+      return { ok: false, blocked: true, findings, record: null };
+    }
+    if (report.profile_digest !== profileDigest(profile)) add('accept.profile.stale', 'error', '报告生成后本地化 profile 已变更；先重新翻译。');
+    if (report.memory_digest !== memoryDigest(memory)) add('accept.memory.stale', 'error', '报告生成后术语表、人设或教训已变更；先重新翻译。');
+    if (report.persona_digest !== personaDigest(memory.persona)) add('accept.persona.stale', 'error', '报告生成后人设的阶段或转折已变更；先重新翻译。');
+    reportQuality = String(report.quality || '');
+    if (reportQuality === 'degraded') {
+      add('accept.quality', 'error', '翻译质量标记为 degraded；修复 profile 或记忆错误后重新翻译。');
+    } else if (reportQuality === 'unreviewed') {
+      add('accept.quality.unreviewed', 'warning', '当前未配置术语表或人设记忆（quality=unreviewed），建议补充以提升一致性。');
+    } else if (reportQuality !== 'ok') {
+      add('accept.quality', 'error', `翻译质量标记无效：${reportQuality || '(空)'}；补齐术语表与记忆后重新翻译。`);
+    }
+    if (!profile.residueCheck) {
+      if (!options.allowNoResidueCheck) {
+        add('accept.residue.disabled', 'error', 'profile 设置了 residue_check=false；请恢复或传 --allow-no-residue-check。');
+      } else {
+        add('accept.residue.disabled_override', 'warning', '已显式绕过 residue_check=false 门禁。');
+      }
+    }
 
-  const output = (report.output && typeof report.output === 'object' ? report.output : {}) as Record<string, unknown>;
-  const outRel = String(output.path || '');
-  const expectedDigest = String(output.sha256 || '').toLowerCase();
-  const expectedBytes = Number(output.bytes ?? 0);
-  const cand = outRel ? insideWorkspace(ws, outRel) : null;
-  if (!cand || isSymlinkPath(cand) || !fs.existsSync(cand) || !fs.statSync(cand).isFile()) {
-    add('accept.output.missing', 'error', `译文输出文件不存在：${outRel}`);
+    const segs = (report.segments && typeof report.segments === 'object' ? report.segments : {}) as Record<string, unknown>;
+    total = Number(segs.total ?? 0);
+    const passed = Number(segs.passed ?? 0);
+    const failed = Number(segs.failed ?? 0);
+    if (total < 1 || passed + failed !== total) add('accept.segments.invalid', 'error', '报告的段落统计不完整或不合法。');
+    else if (failed > 0) add('accept.segments.failed', 'error', `${failed} 段译文未通过；先修好并重新生成报告。`);
+
+    expectedTotal = manifestTrackCount(ws, track);
+    if (expectedTotal !== null && expectedTotal > 0 && total > 0 && total < expectedTotal) {
+      add('accept.coverage.incomplete', 'error', `${TRACK_LABELS[track]}仅覆盖 ${total}/${expectedTotal} 段。`);
+    }
+
+    const output = (report.output && typeof report.output === 'object' ? report.output : {}) as Record<string, unknown>;
+    outRel = String(output.path || '');
+    expectedDigest = String(output.sha256 || '').toLowerCase();
+    expectedBytes = Number(output.bytes ?? 0);
+    const cand = outRel ? insideWorkspace(ws, outRel) : null;
+    if (!cand || isSymlinkPath(cand) || !fs.existsSync(cand) || !fs.statSync(cand).isFile()) {
+      add('accept.output.missing', 'error', `译文输出文件不存在：${outRel}`);
+    } else {
+      const outBuf = fs.readFileSync(cand);
+      if (sha256Hex(outBuf) !== expectedDigest || outBuf.length !== expectedBytes) {
+        add('accept.output.digest', 'error', '译文输出文件与报告的哈希不一致；重新生成报告。');
+      }
+    }
   } else {
-    const outBuf = fs.readFileSync(cand);
-    if (sha256Hex(outBuf) !== expectedDigest || outBuf.length !== expectedBytes) {
-      add('accept.output.digest', 'error', '译文输出文件与报告的哈希不一致；重新生成报告。');
+    add(
+      'accept.scope.partial',
+      'warning',
+      hasSchema2Report
+        ? '当前验收范围为 partial（部分/开头补丁），已跳过全轨 100% 覆盖率门禁。'
+        : '当前验收范围为 partial（部分/开头补丁），未要求 Schema 2 全量翻译报告。'
+    );
+    if (hasSchema2Report && report) {
+      track = String(report.track || '');
+      if (!TRACKS.includes(track as TrackName)) {
+        add('accept.track.invalid', 'error', '翻译报告是混轨或未标注轨道。');
+        return { ok: false, blocked: true, findings, record: null };
+      }
+      if (report.profile_digest !== profileDigest(profile)) add('accept.profile.stale', 'error', '报告生成后本地化 profile 已变更；先重新翻译。');
+      if (report.memory_digest !== memoryDigest(memory)) add('accept.memory.stale', 'error', '报告生成后术语表、人设或教训已变更；先重新翻译。');
+      if (report.persona_digest !== personaDigest(memory.persona)) add('accept.persona.stale', 'error', '报告生成后人设的阶段或转折已变更；先重新翻译。');
+      reportQuality = String(report.quality || '');
+      if (reportQuality === 'degraded') {
+        add('accept.quality', 'error', '翻译质量标记为 degraded；修复 profile 或记忆错误后重新翻译。');
+      } else if (reportQuality === 'unreviewed') {
+        add('accept.quality.unreviewed', 'warning', '当前未配置术语表或人设记忆（quality=unreviewed），建议补充以提升一致性。');
+      } else if (reportQuality !== 'ok') {
+        add('accept.quality', 'error', `翻译质量标记无效：${reportQuality || '(空)'}；补齐术语表与记忆后重新翻译。`);
+      }
+
+      const segs = (report.segments && typeof report.segments === 'object' ? report.segments : {}) as Record<string, unknown>;
+      total = Number(segs.total ?? 0);
+      const passed = Number(segs.passed ?? 0);
+      const failed = Number(segs.failed ?? 0);
+      if (total < 1 || passed + failed !== total) add('accept.segments.invalid', 'error', '报告的段落统计不完整或不合法。');
+      else if (failed > 0) add('accept.segments.failed', 'error', `${failed} 段译文未通过；先修好并重新生成报告。`);
+
+      expectedTotal = manifestTrackCount(ws, track);
+
+      const output = (report.output && typeof report.output === 'object' ? report.output : {}) as Record<string, unknown>;
+      outRel = String(output.path || '');
+      expectedDigest = String(output.sha256 || '').toLowerCase();
+      expectedBytes = Number(output.bytes ?? 0);
+      const cand = outRel ? insideWorkspace(ws, outRel) : null;
+      if (!cand || isSymlinkPath(cand) || !fs.existsSync(cand) || !fs.statSync(cand).isFile()) {
+        add('accept.output.missing', 'error', `译文输出文件不存在：${outRel}`);
+      } else {
+        const outBuf = fs.readFileSync(cand);
+        if (sha256Hex(outBuf) !== expectedDigest || outBuf.length !== expectedBytes) {
+          add('accept.output.digest', 'error', '译文输出文件与报告的哈希不一致；重新生成报告。');
+        }
+      }
+    }
+    if (!profile.residueCheck) {
+      if (!options.allowNoResidueCheck) {
+        add('accept.residue.disabled', 'error', 'profile 设置了 residue_check=false；请恢复或传 --allow-no-residue-check。');
+      } else {
+        add('accept.residue.disabled_override', 'warning', '已显式绕过 residue_check=false 门禁。');
+      }
     }
   }
 
@@ -2411,6 +2506,13 @@ export function validateAcceptance(
               manifest: archiveRel,
               strategy: String(pm.strategy || ''),
               engine: String(pm.engine || ''),
+              ...(pm.scope === 'partial' || pm.scope === 'full' ? { scope: pm.scope } : {}),
+              ...(typeof pm.translated_count === 'number' && Number.isFinite(pm.translated_count)
+                ? { translated_count: pm.translated_count }
+                : {}),
+              ...(typeof pm.total_count === 'number' && Number.isFinite(pm.total_count)
+                ? { total_count: pm.total_count }
+                : {}),
               encoding: pm.encoding && typeof pm.encoding === 'object' ? pm.encoding : undefined,
               hook: pm.hook && typeof pm.hook === 'object' ? pm.hook : undefined,
               artifacts_count: pm.artifacts.length,
@@ -2418,6 +2520,8 @@ export function validateAcceptance(
             };
           }
         }
+      } else if (isPartialScope) {
+        add('accept.patch.required', 'error', 'partial 范围验收必须提供有效的 patch_manifest.json 补丁清单。');
       }
     }
   }
@@ -2492,7 +2596,8 @@ export function validateAcceptance(
     createdAt: smokeReport!.createdAt,
   });
 
-  if (smokeCfg.enabled) {
+  const requireSmokeGate = smokeCfg.enabled || isPartialScope;
+  if (requireSmokeGate) {
     if (options.allowSkipSmoke) {
       add('accept.smoke.skipped_override', 'warning', '已显式跳过运行时冒烟测试门禁（allowSkipSmoke=true）。');
       smokeRecord = { skipped_override: true };
@@ -2500,7 +2605,9 @@ export function validateAcceptance(
       add(
         'accept.smoke.missing',
         'error',
-        '已启用冒烟测试门禁，尚未运行 vn_smoke_test；请先运行 vn_smoke_test 验证补丁，或经用户确认传 allowSkipSmoke=true 跳过。'
+        isPartialScope && !smokeCfg.enabled
+          ? 'partial 范围验收需要运行时冒烟报告；请先运行 vn_smoke_test / vn_smoke_live 验证补丁，或经用户确认传 allowSkipSmoke=true 跳过。'
+          : '已启用冒烟测试门禁，尚未运行 vn_smoke_test；请先运行 vn_smoke_test 验证补丁，或经用户确认传 allowSkipSmoke=true 跳过。'
       );
     } else if (!smokeTargetMatches) {
       add(
@@ -2554,39 +2661,53 @@ export function validateAcceptance(
   if (external) archiveBlock.external = true;
   if (patchSummary) archiveBlock.format = 'papercup-delta-patch';
 
-  const trackBlock: Record<string, unknown> = {
-    path: outRel,
-    sha256: expectedDigest,
-    bytes: expectedBytes,
-    segments: total,
-    persona_digest: personaDigest(memory.persona),
-    archive: archiveBlock,
-    partial: applyPartial(ws, track),
-  };
-  if (expectedTotal !== null && expectedTotal > 0) trackBlock.expected_segments = expectedTotal;
-  if (manifestDigest) trackBlock.manifest_digest = manifestDigest;
-
   const engineSet = new Set<string>(hits.filter((h) => h.status === 'ready').map((h) => h.engine));
   const patchEngine = patchSummary && typeof patchSummary.engine === 'string' ? patchSummary.engine.trim() : '';
   if (patchEngine) engineSet.add(patchEngine);
   const manifestEngine = manifest && typeof manifest.engine === 'string' ? manifest.engine.trim() : '';
   if (manifestEngine) engineSet.add(manifestEngine);
 
+  const patchTranslatedCount =
+    patchSummary && typeof patchSummary.translated_count === 'number' && Number.isFinite(patchSummary.translated_count)
+      ? patchSummary.translated_count
+      : 0;
+  const effectiveSegments = hasSchema2Report ? total : patchTranslatedCount;
+  const tracksRecord: Record<string, unknown> = hasSchema2Report
+    ? {
+        [track]: {
+          path: outRel,
+          sha256: expectedDigest,
+          bytes: expectedBytes,
+          segments: total,
+          persona_digest: personaDigest(memory.persona),
+          archive: archiveBlock,
+          partial: isPartialScope ? true : applyPartial(ws, track),
+          ...(expectedTotal !== null && expectedTotal > 0 ? { expected_segments: expectedTotal } : {}),
+          ...(manifestDigest ? { manifest_digest: manifestDigest } : {}),
+        },
+      }
+    : {};
+
   const record: Record<string, unknown> = {
     schema: 2,
+    ...(isPartialScope ? { scope: 'partial' } : {}),
     accepted: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    model: String(report.model || ''),
-    quality: reportQuality || 'ok',
-    track,
-    tracks: { [track]: trackBlock },
-    translation: { path: outRel, sha256: expectedDigest, segments: total },
+    model: String(report?.model || ''),
+    quality: hasSchema2Report ? reportQuality || 'ok' : String(report?.quality || 'partial'),
+    track: hasSchema2Report ? track : 'partial',
+    tracks: tracksRecord,
+    translation: hasSchema2Report
+      ? { path: outRel, sha256: expectedDigest, segments: total }
+      : { path: '', sha256: '', segments: effectiveSegments },
     archive: archiveBlock,
     profile: { digest: profileDigest(profile), memory_digest: memoryDigest(memory) },
     harness: latestHarness,
     engines: Array.from(engineSet).sort(),
-    summary: patchSummary
-      ? `已验收：${total} 段译文；补丁清单 ${archiveRel}（${Number(patchSummary.artifacts_count || 0)} 个产物）。`
-      : `已验收：${total} 段译文；回包 ${archiveRel}。`,
+    summary: isPartialScope
+      ? `已验收（partial 范围）：补丁清单 ${archiveRel}（${Number(patchSummary?.artifacts_count || 0)} 个产物${effectiveSegments > 0 ? `，已译 ${effectiveSegments} 段` : ''}）。`
+      : patchSummary
+        ? `已验收：${total} 段译文；补丁清单 ${archiveRel}（${Number(patchSummary.artifacts_count || 0)} 个产物）。`
+        : `已验收：${total} 段译文；回包 ${archiveRel}。`,
   };
   if (patchSummary) record.patch = patchSummary;
   if (smokeRecord) record.smoke = smokeRecord;
@@ -2610,6 +2731,9 @@ export function readAcceptance(workspace: string): Record<string, unknown> | nul
 export function mergeAcceptance(prev: Record<string, unknown> | null, next: Record<string, unknown>): Record<string, unknown> {
   const merged: Record<string, unknown> = { ...next };
   if (!prev || prev.schema !== 2) return merged;
+  const prevScope = prev.scope === 'partial' ? 'partial' : 'full';
+  const nextScope = next.scope === 'partial' ? 'partial' : 'full';
+  if (prevScope !== nextScope) return merged;
   if (JSON.stringify(prev.profile) !== JSON.stringify(next.profile)) return merged;
   if (prev.manifest_digest && next.manifest_digest && prev.manifest_digest !== next.manifest_digest) return merged;
   const tracks = { ...((prev.tracks as Record<string, unknown>) || {}), ...((next.tracks as Record<string, unknown>) || {}) };
@@ -2705,7 +2829,22 @@ export function buildReleaseNote(
   const charSummarySuffix = lockedCharCount > 0 ? `；锁定角色：${lockedCharCount} 位` : '';
 
   const tracksObj = record.tracks && typeof record.tracks === 'object' ? (record.tracks as Record<string, unknown>) : null;
+  const isPartialRecord = record.scope === 'partial';
   let translationSummary = `${String(translation.path || '未记录')}（${Number(translation.segments || 0)} 段）`;
+  if (isPartialRecord && !String(translation.path || '').trim()) {
+    const partialSegs =
+      patchInfo && typeof patchInfo.translated_count === 'number' && Number.isFinite(patchInfo.translated_count)
+        ? patchInfo.translated_count
+        : Number(translation.segments || 0);
+    const totalCount =
+      patchInfo && typeof patchInfo.total_count === 'number' && Number.isFinite(patchInfo.total_count)
+        ? patchInfo.total_count
+        : 0;
+    translationSummary =
+      totalCount > 0
+        ? `部分补丁（已译 ${partialSegs}/${totalCount} 段）`
+        : `部分补丁（已译 ${partialSegs} 段）`;
+  }
   if (tracksObj) {
     const orderedKeys = options.track
       ? [options.track].filter((k) => Boolean(tracksObj[k]))
@@ -2751,6 +2890,7 @@ export function buildReleaseNote(
     `- 译文：${translationSummary}`,
     `- 质量标记：${String(record.quality || '未记录')}`,
     `- 验收时间：${String(record.accepted || '未记录')}`,
+    ...(isPartialRecord ? ['- 验收范围：partial（部分/开头补丁，非全量覆盖）'] : []),
     `- 引擎：${engines}`,
   ];
   if (patchInfo) {

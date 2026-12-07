@@ -10,6 +10,10 @@
     "typecheck": "node -e \"import('node:child_process').then(({execSync})=>{execSync('npm run typecheck',{cwd:'server',stdio:'inherit'});execSync('npm run typecheck',{cwd:'web',stdio:'inherit'});})\"",
     "test": "node -e \"import('node:child_process').then(({execSync})=>{execSync('npm test',{cwd:'server',stdio:'inherit'});execSync('npm test',{cwd:'web',stdio:'inherit'});})\"",
     "start": "node scripts/start.mjs",
-    "dev": "node scripts/start.mjs --dev"
+    "dev": "node scripts/start.mjs --dev",
+    "adapter:list": "node scripts/adapter-cli.mjs list",
+    "adapter:new": "node scripts/adapter-cli.mjs new",
+    "adapter:hash": "node scripts/adapter-cli.mjs hash",
+    "adapter:test": "node scripts/adapter-cli.mjs test"
   }
 }

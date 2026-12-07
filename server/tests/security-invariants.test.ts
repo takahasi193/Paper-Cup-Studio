@@ -46,12 +46,16 @@ import {
   getPapercupToolAllowlistDirs,
   getSystemFontAllowlistDirs,
   getSystemReadAllowlistDirs,
+  isLikelyRegexOrEscapeLiteral,
   isPathInsideWorkspace,
+  isProtectedHostRepoSourcePath,
   isRestrictedSecretPath,
   redactSecrets,
+  resolveHostPaperCupRepoRoot,
 } from '../src/security/secrets.js';
 import { BUILTIN_SUBAGENTS } from '../src/subagents/roles.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
+import { resolveRepoAdaptersDir } from '../src/vn/adapter.js';
 import { bindWorkbenchLocalToolDir } from '../src/vn/workbench.js';
 import {
   SubagentManager,
@@ -1236,10 +1240,22 @@ describe('Protected File Auto-Rollback, Sample Hash, Dir Scoping, TOML & Config 
   });
 });
 
-describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.ts, subagent-manager.ts)', () => {
-  test('reverser defaults to max thinking level and clamps cleanly across max / xhigh / high / non-reasoning models', async () => {
+describe('Guarded Subagent Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.ts, subagent-manager.ts)', () => {
+  const registerGuardedProbeRole = (mgr: SubagentManager, name = 'research_probe') => {
+    mgr.registerProfile({
+      name,
+      description: 'Dynamic guarded research subagent for budget/thinking contract verification.',
+      systemPrompt: 'Inspect workspace artifacts carefully.',
+      allowedTools: ['read', 'ls', 'write', 'edit', 'bash'],
+      defaultThinkingLevel: 'max',
+    });
+    return name;
+  };
+
+  test('built-in reverser is removed; max-thinking subagents clamp cleanly across max / xhigh / high / non-reasoning models', async () => {
     await withIsolatedSandbox(async ({ workspace }) => {
-      assert.equal(BUILTIN_SUBAGENTS.reverser.defaultThinkingLevel, 'max');
+      assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'reverser must no longer be in BUILTIN_SUBAGENTS');
+      assert.equal(BUILTIN_SUBAGENTS['story-analyst'].defaultThinkingLevel, 'max');
 
       const faux = createFauxCore({
         provider: 'faux-thinking-contract',
@@ -1271,10 +1287,15 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
         },
       ];
 
-      // 1. Direct createSubagentSession clamping check (unmodified SubagentManager)
+      // 1. Direct createSubagentSession rejects removed 'reverser' and clamps custom max-thinking role cleanly
       const directMgr = new SubagentManager();
+      await assert.rejects(
+        () => directMgr.createSubagentSession('reverser', { cwd: workspace, model: baseModel }),
+        /Subagent role 'reverser' not found/
+      );
+      const probeRole = registerGuardedProbeRole(directMgr);
       for (const tc of cases) {
-        const { session } = await directMgr.createSubagentSession('reverser', {
+        const { session } = await directMgr.createSubagentSession(probeRole, {
           cwd: workspace,
           model: tc.model,
         });
@@ -1282,7 +1303,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
           assert.equal(
             session.thinkingLevel,
             tc.expected,
-            `createSubagentSession('reverser') for ${tc.label} must clamp to '${tc.expected}', got '${session.thinkingLevel}'`
+            `createSubagentSession('${probeRole}') for ${tc.label} must clamp to '${tc.expected}', got '${session.thinkingLevel}'`
           );
         } finally {
           session.dispose?.();
@@ -1291,6 +1312,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
 
       // 2. Managed session + snapshot + metrics + summary reflect actual model-clamped thinkingLevel
       const managedMgr = new SubagentManager();
+      registerGuardedProbeRole(managedMgr, probeRole);
       const origCreate = managedMgr.createSubagentSession.bind(managedMgr);
       managedMgr.createSubagentSession = async (roleName, opts) => {
         const res = await origCreate(roleName, opts);
@@ -1302,7 +1324,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
 
       for (const tc of cases) {
         faux.setResponses([() => fauxAssistantMessage(`checked:${tc.expected}`)]);
-        const managed = await managedMgr.createManagedSubagentSession('reverser', {
+        const managed = await managedMgr.createManagedSubagentSession(probeRole, {
           cwd: workspace,
           model: tc.model,
         });
@@ -1486,6 +1508,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
         models: [{ id: 'rev-unlimited', reasoning: true }],
       });
       const mgr = new SubagentManager();
+      const probeRole = registerGuardedProbeRole(mgr);
       const origCreate = mgr.createSubagentSession.bind(mgr);
       mgr.createSubagentSession = async (roleName, opts) => {
         const res = await origCreate(roleName, opts);
@@ -1529,7 +1552,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
       const seenSummaries: SubagentTaskSummary[] = [];
       const seenSnapshots: SubagentTaskSnapshot[] = [];
       try {
-        const result = await mgr.runSubagentWithMetrics('reverser', 'Run deep unlimited inspection', {
+        const result = await mgr.runSubagentWithMetrics(probeRole, 'Run deep unlimited inspection', {
           cwd: workspace,
           model: faux.getModel(),
           recordDiagnostics: true,
@@ -1579,6 +1602,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
         models: [{ id: 'rev-capped', reasoning: true }],
       });
       const mgr = new SubagentManager();
+      const probeRole = registerGuardedProbeRole(mgr);
       const origCreate = mgr.createSubagentSession.bind(mgr);
       mgr.createSubagentSession = async (roleName, opts) => {
         const res = await origCreate(roleName, opts);
@@ -1606,7 +1630,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
       try {
         let caughtErr: any = null;
         try {
-          await mgr.runSubagentWithMetrics('reverser', 'Run capped inspection', {
+          await mgr.runSubagentWithMetrics(probeRole, 'Run capped inspection', {
             cwd: workspace,
             model: faux.getModel(),
             onTaskUpdated: (summary) => {
@@ -1655,6 +1679,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
         models: [{ id: 'rev-no-hardstop', reasoning: true }],
       });
       const mgr = new SubagentManager();
+      const probeRole = registerGuardedProbeRole(mgr);
       const origCreate = mgr.createSubagentSession.bind(mgr);
       mgr.createSubagentSession = async (roleName, opts) => {
         const res = await origCreate(roleName, opts);
@@ -1688,7 +1713,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
       const seenSummaries: SubagentTaskSummary[] = [];
       const seenSnapshots: SubagentTaskSnapshot[] = [];
       try {
-        const res = await mgr.runSubagentWithMetrics('reverser', 'Verify default no hard-stop / no stall-stop', {
+        const res = await mgr.runSubagentWithMetrics(probeRole, 'Verify default no hard-stop / no stall-stop', {
           cwd: workspace,
           model: faux.getModel(),
           onTaskUpdated: (summary, snapshot) => {
@@ -1733,6 +1758,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
         models: [{ id: 'rev-parallel-stall', reasoning: true }],
       });
       const mgr = new SubagentManager();
+      const probeRole = registerGuardedProbeRole(mgr);
       const origCreate = mgr.createSubagentSession.bind(mgr);
       mgr.createSubagentSession = async (roleName, opts) => {
         const res = await origCreate(roleName, opts);
@@ -1771,7 +1797,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
       try {
         let caughtErr: any = null;
         try {
-          await mgr.runSubagentWithMetrics('reverser', 'Test parallel read stall counting', {
+          await mgr.runSubagentWithMetrics(probeRole, 'Test parallel read stall counting', {
             cwd: workspace,
             model: faux.getModel(),
           });
@@ -1806,6 +1832,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
       let createCount = 0;
       let delayThisStream = true;
       const mgr = new SubagentManager();
+      const probeRole = registerGuardedProbeRole(mgr);
       const origCreate = mgr.createSubagentSession.bind(mgr);
       mgr.createSubagentSession = async (roleName, opts) => {
         createCount += 1;
@@ -1863,7 +1890,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
         // Turn 1: hits 220ms timeout -> must abort with interruptKind='timeout' & resumable=true
         let timeoutErr: any = null;
         try {
-          await mgr.runSubagentWithMetrics('reverser', 'Initial probe seed-token-omega', {
+          await mgr.runSubagentWithMetrics(probeRole, 'Initial probe seed-token-omega', {
             cwd: workspace,
             model: faux.getModel(),
           });
@@ -1891,7 +1918,7 @@ describe('Reverser Defaults & Budget/Thinking Contract (roles.ts, guarded-tools.
           },
         ]);
 
-        const resumedRes = await mgr.runSubagentWithMetrics('reverser', 'Continue after timeout', {
+        const resumedRes = await mgr.runSubagentWithMetrics(probeRole, 'Continue after timeout', {
           cwd: workspace,
           model: faux.getModel(),
           resumeTaskId: timeoutErr.taskId,
@@ -2068,6 +2095,216 @@ describe('Inline Interpreter External-Write Bash Guard (secrets.ts)', () => {
           blocked,
           null,
           `Expected detectBlockedExternalWriteCommand to block [${label}]: ${cmd}`
+        );
+      }
+    });
+  });
+
+  test('allows inline python/node reading external adapter/font paths while writing only inside .papercup/tmp/ and blocks variable/loop/f-string/eval/unbound external writes', async () => {
+    await withIsolatedSandbox(({ workspace }) => {
+      const allowedCommands: Array<{ label: string; cmd: string }> = [
+        {
+          label: 'python sys.path.insert external adapter + write inside .papercup/tmp/probe/',
+          cmd: `python -c "import sys, json; sys.path.insert(0, r'E:/paper cup/adapters/artemis-pfs'); open('.papercup/tmp/probe/out.json', 'w', encoding='utf-8').write(json.dumps({'ok': True}))"`,
+        },
+        {
+          label: 'python read external Windows font + sys.path.insert + Path.write_text inside .papercup/tmp/probe/',
+          cmd: `python -c "import sys, pathlib; sys.path.insert(0, r'E:/paper cup/adapters/artemis-pfs'); hdr = open(r'C:/Windows/Fonts/msyh.ttc', 'rb').read(16); pathlib.Path('.papercup/tmp/probe/font_hdr.bin').write_bytes(hdr)"`,
+        },
+        {
+          label: 'python assigned external read-only adapter var + workspace-internal write',
+          cmd: `python -c "import sys, pathlib; ext_dir = r'E:/paper cup/adapters/artemis-pfs'; sys.path.insert(0, ext_dir); pathlib.Path('.papercup/tmp/probe/meta.txt').write_text('ok', encoding='utf-8')"`,
+        },
+        {
+          label: 'node readFileSync external font + writeFileSync inside .papercup/tmp/probe/',
+          cmd: `node -e "const fs=require('fs'); const hdr=fs.readFileSync('C:/Windows/Fonts/msyh.ttc').subarray(0, 16); fs.writeFileSync('.papercup/tmp/probe/node_hdr.bin', hdr)"`,
+        },
+      ];
+
+      for (const { label, cmd } of allowedCommands) {
+        const targets = extractBashWriteTargets(cmd, workspace);
+        assert.equal(
+          targets.some((t) => !isPathInsideWorkspace(t.resolved, workspace)),
+          false,
+          `Expected no external write targets for [${label}], got: ${JSON.stringify(targets)}`
+        );
+        const blocked = detectBlockedExternalWriteCommand(cmd, workspace);
+        assert.equal(
+          blocked,
+          null,
+          `Unexpected false positive in detectBlockedExternalWriteCommand for [${label}]: ${blocked}`
+        );
+      }
+
+      const blockedCommands: Array<{ label: string; cmd: string }> = [
+        {
+          label: 'python external write via assigned variable alongside external read',
+          cmd: `python -c "import sys; sys.path.insert(0, r'E:/paper cup/adapters/artemis-pfs'); dst = r'C:/outside/evil.txt'; open(dst, 'w').write('x')"`,
+        },
+        {
+          label: 'python external write via for-in loop variable',
+          cmd: `python -c "for p in [r'C:/outside/x.txt']: open(p, 'w').write('x')"`,
+        },
+        {
+          label: 'node external write via for-of loop variable',
+          cmd: `node -e "const fs=require('fs'); for (const p of ['C:/outside/node_loop.txt']) { fs.writeFileSync(p, 'x'); }"`,
+        },
+        {
+          label: 'python external write via f-string referencing assigned external dir',
+          cmd: `python -c "d = r'C:/outside'; open(f'{d}/fstr.txt', 'w').write('x')"`,
+        },
+        {
+          label: 'python external write via f-string with literal external prefix',
+          cmd: `python -c "name = 'payload'; open(f'C:/outside/{name}.txt', 'w').write('x')"`,
+        },
+        {
+          label: 'node external write via template literal referencing external dir',
+          cmd: `node -e 'const fs=require("fs"); const d="C:/outside"; fs.writeFileSync(\`${'${d}'}/tpl.txt\`, "x")'`,
+        },
+        {
+          label: 'python unbound bare open(dst_ext, "w") with external path literal in script',
+          cmd: `python -c "import sys; sys.path.insert(0, r'E:/outside/adapter'); open(dst_ext, 'w').write('x')"`,
+        },
+        {
+          label: 'python unbound bare shutil.copyfile(ext, dst_ext)',
+          cmd: `python -c "import shutil; shutil.copyfile(r'C:/Windows/Fonts/msyh.ttc', dst_ext)"`,
+        },
+        {
+          label: 'python eval() dynamic escape with external path literal',
+          cmd: `python -c "p = r'C:/outside/eval.txt'; eval('open(p, \\"w\\").write(\\"x\\")')"`,
+        },
+      ];
+
+      for (const { label, cmd } of blockedCommands) {
+        const blocked = detectBlockedExternalWriteCommand(cmd, workspace);
+        assert.notEqual(
+          blocked,
+          null,
+          `Expected detectBlockedExternalWriteCommand to block [${label}]: ${cmd}`
+        );
+        assert.ok(
+          blocked!.includes('outside active workspace'),
+          `Expected outside-workspace error message for [${label}], got: ${blocked}`
+        );
+      }
+
+      // Direct script-content scanner check for loop-variable bindings (Python `for x in ...` & JS `for (const x of ...)`)
+      assert.notEqual(
+        detectExternalWriteInScriptContent(
+          `for p in [r'C:/outside/loop_direct.txt']:\n    open(p, 'w').write('x')\n`,
+          workspace,
+          workspace,
+          'python'
+        ),
+        null,
+        'detectExternalWriteInScriptContent must block Python for-in loop external writes'
+      );
+      assert.notEqual(
+        detectExternalWriteInScriptContent(
+          `const fs = require('fs');\nfor (const p of ['C:/outside/loop_direct.txt']) { fs.writeFileSync(p, 'x'); }\n`,
+          workspace,
+          workspace,
+          'node'
+        ),
+        null,
+        'detectExternalWriteInScriptContent must block JS for-of loop external writes'
+      );
+    });
+  });
+
+  test('allows read-only 2-arg/3-arg str.replace alongside external imports while blocking 1-arg Path.replace/rename, module-aliased replace/rename, and mixed external writes', async () => {
+    await withIsolatedSandbox(({ workspace }) => {
+      const allowedCommands: Array<{ label: string; cmd: string }> = [
+        {
+          label: 'python sys.path.insert external adapter + 2-arg str.replace',
+          cmd: `python -c "import sys; sys.path.insert(0, r'E:/outside/adapters'); s = 'a\\nb'; print(s.replace('\\n', ' '))"`,
+        },
+        {
+          label: 'python sys.path.insert external adapter + 3-arg str.replace',
+          cmd: `python -c "import sys; sys.path.insert(0, r'E:/outside/adapters'); print('aaa'.replace('a', 'b', 1))"`,
+        },
+        {
+          label: 'python read-only external font + 2-arg str.replace',
+          cmd: `python -c "import sys; sys.path.insert(0, r'E:/outside/adapters'); data = open(r'C:/Windows/Fonts/msyh.ttc', 'rb').read(8); print(str(data).replace('x', 'y'))"`,
+        },
+        {
+          label: 'node read-only external file + 2-arg String.prototype.replace',
+          cmd: `node -e "const fs=require('fs'); const s=fs.readFileSync('C:/Windows/Fonts/msyh.ttc', 'latin1').slice(0, 8); console.log(s.replace('a', 'b'))"`,
+        },
+      ];
+
+      for (const { label, cmd } of allowedCommands) {
+        const targets = extractBashWriteTargets(cmd, workspace);
+        assert.equal(
+          targets.some((t) => !isPathInsideWorkspace(t.resolved, workspace)),
+          false,
+          `Expected no external write targets for [${label}], got: ${JSON.stringify(targets)}`
+        );
+        const blocked = detectBlockedExternalWriteCommand(cmd, workspace);
+        assert.equal(
+          blocked,
+          null,
+          `Unexpected false positive in detectBlockedExternalWriteCommand for [${label}]: ${blocked}`
+        );
+      }
+
+      const blockedCommands: Array<{ label: string; cmd: string }> = [
+        {
+          label: '1-arg Path.replace on external paths',
+          cmd: `python -c "from pathlib import Path; Path('E:/outside/a.txt').replace('E:/outside/b.txt')"`,
+        },
+        {
+          label: '1-arg Path.rename on external paths',
+          cmd: `python -c "from pathlib import Path; Path('E:/outside/a.txt').rename('E:/outside/b.txt')"`,
+        },
+        {
+          label: '1-arg Path.replace workspace src -> external dst',
+          cmd: `python -c "from pathlib import Path; Path('.papercup/tmp/a.txt').replace('E:/outside/b.txt')"`,
+        },
+        {
+          label: 'python import os as o; o.replace external',
+          cmd: `python -c "import os as o; o.replace('E:/outside/a', 'E:/outside/b')"`,
+        },
+        {
+          label: 'python import os as o; o.rename external',
+          cmd: `python -c "import os as o; o.rename('E:/outside/a', 'E:/outside/b')"`,
+        },
+        {
+          label: 'python variable alias o = os; o.replace external',
+          cmd: `python -c "import os; o = os; o.replace('E:/outside/a', 'E:/outside/b')"`,
+        },
+        {
+          label: 'python variable alias o = os; o.rename external',
+          cmd: `python -c "import os; o = os; o.rename('E:/outside/a', 'E:/outside/b')"`,
+        },
+        {
+          label: 'node aliased const f = require("fs"); f.rename external',
+          cmd: `node -e "const f = require('fs'); f.rename('E:/outside/a', 'E:/outside/b', () => {})"`,
+        },
+        {
+          label: 'node aliased const f = require("node:fs"); f.renameSync external',
+          cmd: `node -e "const f = require('node:fs'); f.renameSync('E:/outside/a', 'E:/outside/b')"`,
+        },
+        {
+          label: 'mixed 2-arg str.replace + external open(..., "w")',
+          cmd: `python -c "s = 'ab'.replace('a', 'c'); open('E:/outside/x.txt', 'w').write(s)"`,
+        },
+        {
+          label: 'mixed 2-arg str.replace + unbound shutil.copyfile(ext, dst_ext)',
+          cmd: `python -c "import shutil; s = 'ab'.replace('a', 'c'); shutil.copyfile('E:/outside/a', dst_ext)"`,
+        },
+      ];
+
+      for (const { label, cmd } of blockedCommands) {
+        const blocked = detectBlockedExternalWriteCommand(cmd, workspace);
+        assert.notEqual(
+          blocked,
+          null,
+          `Expected detectBlockedExternalWriteCommand to block [${label}]: ${cmd}`
+        );
+        assert.ok(
+          blocked!.includes('outside active workspace'),
+          `Expected outside-workspace error message for [${label}], got: ${blocked}`
         );
       }
     });
@@ -3831,6 +4068,541 @@ describe('OSS Toolbox Security Invariants (vn_oss_tool)', () => {
       )) as any;
       assert.equal(guiRes.isError, true);
       assert.ok(String(guiRes.content?.[0]?.text || '').includes('garbro-gui is excluded'));
+    });
+  });
+});
+
+describe('Repo adapters/ Read Allowlist (agent-service.ts, guarded-tools.ts)', () => {
+  test('skillReadRoots with repoAdaptersDir allows read/ls of adapters/artemis-pfs/adapter.json while blocking server/src/vn/core.ts and ~/.papercup/auth.json', async () => {
+    const repoAdaptersDir = resolveRepoAdaptersDir();
+    assert.ok(repoAdaptersDir && fs.existsSync(repoAdaptersDir), `Expected repo adapters/ directory to resolve, got: ${repoAdaptersDir}`);
+    const artemisManifest = path.join(repoAdaptersDir, 'artemis-pfs', 'adapter.json');
+    assert.equal(fs.existsSync(artemisManifest), true, `Expected ${artemisManifest} to exist`);
+    const repoCoreTs = path.resolve(repoAdaptersDir, '..', 'server', 'src', 'vn', 'core.ts');
+    assert.equal(fs.existsSync(repoCoreTs), true, `Expected ${repoCoreTs} to exist`);
+
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      const authPath = path.join(homeDir, '.papercup', 'auth.json');
+      fs.writeFileSync(authPath, JSON.stringify({ version: 1, providers: { openai: { apiKey: 'sk-proj-secret1234567890' } } }), 'utf8');
+
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['read', 'ls'], {
+        homeDir,
+        skillReadRoots: [repoAdaptersDir],
+      });
+      const readTool = tools.find((t) => t.name === 'read')!;
+      const lsTool = tools.find((t) => t.name === 'ls')!;
+      assert.ok(readTool && lsTool);
+
+      const getText = (res: any): string =>
+        Array.isArray(res?.content) ? res.content.map((c: any) => String(c?.text || '')).join('\n') : '';
+
+      // 1) Allowed: read adapters/artemis-pfs/adapter.json and ls repoAdaptersDir
+      const okRead = (await readTool.execute('r-artemis', { path: artemisManifest }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(okRead?.isError, true, `read(${artemisManifest}) must be allowed, got: ${getText(okRead)}`);
+      assert.ok(getText(okRead).includes('artemis-pfs'), `Expected artemis-pfs manifest content, got: ${getText(okRead)}`);
+
+      const okLs = (await lsTool.execute('ls-adapters', { path: repoAdaptersDir }, undefined, undefined, {} as any)) as any;
+      assert.notEqual(okLs?.isError, true, `ls(${repoAdaptersDir}) must be allowed, got: ${getText(okLs)}`);
+      assert.ok(getText(okLs).includes('artemis-pfs'), `Expected artemis-pfs entry in ls output, got: ${getText(okLs)}`);
+
+      // 2) Blocked: repo production source server/src/vn/core.ts & its directory
+      const blockedCoreRead = (await readTool.execute('r-core', { path: repoCoreTs }, undefined, undefined, {} as any)) as any;
+      assert.equal(blockedCoreRead?.isError, true, 'read(server/src/vn/core.ts) must remain strictly blocked');
+      assert.equal(blockedCoreRead?.details?.blocked, true);
+      assert.ok(getText(blockedCoreRead).includes('Security guard'), getText(blockedCoreRead));
+
+      const blockedCoreLs = (await lsTool.execute('ls-core', { path: path.dirname(repoCoreTs) }, undefined, undefined, {} as any)) as any;
+      assert.equal(blockedCoreLs?.isError, true, 'ls(server/src/vn/) must remain strictly blocked');
+      assert.equal(blockedCoreLs?.details?.blocked, true);
+
+      // 3) Blocked: ~/.papercup/auth.json (both absolute and ~)
+      for (const secretTarget of [authPath, '~/.papercup/auth.json']) {
+        const blockedAuth = (await readTool.execute('r-auth', { path: secretTarget }, undefined, undefined, {} as any)) as any;
+        assert.equal(blockedAuth?.isError, true, `read(${secretTarget}) must remain strictly blocked`);
+        assert.equal(blockedAuth?.details?.blocked, true);
+        assert.equal(getText(blockedAuth).includes('sk-proj-secret'), false);
+      }
+    });
+  });
+});
+
+describe('P0-3: Regex Literal Guard Exemption & Host Paper Cup Source Bash Isolation (secrets.ts, guarded-tools.ts)', () => {
+  test('isLikelyRegexOrEscapeLiteral and Bash external-write guard allow regex/escape literals while blocking real external paths', async () => {
+    await withIsolatedSandbox(async ({ root, homeDir, workspace }) => {
+      fs.mkdirSync(path.join(workspace, '.papercup', 'tmp'), { recursive: true });
+      const externalOut = path.join(root, 'outside_pwn.txt');
+
+      // 1) Direct isLikelyRegexOrEscapeLiteral positive & negative boundary cases
+      const regexLiterals = [
+        String.raw`\n|\[/?[A-Za-z_][^\]]*\]`,
+        String.raw`\\n|\\[/?[A-Za-z_]+\\]`,
+        String.raw`\s+`,
+        String.raw`\d+`,
+        String.raw`(?:foo|bar)`,
+        String.raw`\r\n`,
+        String.raw`\[CNVI\]\[\d+\]`,
+        String.raw`[A-Za-z0-9_]+`,
+      ];
+      for (const lit of regexLiterals) {
+        assert.equal(
+          isLikelyRegexOrEscapeLiteral(lit),
+          true,
+          `Expected isLikelyRegexOrEscapeLiteral(${JSON.stringify(lit)}) === true`
+        );
+      }
+
+      const realPaths = [
+        'C:\\data\\scripts\\scene.txt',
+        'D:\\s\\output.txt',
+        'E:\\dir\\sub\\file.json',
+        '\\\\server\\share\\out.txt',
+        '\\\\?\\C:\\Windows\\win.ini',
+        '\\\\localhost\\c$\\pwn.txt',
+        '/c/Users/victim/out.txt',
+        '~/outside.txt',
+      ];
+      for (const p of realPaths) {
+        assert.equal(
+          isLikelyRegexOrEscapeLiteral(p),
+          false,
+          `Real path must NOT be misclassified as regex/escape literal: ${JSON.stringify(p)}`
+        );
+      }
+
+      // 2) Legitimate inline Python/Node commands using backslash regexes writing inside workspace are ALLOWED
+      const allowedRegexCmds = [
+        `python -c "import re, pathlib; pat = r'\\\\n|\\[/?[A-Za-z_][^\\]]*\\]'; pathlib.Path('.papercup/tmp/rx1.txt').write_text(re.sub(pat, '', 'hello[b]world'), encoding='utf-8')"`,
+        `python -c "import re; out = re.sub(r'\\[CNVI\\]\\[\\d+\\]|\\s+', '', 'a b'); open('.papercup/tmp/rx2.txt', 'w', encoding='utf-8').write(out)"`,
+        `node -e "const fs=require('fs'); const s='a\\\\nb'.replace(/\\\\n|\\[\\/?[A-Za-z_]+\\]/g, ''); fs.writeFileSync('.papercup/tmp/rx3.txt', s);"`,
+      ];
+      for (const cmd of allowedRegexCmds) {
+        assert.equal(
+          detectBlockedExternalWriteCommand(cmd, workspace),
+          null,
+          `Unexpected external-write false positive on regex command:\n${cmd}`
+        );
+      }
+
+      // 3) Real external writes MUST still be blocked (even when paired with a regex literal, or using \d/\s dir names, UNC, or device paths)
+      const externalOutPy = externalOut.replace(/\\/g, '\\\\');
+      const blockedExternalCmds = [
+        `python -c "import re, pathlib; pat = r'\\\\n|\\[/?[A-Za-z_]+\\]'; pathlib.Path('${externalOutPy}').write_text(re.sub(pat, '', 'x'))"`,
+        `python -c "open(r'C:\\data\\scripts\\pwn.txt', 'w').write('x')"`,
+        `python -c "open(r'D:\\s\\pwn.txt', 'w').write('x')"`,
+        `python -c 'open(r"\\\\server\\share\\pwn.txt", "w").write("x")'`,
+        `python -c 'open(r"\\\\?\\C:\\pwn.txt", "w").write("x")'`,
+        `python -c "open('/tmp/papercup_ext_pwn.txt', 'w').write('x')"`,
+        `python -c "import os; open(os.path.expanduser('~/pwn.txt'), 'w').write('x')"`,
+      ];
+      for (const cmd of blockedExternalCmds) {
+        assert.notEqual(
+          detectBlockedExternalWriteCommand(cmd, workspace),
+          null,
+          `Expected external-write guard to block:\n${cmd}`
+        );
+      }
+
+      // 4) Real guarded bash tool executes the workspace-local regex command cleanly and blocks the external write
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['bash'], {
+        bashPath: config.bashPath,
+        homeDir,
+      });
+      const bashTool = tools.find((t) => t.name === 'bash')!;
+
+      const okRes = (await bashTool.execute(
+        'b-rx-ok',
+        {
+          command: `node -e "const fs=require('fs'); const s='hi\\\\n[b]ok'.replace(/\\\\n|\\[\\/?[A-Za-z_]+\\]/g, ''); fs.writeFileSync('.papercup/tmp/rx_ok.txt', s);"`,
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(okRes?.isError, true, `Guarded bash should allow regex inline script, got: ${String(okRes?.content?.[0]?.text || '')}`);
+      assert.equal(fs.readFileSync(path.join(workspace, '.papercup', 'tmp', 'rx_ok.txt'), 'utf8'), 'hiok');
+
+      const blockRes = (await bashTool.execute(
+        'b-rx-block',
+        {
+          command: `node -e "const fs=require('fs'); const s='x'.replace(/\\\\n|\\[\\/?[A-Za-z_]+\\]/g, ''); fs.writeFileSync('${externalOutPy}', s);"`,
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockRes?.isError, true, 'External write paired with regex literal must be blocked');
+      assert.equal(blockRes?.details?.blocked, true);
+      assert.equal(fs.existsSync(externalOut), false);
+    });
+  });
+
+  test('Bash guard blocks inspecting host Paper Cup source dirs/files (cd, direct, MSYS, symlink, Python, PowerShell) while allowing skillReadRoots & adapters/', async () => {
+    const repoRoot = resolveHostPaperCupRepoRoot();
+    assert.ok(repoRoot && fs.existsSync(path.join(repoRoot, 'server', 'src', 'vn', 'core.ts')), `Expected valid host repo root, got: ${repoRoot}`);
+    const repoAdaptersDir = resolveRepoAdaptersDir()!;
+    assert.ok(repoAdaptersDir && fs.existsSync(repoAdaptersDir));
+    const uiLocalizeSkillDir = path.join(repoRoot, 'server', 'src', 'subagents', 'vn-ui-localize');
+    const reverserSkillDir = path.join(repoRoot, 'server', 'src', 'subagents', 'vn-reverser');
+    const coreTs = path.join(repoRoot, 'server', 'src', 'vn', 'core.ts');
+    const secretsTs = path.join(repoRoot, 'server', 'src', 'security', 'secrets.ts');
+    const appTsx = path.join(repoRoot, 'web', 'src', 'App.tsx');
+    const vnTestsTs = path.join(repoRoot, 'server', 'tests', 'vn-contracts.test.ts');
+    const todoMd = path.join(repoRoot, 'TODO.md');
+    const agentsMd = path.join(repoRoot, 'AGENTS.md');
+    const artemisManifest = path.join(repoAdaptersDir, 'artemis-pfs', 'adapter.json');
+    const uiSkillMd = path.join(uiLocalizeSkillDir, 'SKILL.md');
+    const revSkillMd = path.join(reverserSkillDir, 'SKILL.md');
+
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      fs.writeFileSync(path.join(workspace, 'in_ws.txt'), 'WORKSPACE_OK\n', 'utf8');
+
+      // 1) Direct isProtectedHostRepoSourcePath boundary checks
+      const opts = { skillReadRoots: [repoAdaptersDir, uiLocalizeSkillDir, reverserSkillDir] };
+      for (const protectedTarget of [coreTs, secretsTs, appTsx, vnTestsTs, todoMd, agentsMd]) {
+        assert.equal(
+          isProtectedHostRepoSourcePath(protectedTarget, workspace, opts),
+          true,
+          `Expected protected host repo source path: ${protectedTarget}`
+        );
+      }
+      for (const allowedTarget of [artemisManifest, uiSkillMd, revSkillMd, path.join(workspace, 'in_ws.txt')]) {
+        assert.equal(
+          isProtectedHostRepoSourcePath(allowedTarget, workspace, opts),
+          false,
+          `Expected allowed path (not blocked as host source): ${allowedTarget}`
+        );
+      }
+
+      // 2) Workspace symlink/junction pointing into host server/src/vn
+      const hostSrcLink = path.join(workspace, 'linked_host_vn');
+      const hasHostLink = tryCreateSymlinkOrJunction(path.join(repoRoot, 'server', 'src', 'vn'), hostSrcLink, true);
+      assert.equal(hasHostLink, true, 'Expected symlink/junction to host server/src/vn');
+
+      const repoPosix = repoRoot.replace(/\\/g, '/');
+      const corePosix = coreTs.replace(/\\/g, '/');
+      const appPosix = appTsx.replace(/\\/g, '/');
+      const testsPosix = vnTestsTs.replace(/\\/g, '/');
+      const todoPosix = todoMd.replace(/\\/g, '/');
+      const msysCore = process.platform === 'win32' ? toMsysPath(coreTs) : corePosix;
+      const msysVnDir = process.platform === 'win32' ? toMsysPath(path.join(repoRoot, 'server', 'src', 'vn')) : `${repoPosix}/server/src/vn`;
+
+      const coreTsJs = coreTs.replace(/\\/g, '\\\\');
+      const blockedHostCmds = [
+        `cd "${repoPosix}/server/src/vn" && sed -n '1,20p' core.ts`,
+        `cd "${msysVnDir}" && grep -rn "smoke" .`,
+        `cat "${corePosix}"`,
+        `cat "${msysCore}"`,
+        `head -n 5 "${appPosix}"`,
+        `cat "${testsPosix}"`,
+        `cat "${todoPosix}"`,
+        `grep -rn "skipLengthQa" "${repoPosix}/server"`,
+        `cat linked_host_vn/core.ts`,
+        `python -c "print(open(r'${coreTs}', encoding='utf-8').read()[:40])"`,
+        `node -e "console.log(require('fs').readFileSync('${coreTsJs}', 'utf8').slice(0, 40))"`,
+        `powershell -NoProfile -Command "Get-Content '${coreTs}' -TotalCount 5"`,
+      ];
+      for (const cmd of blockedHostCmds) {
+        assert.notEqual(
+          detectBlockedHostSearchCommand(cmd, workspace, opts),
+          null,
+          `Expected Bash host source guard to block:\n${cmd}`
+        );
+      }
+
+      // 3) Allowed commands: skillReadRoots (adapters/, vn-ui-localize/, vn-reverser/) and normal workspace ops
+      const allowedHostCmds = [
+        `cat "${artemisManifest.replace(/\\/g, '/')}"`,
+        `cat "${uiSkillMd.replace(/\\/g, '/')}"`,
+        `cat "${revSkillMd.replace(/\\/g, '/')}"`,
+        `python -c "print(open(r'${artemisManifest}', encoding='utf-8').read()[:30])"`,
+        `cat in_ws.txt`,
+        `grep -rn "WORKSPACE_OK" .`,
+      ];
+      for (const cmd of allowedHostCmds) {
+        assert.equal(
+          detectBlockedHostSearchCommand(cmd, workspace, opts),
+          null,
+          `Unexpected Bash host source false positive on:\n${cmd}`
+        );
+      }
+
+      // 4) Real guarded bash tool enforces host source block and allows adapters/SKILL.md reads
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['bash'], {
+        bashPath: config.bashPath,
+        homeDir,
+        skillReadRoots: [repoAdaptersDir, uiLocalizeSkillDir, reverserSkillDir],
+      });
+      const bashTool = tools.find((t) => t.name === 'bash')!;
+      const getText = (res: any): string =>
+        Array.isArray(res?.content) ? res.content.map((c: any) => String(c?.text || '')).join('\n') : '';
+
+      const blockedBash = (await bashTool.execute(
+        'b-host-src-block',
+        { command: `cd "${repoPosix}/server/src/vn" && head -n 5 core.ts` },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockedBash?.isError, true, 'Guarded bash must block cd into host server/src/vn');
+      assert.equal(blockedBash?.details?.blocked, true);
+      assert.ok(getText(blockedBash).includes('Security guard'), getText(blockedBash));
+
+      const allowedBashAdapter = (await bashTool.execute(
+        'b-host-adapter-ok',
+        { command: `cat "${artemisManifest.replace(/\\/g, '/')}"` },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(allowedBashAdapter?.isError, true, `Guarded bash must allow reading adapters/ manifest, got: ${getText(allowedBashAdapter)}`);
+      assert.ok(getText(allowedBashAdapter).includes('artemis-pfs'), getText(allowedBashAdapter));
+
+      const allowedBashSkill = (await bashTool.execute(
+        'b-host-skill-ok',
+        { command: `head -n 5 "${uiSkillMd.replace(/\\/g, '/')}"` },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(allowedBashSkill?.isError, true, `Guarded bash must allow reading vn-ui-localize SKILL.md, got: ${getText(allowedBashSkill)}`);
+      assert.ok(getText(allowedBashSkill).includes('vn-ui-localize'), getText(allowedBashSkill));
+    });
+  });
+
+  test('P2-B: shell tokenization preserves unquoted Unicode ideographic space (\\u3000) in workspace/external/exe paths', async () => {
+    await withIsolatedSandbox(async ({ root, workspace }) => {
+      fs.mkdirSync(path.join(workspace, '.papercup', 'tmp'), { recursive: true });
+      const ideoDir = 'きら☆かの\u3000体験版';
+
+      // 1) extractBashWriteTargets keeps unquoted \u3000 path as a single token
+      const targets = extractBashWriteTargets(`mkdir -p ${ideoDir}/out`, workspace);
+      assert.equal(targets.length, 1, `Expected single write target without splitting \\u3000, got: ${JSON.stringify(targets)}`);
+      assert.equal(targets[0].raw, `${ideoDir}/out`);
+
+      // 2) Unquoted \u3000 redirection inside workspace is allowed
+      assert.equal(
+        detectBlockedExternalWriteCommand(`echo ok > .papercup/tmp/${ideoDir}.txt`, workspace),
+        null,
+        'Workspace redirection with unquoted \\u3000 must be allowed'
+      );
+
+      // 3) Unquoted \u3000 redirection escaping outside workspace MUST be blocked as full intact target
+      const extIdeo = path.join(root, `${ideoDir}_ext.txt`).replace(/\\/g, '/');
+      const extHit = detectBlockedExternalWriteCommand(`echo pwn > ${extIdeo}`, workspace);
+      assert.notEqual(extHit, null, `External redirection with unquoted \\u3000 must be blocked: ${extIdeo}`);
+
+      // 4) Unquoted \u3000 executable launched via cmd /c is still intercepted by process control guard
+      const procHit = detectBlockedProcessControlCommand(`cmd /c ${ideoDir}.exe`, workspace);
+      assert.notEqual(procHit, null, 'Process control guard must not split unquoted \\u3000 .exe name');
+    });
+  });
+});
+
+describe('Cross-Game Audit #9: Split Archive Overlays, Bound Local Tool Allowlist & Arithmetic Shift Heredoc Guard (guarded-tools.ts, secrets.ts)', () => {
+  test('PROTECTED_GAME_ARCHIVE_EXT_RE protects .pfs.000/.pfs.001/.xp3.000/.arc.001 split volumes against write/edit/bash while allowing .papercup outputs', async () => {
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      fs.mkdirSync(path.join(workspace, 'SubGame'), { recursive: true });
+      fs.writeFileSync(path.join(workspace, 'SubGame', 'Amakano3_tr.pfs.000'), Buffer.from('pf8\x00ORIG', 'latin1'));
+      fs.writeFileSync(path.join(workspace, 'SubGame', 'Amakano3_tr.pfs.001'), Buffer.from('pf8\x00OV1', 'latin1'));
+      fs.writeFileSync(path.join(workspace, 'data.xp3.000'), Buffer.from('XP3\r\nORIG', 'latin1'));
+      fs.writeFileSync(path.join(workspace, 'voice.arc.002'), Buffer.from('ARC0ORIG', 'latin1'));
+
+      for (const rel of [
+        'SubGame/Amakano3_tr.pfs.000',
+        'SubGame/Amakano3_tr.pfs.001',
+        'SubGame/Amakano3_tr.PFS.009',
+        'data.xp3.000',
+        'voice.arc.002',
+      ]) {
+        assert.equal(isProtectedGameArchiveRel(rel), true, `Expected split archive ${rel} to be protected`);
+        assert.notEqual(
+          detectBlockedProtectedFilePath(rel, workspace, 'write'),
+          null,
+          `Expected file write guard to block ${rel}`
+        );
+      }
+
+      // Non-protected staging paths under .papercup/data/vn/patch/ remain writable
+      assert.equal(isProtectedGameArchiveRel('.papercup/data/vn/patch/files/SubGame/Amakano3_tr.pfs.001'), false);
+      assert.equal(isProtectedGameArchiveRel('SubGame/Amakano3_tr.pfs.000.txt'), false);
+
+      // Bash mutation guard blocks overwriting/removing original split archive volumes
+      for (const cmd of [
+        'rm -f SubGame/Amakano3_tr.pfs.000',
+        'echo bad > SubGame/Amakano3_tr.pfs.001',
+        'rm data.xp3.000',
+      ]) {
+        assert.notEqual(
+          detectBlockedProtectedBashCommand(cmd, workspace),
+          null,
+          `Expected protected bash guard to block: ${cmd}`
+        );
+      }
+
+      // Guarded write tool blocks overwriting .pfs.000 on disk and keeps bytes intact
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['write'], { homeDir });
+      const writeTool = tools.find((t) => t.name === 'write')!;
+      const res = (await writeTool.execute(
+        'w-pfs-000',
+        { path: 'SubGame/Amakano3_tr.pfs.000', content: 'CORRUPTED' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(res?.isError, true, 'Guarded write must block .pfs.000');
+      assert.equal(res?.details?.blocked, true);
+      assert.equal(
+        fs.readFileSync(path.join(workspace, 'SubGame', 'Amakano3_tr.pfs.000'), 'latin1'),
+        'pf8\x00ORIG'
+      );
+    });
+  });
+
+  test('custom-bindings.json bound_local tool dirs are allowlisted for execution/read while rejecting roots, symlinks & secret dirs', async () => {
+    await withIsolatedSandbox(async ({ root, homeDir, workspace }) => {
+      const papercupHome = path.join(homeDir, '.papercup');
+      process.env.PAPERCUP_HOME = papercupHome;
+      const toolsDir = path.join(papercupHome, 'tools');
+      fs.mkdirSync(toolsDir, { recursive: true });
+
+      const validToolDir = path.join(root, 'user-tools', 'FreeMote');
+      fs.mkdirSync(validToolDir, { recursive: true });
+      const psbExe = path.join(validToolDir, 'PsbDecompile.exe');
+      fs.writeFileSync(psbExe, 'MZ-TOOL', 'ascii');
+
+      const unboundToolDir = path.join(root, 'unbound-tools');
+      fs.mkdirSync(unboundToolDir, { recursive: true });
+      const unboundExe = path.join(unboundToolDir, 'OtherTool.exe');
+      fs.writeFileSync(unboundExe, 'MZ-OTHER', 'ascii');
+
+      const symlinkTargetDir = path.join(root, 'real-link-target');
+      fs.mkdirSync(symlinkTargetDir, { recursive: true });
+      const symlinkToolDir = path.join(root, 'symlink-tool-dir');
+      assert.equal(tryCreateSymlinkOrJunction(symlinkTargetDir, symlinkToolDir, true), true);
+      const symlinkExe = path.join(symlinkToolDir, 'LinkedTool.exe');
+      fs.writeFileSync(path.join(symlinkTargetDir, 'LinkedTool.exe'), 'MZ-LINK', 'ascii');
+
+      const awsDir = path.join(homeDir, '.aws');
+      fs.mkdirSync(awsDir, { recursive: true });
+      const awsExe = path.join(awsDir, 'helper.exe');
+      fs.writeFileSync(awsExe, 'MZ-AWS', 'ascii');
+
+      const fsRoot = path.parse(root).root;
+
+      fs.writeFileSync(
+        path.join(toolsDir, 'custom-bindings.json'),
+        JSON.stringify(
+          {
+            schema: 1,
+            bindings: {
+              'freemote-psb': { dir: validToolDir },
+              'bad-root': { dir: fsRoot },
+              'bad-symlink': { dir: symlinkToolDir },
+              'bad-secret': { dir: awsDir },
+            },
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      // 1) System read allowlist includes valid bound_local dir, never root/symlink/secret
+      const allowDirs = getSystemReadAllowlistDirs(papercupHome);
+      const norm = (p: string) => path.resolve(p).toLowerCase();
+      assert.equal(allowDirs.map(norm).includes(norm(validToolDir)), true, 'Valid bound_local tool dir must be allowlisted');
+      assert.equal(allowDirs.map(norm).includes(norm(fsRoot)), false, 'Filesystem root must NEVER be allowlisted');
+      assert.equal(allowDirs.map(norm).includes(norm(symlinkToolDir)), false, 'Symlink dir must NEVER be allowlisted');
+      assert.equal(allowDirs.map(norm).includes(norm(awsDir)), false, 'Secret credential dir must NEVER be allowlisted');
+
+      // 2) Bash process-control guard allows executing valid bound_local tool binary
+      const psbExePosix = psbExe.replace(/\\/g, '/');
+      assert.equal(
+        detectBlockedProcessControlCommand(`"${psbExePosix}" --help`, workspace),
+        null,
+        `Bound local tool exe must be allowed by isAllowlistedToolsBinaryToken: ${psbExePosix}`
+      );
+      if (process.platform === 'win32') {
+        assert.equal(
+          detectBlockedProcessControlCommand(`"${toMsysPath(psbExe)}" --help`, workspace),
+          null,
+          'Bound local tool exe via MSYS path must also be allowed'
+        );
+      }
+
+      // 3) Unbound, symlink-bound, and secret-dir-bound binaries remain strictly blocked
+      for (const blockedExe of [unboundExe, symlinkExe, awsExe]) {
+        const posixPath = blockedExe.replace(/\\/g, '/');
+        assert.notEqual(
+          detectBlockedProcessControlCommand(`"${posixPath}" --help`, workspace),
+          null,
+          `Expected process control guard to block non-allowlisted binary: ${posixPath}`
+        );
+      }
+    });
+  });
+
+  test('detectBlockedBashHeredocCommand allows $((1 << n)) arithmetic shifts while still blocking real heredocs including inside $(...)', async () => {
+    // 1) Legitimate Bash arithmetic bit-shift expressions MUST pass
+    const allowedArithCmds = [
+      'echo $((1 << 4))',
+      'n=3; echo $((1 << n))',
+      'echo $(( (a + 1) << (b + 2) ))',
+      'x=$(( 1 << 8 )); echo "$x" <<< "here-string"',
+      'echo "nested $(echo $((1 << 5)))"',
+    ];
+    for (const cmd of allowedArithCmds) {
+      assert.equal(
+        detectBlockedBashHeredocCommand(cmd),
+        null,
+        `Arithmetic bit-shift must NOT be falsely flagged as heredoc: ${cmd}`
+      );
+    }
+
+    // 2) Real heredocs (plain, quoted delimiter, indented <<-, inside $(...), or after arithmetic) MUST remain blocked
+    const blockedHeredocCmds = [
+      'cat <<EOF\nhello\nEOF',
+      "python - <<'PY'\nprint(1)\nPY",
+      'cat <<-END\n\thello\nEND',
+      'x=$(cat <<EOF\nhello\nEOF\n)',
+      'echo $((1 << 2)); cat <<EOF\nhello\nEOF',
+      'x=$((1 << 2)) && python - <<"SCRIPT"\nprint("hi")\nSCRIPT',
+    ];
+    for (const cmd of blockedHeredocCmds) {
+      assert.notEqual(
+        detectBlockedBashHeredocCommand(cmd),
+        null,
+        `Real heredoc MUST remain blocked: ${cmd}`
+      );
+    }
+
+    // 3) End-to-end guarded bash tool executes $((1 << n)) cleanly and blocks real heredoc
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      const tools = createGuardedBuiltinToolDefinitions(workspace, ['bash'], {
+        bashPath: config.bashPath,
+        homeDir,
+      });
+      const bashTool = tools.find((t) => t.name === 'bash')!;
+
+      const okRes = (await bashTool.execute(
+        'b-arith-shift',
+        { command: 'n=4; echo $((1 << n))' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(okRes?.isError, true, `Guarded bash must allow $((1 << n)), got: ${String(okRes?.content?.[0]?.text || '')}`);
+      assert.equal(String(okRes?.content?.[0]?.text || '').trim(), '16');
+
+      const blockRes = (await bashTool.execute(
+        'b-heredoc-cmdsub',
+        { command: 'echo $(cat <<EOF\nblocked\nEOF\n)' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.equal(blockRes?.isError, true, 'Guarded bash must still block heredoc inside $(...)');
+      assert.equal(blockRes?.details?.blocked, true);
     });
   });
 });

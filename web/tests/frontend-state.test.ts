@@ -3,6 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import * as React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+
+import { ToolCallBlock } from '@/components/chat/ToolCallBlock.js';
 
 import {
   applyOffsetDeltaChunk,
@@ -23,6 +27,7 @@ import {
   EngineeringStatus,
   fetchEngineeringStatus,
   fetchQaEnhanceConfig,
+  fetchSubagentModelsConfig,
   fetchUiLocalizeConfig,
   fetchWorkbenchCorpus,
   getClientWorkspace,
@@ -36,11 +41,15 @@ import {
   pickWorkbenchToolDir,
   resolveEngineDisplay,
   selectWorkspace,
+  SessionHistoryState,
   setClientWorkspace,
+  SUBAGENT_ROLE_CONFIG_KEYS,
+  SUBAGENT_THINKING_PREFERENCES,
   submitChatForm,
   unbindWorkbenchLocalTool,
   updateProviderApiKey,
   updateQaEnhanceConfig,
+  updateSubagentModelsConfig,
   updateUiLocalizeConfig,
   updateWorkbenchCorpusRow,
   WorkspaceRuntimeStatus,
@@ -49,6 +58,7 @@ import { formatWorkspaceRuntimeBadge } from '@/components/layout/Sidebar.js';
 import {
   appendCompactionMessageIfMissing,
   ChatMessage,
+  computeSessionHistoryFingerprint,
   MAX_SUBAGENT_TASKS,
   parseSseJson,
   shouldSkipEmptyTurnFinish,
@@ -68,7 +78,8 @@ import {
   isSupportedImageMimeType,
   toImageDataUrl,
 } from '../src/lib/imageAttachments.js';
-import { extractThinkingHeadline } from '../src/components/chat/ThinkingBlock.js';
+import { extractThinkingHeadline, ThinkingBlock } from '../src/components/chat/ThinkingBlock.js';
+import { ToolCallGroup } from '@/components/chat/ToolCallGroup.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -262,14 +273,14 @@ describe('toolLabels, api.ts, useAgentStream & SettingsDialog helpers [WEB-P1-01
       [
         { tool: 'vn_translate_batches', args: {} },
         { tool: 'vn_post_qa_parallel', args: {} },
-        { tool: 'delegate_task', args: { role: 'reverser' } },
+        { tool: 'delegate_task', args: { role: 'custom-analyst' } },
         { tool: 'delegate_task', args: { role: 'completed-role' }, result: { ok: true } },
       ],
       { translatorMode: 'cloud_subagent' }
     );
     assert.equal(cloudRoles.has('translator'), true);
     assert.equal(cloudRoles.has('role-checker'), true);
-    assert.equal(cloudRoles.has('reverser'), true);
+    assert.equal(cloudRoles.has('custom-analyst'), true);
     assert.equal(cloudRoles.has('completed-role'), false);
   });
 
@@ -404,7 +415,7 @@ describe('toolLabels, api.ts, useAgentStream & SettingsDialog helpers [WEB-P1-01
       list = upsertSubagentTaskList(list, {
         taskId: `t-${i}`,
         sessionId: 's1',
-        role: 'reverser',
+        role: 'custom-analyst',
         model: null,
         thinkingLevel: 'low',
         status: 'completed',
@@ -469,13 +480,31 @@ describe('web/src static regression guards [WEB-P1-10, WEB-P2-07, WEB-P0-01/02/0
     assert.deepEqual(violations, []);
   });
 
-  it('retains fixed state-machine invariants in SubagentTaskView.tsx and App.tsx', () => {
+  it('retains fixed state-machine invariants in SubagentTaskView.tsx, Sidebar.tsx, Composer.tsx, api.ts and App.tsx', () => {
     const subagentSrc = fs.readFileSync(
       path.join(WEB_SRC_DIR, 'components', 'subagent', 'SubagentTaskView.tsx'),
       'utf8'
     );
     assert.equal(subagentSrc.includes('mergeOverlapText'), false);
     assert.ok(subagentSrc.includes('resolvedTaskIdRef.current !== targetId'));
+    assert.equal(subagentSrc.includes("case 'reverser':"), false, 'SubagentTaskView must not special-case deleted built-in reverser');
+
+    const sidebarSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'layout', 'Sidebar.tsx'),
+      'utf8'
+    );
+    const builtinMatch = /const\s+BUILTIN_ROLES\s*=\s*\[([^\]]+)\]\s*as\s*const/.exec(sidebarSrc);
+    assert.ok(builtinMatch, 'Sidebar.tsx must declare BUILTIN_ROLES as const');
+    const parsedRoles = Array.from(builtinMatch[1].matchAll(/['"]([^'"]+)['"]/g)).map((m) => m[1]);
+    assert.deepEqual(parsedRoles, ['translator', 'role-checker'], 'Sidebar.tsx BUILTIN_ROLES must list only translator and role-checker');
+
+    const apiSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'lib', 'api.ts'), 'utf8');
+    assert.equal(/reverser\s*:\s*TokenUsageBucket/.test(apiSrc), false, 'api.ts must not expose removed breakdown.reverser');
+    const composerSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'chat', 'Composer.tsx'),
+      'utf8'
+    );
+    assert.equal(composerSrc.includes('breakdown.reverser'), false, 'Composer.tsx must not reference removed breakdown.reverser');
 
     const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'App.tsx'), 'utf8');
     assert.equal(appSrc.includes('lastSettingsToastAtRef'), false);
@@ -2047,6 +2076,620 @@ describe('Live Smoke Viewport helpers, tool label & UI integration contracts', (
           appSrc
         ),
       'App.tsx must preserve <EngineeringPanel workbenchState={workbenchState} /> in both desktop <aside> and mobile <Drawer>'
+    );
+  });
+});
+
+describe('History Image Output Summary (ToolCallBlock) & Workspace Session Cache Retention (App)', () => {
+  it('renders human-readable one-line summaries for omittedInHistory image-only tool outputs instead of raw JSON', () => {
+    // 1) Single omittedInHistory image block with mimeType & approxBytes
+    const singleHtml = renderToStaticMarkup(
+      React.createElement(ToolCallBlock, {
+        tool: 'vn_smoke_live',
+        args: { action: 'capture' },
+        controlledOpen: true,
+        result: {
+          content: [
+            {
+              type: 'image',
+              mimeType: 'image/png',
+              omittedInHistory: true,
+              approxBytes: 128 * 1024,
+            },
+          ],
+        },
+      })
+    );
+    assert.ok(
+      singleHtml.includes('[图片输出 #1（image/png，约 128 KB，历史预览已省略原始像素数据）]'),
+      `Expected human-readable image summary in ToolCallBlock HTML, got: ${singleHtml}`
+    );
+    assert.equal(
+      singleHtml.includes('omittedInHistory'),
+      false,
+      'ToolCallBlock must NOT leak raw JSON keys for omittedInHistory image-only results'
+    );
+    assert.equal(
+      singleHtml.includes('approxBytes'),
+      false,
+      'ToolCallBlock must NOT render raw approxBytes JSON for image-only results'
+    );
+
+    // 2) Multiple image blocks: sub-1KB clamps to 1 KB, missing mimeType defaults to image/png, missing approxBytes omits KB suffix
+    const multiHtml = renderToStaticMarkup(
+      React.createElement(ToolCallBlock, {
+        tool: 'vn_smoke_test',
+        controlledOpen: true,
+        result: {
+          content: [
+            { type: 'text', text: '   \n\t  ' }, // whitespace-only text must still fall back to image summary
+            { type: 'image', mimeType: 'image/jpeg', omittedInHistory: true, approxBytes: 300 },
+            { type: 'image', omittedInHistory: true },
+          ],
+        },
+      })
+    );
+    assert.ok(
+      multiHtml.includes('[图片输出 #1（image/jpeg，约 1 KB，历史预览已省略原始像素数据）]'),
+      `Expected 1 KB lower-bound jpeg summary, got: ${multiHtml}`
+    );
+    assert.ok(
+      multiHtml.includes('[图片输出 #2（image/png，历史预览已省略原始像素数据）]'),
+      `Expected default image/png summary without KB suffix, got: ${multiHtml}`
+    );
+    assert.equal(multiHtml.includes('omittedInHistory'), false);
+
+    // 3) Mixed content with substantive text block: text output remains prioritized over image fallback
+    const mixedHtml = renderToStaticMarkup(
+      React.createElement(ToolCallBlock, {
+        tool: 'vn_smoke_live',
+        controlledOpen: true,
+        result: {
+          content: [
+            { type: 'text', text: '首帧截图校验通过' },
+            { type: 'image', mimeType: 'image/webp', omittedInHistory: true, approxBytes: 64 * 1024 },
+          ],
+        },
+      })
+    );
+    assert.ok(mixedHtml.includes('首帧截图校验通过'));
+    assert.equal(mixedHtml.includes('[图片输出 #1'), false);
+  });
+
+  it('enforces App.tsx sessionsRef & seedOtherWorkspaceCache contracts when switching workspaces', () => {
+    const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'App.tsx'), 'utf8');
+
+    // 1) sessionsRef stays synchronously mirrored to sessions state
+    assert.ok(
+      /const\s+sessionsRef\s*=\s*React\.useRef<SessionSummary\[\]>\(sessions\);\s*sessionsRef\.current\s*=\s*sessions;/.test(
+        appSrc
+      ),
+      'App.tsx must mirror sessions state into sessionsRef for stale-closure-safe workspace switches'
+    );
+
+    // 2) seedOtherWorkspaceCache guards empty lists, deduplicates case-insensitively, and marks loaded: true
+    assert.ok(
+      appSrc.includes('const seedOtherWorkspaceCache = React.useCallback((wsPath: string, list: SessionSummary[]) => {') &&
+        appSrc.includes('if (!wsPath || list.length === 0) return;') &&
+        appSrc.includes('if (key.toLowerCase() === lower) continue;') &&
+        appSrc.includes('next[wsPath] = { loading: false, loaded: true, sessions: list };'),
+      'App.tsx seedOtherWorkspaceCache must guard empty lists, dedupe keys case-insensitively, and store loaded session list'
+    );
+
+    // 3) Both handleWorkspaceChanged and handleOpenWorkspaceSession capture prevSessions and seed cache for non-empty previous workspace
+    const handleWorkspaceChangedMatch = appSrc.match(
+      /const handleWorkspaceChanged = \([\s\S]*?\n  \};/
+    );
+    assert.ok(handleWorkspaceChangedMatch, 'Expected handleWorkspaceChanged in App.tsx');
+    const hwcBody = handleWorkspaceChangedMatch[0];
+    assert.ok(
+      hwcBody.includes('const prevSessions = sessionsRef.current;') &&
+        hwcBody.includes('invalidateOtherWorkspaceCache(newActive);') &&
+        hwcBody.includes('if (prevWorkspace && prevWorkspace.toLowerCase() !== newActive.toLowerCase()) {') &&
+        hwcBody.includes('if (prevSessions.length > 0) {') &&
+        hwcBody.includes('seedOtherWorkspaceCache(prevWorkspace, prevSessions);') &&
+        hwcBody.includes('invalidateOtherWorkspaceCache(prevWorkspace);'),
+      'handleWorkspaceChanged must seed previous workspace session cache when non-empty and invalidate otherwise'
+    );
+
+    const handleOpenWsSessionMatch = appSrc.match(
+      /const handleOpenWorkspaceSession = async \([\s\S]*?\n  \};/
+    );
+    assert.ok(handleOpenWsSessionMatch, 'Expected handleOpenWorkspaceSession in App.tsx');
+    const howsBody = handleOpenWsSessionMatch[0];
+    assert.ok(
+      howsBody.includes('const prevSessions = sessionsRef.current;') &&
+        howsBody.includes('invalidateOtherWorkspaceCache(res.workspaces.active);') &&
+        howsBody.includes(
+          'if (prevWorkspace && prevWorkspace.toLowerCase() !== res.workspaces.active.toLowerCase()) {'
+        ) &&
+        howsBody.includes('if (prevSessions.length > 0) {') &&
+        howsBody.includes('seedOtherWorkspaceCache(prevWorkspace, prevSessions);') &&
+        howsBody.includes('invalidateOtherWorkspaceCache(prevWorkspace);'),
+      'handleOpenWorkspaceSession must seed previous workspace session cache when non-empty and invalidate otherwise'
+    );
+  });
+});
+
+describe('Round-2 Session Switch Speedup, Anti-Race & Rendering Optimization Contracts', () => {
+  it('computeSessionHistoryFingerprint deduplicates identical states, normalizes workspace casing/slashes, and reacts to every state dimension', () => {
+    const makeBaseState = (): SessionHistoryState => ({
+      workspace: 'E:\\VN\\DemoGame\\',
+      sessionId: 'sess-alpha',
+      sessions: [],
+      messages: [
+        { id: 'm1', role: 'user', content: '请检查封包结构', timestamp: '10:00:00' },
+        {
+          id: 'm2',
+          role: 'assistant',
+          content: '已识别为 XP3',
+          thinking: '先扫描文件头魔数。',
+          tools: [{ callId: 'c1', tool: 'vn_status', args: {}, result: undefined }],
+          timestamp: '10:00:05',
+        },
+      ],
+      isRunning: false,
+      isCompacting: false,
+      subagentTasks: [],
+      chatForms: [],
+      tokenUsage: {
+        sessionId: 'sess-alpha',
+        total: {
+          input: 100,
+          output: 50,
+          cacheRead: 0,
+          cacheWrite: 0,
+          totalTokens: 150,
+          cost: 0,
+        },
+        breakdown: {
+          main: { input: 100, output: 50, cacheRead: 0, cacheWrite: 0, totalTokens: 150, cost: 0 },
+          translator: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
+          roleChecker: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
+          otherSubagents: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: 0 },
+        },
+        contextUsage: {
+          tokens: 150,
+          contextWindow: 128000,
+          percent: 0.1,
+        },
+      },
+    });
+
+    const base = makeBaseState();
+    const fpBase = computeSessionHistoryFingerprint(base);
+    assert.equal(fpBase, computeSessionHistoryFingerprint(makeBaseState()), 'Identical states must share fingerprint');
+
+    // Workspace casing, outer whitespace & trailing separator normalization
+    const normWs = makeBaseState();
+    normWs.workspace = '  e:\\vn\\demogame  ';
+    assert.equal(
+      computeSessionHistoryFingerprint(normWs),
+      fpBase,
+      'Workspace path casing, whitespace, and trailing-slash differences must normalize to identical fingerprint'
+    );
+
+    // Every tracked dimension mutation MUST change the fingerprint
+    const diffSession = makeBaseState();
+    diffSession.sessionId = 'sess-beta';
+    assert.notEqual(computeSessionHistoryFingerprint(diffSession), fpBase, 'sessionId change must alter fingerprint');
+
+    const diffWorkspace = makeBaseState();
+    diffWorkspace.workspace = 'E:\\VN\\OtherGame';
+    assert.notEqual(computeSessionHistoryFingerprint(diffWorkspace), fpBase, 'workspace change must alter fingerprint');
+
+    const diffMsgCount = makeBaseState();
+    diffMsgCount.messages.push({ id: 'm3', role: 'user', content: '继续', timestamp: '10:00:10' });
+    assert.notEqual(computeSessionHistoryFingerprint(diffMsgCount), fpBase, 'message count change must alter fingerprint');
+
+    const diffFirstId = makeBaseState();
+    diffFirstId.messages[0] = { ...diffFirstId.messages[0], id: 'm1-alt' };
+    assert.notEqual(computeSessionHistoryFingerprint(diffFirstId), fpBase, 'first message id change must alter fingerprint');
+
+    const diffContentLen = makeBaseState();
+    diffContentLen.messages[1] = { ...diffContentLen.messages[1], content: '已识别为 XP3（已确认）' };
+    assert.notEqual(computeSessionHistoryFingerprint(diffContentLen), fpBase, 'last content length change must alter fingerprint');
+
+    const diffThinkingLen = makeBaseState();
+    diffThinkingLen.messages[1] = { ...diffThinkingLen.messages[1], thinking: '先扫描文件头魔数并校验索引偏移。' };
+    assert.notEqual(computeSessionHistoryFingerprint(diffThinkingLen), fpBase, 'last thinking length change must alter fingerprint');
+
+    const diffToolResult = makeBaseState();
+    diffToolResult.messages[1] = {
+      ...diffToolResult.messages[1],
+      tools: [{ callId: 'c1', tool: 'vn_status', args: {}, result: { ok: true } }],
+    };
+    assert.notEqual(computeSessionHistoryFingerprint(diffToolResult), fpBase, 'last tool result transition must alter fingerprint');
+
+    const diffToolsLen = makeBaseState();
+    diffToolsLen.messages[1] = {
+      ...diffToolsLen.messages[1],
+      tools: [
+        { callId: 'c1', tool: 'vn_status', args: {}, result: undefined },
+        { callId: 'c2', tool: 'vn_unpack', args: {}, result: undefined },
+      ],
+    };
+    assert.notEqual(computeSessionHistoryFingerprint(diffToolsLen), fpBase, 'last tools length change must alter fingerprint');
+
+    const diffRunning = makeBaseState();
+    diffRunning.isRunning = true;
+    assert.notEqual(computeSessionHistoryFingerprint(diffRunning), fpBase, 'isRunning change must alter fingerprint');
+
+    const diffCompacting = makeBaseState();
+    diffCompacting.isCompacting = true;
+    assert.notEqual(computeSessionHistoryFingerprint(diffCompacting), fpBase, 'isCompacting change must alter fingerprint');
+
+    const diffTokens = makeBaseState();
+    diffTokens.tokenUsage!.total.totalTokens = 999;
+    assert.notEqual(computeSessionHistoryFingerprint(diffTokens), fpBase, 'tokenUsage.total.totalTokens change must alter fingerprint');
+
+    const diffTasks = makeBaseState();
+    diffTasks.subagentTasks = [
+      {
+        taskId: 'sub-1',
+        sessionId: 'sess-alpha',
+        role: 'translator',
+        model: null,
+        thinkingLevel: 'low',
+        status: 'running',
+        activityState: 'running_tool',
+        stage: 'translate',
+        startedAt: '2026-12-05T00:00:00Z',
+        lastActivityAt: '2026-12-05T00:00:01Z',
+        lastProgressAt: null,
+        lastProgressSummary: null,
+        durationMs: 100,
+        toolCallCount: 1,
+        errorCount: 0,
+        artifactsCount: 0,
+        consecutiveHypothesisFailures: 0,
+        pivotWarningCount: 0,
+        taskSummary: 'batch 1',
+      },
+    ];
+    assert.notEqual(computeSessionHistoryFingerprint(diffTasks), fpBase, 'subagentTasks length change must alter fingerprint');
+
+    const diffForms = makeBaseState();
+    diffForms.chatForms = [
+      {
+        schema: 1,
+        formId: 'form-1',
+        kind: 'character_roster',
+        status: 'pending',
+        title: '角色确认表',
+        description: '',
+        sessionId: 'sess-alpha',
+        classifyDigest: 'd1',
+        createdAt: '2026-12-05T00:00:00Z',
+        updatedAt: '2026-12-05T00:00:00Z',
+        items: [],
+      },
+    ];
+    assert.notEqual(computeSessionHistoryFingerprint(diffForms), fpBase, 'chatForms length change must alter fingerprint');
+  });
+
+  it('extractThinkingHeadline handles 350KB completed & streaming reasoning fast, and collapsed <ThinkingBlock> omits 350KB body via lazy mount + React.memo', () => {
+    const bodySentinel = '__UNIQUE_350KB_THINKING_BODY_SENTINEL_NEVER_MOUNT_WHEN_COLLAPSED__';
+    const fillerChunk = '正在逐字节核验脚本头偏移与控制码映射表，保持原有换行与变量占位符不变。'.repeat(10) + '\n';
+    const filler350KB = fillerChunk.repeat(Math.ceil(360_000 / fillerChunk.length));
+    assert.ok(filler350KB.length >= 350_000, `Expected >= 350KB filler, got ${filler350KB.length}`);
+
+    // 1) Completed 350KB with leading heading -> early stop on first heading
+    const completedWithHeading = `**定位封包加密偏移**\n${filler350KB}\n${bodySentinel}\n**末尾标题不应触发扫描**\n`;
+    const t0 = performance.now();
+    const hHeading = extractThinkingHeadline(completedWithHeading, false);
+    const dtHeading = performance.now() - t0;
+    assert.equal(hHeading, '定位封包加密偏移');
+    assert.ok(dtHeading < 100, `Completed heading extraction on 350KB took too long: ${dtHeading.toFixed(2)}ms`);
+
+    // 2) Completed 350KB pure prose (no headings) -> bounded prefix window
+    const completedPureProse = `先确认引擎主程序架构与字符集编码。随后对比原版样本。\n${filler350KB}\n${bodySentinel}`;
+    const t1 = performance.now();
+    const hProse = extractThinkingHeadline(completedPureProse, false);
+    const dtProse = performance.now() - t1;
+    assert.equal(hProse, '先确认引擎主程序架构与字符集编码。');
+    assert.ok(dtProse < 100, `Completed prose extraction on 350KB took too long: ${dtProse.toFixed(2)}ms`);
+
+    // 3) Streaming 350KB -> bounded trailing 4KB window
+    const streaming350KB = `**远古开场标题**\n${filler350KB}\n${bodySentinel}\n正在验证第 42 条文本回读一致性。\n已确认 UTF-16LE 变长写回通过。`;
+    const t2 = performance.now();
+    const hStream = extractThinkingHeadline(streaming350KB, true);
+    const dtStream = performance.now() - t2;
+    assert.equal(hStream, '已确认 UTF-16LE 变长写回通过。');
+    assert.ok(dtStream < 100, `Streaming tail extraction on 350KB took too long: ${dtStream.toFixed(2)}ms`);
+
+    // 4) Collapsed <ThinkingBlock> SSR MUST NOT mount 350KB hidden body (lazy: true)
+    const collapsedCompletedHtml = renderToStaticMarkup(
+      React.createElement(ThinkingBlock, { thinking: completedWithHeading, isStreaming: false })
+    );
+    assert.ok(collapsedCompletedHtml.includes('定位封包加密偏移'), 'Collapsed ThinkingBlock must render extracted headline');
+    assert.equal(
+      collapsedCompletedHtml.includes(bodySentinel),
+      false,
+      'Collapsed ThinkingBlock must NOT mount 350KB thinking body into DOM while collapsed'
+    );
+    assert.ok(
+      collapsedCompletedHtml.length < 4096,
+      `Collapsed ThinkingBlock SSR markup should stay tiny (<4KB), got ${collapsedCompletedHtml.length} chars`
+    );
+
+    const collapsedStreamingHtml = renderToStaticMarkup(
+      React.createElement(ThinkingBlock, { thinking: streaming350KB, isStreaming: true })
+    );
+    assert.ok(collapsedStreamingHtml.includes('已确认 UTF-16LE 变长写回通过。'));
+    assert.equal(
+      collapsedStreamingHtml.includes(bodySentinel),
+      false,
+      'Collapsed streaming ThinkingBlock must NOT mount 350KB thinking body while collapsed'
+    );
+    assert.ok(collapsedStreamingHtml.length < 4096);
+
+    // 5) Both ThinkingBlock and ToolCallGroup are wrapped with React.memo
+    assert.equal(
+      (ThinkingBlock as unknown as { $$typeof?: symbol }).$$typeof,
+      Symbol.for('react.memo'),
+      'ThinkingBlock must be wrapped with React.memo'
+    );
+    assert.equal(
+      (ToolCallGroup as unknown as { $$typeof?: symbol }).$$typeof,
+      Symbol.for('react.memo'),
+      'ToolCallGroup must be wrapped with React.memo'
+    );
+  });
+
+  it('enforces Round-2 anti-race, LRU cache, deferred workbench, case-insensitive lookup & rendering optimization contracts across frontend modules', () => {
+    const streamSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'hooks', 'useAgentStream.ts'), 'utf8');
+    const appSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'App.tsx'), 'utf8');
+    const sidebarSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components', 'layout', 'Sidebar.tsx'), 'utf8');
+    const messageItemSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components', 'chat', 'MessageItem.tsx'), 'utf8');
+    const thinkingSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components', 'chat', 'ThinkingBlock.tsx'), 'utf8');
+    const toolCallGroupSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'components', 'chat', 'ToolCallGroup.tsx'), 'utf8');
+    const apiSrc = fs.readFileSync(path.join(WEB_SRC_DIR, 'lib', 'api.ts'), 'utf8');
+
+    // 1) useAgentStream.ts: disposed guard, alreadyHydratedForWorkspace, cross-workspace session_changed filter, fingerprint dedup, clearSessionForSwitch
+    assert.ok(
+      streamSrc.includes('let disposed = false;') &&
+        streamSrc.includes('disposed = true;\n      es.close();') &&
+        streamSrc.includes('const alreadyHydratedForWorkspace =') &&
+        streamSrc.includes('lastHydratedWorkspaceRef.current === boundWsKey') &&
+        streamSrc.includes('setLatestSessionState(null);') &&
+        streamSrc.includes('setLatestSessionsList(null);') &&
+        streamSrc.includes('if (!alreadyHydratedForWorkspace) {') &&
+        streamSrc.includes('if (data.workspace && boundWsKey && normalizeWorkspaceKey(data.workspace) !== boundWsKey)') &&
+        streamSrc.includes('const fp = computeSessionHistoryFingerprint(data);') &&
+        streamSrc.includes('const fp = computeSessionHistoryFingerprint(state);') &&
+        streamSrc.includes('const clearSessionForSwitch = useCallback(() => {'),
+      'useAgentStream.ts must retain disposed guard, alreadyHydratedForWorkspace preservation, cross-workspace session_changed filter, fingerprint dedup, and clearSessionForSwitch'
+    );
+    const disposedGuards = streamSrc.match(/if \(disposed\) return;/g) ?? [];
+    assert.ok(
+      disposedGuards.length >= 6,
+      `Expected >= 6 disposed closure guards in useAgentStream.ts SSE handlers, found ${disposedGuards.length}`
+    );
+
+    // 2) api.ts: optional AbortSignal forwarding on openWorkspaceSession and selectSession
+    assert.ok(
+      /export async function openWorkspaceSession\([\s\S]*?signal\?: AbortSignal[\s\S]*?signal,\s*\}\);/.test(apiSrc) &&
+        /export async function selectSession\([\s\S]*?signal\?: AbortSignal[\s\S]*?signal,\s*\}\);/.test(apiSrc),
+      'web/src/lib/api.ts must accept and forward optional AbortSignal in openWorkspaceSession and selectSession'
+    );
+
+    // 3) App.tsx: seq + AbortController race cancellation, LRU sessionHistoryCacheRef (cap 12), deferred workbench, rollback on error, stable handleOpenSubagentTask, skipEntranceAnimation, case-insensitive lookup
+    assert.ok(
+      appSrc.includes('const sessionSwitchSeqRef = React.useRef(0);') &&
+        appSrc.includes('const sessionSwitchAbortRef = React.useRef<AbortController | null>(null);') &&
+        appSrc.includes('const sessionHistoryCacheRef = React.useRef<Map<string, SessionHistoryState>>(new Map());') &&
+        appSrc.includes('while (cache.size > 12)') &&
+        appSrc.includes('const hydratedMessageIdsRef = React.useRef<Set<string>>(new Set());') &&
+        appSrc.includes('const lookupOtherWorkspaceState = React.useCallback(') &&
+        appSrc.includes('skipEntranceAnimation={hydratedMessageIdsRef.current.has(m.id)}') &&
+        /const handleOpenSubagentTask = React\.useCallback\(\(taskId: string, role\?: string\) => \{[\s\S]*?\}, \[\]\);/.test(
+          appSrc
+        ),
+      'App.tsx must enforce sessionSwitchSeqRef/AbortController, 12-entry LRU sessionHistoryCacheRef, hydratedMessageIdsRef skipEntranceAnimation, lookupOtherWorkspaceState, and memoized handleOpenSubagentTask'
+    );
+    // Deferred workbench fetch in both fetchCurrentWorkspaceResources (.finally) and handleOpenWorkspaceSession (setTimeout 0)
+    assert.ok(
+      /fetchSessionHistory\(signal\)[\s\S]*?\.finally\(\(\) => \{[\s\S]*?triggerWorkbench\(\);/.test(appSrc) &&
+        /const res = await openWorkspaceSession\(wsPath, sessionId, switchController\.signal\);[\s\S]*?applySessionState\(res\.session\);[\s\S]*?window\.setTimeout\(\(\) => \{[\s\S]*?fetchWorkbenchState\(false, signal\)/.test(
+          appSrc
+        ),
+      'App.tsx must defer fetchWorkbenchState until after session history resolves so workbench scans never block conversation switching'
+    );
+    // Optimistic rollback on non-abort failure in handleOpenWorkspaceSession
+    assert.ok(
+      /catch \(err\) \{\s*if \(isAbortError\(err\) \|\| sessionSwitchSeqRef\.current !== reqSeq\) return;[\s\S]*?bindActiveWorkspace\(prevWorkspace\);/.test(
+        appSrc
+      ),
+      'handleOpenWorkspaceSession must ignore abort/stale errors and roll back optimistic active workspace on real failure'
+    );
+
+    // 4) Sidebar.tsx: case-insensitive lookupWorkspaceSessionsState
+    assert.ok(
+      sidebarSrc.includes('function lookupWorkspaceSessionsState(') &&
+        sidebarSrc.includes('normalizeWorkspaceKey(wsPath)') &&
+        sidebarSrc.includes('lookupWorkspaceSessionsState(otherWorkspaceSessions, wsPath)'),
+      'Sidebar.tsx must perform case-insensitive workspace lookup via lookupWorkspaceSessionsState'
+    );
+
+    // 5) MessageItem.tsx, ThinkingBlock.tsx, ToolCallGroup.tsx rendering optimizations
+    assert.ok(
+      messageItemSrc.includes('skipEntranceAnimation?: boolean;') &&
+        messageItemSrc.includes('if (skipEntranceAnimation) return undefined;'),
+      'MessageItem.tsx must skip GSAP entrance animation when skipEntranceAnimation is true'
+    );
+    assert.ok(
+      thinkingSrc.includes('export const ThinkingBlock = React.memo(') &&
+        thinkingSrc.includes('lazy: true') &&
+        thinkingSrc.includes('isContentMounted ?'),
+      'ThinkingBlock.tsx must use React.memo + useGsapDetails({ lazy: true }) + isContentMounted guard'
+    );
+    assert.ok(
+      toolCallGroupSrc.includes('export const ToolCallGroup = React.memo('),
+      'ToolCallGroup.tsx must be wrapped in React.memo'
+    );
+  });
+});
+
+describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI contracts', () => {
+  it('exports exact canonical SUBAGENT_ROLE_CONFIG_KEYS and SUBAGENT_THINKING_PREFERENCES matching server contract', () => {
+    assert.deepEqual(SUBAGENT_ROLE_CONFIG_KEYS, [
+      'translator',
+      'role-checker',
+      'scene-summarizer',
+      'story-analyst',
+      'custom',
+    ]);
+    assert.deepEqual(SUBAGENT_THINKING_PREFERENCES, [
+      'default',
+      'off',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+  });
+
+  it('calls GET/POST /api/config/subagents with exact payloads, reset values, AbortSignal & error propagation', async () => {
+    const originalFetch = globalThis.fetch;
+    const captured: Array<{ url: string; method?: string; body?: unknown; hasSignal: boolean }> = [];
+    const sampleState = {
+      global: {
+        roles: {
+          translator: { model: 'deepseek/deepseek-chat', thinkingLevel: 'low' },
+          'role-checker': { model: '', thinkingLevel: 'default' },
+          'scene-summarizer': { model: '', thinkingLevel: 'default' },
+          'story-analyst': { model: '', thinkingLevel: 'default' },
+          custom: { model: '', thinkingLevel: 'default' },
+        },
+      },
+      workspaceOverride: null,
+      effective: {
+        roles: {
+          translator: { model: 'deepseek/deepseek-chat', thinkingLevel: 'low' },
+          'role-checker': { model: '', thinkingLevel: 'default' },
+          'scene-summarizer': { model: '', thinkingLevel: 'default' },
+          'story-analyst': { model: '', thinkingLevel: 'default' },
+          custom: { model: '', thinkingLevel: 'default' },
+        },
+      },
+      roleDefaults: {
+        translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
+        'role-checker': { role: 'role-checker', defaultThinkingLevel: 'low', fallbackModelSource: 'qa_enhance_or_main' },
+        'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'low', fallbackModelSource: 'qa_enhance_or_main' },
+        'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'max', fallbackModelSource: 'qa_enhance_or_main' },
+        custom: { role: 'custom', defaultThinkingLevel: null, fallbackModelSource: 'main' },
+      },
+    };
+
+    let failNext = false;
+    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+      captured.push({
+        url: String(input),
+        method: init?.method,
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        hasSignal: Boolean(init?.signal),
+      });
+      if (failNext) {
+        failNext = false;
+        return new Response(JSON.stringify({ error: 'Unknown subagent role "bad"' }), {
+          status: 400,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (init?.method === 'POST') {
+        return new Response(JSON.stringify({ ok: true, ...sampleState }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify(sampleState), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch;
+
+    try {
+      const ac = new AbortController();
+      const loaded = await fetchSubagentModelsConfig(ac.signal);
+      assert.equal(loaded.effective.roles.translator.model, 'deepseek/deepseek-chat');
+      assert.equal(loaded.roleDefaults['story-analyst'].defaultThinkingLevel, 'max');
+      assert.equal(captured[0].url, '/api/config/subagents');
+      assert.equal(captured[0].hasSignal, true);
+
+      const saved = await updateSubagentModelsConfig({
+        roles: {
+          translator: { model: 'deepseek/deepseek-chat', thinkingLevel: 'low' },
+          'role-checker': { model: null, thinkingLevel: 'default' },
+        },
+      });
+      assert.equal(saved.ok, true);
+      assert.equal(captured[1].url, '/api/config/subagents');
+      assert.equal(captured[1].method, 'POST');
+      assert.deepEqual(captured[1].body, {
+        roles: {
+          translator: { model: 'deepseek/deepseek-chat', thinkingLevel: 'low' },
+          'role-checker': { model: null, thinkingLevel: 'default' },
+        },
+      });
+
+      failNext = true;
+      await assert.rejects(
+        () => updateSubagentModelsConfig({ roles: { translator: { model: '' } } }),
+        /Unknown subagent role "bad"/
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('enforces SettingsDialog & SubagentTaskView subagent role labels, override indicators & no hardcoded medium fallback', () => {
+    const settingsSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'dialogs', 'SettingsDialog.tsx'),
+      'utf8'
+    );
+    const subagentViewSrc = fs.readFileSync(
+      path.join(WEB_SRC_DIR, 'components', 'subagent', 'SubagentTaskView.tsx'),
+      'utf8'
+    );
+
+    // SettingsDialog: all 5 role keys, fetch/update wiring, reset/save actions, workspace override & local MT hints, verbatim custom model
+    for (const key of SUBAGENT_ROLE_CONFIG_KEYS) {
+      assert.ok(
+        settingsSrc.includes(`key: '${key}'`),
+        `SettingsDialog.tsx SUBAGENT_ROLE_META_LIST must define role '${key}'`
+      );
+    }
+    assert.ok(
+      settingsSrc.includes('fetchSubagentModelsConfig(controller.signal)') &&
+        settingsSrc.includes('updateSubagentModelsConfig(') &&
+        settingsSrc.includes('子 Agent 模型与思考强度') &&
+        settingsSrc.includes('恢复全部默认') &&
+        settingsSrc.includes('保存子 Agent 配置') &&
+        settingsSrc.includes('papercup.toml 覆写') &&
+        settingsSrc.includes('当前本地 MT 生效') &&
+        settingsSrc.includes('当前已保存：{savedCustomModel}'),
+      'SettingsDialog.tsx must wire subagent config fetch/save/reset, workspace override badge, local MT hint, and verbatim custom model preservation'
+    );
+
+    // SubagentTaskView: scene-summarizer & story-analyst display labels, and no hardcoded 'medium' fallback on thinkingLevel
+    assert.ok(
+      subagentViewSrc.includes("case 'scene-summarizer':") &&
+        subagentViewSrc.includes("case 'story-analyst':") &&
+        subagentViewSrc.includes('Scene Summarizer 剧情摘要') &&
+        subagentViewSrc.includes('Story Analyst 剧情与人设分析'),
+      'SubagentTaskView.tsx must provide localized display names for scene-summarizer and story-analyst'
+    );
+    assert.equal(
+      subagentViewSrc.includes("(activeSummary?.thinkingLevel ?? currentSnap?.thinkingLevel) || 'medium'"),
+      false,
+      'SubagentTaskView.tsx must NOT fall back to hardcoded "medium" when thinkingLevel is missing'
+    );
+    assert.ok(
+      subagentViewSrc.includes("思考 {(activeSummary?.thinkingLevel ?? currentSnap?.thinkingLevel) || '默认'}"),
+      'SubagentTaskView.tsx header telemetry must display resolved thinkingLevel with "默认" fallback'
     );
   });
 });

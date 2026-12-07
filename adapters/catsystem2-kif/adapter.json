@@ -1,0 +1,50 @@
+{
+  "schema": 2,
+  "name": "catsystem2-kif",
+  "engine": "catsystem2",
+  "version": "1.0.0",
+  "license": "MIT",
+  "capabilities": [
+    "extract",
+    "build_patch",
+    "encrypted_archive",
+    "ui_image_codec"
+  ],
+  "description": "CatSystem2 (.int KIF plain/Blowfish+MT archives, .cst CatScene bytecode, .fes UI scripts, and multi-frame HG-3 codec) streaming extractor and delta patch builder.",
+  "match": {
+    "extensions": [
+      ".int"
+    ],
+    "magic_hex": "4b494600",
+    "magic_offset": 0
+  },
+  "control_pattern": "(?:\\\\(?:pc|n|r|p|@|wf|f(?:n|l+|c|r|s|[0-9]+;)|w[0-9]+;|\\$[0-9]+;)|\\\\\\[[^\\]]*\\]|\\$[A-Za-z_][A-Za-z0-9_]*)",
+  "extract": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/extract.py",
+      "{game_dir}",
+      "{out_corpus}"
+    ]
+  },
+  "build_patch": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/build_patch.py",
+      "{game_dir}",
+      "{translated_jsonl}",
+      "{out_patch_dir}"
+    ]
+  },
+  "notes": "Auto-discovers PE .rsrc V_CODE2/KEY_CODE (or startup.xml <v_code>), streams only script-bearing KIF .int archives (.cst/.fes) without unpacking multi-hundred-MB media archives, emits delta .int replacements with fast raw-copy repack, automatically re-encodes staged localized UI PNGs into multi-frame .hg3 entries inside owning *.int archives, supports Path A GB18030 + Win32 proxy config (or automatic Path B CP932 slot remapping), and ships a lossless HG-3 multi-frame PNG codec.",
+  "sha256_files": {
+    "build_patch.py": "c3e6c4cfc0e3b8d05b4cf16ee29ccbbd04c1a86298516a386fd66afc370dfb6f",
+    "cst_codec.py": "1f5d8d84426860105be03be23d3954ed9eb8580fe4ea57f57855fe865788b93a",
+    "extract.py": "6aa9d5a578bcb6b19af80be0e1197419e2a0fcc3c47f6cf55b1b7d0596913099",
+    "fes_codec.py": "586ad06e2867fde153a535e9aba1370fc072582e08000f7c5592eb02f9d6de4f",
+    "hg3_codec.py": "57684dc0ce1f576ec6b66a1452d4115af095c2cf4bf34c8ac2529bd31534298d",
+    "kif_codec.py": "1d705fe29e606b679efaca8c53a59916ca351e0621cac8812b15356a1e32f7d1",
+    "SKILL.md": "6b454e2c6ff4f8d9cfd13426bba7562e5d7497a4a2ad4a49e33f472753c173e0",
+    "test_fixture.py": "8c027bf81104394c425fd38d39f229c1b836796db10783e7d6a5392f7e5c04e0"
+  }
+}

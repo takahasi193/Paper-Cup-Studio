@@ -25,6 +25,10 @@
 #define PC_CP_UTF8 65001
 #endif
 
+#ifndef PC_CP_GBK
+#define PC_CP_GBK 936
+#endif
+
 #ifndef PC_CP_GB18030
 #define PC_CP_GB18030 54936
 #endif
@@ -310,6 +314,18 @@ static UINT RemapCodePage(UINT cp) {
     return cp;
 }
 
+/* Windows treats CP54936 (GB18030) as non-DBCS in IsDBCSLeadByteEx/CharNextExA,
+ * returning FALSE/+1 for all 2-byte lead bytes. Map 54936 -> 936 (identical
+ * 0x81-0xFE 2-byte lead range) for DBCS stepping APIs while keeping
+ * MultiByteToWideChar/WideCharToMultiByte on 54936. */
+static UINT RemapDbcsCodePage(UINT cp) {
+    UINT mapped = RemapCodePage(cp);
+    if (mapped == PC_CP_GB18030) {
+        return PC_CP_GBK;
+    }
+    return mapped;
+}
+
 static BOOL RewriteFaceNameA(char* dst, int dstCap) {
     UINT cp;
     int written;
@@ -383,13 +399,13 @@ static int WINAPI Hook_WideCharToMultiByte(
 
 static BOOL WINAPI Hook_IsDBCSLeadByte(BYTE TestChar) {
     if (g_cfg.codepage > 0 && orig_IsDBCSLeadByteEx) {
-        return orig_IsDBCSLeadByteEx(g_cfg.codepage, TestChar);
+        return orig_IsDBCSLeadByteEx(RemapDbcsCodePage(CP_ACP), TestChar);
     }
     return orig_IsDBCSLeadByte ? orig_IsDBCSLeadByte(TestChar) : FALSE;
 }
 
 static BOOL WINAPI Hook_IsDBCSLeadByteEx(UINT CodePage, BYTE TestChar) {
-    return orig_IsDBCSLeadByteEx ? orig_IsDBCSLeadByteEx(RemapCodePage(CodePage), TestChar) : FALSE;
+    return orig_IsDBCSLeadByteEx ? orig_IsDBCSLeadByteEx(RemapDbcsCodePage(CodePage), TestChar) : FALSE;
 }
 
 /* GDI32 wrappers */
@@ -529,10 +545,7 @@ static int WINAPI Hook_EnumFontFamiliesW(
 /* USER32 wrappers */
 
 static LPSTR WINAPI Hook_CharNextExA(WORD CodePage, LPCSTR lpCurrentChar, DWORD dwFlags) {
-    WORD mappedCp = CodePage;
-    if (g_cfg.codepage > 0 && (CodePage == 0 || CodePage == 932)) {
-        mappedCp = (WORD)g_cfg.codepage;
-    }
+    WORD mappedCp = (WORD)RemapDbcsCodePage((UINT)CodePage);
     return orig_CharNextExA(mappedCp, lpCurrentChar, dwFlags);
 }
 

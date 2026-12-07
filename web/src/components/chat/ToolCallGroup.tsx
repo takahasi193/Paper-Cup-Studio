@@ -61,7 +61,7 @@ function findLinkedTask(
  * （「运行了 N 条命令 · 失败 1 · 12.3s」），展开后为无边框紧凑行列表；
  * 折叠时仍实时露出正在执行的调用，保证过程可见。
  */
-export function ToolCallGroup({
+export const ToolCallGroup = React.memo(function ToolCallGroup({
   tools,
   subagentTasks = [],
   onOpenSubagentTask,
@@ -167,4 +167,4 @@ export function ToolCallGroup({
       )}
     </div>
   );
-}
+});

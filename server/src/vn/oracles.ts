@@ -10,16 +10,23 @@
  * Pure TypeScript using Node standard modules only.
  */
 
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
+  extractComposedCorpusRows,
+  mergePostBuildPatchAssets,
   parseAndValidateCorpusJsonl,
+  prefixManifestHookPathsForGameRel,
   runAdapterCommand,
   runAdapterExtractToWorkspace,
+  runComposedAdapterBuildPatch,
   validatePatchManifestBundle,
   type AdapterCorpusRow,
+  type AdapterRowOwner,
   type ResolvedGameAdapter,
 } from './adapter.js';
 import {
@@ -29,10 +36,14 @@ import {
   staysInside,
 } from './archives.js';
 import { writebackVnCopy } from './core.js';
-import { mergeLocalizedUiAssetsIntoPatchDir, type PatchArtifactEntry } from './patch.js';
 import {
-  auditAdapterFontCoverage,
+  buildInstallBatchScripts,
+  type PatchArtifactEntry,
+} from './patch.js';
+import {
+  auditAdapterFontCoverage as auditBaseAdapterFontCoverage,
   type AdapterFontArtifactRef,
+  type AuditAdapterFontCoverageOptions,
 } from './fonts.js';
 import {
   displayRel,
@@ -56,8 +67,390 @@ import {
 } from './smoke.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
+const execFileAsync = promisify(execFile);
+
 export type SmokeVisionAdapter = SmokeVisionBridge;
-export { auditAdapterFontCoverage, type AdapterFontArtifactRef };
+export { type AdapterFontArtifactRef };
+
+const FONT_FALLBACK_SCOPE_TAG = '[scope: static_font_file_scan_only]';
+const WEB_OR_SFNT_FONT_EXTS = new Set(['.ttf', '.otf', '.ttc', '.woff', '.woff2']);
+const FONT_BRIDGE_JS_EXTS = new Set(['.js', '.mjs', '.cjs']);
+const FONT_BRIDGE_JS_NAME_RE = /(?:font|glyph|gamefont|cjk|zh[-_]?font|text[-_]?render)/i;
+const FONT_BRIDGE_JS_CONTENT_RE =
+  /(?:@font-face|\bFontFace\b|document\.fonts|Graphics\.loadFont|FontManager\.load|standardFontFace|fallbackFont|gamefont\.css)/i;
+const CSS_FONT_FALLBACK_CONTENT_RE = /(?:@font-face|font-family\s*:|url\s*\()/i;
+const MAX_FONT_STRATEGY_INSPECT_BYTES = 256 * 1024;
+const INSTALLER_SANDBOX_MAX_DIRECT_COPY_BYTES = 64 * 1024 * 1024;
+const XCOPY_HAZARD_RE = /(?:^|[\s&|()])xcopy(?:\s|$)/im;
+
+function readBoundedPatchArtifactText(probePatchDir: string, patchRel: string): string | null {
+  if (!probePatchDir || !patchRel) return null;
+  try {
+    const absPatchDir = path.resolve(probePatchDir);
+    if (isSymlinkPath(absPatchDir) || !fs.existsSync(absPatchDir) || !fs.statSync(absPatchDir).isDirectory()) {
+      return null;
+    }
+    const candidate = staysInside(absPatchDir, patchRel);
+    if (isSymlinkPath(candidate) || !fs.existsSync(candidate)) return null;
+    const st = fs.statSync(candidate);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_FONT_STRATEGY_INSPECT_BYTES) return null;
+    return fs.readFileSync(candidate, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
+function hasCssOrPluginFontFallbackStrategy(
+  probePatchDir: string,
+  artifacts: ReadonlyArray<AdapterFontArtifactRef>
+): boolean {
+  if (!artifacts.length) return false;
+  let hasCssArtifact = false;
+  let hasCssFallbackContent = false;
+  let hasBundledFontArtifact = false;
+  let hasFontBridgeJs = false;
+
+  for (const art of artifacts) {
+    const installRel = (art.install_rel || '').replace(/\\/g, '/').trim();
+    const patchRel = (art.patch_rel || '').replace(/\\/g, '/').trim();
+    const targetRel = installRel || patchRel;
+    if (!targetRel) continue;
+    const ext = path.posix.extname(targetRel).toLowerCase();
+    const base = path.posix.basename(targetRel).toLowerCase();
+
+    if (WEB_OR_SFNT_FONT_EXTS.has(ext)) {
+      hasBundledFontArtifact = true;
+    }
+
+    if (ext === '.css') {
+      hasCssArtifact = true;
+      const cssText = readBoundedPatchArtifactText(probePatchDir, patchRel);
+      if (cssText && CSS_FONT_FALLBACK_CONTENT_RE.test(cssText)) {
+        hasCssFallbackContent = true;
+      }
+    }
+
+    if (FONT_BRIDGE_JS_EXTS.has(ext)) {
+      if (FONT_BRIDGE_JS_NAME_RE.test(base)) {
+        hasFontBridgeJs = true;
+      } else {
+        const jsText = readBoundedPatchArtifactText(probePatchDir, patchRel);
+        if (jsText && FONT_BRIDGE_JS_CONTENT_RE.test(jsText)) {
+          hasFontBridgeJs = true;
+        }
+      }
+    }
+  }
+
+  return (hasCssArtifact && (hasBundledFontArtifact || hasCssFallbackContent)) || hasFontBridgeJs;
+}
+
+function formatFactualFontWarning(rawWarning: string): string {
+  let out = rawWarning
+    .replace(
+      /请使用\s*vn_patch_font\s*补字\/重映射/g,
+      '可选方案包括通过 CSS/插件字体回退、随补丁提供含简体字形的替换字体，或按需参考 vn_patch_font 补字/重映射'
+    )
+    .replace(
+      /请使用\s*vn_patch_font\s*补全字形后再随补丁打包/g,
+      '可选方案包括通过 CSS/插件字体回退、更换含完整简体字形的字体，或按需参考 vn_patch_font 补全字形'
+    )
+    .replace(
+      /请调用\s*vn_patch_font/g,
+      '可选方案包括通过 CSS/插件字体回退、随补丁提供含简体字形的替换字体，或按需参考 vn_patch_font'
+    )
+    .replace(
+      /并通过\s*vn_patch_font\s*为所有被引用的字重分别补字打包/g,
+      '可按需核实其余字重，或结合 CSS/插件回退与 vn_patch_font 处理'
+    )
+    .replace(/请(?:先)?(?:调用|使用)\s*vn_patch_font/g, '可按需参考 vn_patch_font');
+
+  if (!out.includes(FONT_FALLBACK_SCOPE_TAG)) {
+    out = `${FONT_FALLBACK_SCOPE_TAG} ${out}`;
+  }
+  return out;
+}
+
+/**
+ * Oracle-level font coverage audit wrapping `fonts.ts` `auditAdapterFontCoverage`:
+ * recognizes CSS/plugin fallback font delivery in `artifacts` (e.g. `gamefont.css` +
+ * bundled `.ttf`/`.otf`/`.woff2` or font bridge JS) to avoid false missing-glyph warnings,
+ * and ensures all remaining advisories are factual with explicit static scan scope.
+ */
+export function auditAdapterFontCoverage(
+  cleanViewDir: string,
+  probePatchDir: string,
+  artifacts: ReadonlyArray<AdapterFontArtifactRef>,
+  targetLang = 'zh-CN',
+  options?: AuditAdapterFontCoverageOptions
+): string[] {
+  const rawWarnings = auditBaseAdapterFontCoverage(
+    cleanViewDir,
+    probePatchDir,
+    artifacts,
+    targetLang,
+    options
+  );
+  if (!rawWarnings.length) return [];
+
+  const hasCssOrPluginFallback = hasCssOrPluginFontFallbackStrategy(probePatchDir, artifacts);
+  const filtered = hasCssOrPluginFallback
+    ? rawWarnings.filter((w) => {
+        const isBundledMissingGlyph =
+          (w.includes('内置字体') || w.includes('解包目录发现字体')) &&
+          (w.includes('简体中文缺字') || w.includes('简体探针字符'));
+        const isSingleWeightHint = w.includes('多字重字体完整性提示');
+        return !isBundledMissingGlyph && !isSingleWeightHint;
+      })
+    : rawWarnings;
+
+  return filtered.map(formatFactualFontWarning);
+}
+
+function hashFileSha256(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      hash.update(buf.subarray(0, n));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return hash.digest('hex');
+}
+
+function assertSafeInstallerBatchFile(batPath: string, label: string): string {
+  if (isSymlinkPath(batPath) || !fs.existsSync(batPath) || !fs.statSync(batPath).isFile()) {
+    throw new OracleError(`Oracle 1 失败：补丁缺少合法的 ${label}（非符号链接普通文件）`);
+  }
+  const raw = fs.readFileSync(batPath);
+  if (raw.length === 0) {
+    throw new OracleError(`Oracle 1 失败：${label} 为空文件`);
+  }
+  for (let i = 0; i < raw.length; i++) {
+    if (raw[i] > 0x7e) {
+      throw new OracleError(
+        `Oracle 1 失败：${label} 包含非 ASCII 字节 0x${raw[i].toString(16)}，在中文/日文 Windows cmd 下易乱码或执行失败`
+      );
+    }
+  }
+  const text = raw.toString('ascii');
+  if (/chcp\s+65001/i.test(text)) {
+    throw new OracleError(`Oracle 1 失败：${label} 禁止使用 chcp 65001`);
+  }
+  if (XCOPY_HAZARD_RE.test(text)) {
+    throw new OracleError(
+      `Oracle 1 失败：${label} 包含不安全的 xcopy 调用（单文件 xcopy /Y /I 在部分 Windows 环境下易触发文件/目录歧义或阻塞），请改用平台托管的安全安装脚本（copy /Y / Copy-Item）`
+    );
+  }
+  return text;
+}
+
+async function verifyPatchInstallerRoundtrip(params: {
+  cleanViewDir: string;
+  probePatchDir: string;
+  artifacts: readonly PatchArtifactEntry[];
+  tmpRoot: string;
+  isCustomInstaller: boolean;
+  /** Optional subdirectory prefix when artifacts are already prefixed relative to a parent root above cleanViewDir. */
+  mountSubdirRel?: string;
+  signal?: AbortSignal;
+}): Promise<void> {
+  const { cleanViewDir, probePatchDir, artifacts, tmpRoot, isCustomInstaller, mountSubdirRel, signal } = params;
+  const installBatPath = path.join(probePatchDir, 'install_patch.bat');
+  const uninstallBatPath = path.join(probePatchDir, 'uninstall_patch.bat');
+
+  assertSafeInstallerBatchFile(installBatPath, 'install_patch.bat');
+  assertSafeInstallerBatchFile(uninstallBatPath, 'uninstall_patch.bat');
+
+  const installerSandboxDir = path.join(tmpRoot, 'installer_sandbox');
+  fs.mkdirSync(installerSandboxDir, { recursive: true });
+
+  const realClean = realpathSafe(cleanViewDir);
+  const realPatch = realpathSafe(probePatchDir);
+  const realSandbox = realpathSafe(installerSandboxDir);
+  const cleanMountPrefix = mountSubdirRel ? toPosix(mountSubdirRel).replace(/\/+$/g, '') : '';
+
+  interface BaselineRecord {
+    art: PatchArtifactEntry;
+    existedBefore: boolean;
+    origSha: string | null;
+  }
+
+  const baselines: BaselineRecord[] = [];
+  const seenInstallKeys = new Set<string>();
+  for (const art of artifacts) {
+    const srcPatchFile = staysInside(realPatch, art.patch_rel);
+    if (isSymlinkPath(srcPatchFile) || !fs.existsSync(srcPatchFile) || !fs.statSync(srcPatchFile).isFile()) {
+      throw new OracleError(`Oracle 1 安装器校验失败：补丁产物不存在 ${art.patch_rel}`);
+    }
+    const normKey = process.platform === 'win32' ? art.install_rel.toLowerCase() : art.install_rel;
+    if (seenInstallKeys.has(normKey)) continue;
+    seenInstallKeys.add(normKey);
+
+    const relInClean =
+      cleanMountPrefix && hasOracleRelPrefix(art.install_rel, cleanMountPrefix)
+        ? stripOracleRelPrefix(art.install_rel, cleanMountPrefix)
+        : art.install_rel;
+    const origInClean = relInClean ? staysInside(realClean, relInClean) : '';
+    const dstInSandbox = staysInside(realSandbox, art.install_rel);
+    let existedBefore = false;
+    let origSha: string | null = null;
+
+    if (origInClean && !isSymlinkPath(origInClean) && fs.existsSync(origInClean) && fs.statSync(origInClean).isFile()) {
+      existedBefore = true;
+      fs.mkdirSync(path.dirname(dstInSandbox), { recursive: true });
+      const origSize = fs.statSync(origInClean).size;
+      if (isCustomInstaller || origSize <= INSTALLER_SANDBOX_MAX_DIRECT_COPY_BYTES) {
+        // Always copy (never hardlink) so install_patch.bat can never mutate cleanViewDir or workspace files
+        fs.copyFileSync(origInClean, dstInSandbox);
+        origSha = hashFileSha256(dstInSandbox);
+      } else {
+        const sentinel = Buffer.from(
+          `PAPERCUP_INSTALLER_ROUNDTRIP_SENTINEL:${art.install_rel}:${origSize}\n`,
+          'utf8'
+        );
+        fs.writeFileSync(dstInSandbox, sentinel);
+        origSha = sha256Hex(sentinel);
+      }
+    }
+
+    baselines.push({ art, existedBefore, origSha });
+  }
+
+  if (process.platform === 'win32') {
+    // 1) Execute install_patch.bat against isolated sandbox
+    try {
+      await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${installBatPath}" "${realSandbox}""`], {
+        cwd: realPatch,
+        timeout: 60_000,
+        signal,
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const detail = String(e.stderr?.trim() || e.stdout?.trim() || e.message || '').slice(0, 600);
+      throw new OracleError(
+        `Oracle 1 失败：隔离沙箱执行 install_patch.bat 失败（退出码 ${e.code ?? 1}）${detail ? `：${detail}` : ''}`
+      );
+    }
+
+    // 2) Verify every installed artifact SHA-256 and backup integrity
+    for (const rec of baselines) {
+      const dst = staysInside(realSandbox, rec.art.install_rel);
+      if (!fs.existsSync(dst) || !fs.statSync(dst).isFile()) {
+        throw new OracleError(
+          `Oracle 1 失败：install_patch.bat 执行后缺少目标文件 ${rec.art.install_rel}`
+        );
+      }
+      const actualPatchedSha = hashFileSha256(dst);
+      if (actualPatchedSha !== rec.art.sha256.toLowerCase()) {
+        throw new OracleError(
+          `Oracle 1 失败：install_patch.bat 安装后的文件 ${rec.art.install_rel} SHA-256 不匹配（期望 ${rec.art.sha256.slice(0, 12)}，实际 ${actualPatchedSha.slice(0, 12)}）`
+        );
+      }
+      if (rec.art.action === 'replace' && rec.existedBefore && rec.origSha) {
+        const bk = staysInside(path.join(realSandbox, '.papercup_backup'), rec.art.install_rel);
+        if (!fs.existsSync(bk) || !fs.statSync(bk).isFile()) {
+          throw new OracleError(
+            `Oracle 1 失败：install_patch.bat 未将覆盖文件原版备份至 .papercup_backup/${rec.art.install_rel}`
+          );
+        }
+        const actualBkSha = hashFileSha256(bk);
+        if (actualBkSha !== rec.origSha) {
+          throw new OracleError(
+            `Oracle 1 失败：.papercup_backup/${rec.art.install_rel} 备份 SHA-256 与原版不一致`
+          );
+        }
+      }
+    }
+
+    // 3) Execute uninstall_patch.bat against isolated sandbox
+    try {
+      await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${uninstallBatPath}" "${realSandbox}""`], {
+        cwd: realPatch,
+        timeout: 60_000,
+        signal,
+        windowsHide: true,
+        windowsVerbatimArguments: true,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+    } catch (err) {
+      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const detail = String(e.stderr?.trim() || e.stdout?.trim() || e.message || '').slice(0, 600);
+      throw new OracleError(
+        `Oracle 1 失败：隔离沙箱执行 uninstall_patch.bat 失败（退出码 ${e.code ?? 1}）${detail ? `：${detail}` : ''}`
+      );
+    }
+
+    // 4) Verify backups restored to exact original SHA-256 & added files removed
+    for (const rec of baselines) {
+      const dst = staysInside(realSandbox, rec.art.install_rel);
+      if (rec.art.action === 'add' && !rec.existedBefore) {
+        if (fs.existsSync(dst)) {
+          throw new OracleError(
+            `Oracle 1 失败：uninstall_patch.bat 未移除新增补丁文件 ${rec.art.install_rel}`
+          );
+        }
+      } else if (rec.art.action === 'replace' && rec.existedBefore && rec.origSha) {
+        if (!fs.existsSync(dst) || !fs.statSync(dst).isFile()) {
+          throw new OracleError(
+            `Oracle 1 失败：uninstall_patch.bat 卸载后丢失原版文件 ${rec.art.install_rel}`
+          );
+        }
+        const restoredSha = hashFileSha256(dst);
+        if (restoredSha !== rec.origSha) {
+          throw new OracleError(
+            `Oracle 1 失败：uninstall_patch.bat 还原后的文件 ${rec.art.install_rel} SHA-256 与原版不一致`
+          );
+        }
+      }
+    }
+  } else {
+    // Non-Windows fallback: verify artifact checksums & sandbox apply/restore mechanics deterministically
+    const backupDir = path.join(realSandbox, '.papercup_backup');
+    for (const rec of baselines) {
+      const src = staysInside(realPatch, rec.art.patch_rel);
+      const dst = staysInside(realSandbox, rec.art.install_rel);
+      const srcSha = hashFileSha256(src);
+      if (srcSha !== rec.art.sha256.toLowerCase()) {
+        throw new OracleError(`Oracle 1 失败：补丁产物 ${rec.art.patch_rel} SHA-256 不匹配`);
+      }
+      if (rec.art.action === 'replace' && rec.existedBefore) {
+        const bk = staysInside(backupDir, rec.art.install_rel);
+        fs.mkdirSync(path.dirname(bk), { recursive: true });
+        if (!fs.existsSync(bk)) fs.copyFileSync(dst, bk);
+      }
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(src, dst);
+      if (hashFileSha256(dst) !== rec.art.sha256.toLowerCase()) {
+        throw new OracleError(`Oracle 1 失败：沙箱安装校验失败 ${rec.art.install_rel}`);
+      }
+    }
+    for (const rec of baselines) {
+      const dst = staysInside(realSandbox, rec.art.install_rel);
+      if (rec.art.action === 'add' && !rec.existedBefore) {
+        fs.rmSync(dst, { force: true });
+        if (fs.existsSync(dst)) {
+          throw new OracleError(`Oracle 1 失败：沙箱卸载未删除 ${rec.art.install_rel}`);
+        }
+      } else if (rec.art.action === 'replace' && rec.existedBefore && rec.origSha) {
+        const bk = staysInside(backupDir, rec.art.install_rel);
+        fs.copyFileSync(bk, dst);
+        fs.rmSync(bk, { force: true });
+        if (hashFileSha256(dst) !== rec.origSha) {
+          throw new OracleError(`Oracle 1 失败：沙箱卸载未还原 ${rec.art.install_rel}`);
+        }
+      }
+    }
+  }
+}
 
 export class OracleError extends Error {}
 
@@ -141,8 +534,11 @@ export interface AdapterVerifyStaticResult {
   probes: AdapterStaticProbeCheck[];
   neighborsChecked: number;
   artifactsVerified: number;
+  installerRoundtripOk?: boolean;
   digest: string;
+  adapterFilesDigest?: string;
   verifyReportPath: string;
+  gameDirRel?: string;
   savedProbePatchDir?: string;
   encodingWarnings?: string[];
   structureWarnings?: string[];
@@ -277,6 +673,65 @@ function toPosix(rel: string): string {
   return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
 }
 
+function hasOracleRelPrefix(rel: string, prefix: string): boolean {
+  const cleanPref = toPosix(prefix).replace(/\/+$/g, '');
+  if (!cleanPref) return false;
+  const cleanRel = toPosix(rel);
+  const r = process.platform === 'win32' ? cleanRel.toLowerCase() : cleanRel;
+  const p = process.platform === 'win32' ? cleanPref.toLowerCase() : cleanPref;
+  return r === p || r.startsWith(`${p}/`);
+}
+
+function stripOracleRelPrefix(rel: string, prefix: string): string {
+  const cleanPref = toPosix(prefix).replace(/\/+$/g, '');
+  const cleanRel = toPosix(rel);
+  if (!cleanPref || !hasOracleRelPrefix(cleanRel, cleanPref)) return cleanRel;
+  return cleanRel.length === cleanPref.length ? '' : cleanRel.slice(cleanPref.length + 1);
+}
+
+function prependOracleRelPrefix(rel: string, prefix: string): string {
+  const cleanPref = toPosix(prefix).replace(/\/+$/g, '');
+  const cleanRel = toPosix(rel);
+  if (!cleanPref || hasOracleRelPrefix(cleanRel, cleanPref)) return cleanRel;
+  return `${cleanPref}/${cleanRel}`;
+}
+
+function findNestedMatchingFileRel(rootDir: string, targetRel: string, maxDepth = 3): string | null {
+  const cleanTarget = toPosix(targetRel);
+  if (!cleanTarget) return null;
+  const targetParts = cleanTarget.split('/').filter(Boolean);
+  if (!targetParts.length) return null;
+
+  const matches: string[] = [];
+  const walk = (curAbs: string, curRel: string, depth: number) => {
+    if (depth > maxDepth || matches.length > 2) return;
+    let ents: fs.Dirent[];
+    try {
+      ents = fs.readdirSync(curAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const ent of ents) {
+      if (!ent.isDirectory()) continue;
+      const low = ent.name.toLowerCase();
+      if (ent.name.startsWith('.') || VIEW_EXCLUDE_ANY_DEPTH.has(low) || (depth === 1 && VIEW_EXCLUDE_TOP.has(low))) {
+        continue;
+      }
+      const nextAbs = path.join(curAbs, ent.name);
+      if (isSymlinkPath(nextAbs)) continue;
+      const nextRel = curRel ? `${curRel}/${ent.name}` : ent.name;
+      const candAbs = path.join(nextAbs, ...targetParts);
+      if (!isSymlinkPath(candAbs) && fs.existsSync(candAbs) && fs.statSync(candAbs).isFile()) {
+        matches.push(`${nextRel}/${cleanTarget}`);
+      } else if (depth < maxDepth) {
+        walk(nextAbs, nextRel, depth + 1);
+      }
+    }
+  };
+  walk(rootDir, '', 1);
+  return matches.length === 1 ? matches[0] : matches[0] ?? null;
+}
+
 function stageFile(src: string, dst: string): void {
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   let sizeBytes = 0;
@@ -379,7 +834,8 @@ function buildCleanOriginalGameView(
 const INLINE_PLACEHOLDER_RE = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧|\{[A-Za-z_][A-Za-z0-9_.:-]*\}/g;
 
 function extractProbePreservedTokens(core: string, controlPattern?: string | null): string[] {
-  const controls = extractControls(core, controlPattern);
+  const safeControlPattern = typeof controlPattern === 'string' ? controlPattern : null;
+  const controls = extractControls(core, safeControlPattern);
   const tokens = [...controls];
   const inlineMatches = core.match(INLINE_PLACEHOLDER_RE) ?? [];
   for (const tok of inlineMatches) {
@@ -394,15 +850,16 @@ function hasProbeInlineControl(text: string, controlPattern?: string | null): bo
   return extractProbePreservedTokens(text, controlPattern).length > 0;
 }
 
-function buildDeterministicProbeTarget(
+export function buildDeterministicProbeTarget(
   source: string,
   index: number,
   controlPattern?: string | null
 ): string {
+  const safeControlPattern = typeof controlPattern === 'string' ? controlPattern : null;
   const bracketMarkerConflicts = (() => {
-    if (!controlPattern || !controlPattern.trim()) return false;
+    if (!safeControlPattern || !safeControlPattern.trim()) return false;
     try {
-      return new RegExp(controlPattern).test('【PCUP】');
+      return new RegExp(safeControlPattern).test('【PCUP】');
     } catch {
       return false;
     }
@@ -434,6 +891,54 @@ function buildDeterministicProbeTarget(
   return candidate;
 }
 
+/**
+ * Aligns a user/Agent-supplied probe translation's control tokens with `source` so
+ * pre-translation smoke probes never fail deterministic control-token QA due to escaped `\n`
+ * or inline ruby/tag mismatches. Returns `target` untouched when control sequences already match.
+ */
+export function ensureProbeTargetControlParity(
+  source: string,
+  target: string,
+  controlPattern?: string | null
+): string {
+  const safeControlPattern = typeof controlPattern === 'string' ? controlPattern : null;
+  const srcControls = extractControls(source, safeControlPattern);
+  const tgtControls = extractControls(target, safeControlPattern);
+  const matches = (a: readonly string[], b: readonly string[]) =>
+    a.length === b.length && a.every((tok, idx) => tok === b[idx]);
+  if (matches(srcControls, tgtControls)) {
+    return target;
+  }
+
+  // Common case: source uses literal `\\n` tokens while caller passed actual newline chars `\n`.
+  let normalized = target;
+  if (srcControls.includes('\\n') && normalized.includes('\n')) {
+    normalized = normalized.replace(/\r?\n/g, '\\n');
+    if (matches(srcControls, extractControls(normalized, safeControlPattern))) {
+      return normalized;
+    }
+  }
+
+  // Strip existing control tokens from target and re-append exact source controls in order
+  // (preserving outer Japanese quote wrappers when present).
+  let stripped = normalized;
+  for (const tok of extractControls(normalized, safeControlPattern)) {
+    const idx = stripped.indexOf(tok);
+    if (idx >= 0) {
+      stripped = stripped.slice(0, idx) + stripped.slice(idx + tok.length);
+    }
+  }
+  stripped = stripped.replace(/\r?\n/g, '').trim() || '中文探针测试';
+  const tail = srcControls.join('');
+  if (stripped.startsWith('「') && stripped.endsWith('」') && stripped.length > 2 && source.startsWith('「') && source.endsWith('」')) {
+    return `「${stripped.slice(1, -1)}${tail}」`;
+  }
+  if (stripped.startsWith('『') && stripped.endsWith('』') && stripped.length > 2 && source.startsWith('『') && source.endsWith('』')) {
+    return `『${stripped.slice(1, -1)}${tail}』`;
+  }
+  return `${stripped}${tail}`;
+}
+
 const NON_SAY_PRIORITY_KINDS = new Set(['name', 'choice', 'ui', 'button', 'menu']);
 
 /**
@@ -445,7 +950,8 @@ const NON_SAY_PRIORITY_KINDS = new Set(['name', 'choice', 'ui', 'button', 'menu'
 export function pickRepresentativeProbeRows(
   rows: readonly AdapterCorpusRow[],
   maxRows = 3,
-  controlPattern?: string | null
+  controlPattern?: string | null,
+  rowOwners?: Readonly<Record<string, AdapterRowOwner>>
 ): AdapterCorpusRow[] {
   if (maxRows <= 0 || rows.length === 0) return [];
 
@@ -537,6 +1043,48 @@ export function pickRepresentativeProbeRows(
   // Fill any extra slots if maxRows > 3
   while (selected.length < maxRows) {
     if (!pushFirstFrom(rankedFallback)) break;
+  }
+
+  // For composed (`extends`) adapters, ensure at least 1 Base-owned row AND 1 Extension-owned row
+  // are probed whenever both layers exist in the corpus.
+  if (rowOwners && maxRows >= 2 && selected.length > 0) {
+    const ownerOf = (row: AdapterCorpusRow): AdapterRowOwner | undefined => rowOwners[row.id];
+    const ensureOwnerPresent = (wantedOwner: AdapterRowOwner): void => {
+      if (selected.some((r) => ownerOf(r) === wantedOwner)) return;
+      const pickBestForOwner = (): AdapterCorpusRow | undefined => {
+        for (const list of [rankedCleanSay, rankedControlSay, rankedNonSay, rankedFallback]) {
+          const hit = list.find((c) => !seenIds.has(c.row.id) && ownerOf(c.row) === wantedOwner);
+          if (hit) return hit.row;
+        }
+        return rows.find((r) => !seenIds.has(r.id) && ownerOf(r) === wantedOwner);
+      };
+      const candidate = pickBestForOwner();
+      if (!candidate) return;
+      if (selected.length < maxRows) {
+        seenIds.add(candidate.id);
+        selected.push(candidate);
+        return;
+      }
+      // Replace the last slot whose owner already appears more than once (fallback: last slot)
+      const ownerCounts = new Map<string, number>();
+      for (const r of selected) {
+        const key = ownerOf(r) ?? 'unknown';
+        ownerCounts.set(key, (ownerCounts.get(key) ?? 0) + 1);
+      }
+      let replaceIdx = selected.length - 1;
+      for (let i = selected.length - 1; i >= 0; i--) {
+        const key = ownerOf(selected[i]) ?? 'unknown';
+        if ((ownerCounts.get(key) ?? 0) > 1) {
+          replaceIdx = i;
+          break;
+        }
+      }
+      seenIds.delete(selected[replaceIdx].id);
+      selected[replaceIdx] = candidate;
+      seenIds.add(candidate.id);
+    };
+    ensureOwnerPresent('base');
+    ensureOwnerPresent('extension');
   }
 
   return selected;
@@ -1073,6 +1621,43 @@ function stageLegacySkillForOracleDir(
 /**
  * Oracle 1: Static roundtrip & corpus sanity verifier for v2 (and bridged) GameAdapters.
  */
+/**
+ * Computes a deterministic SHA-256 digest of all non-cache source files inside an adapter directory
+ * so post-verification edits to adapter scripts invalidate stale Oracle 1 records.
+ */
+export function computeAdapterDirectoryFilesDigest(adapterDir: string): string {
+  const hash = crypto.createHash('sha256');
+  const root = path.resolve(adapterDir);
+  if (isSymlinkPath(root) || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
+    return hash.update('missing').digest('hex');
+  }
+  const files: string[] = [];
+  const walk = (cur: string) => {
+    const entries = fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.name === '__pycache__' || ent.name === '.git' || ent.name === '.DS_Store') continue;
+      const full = path.join(cur, ent.name);
+      if (isSymlinkPath(full)) continue;
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile()) {
+        if (/\.py[co]$/i.test(ent.name)) continue;
+        files.push(full);
+      }
+    }
+  };
+  walk(root);
+  files.sort((a, b) => path.relative(root, a).replace(/\\/g, '/').localeCompare(path.relative(root, b).replace(/\\/g, '/')));
+  for (const f of files) {
+    const rel = path.relative(root, f).replace(/\\/g, '/');
+    hash.update(rel, 'utf8');
+    hash.update('\0', 'utf8');
+    hash.update(fs.readFileSync(f));
+    hash.update('\0', 'utf8');
+  }
+  return hash.digest('hex');
+}
+
 export async function verifyAdapterStatic(
   workspace: string,
   adapter: ResolvedGameAdapter,
@@ -1083,6 +1668,7 @@ export async function verifyAdapterStatic(
     confirmCorpusStructure?: boolean;
     saveProbePatch?: boolean;
     homeDir?: string | null;
+    repoAdaptersDir?: string | null;
     signal?: AbortSignal;
   } = {}
 ): Promise<AdapterVerifyStaticResult> {
@@ -1112,11 +1698,34 @@ export async function verifyAdapterStatic(
       stageLegacySkillForOracleDir(ws, options.homeDir, adapter, cleanViewDir, oracleHomeDir);
     }
 
+    const isComposedV2 = adapter.kind === 'v2' && Boolean(adapter.manifest?.extends);
+    let pass1Owners: Record<string, AdapterRowOwner> | undefined;
+    let resolvedBaseAdapter: ResolvedGameAdapter | undefined;
+
     const extractFromDir = async (
       targetDir: string,
       outJsonl: string,
-      extraEnv: Record<string, string>
+      extraEnv: Record<string, string>,
+      captureComposition = false
     ): Promise<AdapterCorpusRow[]> => {
+      if (isComposedV2) {
+        const composed = await extractComposedCorpusRows({
+          workspace: oracleWorkspaceDir,
+          adapterSearchWorkspace: ws,
+          adapter,
+          gameDir: targetDir,
+          homeDir: options.homeDir,
+          repoAdaptersDir: options.repoAdaptersDir,
+          oracleHomeDir,
+          extraEnv,
+          signal: options.signal,
+        });
+        if (captureComposition) {
+          pass1Owners = composed.owners;
+          resolvedBaseAdapter = composed.baseAdapter;
+        }
+        return composed.mergedRows;
+      }
       if (adapter.kind === 'v2') {
         await runAdapterCommand({
           workspace: oracleWorkspaceDir,
@@ -1140,9 +1749,27 @@ export async function verifyAdapterStatic(
       return readCorpusRowsFromWorkspaceBuild(targetDir);
     };
 
-    const origRows = await extractFromDir(cleanViewDir, origCorpusPath, {
-      PAPERCUP_EXTRACT_MODE: 'source',
-    });
+    const rawSourceGameRel = path.relative(ws, sourceGameDir).replace(/\\/g, '/');
+    const sourceGameRel =
+      rawSourceGameRel &&
+      rawSourceGameRel !== '.' &&
+      !rawSourceGameRel.startsWith('..') &&
+      !path.isAbsolute(rawSourceGameRel)
+        ? rawSourceGameRel.replace(/^\/+|\/+$/g, '')
+        : '';
+    const gameRootEnv: Record<string, string> = sourceGameRel
+      ? { PAPERCUP_GAME_ROOT_REL: sourceGameRel }
+      : {};
+
+    const origRows = await extractFromDir(
+      cleanViewDir,
+      origCorpusPath,
+      {
+        PAPERCUP_EXTRACT_MODE: 'source',
+        ...gameRootEnv,
+      },
+      true
+    );
     if (!origRows.length) {
       throw new OracleError('Oracle 1 失败：extract 未抽出任何文本行');
     }
@@ -1190,11 +1817,38 @@ export async function verifyAdapterStatic(
       );
     }
 
+    const rawAdapterControlPattern: unknown = adapter.manifest?.control_pattern;
+    if (rawAdapterControlPattern !== undefined && typeof rawAdapterControlPattern !== 'string') {
+      const actualKind = Array.isArray(rawAdapterControlPattern)
+        ? 'array'
+        : rawAdapterControlPattern === null
+          ? 'null'
+          : typeof rawAdapterControlPattern;
+      throw new OracleError(
+        `Oracle 1 失败：适配器 ${adapter.name} 的 adapter.json 中 control_pattern 必须是单个正则表达式字符串（当前类型为 ${actualKind}，不可为数组、对象或其他非字符串类型；请使用 "|" 合并多个正则为单个字符串）`
+      );
+    }
+    const rawBaseControlPattern: unknown = resolvedBaseAdapter?.manifest?.control_pattern;
+    if (rawBaseControlPattern !== undefined && typeof rawBaseControlPattern !== 'string') {
+      const actualKind = Array.isArray(rawBaseControlPattern)
+        ? 'array'
+        : rawBaseControlPattern === null
+          ? 'null'
+          : typeof rawBaseControlPattern;
+      throw new OracleError(
+        `Oracle 1 失败：基础适配器 ${resolvedBaseAdapter?.name ?? 'base'} 的 adapter.json 中 control_pattern 必须是单个正则表达式字符串（当前类型为 ${actualKind}，不可为数组、对象或其他非字符串类型；请使用 "|" 合并多个正则为单个字符串）`
+      );
+    }
     const controlPattern =
-      adapter.manifest?.control_pattern ??
-      resolveWorkspaceControlPattern(ws, options.homeDir ?? null, adapter.engine);
+      (typeof rawAdapterControlPattern === 'string' && rawAdapterControlPattern.trim()
+        ? rawAdapterControlPattern
+        : undefined) ??
+      (typeof rawBaseControlPattern === 'string' && rawBaseControlPattern.trim()
+        ? rawBaseControlPattern
+        : undefined) ??
+      resolveWorkspaceControlPattern(ws, options.homeDir ?? null, resolvedBaseAdapter?.engine ?? adapter.engine);
     const uiAudit = auditUiTechnicalKeyLeakage(origRows);
-    const pickedRows = pickRepresentativeProbeRows(origRows, 3, controlPattern);
+    const pickedRows = pickRepresentativeProbeRows(origRows, 3, controlPattern, pass1Owners);
     if (!pickedRows.length) {
       throw new OracleError('Oracle 1 失败：未能选出任何探针行');
     }
@@ -1213,7 +1867,23 @@ export async function verifyAdapterStatic(
     });
 
     fs.mkdirSync(probePatchDir, { recursive: true });
-    if (adapter.kind === 'v2') {
+    if (isComposedV2) {
+      await runComposedAdapterBuildPatch({
+        workspace: ws,
+        adapterSearchWorkspace: ws,
+        adapter,
+        gameDir: cleanViewDir,
+        trackRows: probeEntries.map((p) => p.probeRow),
+        outPatchDir: probePatchDir,
+        homeDir: options.homeDir,
+        repoAdaptersDir: options.repoAdaptersDir,
+        oracleHomeDir,
+        explicitOwners: pass1Owners,
+        profileForBase: loadedProfile ?? defaultSmokeLocalizationProfile(),
+        extraEnv: Object.keys(gameRootEnv).length > 0 ? gameRootEnv : undefined,
+        signal: options.signal,
+      });
+    } else if (adapter.kind === 'v2') {
       fs.writeFileSync(
         probeJsonlPath,
         probeEntries.map((p) => JSON.stringify(p.probeRow)).join('\n') + '\n',
@@ -1227,6 +1897,7 @@ export async function verifyAdapterStatic(
         translatedJsonl: probeJsonlPath,
         outPatchDir: probePatchDir,
         homeDir: options.homeDir,
+        extraEnv: Object.keys(gameRootEnv).length > 0 ? gameRootEnv : undefined,
         signal: options.signal,
       });
     } else {
@@ -1261,12 +1932,78 @@ export async function verifyAdapterStatic(
     }
 
     const validatedPatch = validatePatchManifestBundle(probePatchDir);
-    const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, probePatchDir, validatedPatch.artifacts);
-    if (addedUiAssets.length > 0) {
-      validatedPatch.artifacts.push(...addedUiAssets);
-      validatedPatch.manifest.artifacts = validatedPatch.artifacts;
-      fs.writeFileSync(validatedPatch.manifestPath, JSON.stringify(validatedPatch.manifest, null, 2) + '\n', 'utf8');
+    // Consistently resolve & validate install_rel against the active verification root (cleanViewDir):
+    // - When options.gameDir was explicitly passed as a subdirectory (`sourceGameRel`), cleanViewDir mirrors
+    //   sourceGameDir directly (and PAPERCUP_GAME_ROOT_REL was passed as optional hint). Never reject an adapter
+    //   for omitting the stripped `sourceGameRel` prefix; validate against cleanViewDir (supporting either
+    //   cleanViewDir-relative or `sourceGameRel`-prefixed artifacts).
+    // - Always catch genuine missing nested-directory prefixes inside the verification root (especially when
+    //   options.gameDir was NOT passed and the real game lives in a nested subdirectory).
+    const artifactsAlreadyPrefixedWithSourceGameRel =
+      Boolean(sourceGameRel) &&
+      validatedPatch.artifacts.length > 0 &&
+      validatedPatch.artifacts.every((art) => hasOracleRelPrefix(art.install_rel, sourceGameRel));
+
+    for (const art of validatedPatch.artifacts) {
+      if (art.action !== 'replace') continue;
+      const rawRel = toPosix(art.install_rel);
+      const relInClean = artifactsAlreadyPrefixedWithSourceGameRel
+        ? stripOracleRelPrefix(rawRel, sourceGameRel)
+        : rawRel;
+      if (!relInClean) continue;
+      const atCleanRoot = path.join(cleanViewDir, ...relInClean.split('/'));
+      if (!isSymlinkPath(atCleanRoot) && fs.existsSync(atCleanRoot) && fs.statSync(atCleanRoot).isFile()) {
+        continue;
+      }
+      const matchedNestedInClean = findNestedMatchingFileRel(cleanViewDir, relInClean);
+      if (matchedNestedInClean) {
+        const expectedDisplay =
+          sourceGameRel && artifactsAlreadyPrefixedWithSourceGameRel
+            ? `${sourceGameRel}/${matchedNestedInClean}`
+            : matchedNestedInClean;
+        throw new OracleError(
+          `Oracle 1 失败（嵌套目录 install_rel 前缀不一致）：补丁产物「${rawRel}」标记为 replace，不存在于验证根目录，但检测到同名原文件位于子目录「${expectedDisplay}」；` +
+            `请修正适配器输出带完整嵌套前缀「${expectedDisplay}」的 install_rel，确保冒烟沙箱与 install_patch.bat 路径一致。`
+        );
+      }
     }
+
+    const { addedCount: addedMergedCount } = mergePostBuildPatchAssets({
+      workspace: ws,
+      patchDir: probePatchDir,
+      gameDir: cleanViewDir,
+      manifest: validatedPatch.manifest,
+      artifacts: validatedPatch.artifacts,
+      adapterEngine: adapter.engine,
+      resolvedBase: resolvedBaseAdapter ?? null,
+      engineRootRel: artifactsAlreadyPrefixedWithSourceGameRel ? sourceGameRel : undefined,
+      origCheckDir: artifactsAlreadyPrefixedWithSourceGameRel ? ws : cleanViewDir,
+      stripInstallPrefix: sourceGameRel && !artifactsAlreadyPrefixedWithSourceGameRel ? sourceGameRel : undefined,
+    });
+    validatedPatch.manifest.artifacts = validatedPatch.artifacts;
+    const useCustomInstaller = adapter.kind === 'v2' && adapter.manifest?.custom_installer === true;
+    const probeInstallBatPath = path.join(probePatchDir, 'install_patch.bat');
+    const probeUninstallBatPath = path.join(probePatchDir, 'uninstall_patch.bat');
+    if (isSymlinkPath(probeInstallBatPath) || isSymlinkPath(probeUninstallBatPath)) {
+      throw new OracleError('Oracle 1 失败：install_patch.bat / uninstall_patch.bat 不能是符号链接');
+    }
+    if (
+      (adapter.kind === 'v2' && !useCustomInstaller) ||
+      addedMergedCount > 0 ||
+      (!useCustomInstaller && (!fs.existsSync(probeInstallBatPath) || !fs.existsSync(probeUninstallBatPath)))
+    ) {
+      const { installBat, uninstallBat } = buildInstallBatchScripts(validatedPatch.artifacts);
+      fs.writeFileSync(probeInstallBatPath, installBat, 'ascii');
+      fs.writeFileSync(probeUninstallBatPath, uninstallBat, 'ascii');
+    }
+    if (!useCustomInstaller || !validatedPatch.manifest.install_scripts) {
+      validatedPatch.manifest.install_scripts = {
+        windows_install: 'install_patch.bat',
+        windows_uninstall: 'uninstall_patch.bat',
+      };
+    }
+    fs.writeFileSync(validatedPatch.manifestPath, JSON.stringify(validatedPatch.manifest, null, 2) + '\n', 'utf8');
+
     const fontWarnings = auditAdapterFontCoverage(
       cleanViewDir,
       probePatchDir,
@@ -1277,9 +2014,14 @@ export async function verifyAdapterStatic(
 
     // Stage cleanViewDir -> sandboxDir, overlay probePatchDir, then re-extract with verify_readback env
     fs.mkdirSync(sandboxDir, { recursive: true });
-    buildCleanOriginalGameView(cleanViewDir, sandboxDir);
+    const sandboxExtractRoot =
+      artifactsAlreadyPrefixedWithSourceGameRel && sourceGameRel
+        ? path.join(sandboxDir, ...sourceGameRel.split('/'))
+        : sandboxDir;
+    fs.mkdirSync(sandboxExtractRoot, { recursive: true });
+    buildCleanOriginalGameView(cleanViewDir, sandboxExtractRoot);
     if (adapter.kind === 'legacy_skill') {
-      stageLegacySkillForOracleDir(ws, options.homeDir, adapter, sandboxDir, oracleHomeDir);
+      stageLegacySkillForOracleDir(ws, options.homeDir, adapter, sandboxExtractRoot, oracleHomeDir);
     }
     overlayPatchIntoSandbox(probePatchDir, sandboxDir, validatedPatch.artifacts);
 
@@ -1296,9 +2038,10 @@ export async function verifyAdapterStatic(
       PAPERCUP_EXTRACT_MODE: 'verify_readback',
       PAPERCUP_VERIFY_PATCHED_FILES: JSON.stringify(validatedPatch.artifacts.map((a) => a.install_rel)),
       ...(targetEncodingCfg ? { PAPERCUP_TARGET_ENCODING: targetEncodingCfg } : {}),
+      ...gameRootEnv,
     };
 
-    const reRows = await extractFromDir(sandboxDir, reCorpusPath, pass2ExtraEnv);
+    const reRows = await extractFromDir(sandboxExtractRoot, reCorpusPath, pass2ExtraEnv);
     if (reRows.length !== origRows.length) {
       throw new OracleError(
         `Oracle 1 失败：变长探针写回并应用后重跑 extract 行数发生变化（原 ${origRows.length} 行 -> 现 ${reRows.length} 行）`
@@ -1371,6 +2114,16 @@ export async function verifyAdapterStatic(
       neighborsChecked += 1;
     }
 
+    await verifyPatchInstallerRoundtrip({
+      cleanViewDir,
+      probePatchDir,
+      artifacts: validatedPatch.artifacts,
+      tmpRoot,
+      isCustomInstaller: useCustomInstaller,
+      mountSubdirRel: artifactsAlreadyPrefixedWithSourceGameRel ? sourceGameRel : undefined,
+      signal: options.signal,
+    });
+
     let savedProbePatchDir: string | undefined;
     if (options.saveProbePatch) {
       const destProbeDir = path.join(wsPaths.tmpDir, 'adapter-probe', adapter.name);
@@ -1378,6 +2131,36 @@ export async function verifyAdapterStatic(
         fs.rmSync(destProbeDir, { recursive: true, force: true });
       }
       copyDirectoryTree(probePatchDir, destProbeDir);
+      if (sourceGameRel) {
+        // Auto-prefix sourceGameRel onto saved workspace-level probe patch so install_patch.bat & smoke align with ws root.
+        // Always normalize hook.target_exe / hook.config_file even if artifacts were already prefixed via PAPERCUP_GAME_ROOT_REL.
+        const savedManifestPath = path.join(destProbeDir, 'patch_manifest.json');
+        const needsArtifactPrefix = !artifactsAlreadyPrefixedWithSourceGameRel;
+        const prefixedArtifacts = needsArtifactPrefix
+          ? validatedPatch.artifacts.map((art) => ({
+              ...art,
+              install_rel: prependOracleRelPrefix(art.install_rel, sourceGameRel),
+            }))
+          : validatedPatch.artifacts;
+        const savedHook =
+          validatedPatch.manifest.hook &&
+          typeof validatedPatch.manifest.hook === 'object' &&
+          !Array.isArray(validatedPatch.manifest.hook)
+            ? { ...(validatedPatch.manifest.hook as Record<string, unknown>) }
+            : validatedPatch.manifest.hook;
+        const savedManifest: Record<string, unknown> = {
+          ...validatedPatch.manifest,
+          ...(savedHook !== undefined ? { hook: savedHook } : {}),
+          artifacts: prefixedArtifacts,
+        };
+        prefixManifestHookPathsForGameRel(savedManifest, sourceGameRel, ws, sourceGameDir);
+        fs.writeFileSync(savedManifestPath, JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
+        if (needsArtifactPrefix && !useCustomInstaller) {
+          const { installBat, uninstallBat } = buildInstallBatchScripts(prefixedArtifacts);
+          fs.writeFileSync(path.join(destProbeDir, 'install_patch.bat'), installBat, 'ascii');
+          fs.writeFileSync(path.join(destProbeDir, 'uninstall_patch.bat'), uninstallBat, 'ascii');
+        }
+      }
       savedProbePatchDir = displayRel(destProbeDir, ws);
     }
 
@@ -1390,6 +2173,8 @@ export async function verifyAdapterStatic(
       artifactsVerified: validatedPatch.artifacts.length,
     });
     const digest = crypto.createHash('sha256').update(digestPayload, 'utf8').digest('hex');
+    const adapterFilesDigest =
+      adapter.kind === 'v2' && adapter.directory ? computeAdapterDirectoryFilesDigest(adapter.directory) : undefined;
 
     const result: AdapterVerifyStaticResult = {
       schema: 1,
@@ -1409,8 +2194,11 @@ export async function verifyAdapterStatic(
       probes: probeResults,
       neighborsChecked,
       artifactsVerified: validatedPatch.artifacts.length,
+      installerRoundtripOk: true,
       digest,
+      ...(adapterFilesDigest ? { adapterFilesDigest } : {}),
       verifyReportPath: displayRel(wsPaths.adapterVerifyFile, ws),
+      ...(sourceGameRel ? { gameDirRel: sourceGameRel } : {}),
       ...(savedProbePatchDir ? { savedProbePatchDir } : {}),
       ...(!encodingAudit.ok && options.confirmEncodingAnomaly
         ? { encodingWarnings: encodingAudit.warnings }

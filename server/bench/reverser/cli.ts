@@ -15,9 +15,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
+import { PAPERCUP_SYSTEM_PROMPT } from '../../src/agent/prompt.js';
 import { createVnTools } from '../../src/agent/vn-tools.js';
 import { createReverserTools } from '../../src/agent/reverser-tools.js';
 import { redactSecrets } from '../../src/security/secrets.js';
+import {
+  resolveBuiltinOssToolboxSkillDir,
+  resolveBuiltinReverserSkillDir,
+} from '../../src/subagents/roles.js';
 import { SubagentManager } from '../../src/subagents/subagent-manager.js';
 import { loadProjectHarnessEngineJson } from '../../src/vn/archives.js';
 import { copyTreeRecursive } from '../../src/vn/workflow.js';
@@ -281,6 +286,33 @@ async function runSingleTask(params: {
     } else {
       if (!runtime) throw new Error('live 模式缺少已解析的模型运行时');
       const manager = new SubagentManager();
+      const benchSkillPaths = [
+        resolveBuiltinReverserSkillDir(),
+        resolveBuiltinOssToolboxSkillDir(),
+      ].filter((dir): dir is string => Boolean(dir));
+      manager.registerProfile({
+        name: 'bench_reverser',
+        description: 'Benchmark harness profile executing main-agent reverse-engineering prompt and tools.',
+        systemPrompt: PAPERCUP_SYSTEM_PROMPT,
+        allowedTools: [
+          'read',
+          'write',
+          'edit',
+          'ls',
+          'find',
+          'bash',
+          'vn_detect',
+          'vn_oss_tool',
+          'vn_adapter_verify',
+          'vn_learn_skill',
+          'vn_re_inspect',
+          'vn_re_lookup',
+          'vn_re_trace',
+          'vn_patch_font',
+        ],
+        defaultThinkingLevel: 'max',
+        ...(benchSkillPaths.length > 0 ? { skillPaths: benchSkillPaths } : {}),
+      });
       const vnTools = createVnTools(() => ws, {
         getKnownSecrets: () => runtime.knownSecrets,
       });
@@ -298,7 +330,7 @@ async function runSingleTask(params: {
       let hardTimer: ReturnType<typeof setTimeout> | undefined;
 
       try {
-        const runPromise = manager.runSubagentWithMetrics('reverser', prompt, {
+        const runPromise = manager.runSubagentWithMetrics('bench_reverser', prompt, {
           cwd: ws,
           model: runtime.model,
           modelRuntime: runtime.modelRuntime,

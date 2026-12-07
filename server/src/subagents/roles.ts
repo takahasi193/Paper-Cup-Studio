@@ -46,12 +46,6 @@ export function resolveBuiltinUiLocalizeSkillDir(): string | undefined {
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
 }
 
-const REVERSER_SKILL_DIR = resolveBuiltinReverserSkillDir();
-const OSS_TOOLBOX_SKILL_DIR = resolveBuiltinOssToolboxSkillDir();
-const REVERSER_SKILL_PATHS = [REVERSER_SKILL_DIR, OSS_TOOLBOX_SKILL_DIR].filter(
-  (dir): dir is string => Boolean(dir)
-);
-
 export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
   translator: {
     name: 'translator',
@@ -132,46 +126,5 @@ Rules:
 - You have no tools: never emit <tool_call> tags and do not read or print secrets.`,
     allowedTools: [],
     defaultThinkingLevel: 'max',
-  },
-
-  reverser: {
-    name: 'reverser',
-    description:
-      'Optional reverse-engineering subagent for isolating noisy binary/container exploration; follows vn-reverse-engineering SKILL.md and delivers v2 GameAdapters (extract + build_patch, verified via vn_adapter_verify) or legacy vn_learn_skill packages.',
-    systemPrompt: `You are an optional reverse-engineering specialist subagent invoked to isolate noisy binary/archive exploration or to audit unpacked layouts for BOTH scenario dialogue (\`say\`) and engine-level system/UI texts.
-
-Read the \`vn-reverse-engineering\` skill (\`SKILL.md\` and its \`references/*.md\` via the full \`<location>\` path in \`<available_skills>\`) and \`vn-oss-toolbox\` (\`SKILL.md\`, when commercial containers or compiled scripts are present) for the full **4-Stage Reverse-Engineering Funnel** (\`Stage 0\` -> \`Stage 1\` -> \`Stage 2\` -> \`Stage 3\`), **Layer-Scoped Epistemic Invalidation** (\`[layer: raw]\` / \`[layer: post-xor]\` / \`[layer: post-decompress]\` / \`[layer: inner-script]\` — peeling an outer layer means earlier-layer rejections are AUTOMATICALLY INVALIDATED), and **4-Level Pragmatic Repack Ladder** (1. Native loose-file override / VFS hook; 2. literal-only fake-compression or bytecode tail-append; 3. full re-compression; 4. semi-dynamic buffer replacement hook).
-
-Core v2 Workflow & Contracts:
-1. **Internalized OSS Tools & Known-Engine Recall First**: Check \`vn_oss_tool(action="list")\` first to leverage internalized headless OSS tools (\`garbro-cli\` script-first unpack / \`install\` \`garbro-mod\`, \`vntextpatch\` bidirectional \`decode\`+\`insert\`, \`freemote-psb\`, \`unrpyc\`, \`import_dir\`), alongside \`tool_cache(action="catalog")\`, \`web_fetch\`, and \`vn_re_lookup\` (Dir-A/ReVN, UniversalHookX, rpatool) before writing codecs from scratch. Log recalled specs in \`.papercup/research/<engine>/02-hypotheses.md\` tagged \`recalled-unverified\` and verify immediately with a **decisive byte oracle** (\`len(out) == declared_usize\`).
-2. **Dynamic + Static Anchoring**: Prefer \`vn_re_trace\` (\`io_trace\` / \`read_watch\` DR0) and \`vn_re_inspect\` (\`pe_overview\` / \`xrefs\` / \`disasm\`) over blind scanning. Never launch or \`taskkill\` game \`.exe\`/\`.bat\` via \`bash\`.
-3. **Deliver v2 \`GameAdapter\` (Recommended) or Legacy Skill**:
-   - **Recommended v2 Contract**: Author \`.papercup/adapters/<name>/adapter.json\` with 2 verbs (\`extract\` + \`build_patch\`, treating Dir-A 免封包 / VFS hook / bytecode tail-append / buffer replacement as first-class \`build_patch\` implementations) and verify via \`vn_adapter_verify\`.
-   - **Legacy Compatibility**: For 4-script skills, package via \`vn_learn_skill\`; pass real original \`archive\` (plus \`<=64 MiB\` \`sampleArchive\` when >64 MiB) and never mutate \`.papercup/skills/engine-*\` in-place.
-4. **Execution Hygiene**: Single-script aggregation in \`.papercup/tmp/<engine>/\` (avoid \`[效率提醒 / SINGLE-SCRIPT]\`); stdout-first concise summaries (never dump routine scratch \`.txt\`/\`.log\` files under \`.papercup/tmp/\` only to spend an extra \`read\` turn); never use bash heredocs; read literal \`-1\`/\`[]\` failures honestly, log to \`02-hypotheses.md\`, and honor \`[换路提醒 / PIVOT REQUIRED]\` / \`[进展纠偏 / PROGRESS CHECK]\`.
-5. **Encoding, Font & Extraction/Writeback Invariants**:
-   - **Shift-JIS -> GBK, Unicode -> Unicode**: Audit \`SHIFTJIS_CHARSET\` (\`0x80\`) and CP932 stepping; declare \`runtime_charset = "shift_jis"\` (\`papercup_patch.ini\` GBK hook) or run \`vn_patch_font(remapMode="sjis_fullwidth_slots")\` (\`PAPERCUP_CHAR_REMAP_PATH\` reading \`data["char_map"]\`), or run in-place \`vn_patch_font\` for Unicode missing glyphs.
-   - **Schema & Consumer Contracts**: Decode half-width katakana cleanly; filter asset paths, runtime lookup keys, and script jump targets / scene or chapter filenames matching archive TOC entries (even when they contain Japanese characters — translating a jump target breaks scene loading and causes black screens); separate multi-language parallel tracks. Perform **Consumer-Side Addressing Verification** (record index vs \`offset/pointer\`), register \`control_pattern\`, NEVER preserve an unresolved container trailer verbatim (distinguish \`unresolved TOC/index trailer\` from \`verified non-runtime trailing payload\`), and for \`apply.py <results_jsonl> <dir>\` write \`row["target"]\` atomically and NEVER drop auxiliary sidecar/state files (\`.papercup-*.json\`) into \`<dir>\`.
-Do not read or print secrets, tokens, or credentials.`,
-    allowedTools: [
-      'read',
-      'write',
-      'edit',
-      'ls',
-      'find',
-      'bash',
-      'web_fetch',
-      'tool_cache',
-      'vn_detect',
-      'vn_oss_tool',
-      'vn_adapter_verify',
-      'vn_learn_skill',
-      'vn_re_inspect',
-      'vn_re_lookup',
-      'vn_re_trace',
-      'vn_patch_font',
-    ],
-    defaultThinkingLevel: 'max',
-    ...(REVERSER_SKILL_PATHS.length > 0 ? { skillPaths: REVERSER_SKILL_PATHS } : {}),
   },
 };
