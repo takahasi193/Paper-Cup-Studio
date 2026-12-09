@@ -1,7 +1,7 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
+import { atomicWriteFile, readJsonSafe, renderJsonl, sha256Hex } from '../vn/fs-safe.js';
 import {
   DEFAULT_CLOUD_CONCURRENCY,
   DEFAULT_POST_QA_CHUNK_LINES,
@@ -32,7 +32,6 @@ import {
   type CharacterRosterEntry,
   type LocalizationProfile,
   type LocalMtPreset,
-  type PersonaCard,
   type ProjectMemory,
   type TranslatorMode,
 } from '../vn/profile.js';
@@ -65,10 +64,7 @@ import {
   type SubagentModelsConfig,
   type SubagentRoleConfigKey,
 } from '../vn/subagent-config.js';
-import {
-  checkCharacterConfirmationGate,
-  formatCharacterRosterForPrompt,
-} from '../vn/roster.js';
+import { checkCharacterConfirmationGate, formatCharacterRosterForPrompt } from '../vn/roster.js';
 import { checkPreTranslateSmokeGate } from '../vn/smoke.js';
 import {
   buildTranslationUnits,
@@ -98,6 +94,7 @@ import {
   type SubagentTaskUpdatedListener,
   type SubagentUsageStats,
 } from '../subagents/subagent-manager.js';
+import { combineAbortSignals, createEmptySubagentUsage, lookupModelInRuntime } from '../subagents/types.js';
 
 export interface BatchManifestEntry {
   batch_id: string;
@@ -310,14 +307,6 @@ interface LocalizationContext {
   glossaryMap: Record<string, string>;
 }
 
-const MAX_CONTEXT_CHARS = 8000;
-const TAIL_PAIR_LIMIT = 3;
-const DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS = 48_000;
-
-function emptyUsage(): SubagentUsageStats {
-  return { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 };
-}
-
 interface PersistedPostQaChunkRecord {
   track: string;
   chunkIndex: number;
@@ -339,70 +328,67 @@ interface PostQaStateFile {
   updatedAt: string;
 }
 
-function sha256Text(text: string): string {
-  return crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+const MAX_CONTEXT_CHARS = 8000;
+const TAIL_PAIR_LIMIT = 3;
+const DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS = 48_000;
+
+// ---------------------------------------------------------------------------
+// Shared primitives: IO, hashing, JSON parsing, model resolution, pools, usage
+// ---------------------------------------------------------------------------
+
+const sha256Text = sha256Hex;
+
+const asObj = (v: unknown): Record<string, any> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, any>) : null;
+
+function pickStr(obj: Record<string, any> | null | undefined, ...keys: string[]): string | undefined {
+  if (!obj) return undefined;
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return undefined;
 }
 
-function atomicWriteJson(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`);
-  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
-}
+const rowIdOf = (row: Record<string, any>): string => String(row.id ?? `${row.file || ''}#${row.line || ''}`);
 
-function atomicWriteJsonl(filePath: string, rows: ReadonlyArray<Record<string, any>>): void {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = path.join(dir, `${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`);
-  const payload = rows.map((row) => JSON.stringify(row)).join('\n') + (rows.length > 0 ? '\n' : '');
-  fs.writeFileSync(tmpPath, payload, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+const xmlBlock = (tag: string, body: string | undefined, fallback = ''): string => {
+  const text = body?.trim() || fallback;
+  return text ? `<${tag}>\n${text}\n</${tag}>` : '';
+};
+
+const atomicWriteJson = (filePath: string, data: unknown): void =>
+  atomicWriteFile(filePath, `${JSON.stringify(data, null, 2)}\n`);
+
+const atomicWriteJsonl = (filePath: string, rows: ReadonlyArray<Record<string, any>>): void =>
+  atomicWriteFile(filePath, renderJsonl(rows));
+
+function stripJsonlFences(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('```')) {
+    const lines = trimmed.split(/\r?\n/);
+    if (lines.length >= 2 && lines[lines.length - 1].trim().startsWith('```')) {
+      return lines.slice(1, -1).join('\n');
+    }
+  }
+  return trimmed;
 }
 
 function parseStrictJsonObject(raw: string): Record<string, any> | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const cleaned = stripJsonlFences(trimmed).trim();
+  const cleaned = stripJsonlFences(raw).trim();
+  if (!cleaned) return null;
   const tryParse = (candidate: string): Record<string, any> | null => {
     try {
-      const parsed = JSON.parse(candidate);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, any>;
-      }
+      return asObj(JSON.parse(candidate));
     } catch {
-      // Ignore parse failure
+      return null;
     }
-    return null;
   };
   const direct = tryParse(cleaned);
   if (direct) return direct;
   const firstBrace = cleaned.indexOf('{');
   const lastBrace = cleaned.lastIndexOf('}');
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    return tryParse(cleaned.slice(firstBrace, lastBrace + 1));
-  }
-  return null;
-}
-
-function resolveModelFromRuntimeSpec(runtime: any, spec: string): any {
-  const configured = spec.trim();
-  if (!runtime || !configured) return undefined;
-  const lower = configured.toLowerCase();
-  const available: readonly any[] = runtime.getAvailableSnapshot?.() ?? [];
-  const exact = available.find((m) => `${m.provider}/${m.id}`.toLowerCase() === lower);
-  if (exact) return exact;
-  const bare = available.filter((m) => String(m.id).toLowerCase() === lower);
-  if (bare.length === 1) return bare[0];
-  const slash = configured.indexOf('/');
-  if (slash > 0 && slash < configured.length - 1 && typeof runtime.getModel === 'function') {
-    try {
-      return runtime.getModel(configured.slice(0, slash), configured.slice(slash + 1));
-    } catch {
-      return undefined;
-    }
-  }
-  return undefined;
+  return firstBrace >= 0 && lastBrace > firstBrace ? tryParse(cleaned.slice(firstBrace, lastBrace + 1)) : null;
 }
 
 function resolveQaEnhanceEffectiveModel(
@@ -411,19 +397,15 @@ function resolveQaEnhanceEffectiveModel(
   options?: { requireEnabled?: boolean }
 ): any {
   if (deps.modelOverride) return deps.modelOverride;
-  const shouldUseConfigured = options?.requireEnabled ? qaEnhanceCfg.enabled : true;
-  if (shouldUseConfigured && qaEnhanceCfg.model.trim() && deps.modelRuntime) {
-    const resolved = resolveModelFromRuntimeSpec(deps.modelRuntime, qaEnhanceCfg.model);
+  if ((!options?.requireEnabled || qaEnhanceCfg.enabled) && qaEnhanceCfg.model.trim() && deps.modelRuntime) {
+    const resolved = lookupModelInRuntime(deps.modelRuntime, qaEnhanceCfg.model);
     if (resolved) return resolved;
   }
   return deps.model;
 }
 
 function resolveEffectiveSubagentModelsConfig(deps: BatchOrchestratorDeps): SubagentModelsConfig {
-  return (
-    deps.subagentModelsConfig ??
-    getSubagentModelsConfigState(deps.cwd, deps.homeDir ?? null).effective
-  );
+  return deps.subagentModelsConfig ?? getSubagentModelsConfigState(deps.cwd, deps.homeDir ?? null).effective;
 }
 
 function resolveConfiguredRoleModel(
@@ -443,7 +425,7 @@ function resolveConfiguredRoleModel(
     }
   }
   if (deps.modelRuntime) {
-    const resolved = resolveModelFromRuntimeSpec(deps.modelRuntime, trimmed);
+    const resolved = lookupModelInRuntime(deps.modelRuntime, trimmed);
     if (resolved) return resolved;
   }
   console.warn(
@@ -464,59 +446,36 @@ function formatModelLabel(model: any): string | undefined {
   if (!model || typeof model !== 'object') return undefined;
   const provider = typeof model.provider === 'string' ? model.provider.trim() : '';
   const id = typeof model.id === 'string' ? model.id.trim() : '';
-  if (provider && id) return `${provider}/${id}`;
-  return id || undefined;
+  return provider && id ? `${provider}/${id}` : id || undefined;
 }
 
-function mergePoolSignals(a?: AbortSignal, b?: AbortSignal): { signal?: AbortSignal; cleanup: () => void } {
-  if (!a && !b) return { signal: undefined, cleanup: () => {} };
-  if (a && !b) return { signal: a, cleanup: () => {} };
-  if (!a && b) return { signal: b, cleanup: () => {} };
-  const ctrl = new AbortController();
-  const forward = (src: AbortSignal) => {
-    if (!ctrl.signal.aborted) {
-      ctrl.abort((src as any).reason);
-    }
-  };
-  if (a!.aborted) {
-    forward(a!);
-    return { signal: ctrl.signal, cleanup: () => {} };
-  }
-  if (b!.aborted) {
-    forward(b!);
-    return { signal: ctrl.signal, cleanup: () => {} };
-  }
-  const onA = () => forward(a!);
-  const onB = () => forward(b!);
-  a!.addEventListener('abort', onA, { once: true });
-  b!.addEventListener('abort', onB, { once: true });
-  return {
-    signal: ctrl.signal,
-    cleanup: () => {
-      a!.removeEventListener('abort', onA);
-      b!.removeEventListener('abort', onB);
-    },
-  };
+function resolveCloudConcurrency(planConfig: Record<string, any> | undefined, override?: number): number {
+  const rawPlan = Number(planConfig?.concurrency);
+  const fallback = Number.isFinite(rawPlan) && rawPlan > 0 ? rawPlan : DEFAULT_CLOUD_CONCURRENCY;
+  return Math.max(1, Math.min(MAX_CLOUD_CONCURRENCY, Math.floor(override ?? fallback)));
 }
 
-function createPoolInterruptTracker(externalSignal?: AbortSignal) {
+interface PoolInterruptTracker {
+  signal?: AbortSignal;
+  cleanup: () => void;
+  isAborted: () => boolean;
+  getInterrupt: () => { kind: SubagentInterruptKind; reason: string } | null;
+  trigger: (kind: SubagentInterruptKind, reason: string) => void;
+}
+
+function createPoolInterruptTracker(externalSignal?: AbortSignal): PoolInterruptTracker {
   const internalAbort = new AbortController();
-  const merged = mergePoolSignals(externalSignal, internalAbort.signal);
+  const merged = combineAbortSignals(externalSignal, internalAbort.signal);
   let interrupt: { kind: SubagentInterruptKind; reason: string } | null = null;
-  const trigger = (kind: SubagentInterruptKind, reason: string) => {
-    if (!interrupt) {
-      interrupt = { kind, reason };
-    }
-    if (!internalAbort.signal.aborted) {
-      internalAbort.abort(reason);
-    }
-  };
   return {
     signal: merged.signal,
     cleanup: merged.cleanup,
     isAborted: () => Boolean(externalSignal?.aborted || internalAbort.signal.aborted),
     getInterrupt: () => interrupt,
-    trigger,
+    trigger: (kind, reason) => {
+      if (!interrupt) interrupt = { kind, reason };
+      if (!internalAbort.signal.aborted) internalAbort.abort(reason);
+    },
   };
 }
 
@@ -532,6 +491,96 @@ function addUsage(acc: SubagentUsageStats, delta?: SubagentUsageStats): void {
   }
 }
 
+interface SubagentCallTracking {
+  usage: SubagentUsageStats;
+  secondaryUsage?: SubagentUsageStats;
+  taskIds: string[];
+}
+
+async function runTrackedSubagent(
+  deps: BatchOrchestratorDeps,
+  tracking: SubagentCallTracking,
+  opts: {
+    role: string;
+    prompt: string;
+    model: any;
+    thinkingLevel?: ThinkingLevel;
+    signal?: AbortSignal;
+    usageKind: string;
+  }
+) {
+  try {
+    const res = await deps.subagentManager.runSubagentWithMetrics(opts.role, opts.prompt, {
+      cwd: deps.cwd,
+      model: opts.model,
+      modelRuntime: deps.modelRuntime,
+      resolveModelById: deps.resolveModelById,
+      ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+      signal: opts.signal,
+      sessionId: deps.sessionId,
+      parentCallId: deps.parentCallId,
+      recordDiagnostics: deps.recordDiagnostics,
+      getKnownSecrets: deps.getKnownSecrets,
+      onDelta: (d) => deps.onDelta?.(opts.role, d),
+      onTaskUpdated: deps.onTaskUpdated,
+      usageKind: opts.usageKind,
+    });
+    tracking.taskIds.push(res.taskId);
+    addUsage(tracking.usage, res.metrics.usage);
+    if (tracking.secondaryUsage) addUsage(tracking.secondaryUsage, res.metrics.usage);
+    return res;
+  } catch (err: any) {
+    if (err?.taskId) tracking.taskIds.push(String(err.taskId));
+    addUsage(tracking.usage, err?.metrics?.usage);
+    if (tracking.secondaryUsage) addUsage(tracking.secondaryUsage, err?.metrics?.usage);
+    throw err;
+  }
+}
+
+function classifyTrackedError(
+  err: any,
+  deps: BatchOrchestratorDeps,
+  extraAborted = false
+): { safeErr: string; kind: SubagentInterruptKind; fatalForPool: boolean } {
+  const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
+  const cls = classifySubagentError(
+    safeErr,
+    Boolean(deps.signal?.aborted || extraAborted || err?.metrics?.status === 'aborted')
+  );
+  return { safeErr, kind: cls.kind, fatalForPool: cls.fatalForPool };
+}
+
+async function runConcurrentItems<T>(
+  items: readonly T[],
+  concurrency: number,
+  externalSignal: AbortSignal | undefined,
+  abortMessage: string,
+  handler: (item: T, index: number, tracker: PoolInterruptTracker) => Promise<void>
+): Promise<PoolInterruptTracker> {
+  const tracker = createPoolInterruptTracker(externalSignal);
+  let cursor = 0;
+  const worker = async () => {
+    while (true) {
+      if (externalSignal?.aborted) {
+        tracker.trigger('aborted', abortMessage);
+        break;
+      }
+      if (tracker.isAborted()) break;
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      await handler(items[idx], idx, tracker);
+    }
+  };
+  try {
+    if (items.length > 0) {
+      await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+    }
+  } finally {
+    tracker.cleanup();
+  }
+  return tracker;
+}
+
 function resolveInsideWorkspace(cwd: string, relPath: string): string | null {
   if (!relPath || isRestrictedSecretPath(relPath, cwd)) return null;
   const base = path.resolve(cwd);
@@ -539,47 +588,37 @@ function resolveInsideWorkspace(cwd: string, relPath: string): string | null {
   const cmpBase = process.platform === 'win32' ? base.toLowerCase() : base;
   const cmpResolved = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
   const sep = process.platform === 'win32' ? '\\' : path.sep;
-  if (cmpResolved !== cmpBase && !cmpResolved.startsWith(`${cmpBase}${sep}`)) {
-    return null;
-  }
+  if (cmpResolved !== cmpBase && !cmpResolved.startsWith(`${cmpBase}${sep}`)) return null;
   try {
-    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) {
-      return null;
-    }
+    if (fs.existsSync(resolved) && fs.lstatSync(resolved).isSymbolicLink()) return null;
   } catch {
     return null;
   }
   return resolved;
 }
 
-function readJsonFileSafe<T = any>(filePath: string): T | null {
-  try {
-    if (!fs.existsSync(filePath) || fs.lstatSync(filePath).isSymbolicLink()) {
-      return null;
-    }
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    return JSON.parse(raw) as T;
-  } catch {
-    return null;
+const readJsonFileSafe = readJsonSafe;
+
+function readJsonlRecords(absPath: string): Array<Record<string, any>> {
+  const raw = fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, '');
+  const rows: Array<Record<string, any>> = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed) rows.push(JSON.parse(trimmed));
   }
+  return rows;
 }
+
+// ---------------------------------------------------------------------------
+// Localization context & prompt formatting helpers
+// ---------------------------------------------------------------------------
 
 function parseLocalizationToml(tomlText: string): Record<string, string> {
   const section = parseTomlSections(tomlText)['vn.localization'] || {};
   const result: Record<string, string> = {};
-  for (const key of [
-    'source_lang',
-    'target_lang',
-    'narrative_pov',
-    'player_address',
-    'mixed_rules',
-    'glossary_file',
-    'persona_file',
-  ]) {
+  for (const key of ['source_lang', 'target_lang', 'narrative_pov', 'player_address', 'mixed_rules', 'glossary_file', 'persona_file']) {
     const val = pickTomlString(section, key);
-    if (val !== undefined) {
-      result[key] = val;
-    }
+    if (val !== undefined) result[key] = val;
   }
   return result;
 }
@@ -589,11 +628,9 @@ function readBoundedContextFile(cwd: string, relPath?: string): string {
   const abs = resolveInsideWorkspace(cwd, relPath.trim());
   if (!abs || !fs.existsSync(abs)) return '';
   try {
-    const stat = fs.statSync(abs);
-    if (!stat.isFile()) return '';
+    if (!fs.statSync(abs).isFile()) return '';
     const content = fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '').trim();
-    if (content.length <= MAX_CONTEXT_CHARS) return content;
-    return `${content.slice(0, MAX_CONTEXT_CHARS)}\n...(truncated)`;
+    return content.length <= MAX_CONTEXT_CHARS ? content : `${content.slice(0, MAX_CONTEXT_CHARS)}\n...(truncated)`;
   } catch {
     return '';
   }
@@ -605,26 +642,57 @@ function formatGlossaryMapForPrompt(
 ): string {
   const entries = Object.entries(glossary).filter(([k, v]) => k.trim() && v.trim());
   if (!entries.length) return '';
-  const full = entries
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([k, v]) => `${k} => ${v}`)
-    .join('\n');
-  if (full.length <= MAX_CONTEXT_CHARS || (!options?.activeText && !options?.activeSpeakers)) {
-    return full;
-  }
+  const format = (list: Array<[string, string]>) =>
+    list.sort((a, b) => a[0].localeCompare(b[0])).map(([k, v]) => `${k} => ${v}`).join('\n');
+  const full = format(entries);
+  if (full.length <= MAX_CONTEXT_CHARS || (!options?.activeText && !options?.activeSpeakers)) return full;
   const speakerSet = new Set<string>();
-  if (options?.activeSpeakers) {
-    for (const s of options.activeSpeakers) {
-      if (s.trim()) speakerSet.add(s.trim());
-    }
+  for (const s of options?.activeSpeakers ?? []) {
+    if (s.trim()) speakerSet.add(s.trim());
   }
   const activeText = options?.activeText || '';
   const matched = entries.filter(([k]) => speakerSet.has(k) || (activeText && activeText.includes(k)));
-  if (!matched.length) return '';
-  return matched
-    .sort((a, b) => a[0].localeCompare(b[0]))
-    .map(([k, v]) => `${k} => ${v}`)
-    .join('\n');
+  return matched.length ? format(matched) : '';
+}
+
+function loadSafeLocalization(
+  cwd: string,
+  glossaryOverride?: string,
+  homeDirOverride?: string | null
+): { profile: LocalizationProfile; memory: ProjectMemory } {
+  const homeDir = homeDirOverride ?? resolveHomeDir();
+  const profile: LocalizationProfile = loadProfile(cwd).profile ?? {
+    narrativePov: 'third',
+    playerAddress: '',
+    mixedRules: '',
+    sourceLang: 'ja',
+    targetLang: 'zh',
+    maxLenRatio: 0,
+    maxLenAbs: 0,
+    requireGlossary: false,
+    residueCheck: true,
+    glossaryFile: '',
+    personaFile: '',
+  };
+  let memory: ProjectMemory = { glossary: {}, persona: {}, lessons: [], personaErrors: [] };
+  try {
+    memory = loadProfileMemory(cwd, homeDir, profile);
+  } catch {
+    // Keep empty memory when optional glossary/persona files are unreadable
+  }
+  if (glossaryOverride?.trim()) {
+    try {
+      const parsed = asObj(JSON.parse(glossaryOverride));
+      if (parsed) {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (typeof v === 'string' && k.trim() && v.trim()) memory.glossary[k.trim()] = v.trim();
+        }
+      }
+    } catch {
+      // Non-JSON override is still injected via prompt text when escalating
+    }
+  }
+  return { profile, memory };
 }
 
 function loadLocalizationContext(
@@ -665,13 +733,10 @@ function loadLocalizationContext(
   ].filter(Boolean);
 
   const characters = safe.memory.characters ?? [];
-  const characterRosterText = formatCharacterRosterForPrompt(characters);
-
   const glossaryText =
     glossaryOverride !== undefined
       ? glossaryOverride.trim()
-      : formatGlossaryMapForPrompt(safe.memory.glossary) ||
-        readBoundedContextFile(cwd, parsed.glossary_file);
+      : formatGlossaryMapForPrompt(safe.memory.glossary) || readBoundedContextFile(cwd, parsed.glossary_file);
   const personaText =
     personaOverride !== undefined
       ? personaOverride.trim()
@@ -684,34 +749,22 @@ function loadLocalizationContext(
     rulesText: rulePairs.join('; '),
     glossaryText,
     personaText,
-    characterRosterText,
+    characterRosterText: formatCharacterRosterForPrompt(characters),
     characters,
     glossaryMap: safe.memory.glossary,
   };
 }
 
-function readJsonlRecords(absPath: string): Array<Record<string, any>> {
-  const raw = fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, '');
-  const rows: Array<Record<string, any>> = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    rows.push(JSON.parse(trimmed));
-  }
-  return rows;
-}
-
 function buildCompactBatchInputJsonl(rows: Array<Record<string, any>>): string {
   return rows
-    .map((row) => {
-      const compact: Record<string, unknown> = {
-        id: row.id ?? `${row.file || ''}#${row.line || ''}`,
-      };
-      if (row.speaker) compact.speaker = row.speaker;
-      if (row.scene) compact.scene = row.scene;
-      compact.source = row.source ?? '';
-      return JSON.stringify(compact);
-    })
+    .map((row) =>
+      JSON.stringify({
+        id: rowIdOf(row),
+        ...(row.speaker ? { speaker: row.speaker } : {}),
+        ...(row.scene ? { scene: row.scene } : {}),
+        source: row.source ?? '',
+      })
+    )
     .join('\n');
 }
 
@@ -723,19 +776,17 @@ function selectTargetBatches(
 ): { targeted: BatchManifestEntry[]; skipped: number } {
   const trackFilter = params.track?.trim();
   const explicitSet = params.batchIds?.length ? new Set(params.batchIds.map((b) => b.trim()).filter(Boolean)) : null;
-
   const wsPaths = resolveWorkspacePaths(cwd);
+
   let startIdx = 0;
   let endIdx = allBatches.length - 1;
   if (params.startBatch?.trim()) {
-    const found = allBatches.findIndex((b) => b.batch_id === params.startBatch!.trim());
-    if (found < 0) throw new Error(`startBatch '${params.startBatch}' not found in ${WORKSPACE_BATCHES_MANIFEST_REL}.`);
-    startIdx = found;
+    startIdx = allBatches.findIndex((b) => b.batch_id === params.startBatch!.trim());
+    if (startIdx < 0) throw new Error(`startBatch '${params.startBatch}' not found in ${WORKSPACE_BATCHES_MANIFEST_REL}.`);
   }
   if (params.endBatch?.trim()) {
-    const found = allBatches.findIndex((b) => b.batch_id === params.endBatch!.trim());
-    if (found < 0) throw new Error(`endBatch '${params.endBatch}' not found in ${WORKSPACE_BATCHES_MANIFEST_REL}.`);
-    endIdx = found;
+    endIdx = allBatches.findIndex((b) => b.batch_id === params.endBatch!.trim());
+    if (endIdx < 0) throw new Error(`endBatch '${params.endBatch}' not found in ${WORKSPACE_BATCHES_MANIFEST_REL}.`);
   }
   if (endIdx < startIdx) {
     throw new Error(`Invalid batch range: endBatch '${params.endBatch}' appears before startBatch '${params.startBatch}'.`);
@@ -743,18 +794,16 @@ function selectTargetBatches(
 
   const targeted: BatchManifestEntry[] = [];
   let skipped = 0;
-
   for (let i = startIdx; i <= endIdx; i++) {
     const entry = allBatches[i];
     if (explicitSet && !explicitSet.has(entry.batch_id)) continue;
     if (trackFilter && entry.track !== trackFilter) continue;
-
     if (!params.force) {
-      const outPath = wsPaths.batchOutFile(entry.batch_id);
-      const progEntry = progressBatches[entry.batch_id];
-      const hasFile = fs.existsSync(outPath);
-      const status = String(progEntry?.status || '');
-      if (hasFile && (status === 'saved_pending_qa' || status === 'qa_passed' || (!params.includeFailed && status === 'qa_failed'))) {
+      const status = String(progressBatches[entry.batch_id]?.status || '');
+      if (
+        fs.existsSync(wsPaths.batchOutFile(entry.batch_id)) &&
+        (status === 'saved_pending_qa' || status === 'qa_passed' || (!params.includeFailed && status === 'qa_failed'))
+      ) {
         skipped++;
         continue;
       }
@@ -770,7 +819,6 @@ function selectTargetBatches(
       }
     }
   }
-
   return { targeted, skipped };
 }
 
@@ -785,12 +833,8 @@ function buildTranslatorPrompt(
   sourceRows?: Array<Record<string, any>>
 ): string {
   const parts: string[] = [];
-  const activeSpeakers = sourceRows
-    ? sourceRows.map((r) => String(r.speaker ?? '').trim()).filter(Boolean)
-    : undefined;
-  const activeText = sourceRows
-    ? sourceRows.map((r) => String(r.source ?? '')).join('\n')
-    : compactJsonl;
+  const activeSpeakers = sourceRows?.map((r) => String(r.speaker ?? '').trim()).filter(Boolean);
+  const activeText = sourceRows ? sourceRows.map((r) => String(r.source ?? '')).join('\n') : compactJsonl;
   const batchRosterText = loc.characters.length
     ? formatCharacterRosterForPrompt(loc.characters, { activeSpeakers, activeText })
     : loc.characterRosterText;
@@ -800,94 +844,42 @@ function buildTranslatorPrompt(
     : loc.glossaryText;
 
   if (includeFullPreamble) {
-    if (loc.rulesText) parts.push(`<localization_rules>\n${loc.rulesText}\n</localization_rules>`);
-    if (batchRosterText) parts.push(`<character_roster>\n${batchRosterText}\n</character_roster>`);
-    if (batchGlossaryText) parts.push(`<glossary>\n${batchGlossaryText}\n</glossary>`);
-    if (loc.personaText) parts.push(`<persona>\n${loc.personaText}\n</persona>`);
-    if (contextSummary?.trim()) parts.push(`<context>\n${contextSummary.trim()}\n</context>`);
+    parts.push(
+      xmlBlock('localization_rules', loc.rulesText),
+      xmlBlock('character_roster', batchRosterText),
+      xmlBlock('glossary', batchGlossaryText),
+      xmlBlock('persona', loc.personaText),
+      xmlBlock('context', contextSummary)
+    );
   } else {
-    if (loc.characters.length > 80 && batchRosterText) {
-      parts.push(`<character_roster>\n${batchRosterText}\n</character_roster>`);
-    }
-    if (isLargeGlossary && batchGlossaryText) {
-      parts.push(`<glossary>\n${batchGlossaryText}\n</glossary>`);
-    }
+    if (loc.characters.length > 80) parts.push(xmlBlock('character_roster', batchRosterText));
+    if (isLargeGlossary) parts.push(xmlBlock('glossary', batchGlossaryText));
   }
   if (tailPairs.length > 0) {
-    const tailText = tailPairs
-      .map((p) => `${p.speaker ? `[${p.speaker}] ` : ''}${p.source} => ${p.target}`)
-      .join('\n');
-    parts.push(`<adjacent_context>\n${tailText}\n</adjacent_context>`);
+    parts.push(
+      xmlBlock(
+        'adjacent_context',
+        tailPairs.map((p) => `${p.speaker ? `[${p.speaker}] ` : ''}${p.source} => ${p.target}`).join('\n')
+      )
+    );
   }
   if (retryError) {
     parts.push(
-      `<retry_notice>\nPrevious output failed validation: ${retryError}\nReturn STRICT JSONL only, one {"id":...,"target":...} object per line in the exact same ID count and order, no empty targets, no raw newlines inside strings.\n</retry_notice>`
+      xmlBlock(
+        'retry_notice',
+        `Previous output failed validation: ${retryError}\nReturn STRICT JSONL only, one {"id":...,"target":...} object per line in the exact same ID count and order, no empty targets, no raw newlines inside strings.`
+      )
     );
   }
   parts.push(
     `Translate batch ${entry.batch_id} (track=${entry.track}, rows=${entry.rows}). Output ONLY JSONL lines with "id" and "target":\n<batch id="${entry.batch_id}" track="${entry.track}" rows="${entry.rows}">\n${compactJsonl}\n</batch>`
   );
-  return parts.join('\n\n');
-}
-
-function loadSafeLocalization(
-  cwd: string,
-  glossaryOverride?: string,
-  homeDirOverride?: string | null
-): { profile: LocalizationProfile; memory: ProjectMemory } {
-  const homeDir = homeDirOverride ?? resolveHomeDir();
-  const loaded = loadProfile(cwd);
-  const profile: LocalizationProfile = loaded.profile ?? {
-    narrativePov: 'third',
-    playerAddress: '',
-    mixedRules: '',
-    sourceLang: 'ja',
-    targetLang: 'zh',
-    maxLenRatio: 0,
-    maxLenAbs: 0,
-    requireGlossary: false,
-    residueCheck: true,
-    glossaryFile: '',
-    personaFile: '',
-  };
-  let memory: ProjectMemory = { glossary: {}, persona: {}, lessons: [], personaErrors: [] };
-  try {
-    memory = loadProfileMemory(cwd, homeDir, profile);
-  } catch {
-    // Keep empty memory when optional glossary/persona files are unreadable
-  }
-  if (glossaryOverride?.trim()) {
-    try {
-      const parsed = JSON.parse(glossaryOverride);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        for (const [k, v] of Object.entries(parsed)) {
-          if (typeof v === 'string' && k.trim() && v.trim()) {
-            memory.glossary[k.trim()] = v.trim();
-          }
-        }
-      }
-    } catch {
-      // Non-JSON override is still injected via prompt text when escalating
-    }
-  }
-  return { profile, memory };
-}
-
-function stripJsonlFences(raw: string): string {
-  const trimmed = raw.trim();
-  if (trimmed.startsWith('```')) {
-    const lines = trimmed.split(/\r?\n/);
-    if (lines.length >= 2 && lines[lines.length - 1].trim().startsWith('```')) {
-      return lines.slice(1, -1).join('\n');
-    }
-  }
-  return trimmed;
+  return parts.filter(Boolean).join('\n\n');
 }
 
 function parseCloudRepairMap(rawText: string): Map<string, string> {
   const map = new Map<string, string>();
-  const cleaned = stripJsonlFences(rawText);
-  for (const line of cleaned.split(/\r?\n/)) {
+  for (const line of stripJsonlFences(rawText).split(/\r?\n/)) {
     const t = line.trim();
     if (!t) continue;
     try {
@@ -915,14 +907,12 @@ function buildRowEscalationPrompt(
   for (let i = 0; i < units.length; i++) {
     if (!failedSet.has(units[i].id)) continue;
     for (const neighborIdx of [i - 2, i - 1, i + 1, i + 2]) {
-      if (neighborIdx < 0 || neighborIdx >= units.length) continue;
       const nb = units[neighborIdx];
-      if (failedSet.has(nb.id) || !nb.finalTarget?.trim()) continue;
+      if (!nb || failedSet.has(nb.id) || !nb.finalTarget?.trim()) continue;
       contextRows.push(`${nb.speaker ? `[${nb.speaker}] ` : ''}${nb.originalSource} => ${nb.finalTarget}`);
     }
   }
   const uniqueContextRows = Array.from(new Set(contextRows)).slice(0, 12);
-
   const compactFailedJsonl = failedUnits
     .map((u) =>
       JSON.stringify({
@@ -936,26 +926,36 @@ function buildRowEscalationPrompt(
     )
     .join('\n');
 
-  const parts: string[] = [];
-  if (loc.rulesText) parts.push(`<localization_rules>\n${loc.rulesText}\n</localization_rules>`);
   const escRoster = loc.characters.length
     ? formatCharacterRosterForPrompt(loc.characters, {
         activeSpeakers: failedUnits.map((u) => u.speaker).filter(Boolean),
         activeText: failedUnits.map((u) => u.originalSource).join('\n'),
       })
     : loc.characterRosterText;
-  if (escRoster) parts.push(`<character_roster>\n${escRoster}\n</character_roster>`);
-  if (loc.glossaryText) parts.push(`<glossary>\n${loc.glossaryText}\n</glossary>`);
-  if (loc.personaText) parts.push(`<persona>\n${loc.personaText}\n</persona>`);
-  if (contextSummary?.trim()) parts.push(`<context>\n${contextSummary.trim()}\n</context>`);
-  if (uniqueContextRows.length > 0) {
-    parts.push(`<adjacent_context>\n${uniqueContextRows.join('\n')}\n</adjacent_context>`);
-  }
-  parts.push(
-    `Repair ONLY the ${failedUnits.length} failed lines from batch ${entry.batch_id} (track=${entry.track}). Preserve all control tags and glossary terms verbatim. Output ONLY JSONL lines with "id" and "target":\n<batch id="${entry.batch_id}" track="${entry.track}" rows="${failedUnits.length}">\n${compactFailedJsonl}\n</batch>`
-  );
-  return parts.join('\n\n');
+
+  return [
+    xmlBlock('localization_rules', loc.rulesText),
+    xmlBlock('character_roster', escRoster),
+    xmlBlock('glossary', loc.glossaryText),
+    xmlBlock('persona', loc.personaText),
+    xmlBlock('context', contextSummary),
+    xmlBlock('adjacent_context', uniqueContextRows.join('\n')),
+    `Repair ONLY the ${failedUnits.length} failed lines from batch ${entry.batch_id} (track=${entry.track}). Preserve all control tags and glossary terms verbatim. Output ONLY JSONL lines with "id" and "target":\n<batch id="${entry.batch_id}" track="${entry.track}" rows="${failedUnits.length}">\n${compactFailedJsonl}\n</batch>`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 }
+
+function batchCostValue(entry: BatchManifestEntry): number {
+  const withMargin = Number(entry.estimated_tokens_with_margin);
+  if (Number.isFinite(withMargin) && withMargin > 0) return withMargin;
+  const raw = Number(entry.estimated_source_tokens);
+  return Number.isFinite(raw) && raw > 0 ? raw : 1;
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline 1: runTranslateBatches (local_mt + cloud_subagent)
+// ---------------------------------------------------------------------------
 
 export async function runTranslateBatches(
   deps: BatchOrchestratorDeps,
@@ -963,18 +963,14 @@ export async function runTranslateBatches(
 ): Promise<TranslateBatchesSummary> {
   const startedAt = Date.now();
   const { cwd, subagentManager } = deps;
-
   const wsPaths = resolveWorkspacePaths(cwd);
-  const manifest = readJsonFileSafe<{ batches?: BatchManifestEntry[] }>(
-    wsPaths.batchesManifestFile
-  );
-  if (!manifest || !Array.isArray(manifest.batches) || manifest.batches.length === 0) {
+
+  const manifest = readJsonFileSafe<{ batches?: BatchManifestEntry[] }>(wsPaths.batchesManifestFile);
+  if (!manifest?.batches?.length) {
     throw new Error(`${WORKSPACE_BATCHES_MANIFEST_REL} missing or empty. Run vn_plan with generateBatches=true first.`);
   }
 
-  const gate = checkCharacterConfirmationGate(cwd, {
-    allowUnconfirmedCharacters: params.allowUnconfirmedCharacters,
-  });
+  const gate = checkCharacterConfirmationGate(cwd, { allowUnconfirmedCharacters: params.allowUnconfirmedCharacters });
   if (!gate.allowed) {
     throw new Error(gate.reason || '翻译前角色译名尚未确认锁定，请先发送并提交角色译名确认表单。');
   }
@@ -986,19 +982,16 @@ export async function runTranslateBatches(
   if (!preSmokeGate.allowed) {
     throw new Error(
       preSmokeGate.reason ||
-        '自定义技能在全量批译前必须先通过 vn_smoke_test(preTranslateProbe=true) 单条微改冒烟测试。'
+        '自定义技能在全量批译前必须先通过批译前探针冒烟测试（vn_smoke_live 或 vn_smoke_test(preTranslateProbe=true)）。'
     );
   }
 
-  const planData = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile);
-  const planConfig = planData?.config ?? {};
-  const progressData = readJsonFileSafe<{ batches?: Record<string, any> }>(wsPaths.progressFile);
-  const progressBatches = progressData?.batches ?? {};
+  const planConfig = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile)?.config ?? {};
+  const progressBatches = readJsonFileSafe<{ batches?: Record<string, any> }>(wsPaths.progressFile)?.batches ?? {};
 
-  const wsOverride = loadWorkspaceTranslatorOverride(cwd);
   const effectiveTranslatorConfig = mergeTranslatorConfig(
     deps.translatorConfig ?? DEFAULT_LOCAL_TRANSLATOR_CONFIG,
-    wsOverride,
+    loadWorkspaceTranslatorOverride(cwd),
     {
       ...(params.mode !== undefined ? { mode: params.mode } : {}),
       ...(params.escalateFailedRows !== undefined ? { escalateFailedRows: params.escalateFailedRows } : {}),
@@ -1007,23 +1000,14 @@ export async function runTranslateBatches(
     }
   );
   const activeMode: TranslatorMode = effectiveTranslatorConfig.mode;
-
   const sessionMaxSourceTokens = Math.max(
     100,
     Math.floor(params.sessionMaxSourceTokens ?? Number(planConfig.session_max_source_tokens || 24000))
   );
-  const rawPlanConcurrency = Number(planConfig.concurrency);
-  const fallbackCloudConcurrency =
-    Number.isFinite(rawPlanConcurrency) && rawPlanConcurrency > 0
-      ? rawPlanConcurrency
-      : DEFAULT_CLOUD_CONCURRENCY;
   const concurrency =
     activeMode === 'local_mt'
       ? Math.max(1, Math.min(8, Math.floor(params.concurrency ?? effectiveTranslatorConfig.concurrency)))
-      : Math.max(
-          1,
-          Math.min(MAX_CLOUD_CONCURRENCY, Math.floor(params.concurrency ?? fallbackCloudConcurrency))
-        );
+      : resolveCloudConcurrency(planConfig, params.concurrency);
   const checkpointInterval = params.checkpointInterval === undefined ? 10 : Math.max(0, Math.floor(params.checkpointInterval));
 
   const { targeted, skipped } = selectTargetBatches(manifest.batches, progressBatches, cwd, params);
@@ -1039,31 +1023,17 @@ export async function runTranslateBatches(
     }
   }
 
-  const usage = emptyUsage();
-  const cloudUsage = emptyUsage();
-  const localUsage: SubagentUsageStats & { estimated?: boolean } = emptyUsage();
+  const usage = createEmptySubagentUsage();
+  const cloudUsage = createEmptySubagentUsage();
+  const localUsage: SubagentUsageStats & { estimated?: boolean } = createEmptySubagentUsage();
   const subagentModelsCfg = resolveEffectiveSubagentModelsConfig(deps);
-  const translatorModel = resolveConfiguredRoleModel(
-    deps,
-    'translator',
-    subagentModelsCfg.roles.translator.model,
-    deps.model
-  );
+  const translatorModel = resolveConfiguredRoleModel(deps, 'translator', subagentModelsCfg.roles.translator.model, deps.model);
   const translatorThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'translator');
-  const modelKey =
-    translatorModel?.provider && translatorModel?.id
-      ? `${translatorModel.provider}/${translatorModel.id}`
-      : '';
-  const translatorModelLabel =
-    activeMode === 'local_mt' ? effectiveTranslatorConfig.model || '' : modelKey || undefined;
-  const summaryRouteStats = {
-    tmCache: 0,
-    localMt: 0,
-    cloudEscalated: 0,
-    cloudSubagent: 0,
-    qaFailed: 0,
-  };
+  const modelKey = translatorModel?.provider && translatorModel?.id ? `${translatorModel.provider}/${translatorModel.id}` : '';
+  const translatorModelLabel = activeMode === 'local_mt' ? effectiveTranslatorConfig.model || '' : modelKey || undefined;
+  const summaryRouteStats = { tmCache: 0, localMt: 0, cloudEscalated: 0, cloudSubagent: 0, qaFailed: 0 };
   const totalTargeted = targeted.length;
+
   if (totalTargeted === 0) {
     return {
       ok: true,
@@ -1113,15 +1083,12 @@ export async function runTranslateBatches(
   let lastCheckpointAtCount = 0;
   let gitLock = Promise.resolve();
   const poolTracker = createPoolInterruptTracker(deps.signal);
+  const tracking: SubagentCallTracking = { usage, secondaryUsage: cloudUsage, taskIds: subagentTaskIds };
 
   const maybeCreateCheckpoint = async (stageLabel: string) => {
     gitLock = gitLock.then(async () => {
       try {
-        const cpRes = await runVnCheckpoint(cwd, {
-          action: 'save',
-          stage: 'batch',
-          summary: stageLabel,
-        });
+        const cpRes = await runVnCheckpoint(cwd, { action: 'save', stage: 'batch', summary: stageLabel });
         if (cpRes.commit) checkpointCommit = String(cpRes.commit);
         deps.onBatchProgress?.({
           type: 'checkpoint',
@@ -1136,18 +1103,39 @@ export async function runTranslateBatches(
     await gitLock;
   };
 
+  const recordBatchCheckinProgress = async (batchId: string) => {
+    deps.onBatchProgress?.({
+      type: 'checkin',
+      batchId,
+      completed: succeededBatchIds.length,
+      total: totalTargeted,
+      status: 'saved_pending_qa',
+      timestamp: new Date().toISOString(),
+    });
+    if (checkpointInterval > 0 && succeededBatchIds.length - lastCheckpointAtCount >= checkpointInterval) {
+      lastCheckpointAtCount = succeededBatchIds.length;
+      await maybeCreateCheckpoint(`saved ${succeededBatchIds.length}/${totalTargeted} batches`);
+    }
+  };
+
+  const claimNextBatch = (): BatchManifestEntry | null => {
+    if (deps.signal?.aborted) {
+      poolTracker.trigger('aborted', 'Batch translation aborted.');
+      return null;
+    }
+    if (poolTracker.isAborted()) return null;
+    const idx = nextIndex++;
+    return idx < targeted.length ? targeted[idx] : null;
+  };
+
   const laneCount = Math.min(concurrency, totalTargeted);
 
   if (activeMode === 'local_mt') {
     const safeLoc = loadSafeLocalization(cwd, params.glossary);
     const manifestEngine = String(readManifest(cwd)?.engine || '');
-    const controlPattern =
-      resolveWorkspaceControlPattern(cwd, resolveHomeDir(), manifestEngine || undefined) || '';
-
+    const controlPattern = resolveWorkspaceControlPattern(cwd, resolveHomeDir(), manifestEngine || undefined) || '';
     const tmCache = effectiveTranslatorConfig.useTmCache ? new TranslationMemoryCache() : null;
-    if (tmCache) {
-      tmCache.seedFromWorkspaceOutDir(cwd, safeLoc.profile, safeLoc.memory.glossary, controlPattern);
-    }
+    tmCache?.seedFromWorkspaceOutDir(cwd, safeLoc.profile, safeLoc.memory.glossary, controlPattern);
 
     const escalateUnits = async (
       entry: BatchManifestEntry,
@@ -1156,94 +1144,47 @@ export async function runTranslateBatches(
     ): Promise<void> => {
       if (cloudEscalationDisabled || failedUnits.length === 0 || poolTracker.isAborted()) return;
       if (!translatorModel && !deps.modelRuntime) {
-        escalationWarning =
-          escalationWarning || '未配置云端主模型，无法执行失败行云端升舱修复（已保留本地译文）。';
+        escalationWarning ||= '未配置云端主模型，无法执行失败行云端升舱修复（已保留本地译文）。';
         return;
       }
-
-      const repairPrompt = buildRowEscalationPrompt(
-        entry,
-        units,
-        failedUnits,
-        loc,
-        params.contextSummary
-      );
       try {
-        const res = await subagentManager.runSubagentWithMetrics('translator', repairPrompt, {
-          cwd,
+        const res = await runTrackedSubagent(deps, tracking, {
+          role: 'translator',
+          prompt: buildRowEscalationPrompt(entry, units, failedUnits, loc, params.contextSummary),
           model: translatorModel,
-          modelRuntime: deps.modelRuntime,
-          resolveModelById: deps.resolveModelById,
-          ...(translatorThinkingOverride ? { thinkingLevel: translatorThinkingOverride } : {}),
+          thinkingLevel: translatorThinkingOverride,
           signal: poolTracker.signal,
-          sessionId: deps.sessionId,
-          parentCallId: deps.parentCallId,
-          recordDiagnostics: deps.recordDiagnostics,
-          getKnownSecrets: deps.getKnownSecrets,
-          onDelta: (d) => deps.onDelta?.('translator', d),
-          onTaskUpdated: deps.onTaskUpdated,
           usageKind: 'subagent:cloud_escalation',
         });
-        subagentTaskIds.push(res.taskId);
-        addUsage(usage, res.metrics.usage);
-        addUsage(cloudUsage, res.metrics.usage);
         const repairMap = parseCloudRepairMap(res.text);
         for (const failedUnit of failedUnits) {
           const repaired = repairMap.get(failedUnit.id);
           if (!repaired) continue;
-          const rep = qaReport(
-            failedUnit.originalSource,
-            repaired,
-            safeLoc.profile,
-            safeLoc.memory.glossary,
-            { controlPattern }
-          );
+          const rep = qaReport(failedUnit.originalSource, repaired, safeLoc.profile, safeLoc.memory.glossary, { controlPattern });
           failedUnit.route = 'cloud_escalated';
           failedUnit.finalTarget = repaired;
           failedUnit.qaOk = !rep.blocked;
           failedUnit.qaFindings = rep.findings;
         }
       } catch (err: any) {
-        if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-        addUsage(usage, err?.metrics?.usage);
-        addUsage(cloudUsage, err?.metrics?.usage);
-        const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-        const cls = classifySubagentError(
-          safeErr,
-          Boolean(deps.signal?.aborted || poolTracker.isAborted() || err?.metrics?.status === 'aborted')
-        );
+        const cls = classifyTrackedError(err, deps, poolTracker.isAborted());
         if (deps.signal?.aborted) {
-          poolTracker.trigger('aborted', safeErr || 'Batch translation aborted.');
+          poolTracker.trigger('aborted', cls.safeErr || 'Batch translation aborted.');
           return;
         }
-        if (poolTracker.isAborted()) {
-          return;
-        }
-        if (cls.fatalForPool) {
-          cloudEscalationDisabled = true;
-        }
-        escalationWarning = `云端升舱修复不可用（${safeErr}），已降级保留本地译文。`;
+        if (poolTracker.isAborted()) return;
+        if (cls.fatalForPool) cloudEscalationDisabled = true;
+        escalationWarning = `云端升舱修复不可用（${cls.safeErr}），已降级保留本地译文。`;
       }
     };
 
     const runLocalLane = async () => {
-      const localClient = new LocalTranslatorClient(
-        effectiveTranslatorConfig,
-        deps.localFetch,
-        deps.onLocalUsage
-      );
+      const localClient = new LocalTranslatorClient(effectiveTranslatorConfig, deps.localFetch, deps.onLocalUsage);
       let tailContext: TranslationContextPair[] = [];
 
       while (true) {
-        if (deps.signal?.aborted) {
-          poolTracker.trigger('aborted', 'Batch translation aborted.');
-          break;
-        }
-        if (poolTracker.isAborted()) break;
-        const currentIdx = nextIndex++;
-        if (currentIdx >= targeted.length) break;
-        const entry = targeted[currentIdx];
-
+        const entry = claimNextBatch();
+        if (!entry) break;
         const absBatchFile = resolveInsideWorkspace(cwd, entry.file);
         if (!absBatchFile || !fs.existsSync(absBatchFile)) {
           failedBatches.push({ batchId: entry.batch_id, error: `Missing batch source file: ${entry.file}` });
@@ -1275,11 +1216,11 @@ export async function runTranslateBatches(
           pendingUnits.push(units[i]);
         }
 
-        const translatePendingGroup = async (
+        const processLocalGroup = async (
           targetIndices: number[],
           targetUnits: TranslationUnit[]
-        ): Promise<string | null> => {
-          if (targetUnits.length === 0) return null;
+        ): Promise<'ok' | 'continue' | 'break'> => {
+          if (targetUnits.length === 0) return 'ok';
           const packets = partitionIntoPackets(
             targetUnits,
             entry.batch_id,
@@ -1297,40 +1238,28 @@ export async function runTranslateBatches(
 
           let unitCursor = 0;
           const batchSlidingPairs: TranslationContextPair[] = [...tailContext];
-          for (let pIdx = 0; pIdx < packets.length; pIdx++) {
+          for (const packet of packets) {
             if (poolTracker.isAborted()) {
-              return poolTracker.getInterrupt()?.reason || 'Batch translation aborted.';
+              failedBatches.push({
+                batchId: entry.batch_id,
+                error: poolTracker.getInterrupt()?.reason || 'Batch translation aborted.',
+              });
+              return poolTracker.getInterrupt() ? 'break' : 'continue';
             }
-            const packet = packets[pIdx];
             packet.context.prevContext =
               effectiveTranslatorConfig.contextWindow > 0
                 ? batchSlidingPairs.slice(-effectiveTranslatorConfig.contextWindow)
                 : [];
             try {
-              const localRes = await localClient.translatePacketWithBinarySplit(
-                packet,
-                poolTracker.signal
-              );
-              usage.input += localRes.usage.input;
-              usage.output += localRes.usage.output;
-              usage.totalTokens += localRes.usage.totalTokens;
-              localUsage.input += localRes.usage.input;
-              localUsage.output += localRes.usage.output;
-              localUsage.totalTokens += localRes.usage.totalTokens;
-              if (localRes.usage.estimated) {
-                localUsage.estimated = true;
-              }
+              const localRes = await localClient.translatePacketWithBinarySplit(packet, poolTracker.signal);
+              addUsage(usage, { ...localRes.usage, cacheRead: 0, cacheWrite: 0 });
+              addUsage(localUsage, { ...localRes.usage, cacheRead: 0, cacheWrite: 0 });
+              if (localRes.usage.estimated) localUsage.estimated = true;
 
               for (let k = 0; k < packet.units.length; k++) {
                 const origIdx = targetIndices[unitCursor++];
                 const rawTarget = localRes.targets[k] ?? '';
-                const updated = reassembleUnit(
-                  units[origIdx],
-                  rawTarget,
-                  safeLoc.profile,
-                  safeLoc.memory.glossary,
-                  { controlPattern }
-                );
+                const updated = reassembleUnit(units[origIdx], rawTarget, safeLoc.profile, safeLoc.memory.glossary, { controlPattern });
                 units[origIdx] = updated;
                 if (updated.qaOk && updated.finalTarget?.trim()) {
                   batchSlidingPairs.push({
@@ -1345,86 +1274,54 @@ export async function runTranslateBatches(
                 effectiveTranslatorConfig.apiKey,
                 ...(deps.getKnownSecrets?.() ?? []),
               ]);
-              if (deps.signal?.aborted) {
-                poolTracker.trigger('aborted', safeErr || 'Batch translation aborted.');
-              } else if (err instanceof LocalTranslatorEndpointError) {
-                // Fail-fast: never silently fall back to full cloud translation
-                poolTracker.trigger('error', safeErr);
-              }
-              return safeErr;
+              if (deps.signal?.aborted) poolTracker.trigger('aborted', safeErr || 'Batch translation aborted.');
+              else if (err instanceof LocalTranslatorEndpointError) poolTracker.trigger('error', safeErr);
+              failedBatches.push({ batchId: entry.batch_id, error: safeErr });
+              return poolTracker.getInterrupt() ? 'break' : 'continue';
             }
           }
-          return null;
+
+          const failedGroupUnits = targetIndices
+            .map((idx) => units[idx])
+            .filter((u) => u.route === 'local_mt' && u.qaOk === false);
+          if (effectiveTranslatorConfig.escalateFailedRows && failedGroupUnits.length > 0) {
+            await escalateUnits(entry, units, failedGroupUnits);
+            if (deps.signal?.aborted || poolTracker.isAborted()) {
+              failedBatches.push({
+                batchId: entry.batch_id,
+                error: poolTracker.getInterrupt()?.reason || 'Batch translation aborted.',
+              });
+              return 'break';
+            }
+          }
+          if (tmCache) {
+            for (const idx of targetIndices) {
+              if (units[idx].route === 'local_mt' || units[idx].route === 'cloud_escalated') {
+                tmCache.remember(units[idx]);
+              }
+            }
+          }
+          return 'ok';
         };
 
-        const batchFailedError = await translatePendingGroup(pendingIndices, pendingUnits);
-
-        if (batchFailedError) {
-          failedBatches.push({ batchId: entry.batch_id, error: batchFailedError });
-          if (poolTracker.getInterrupt()) break;
-          continue;
-        }
-
-        const failedUnits = units.filter((u) => u.route === 'local_mt' && u.qaOk === false);
-        if (effectiveTranslatorConfig.escalateFailedRows && failedUnits.length > 0) {
-          await escalateUnits(entry, units, failedUnits);
-          if (deps.signal?.aborted) {
-            failedBatches.push({ batchId: entry.batch_id, error: 'Batch translation aborted.' });
-            break;
-          }
-        }
-
-        if (tmCache) {
-          for (const unit of units) {
-            if (unit.route === 'local_mt' || unit.route === 'cloud_escalated') {
-              tmCache.remember(unit);
-            }
-          }
-        }
+        const firstOutcome = await processLocalGroup(pendingIndices, pendingUnits);
+        if (firstOutcome === 'break') break;
+        if (firstOutcome === 'continue') continue;
 
         if (deferredDupIndices.length > 0) {
           const unresolvedIndices: number[] = [];
           const unresolvedUnits: TranslationUnit[] = [];
           for (const idx of deferredDupIndices) {
-            const hit = tmCache
-              ? tmCache.lookup(units[idx], safeLoc.profile, safeLoc.memory.glossary, controlPattern)
-              : null;
-            if (hit) {
-              units[idx] = hit;
-            } else {
+            const hit = tmCache?.lookup(units[idx], safeLoc.profile, safeLoc.memory.glossary, controlPattern);
+            if (hit) units[idx] = hit;
+            else {
               unresolvedIndices.push(idx);
               unresolvedUnits.push(units[idx]);
             }
           }
-          if (unresolvedUnits.length > 0) {
-            const dupErr = await translatePendingGroup(unresolvedIndices, unresolvedUnits);
-            if (dupErr) {
-              failedBatches.push({ batchId: entry.batch_id, error: dupErr });
-              if (poolTracker.getInterrupt()) break;
-              continue;
-            }
-            const dupFailedUnits = unresolvedIndices
-              .map((idx) => units[idx])
-              .filter((u) => u.route === 'local_mt' && u.qaOk === false);
-            if (effectiveTranslatorConfig.escalateFailedRows && dupFailedUnits.length > 0) {
-              await escalateUnits(entry, units, dupFailedUnits);
-              if (deps.signal?.aborted || poolTracker.isAborted()) {
-                failedBatches.push({
-                  batchId: entry.batch_id,
-                  error: poolTracker.getInterrupt()?.reason || 'Batch translation aborted.',
-                });
-                break;
-              }
-            }
-            if (tmCache) {
-              for (const idx of unresolvedIndices) {
-                const unit = units[idx];
-                if (unit.route === 'local_mt' || unit.route === 'cloud_escalated') {
-                  tmCache.remember(unit);
-                }
-              }
-            }
-          }
+          const dupOutcome = await processLocalGroup(unresolvedIndices, unresolvedUnits);
+          if (dupOutcome === 'break') break;
+          if (dupOutcome === 'continue') continue;
         }
 
         const emptyUnit = units.find((u) => !(u.finalTarget || '').trim());
@@ -1465,20 +1362,7 @@ export async function runTranslateBatches(
                   : u.finalTarget || '',
               }));
           }
-
-          deps.onBatchProgress?.({
-            type: 'checkin',
-            batchId: entry.batch_id,
-            completed: succeededBatchIds.length,
-            total: totalTargeted,
-            status: 'saved_pending_qa',
-            timestamp: new Date().toISOString(),
-          });
-
-          if (checkpointInterval > 0 && succeededBatchIds.length - lastCheckpointAtCount >= checkpointInterval) {
-            lastCheckpointAtCount = succeededBatchIds.length;
-            await maybeCreateCheckpoint(`saved ${succeededBatchIds.length}/${totalTargeted} batches`);
-          }
+          await recordBatchCheckinProgress(entry.batch_id);
         } catch (err: any) {
           failedBatches.push({
             batchId: entry.batch_id,
@@ -1493,261 +1377,168 @@ export async function runTranslateBatches(
     } finally {
       poolTracker.cleanup();
     }
+  } else {
+    const runOneLane = async () => {
+      let laneSession: ManagedSubagentSession | null = null;
+      let laneUsedTokens = 0;
+      let laneSessionSeq = 0;
+      let laneFreshSession = true;
+      let tailPairs: Array<{ speaker?: string; source: string; target: string }> = [];
 
-    if (checkpointInterval > 0 && succeededBatchIds.length > lastCheckpointAtCount) {
-      await maybeCreateCheckpoint(`completed run: ${succeededBatchIds.length} batches saved (pending-qa)`);
-    }
-
-    const interruptInfo = poolTracker.getInterrupt();
-    const interrupted = Boolean(interruptInfo || deps.signal?.aborted);
-    const remainingPending = Math.max(0, totalTargeted - succeededBatchIds.length - failedBatches.length);
-
-    return {
-      ok: failedBatches.length === 0 && !interrupted && remainingPending === 0,
-      mode: 'local_mt',
-      ...(translatorModelLabel ? { translatorModel: translatorModelLabel } : {}),
-      totalTargeted,
-      succeeded: succeededBatchIds.length,
-      failed: failedBatches.length,
-      skipped,
-      remainingPending,
-      sessionsOpened,
-      sessionRotations,
-      sessionMaxSourceTokens,
-      concurrency: laneCount,
-      totalSourceTokens,
-      durationMs: Date.now() - startedAt,
-      usage,
-      cloudUsage,
-      localUsage,
-      routeStats: summaryRouteStats,
-      ...(escalationWarning ? { escalationWarning } : {}),
-      succeededBatchIds,
-      failedBatches,
-      ...(checkpointCommit ? { checkpointCommit } : {}),
-      ...(checkpointWarning ? { checkpointWarning } : {}),
-      ...(subagentTaskIds.length > 0 ? { subagentTaskIds } : {}),
-      ...(interrupted
-        ? {
-            interrupted: true,
-            interruptKind: interruptInfo?.kind ?? 'aborted',
-            interruptReason: interruptInfo?.reason ?? 'Local translation interrupted.',
-            resumable: remainingPending > 0 || failedBatches.length > 0,
-          }
-        : {}),
-    };
-  }
-
-  const runOneLane = async () => {
-    let laneSession: ManagedSubagentSession | null = null;
-    let laneUsedTokens = 0;
-    let laneSessionSeq = 0;
-    let laneFreshSession = true;
-    let tailPairs: Array<{ speaker?: string; source: string; target: string }> = [];
-
-    const openRotatedSession = async (): Promise<ManagedSubagentSession> => {
-      if (laneSession) {
-        laneSession.dispose();
-        laneSession = null;
-        sessionRotations++;
-      }
-      sessionsOpened++;
-      laneSessionSeq = sessionsOpened;
-      laneUsedTokens = 0;
-      laneFreshSession = true;
-      return subagentManager.createManagedSubagentSession('translator', {
-        cwd,
-        model: translatorModel,
-        modelRuntime: deps.modelRuntime,
-        resolveModelById: deps.resolveModelById,
-        ...(translatorThinkingOverride ? { thinkingLevel: translatorThinkingOverride } : {}),
-        getKnownSecrets: deps.getKnownSecrets,
-      });
-    };
-
-    try {
-      while (true) {
-        if (deps.signal?.aborted) {
-          poolTracker.trigger('aborted', 'Batch translation aborted.');
-          break;
+      const openRotatedSession = async (): Promise<ManagedSubagentSession> => {
+        if (laneSession) {
+          laneSession.dispose();
+          laneSession = null;
+          sessionRotations++;
         }
-        if (poolTracker.isAborted()) {
-          break;
-        }
-        const currentIdx = nextIndex++;
-        if (currentIdx >= targeted.length) break;
-        const entry = targeted[currentIdx];
+        sessionsOpened++;
+        laneSessionSeq = sessionsOpened;
+        laneUsedTokens = 0;
+        laneFreshSession = true;
+        return subagentManager.createManagedSubagentSession('translator', {
+          cwd,
+          model: translatorModel,
+          modelRuntime: deps.modelRuntime,
+          resolveModelById: deps.resolveModelById,
+          ...(translatorThinkingOverride ? { thinkingLevel: translatorThinkingOverride } : {}),
+          getKnownSecrets: deps.getKnownSecrets,
+        });
+      };
 
-        const absBatchFile = resolveInsideWorkspace(cwd, entry.file);
-        if (!absBatchFile || !fs.existsSync(absBatchFile)) {
-          failedBatches.push({ batchId: entry.batch_id, error: `Missing batch source file: ${entry.file}` });
-          continue;
-        }
-
-        const sourceRows = readJsonlRecords(absBatchFile);
-        const compactJsonl = buildCompactBatchInputJsonl(sourceRows);
-        const batchCost = Math.max(1, Number(batchCostValue(entry)));
-
-        if (!laneSession || (laneUsedTokens > 0 && laneUsedTokens + batchCost > sessionMaxSourceTokens)) {
-          laneSession = await openRotatedSession();
-        }
-
-        let checkedIn = false;
-        let recordedFailure = false;
-        let lastError = '';
-        let lastErrorKind: SubagentInterruptKind | undefined;
-        for (let attempt = 0; attempt < 2; attempt++) {
-          if (poolTracker.isAborted()) {
-            if (deps.signal?.aborted) {
-              poolTracker.trigger('aborted', 'Batch translation aborted.');
-            }
-            break;
-          }
-          if (attempt > 0) {
-            laneSession = await openRotatedSession();
-          }
-          const promptText = buildTranslatorPrompt(
-            entry,
-            compactJsonl,
-            loc,
-            laneFreshSession,
-            tailPairs,
-            params.contextSummary,
-            attempt > 0 ? lastError : undefined,
-            sourceRows
-          );
-          laneFreshSession = false;
-
-          let runRes;
-          try {
-            runRes = await laneSession!.prompt(promptText, {
-              onDelta: (d) => deps.onDelta?.('translator', d),
-              signal: poolTracker.signal,
-              sessionId: deps.sessionId,
-              parentCallId: deps.parentCallId,
-              recordDiagnostics: deps.recordDiagnostics,
-              onTaskUpdated: deps.onTaskUpdated,
-              usageKind: 'subagent:translator',
-            });
-            subagentTaskIds.push(runRes.taskId);
-            addUsage(usage, runRes.metrics.usage);
-            addUsage(cloudUsage, runRes.metrics.usage);
-          } catch (err: any) {
-            if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-            addUsage(usage, err?.metrics?.usage);
-            addUsage(cloudUsage, err?.metrics?.usage);
-            lastError = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-            const cls = classifySubagentError(
-              lastError,
-              Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
-            );
-            lastErrorKind = cls.kind;
-            if (deps.signal?.aborted || cls.fatalForPool) {
-              const kind: SubagentInterruptKind = deps.signal?.aborted ? 'aborted' : cls.kind;
-              const reason = lastError || 'Batch translation interrupted.';
-              poolTracker.trigger(kind, reason);
-              failedBatches.push({ batchId: entry.batch_id, error: reason, errorKind: kind });
-              recordedFailure = true;
-              break;
-            }
-            if (cls.kind === 'content_blocked') {
-              break;
-            }
+      try {
+        while (true) {
+          const entry = claimNextBatch();
+          if (!entry) break;
+          const absBatchFile = resolveInsideWorkspace(cwd, entry.file);
+          if (!absBatchFile || !fs.existsSync(absBatchFile)) {
+            failedBatches.push({ batchId: entry.batch_id, error: `Missing batch source file: ${entry.file}` });
             continue;
           }
 
-          try {
-            const batchRouteStats: BatchRouteStats = {
-              tm_cache: 0,
-              local_mt: 0,
-              cloud_escalated: 0,
-              cloud_subagent: sourceRows.length,
-              qa_failed: 0,
-            };
-            checkinVnBatch(cwd, entry.batch_id, {
-              raw: runRes.text,
-              model: modelKey,
-              sessionSeq: laneSessionSeq,
-              mode: 'cloud_subagent',
-              routeStats: batchRouteStats,
-            });
-            summaryRouteStats.cloudSubagent += sourceRows.length;
-            checkedIn = true;
-            laneUsedTokens += batchCost;
-            totalSourceTokens += Number(entry.estimated_source_tokens || 0);
-            succeededBatchIds.push(entry.batch_id);
-            subagentManager.markTaskProgress(
-              cwd,
-              runRes.taskId,
-              `保存批次 ${entry.batch_id}`,
-              wsPaths.batchOutRel(entry.batch_id)
-            );
+          const sourceRows = readJsonlRecords(absBatchFile);
+          const compactJsonl = buildCompactBatchInputJsonl(sourceRows);
+          const batchCost = Math.max(1, Number(batchCostValue(entry)));
 
-            // Update adjacent context tail using newly persisted .papercup/tmp/work/out/batch_xxx.jsonl
-            const outFile = wsPaths.batchOutFile(entry.batch_id);
-            if (fs.existsSync(outFile)) {
-              const persisted = readJsonlRecords(outFile);
-              tailPairs = persisted.slice(-TAIL_PAIR_LIMIT).map((r) => ({
-                ...(r.speaker ? { speaker: String(r.speaker) } : {}),
-                source: String(r.source ?? ''),
-                target: String(r.target ?? ''),
-              }));
-            }
+          if (!laneSession || (laneUsedTokens > 0 && laneUsedTokens + batchCost > sessionMaxSourceTokens)) {
+            laneSession = await openRotatedSession();
+          }
 
-            deps.onBatchProgress?.({
-              type: 'checkin',
-              batchId: entry.batch_id,
-              completed: succeededBatchIds.length,
-              total: totalTargeted,
-              status: 'saved_pending_qa',
-              timestamp: new Date().toISOString(),
-            });
-
-            if (checkpointInterval > 0 && succeededBatchIds.length - lastCheckpointAtCount >= checkpointInterval) {
-              lastCheckpointAtCount = succeededBatchIds.length;
-              await maybeCreateCheckpoint(`saved ${succeededBatchIds.length}/${totalTargeted} batches`);
-            }
-            break;
-          } catch (err: any) {
-            lastError = redactSecrets(
-              String(err?.message || err).trim() || 'checkin validation failed',
-              deps.getKnownSecrets?.()
-            );
-            const cls = classifySubagentError(lastError, false);
-            lastErrorKind = cls.kind;
-            if (cls.kind === 'content_blocked') {
+          let checkedIn = false;
+          let recordedFailure = false;
+          let lastError = '';
+          let lastErrorKind: SubagentInterruptKind | undefined;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (poolTracker.isAborted()) {
+              if (deps.signal?.aborted) poolTracker.trigger('aborted', 'Batch translation aborted.');
               break;
             }
-          }
-        }
+            if (attempt > 0) laneSession = await openRotatedSession();
+            const promptText = buildTranslatorPrompt(
+              entry,
+              compactJsonl,
+              loc,
+              laneFreshSession,
+              tailPairs,
+              params.contextSummary,
+              attempt > 0 ? lastError : undefined,
+              sourceRows
+            );
+            laneFreshSession = false;
 
-        if (!checkedIn && !recordedFailure) {
-          if (poolTracker.isAborted()) {
-            const existingInt = poolTracker.getInterrupt();
-            const reason = lastError || existingInt?.reason || 'Batch translation aborted.';
-            poolTracker.trigger(existingInt?.kind ?? 'aborted', reason);
-            failedBatches.push({ batchId: entry.batch_id, error: reason, errorKind: existingInt?.kind ?? 'aborted' });
-            break;
+            let runRes;
+            try {
+              runRes = await laneSession!.prompt(promptText, {
+                onDelta: (d) => deps.onDelta?.('translator', d),
+                signal: poolTracker.signal,
+                sessionId: deps.sessionId,
+                parentCallId: deps.parentCallId,
+                recordDiagnostics: deps.recordDiagnostics,
+                onTaskUpdated: deps.onTaskUpdated,
+                usageKind: 'subagent:translator',
+              });
+              subagentTaskIds.push(runRes.taskId);
+              addUsage(usage, runRes.metrics.usage);
+              addUsage(cloudUsage, runRes.metrics.usage);
+            } catch (err: any) {
+              if (err?.taskId) subagentTaskIds.push(String(err.taskId));
+              addUsage(usage, err?.metrics?.usage);
+              addUsage(cloudUsage, err?.metrics?.usage);
+              const cls = classifyTrackedError(err, deps);
+              lastError = cls.safeErr;
+              lastErrorKind = cls.kind;
+              if (deps.signal?.aborted || cls.fatalForPool) {
+                const kind: SubagentInterruptKind = deps.signal?.aborted ? 'aborted' : cls.kind;
+                const reason = lastError || 'Batch translation interrupted.';
+                poolTracker.trigger(kind, reason);
+                failedBatches.push({ batchId: entry.batch_id, error: reason, errorKind: kind });
+                recordedFailure = true;
+                break;
+              }
+              if (cls.kind === 'content_blocked') break;
+              continue;
+            }
+
+            try {
+              checkinVnBatch(cwd, entry.batch_id, {
+                raw: runRes.text,
+                model: modelKey,
+                sessionSeq: laneSessionSeq,
+                mode: 'cloud_subagent',
+                routeStats: { tm_cache: 0, local_mt: 0, cloud_escalated: 0, cloud_subagent: sourceRows.length, qa_failed: 0 },
+              });
+              summaryRouteStats.cloudSubagent += sourceRows.length;
+              checkedIn = true;
+              laneUsedTokens += batchCost;
+              totalSourceTokens += Number(entry.estimated_source_tokens || 0);
+              succeededBatchIds.push(entry.batch_id);
+              subagentManager.markTaskProgress(cwd, runRes.taskId, `保存批次 ${entry.batch_id}`, wsPaths.batchOutRel(entry.batch_id));
+
+              const outFile = wsPaths.batchOutFile(entry.batch_id);
+              if (fs.existsSync(outFile)) {
+                tailPairs = readJsonlRecords(outFile)
+                  .slice(-TAIL_PAIR_LIMIT)
+                  .map((r) => ({
+                    ...(r.speaker ? { speaker: String(r.speaker) } : {}),
+                    source: String(r.source ?? ''),
+                    target: String(r.target ?? ''),
+                  }));
+              }
+              await recordBatchCheckinProgress(entry.batch_id);
+              break;
+            } catch (err: any) {
+              lastError = redactSecrets(String(err?.message || err).trim() || 'checkin validation failed', deps.getKnownSecrets?.());
+              const cls = classifySubagentError(lastError, false);
+              lastErrorKind = cls.kind;
+              if (cls.kind === 'content_blocked') break;
+            }
           }
-          failedBatches.push({
-            batchId: entry.batch_id,
-            error: lastError || 'Unknown batch checkin error',
-            ...(lastErrorKind ? { errorKind: lastErrorKind } : {}),
-          });
+
+          if (!checkedIn && !recordedFailure) {
+            if (poolTracker.isAborted()) {
+              const existingInt = poolTracker.getInterrupt();
+              const reason = lastError || existingInt?.reason || 'Batch translation aborted.';
+              poolTracker.trigger(existingInt?.kind ?? 'aborted', reason);
+              failedBatches.push({ batchId: entry.batch_id, error: reason, errorKind: existingInt?.kind ?? 'aborted' });
+              break;
+            }
+            failedBatches.push({
+              batchId: entry.batch_id,
+              error: lastError || 'Unknown batch checkin error',
+              ...(lastErrorKind ? { errorKind: lastErrorKind } : {}),
+            });
+          }
+          if (poolTracker.getInterrupt()) break;
         }
-        if (poolTracker.getInterrupt()) {
-          break;
-        }
+      } finally {
+        laneSession?.dispose();
       }
-    } finally {
-      laneSession?.dispose();
-    }
-  };
+    };
 
-  try {
-    await Promise.all(Array.from({ length: laneCount }, () => runOneLane()));
-  } finally {
-    poolTracker.cleanup();
+    try {
+      await Promise.all(Array.from({ length: laneCount }, () => runOneLane()));
+    } finally {
+      poolTracker.cleanup();
+    }
   }
 
   if (checkpointInterval > 0 && succeededBatchIds.length > lastCheckpointAtCount) {
@@ -1757,17 +1548,17 @@ export async function runTranslateBatches(
   const interruptInfo = poolTracker.getInterrupt();
   const interrupted = Boolean(interruptInfo || deps.signal?.aborted);
   const remainingPending = Math.max(0, totalTargeted - succeededBatchIds.length - failedBatches.length);
-
-  const contentBlockedIds = failedBatches
-    .filter((f) => f.errorKind === 'content_blocked')
-    .map((f) => f.batchId);
+  const contentBlockedIds =
+    activeMode === 'cloud_subagent'
+      ? failedBatches.filter((f) => f.errorKind === 'content_blocked').map((f) => f.batchId)
+      : [];
   const contentBlockedHint = contentBlockedIds.length
     ? `批次 ${contentBlockedIds.join('、')} 触发了模型/网关内容审查拒答（content_blocked）。若作品属全年龄向或疑似误拒，请精简 contextSummary（移除多余年龄/年级或敏感修饰词）或切换本地翻译模型后仅对失败批次重试，避免同上下文反复重试空耗额度。`
     : undefined;
 
   return {
     ok: failedBatches.length === 0 && !interrupted && remainingPending === 0,
-    mode: 'cloud_subagent',
+    mode: activeMode,
     ...(translatorModelLabel ? { translatorModel: translatorModelLabel } : {}),
     totalTargeted,
     succeeded: succeededBatchIds.length,
@@ -1784,6 +1575,7 @@ export async function runTranslateBatches(
     cloudUsage,
     localUsage,
     routeStats: summaryRouteStats,
+    ...(escalationWarning ? { escalationWarning } : {}),
     ...(contentBlockedHint ? { contentBlockedHint } : {}),
     succeededBatchIds,
     failedBatches,
@@ -1794,50 +1586,40 @@ export async function runTranslateBatches(
       ? {
           interrupted: true,
           interruptKind: interruptInfo?.kind ?? 'aborted',
-          interruptReason: interruptInfo?.reason ?? 'Batch translation interrupted.',
+          interruptReason:
+            interruptInfo?.reason ??
+            (activeMode === 'local_mt' ? 'Local translation interrupted.' : 'Batch translation interrupted.'),
           resumable: remainingPending > 0 || failedBatches.length > 0,
         }
       : {}),
   };
 }
 
-function batchCostValue(entry: BatchManifestEntry): number {
-  const withMargin = Number(entry.estimated_tokens_with_margin);
-  if (Number.isFinite(withMargin) && withMargin > 0) return withMargin;
-  const raw = Number(entry.estimated_source_tokens);
-  if (Number.isFinite(raw) && raw > 0) return raw;
-  return 1;
-}
+// ---------------------------------------------------------------------------
+// Pipeline 2: runBuildPersona (Stage 0 -> Stage 1 -> Stage 2 -> Stage 3)
+// ---------------------------------------------------------------------------
 
 function normalizeRoleTierValue(raw: unknown): CharacterRoleTier | undefined {
   if (typeof raw !== 'string') return undefined;
   const low = raw.trim().toLowerCase();
-  if (low === 'main' || low === 'supporting' || low === 'minor') return low;
-  return undefined;
+  return low === 'main' || low === 'supporting' || low === 'minor' ? low : undefined;
 }
 
 function summarizeChunkText(summary: StoryMapChunkSummary): string {
-  if (typeof summary.summary === 'string' && summary.summary.trim()) {
-    return summary.summary.trim();
-  }
-  if (typeof summary.events === 'string' && summary.events.trim()) {
-    return summary.events.trim();
-  }
+  if (typeof summary.summary === 'string' && summary.summary.trim()) return summary.summary.trim();
+  if (typeof summary.events === 'string' && summary.events.trim()) return summary.events.trim();
   if (Array.isArray(summary.events) && summary.events.length > 0) {
-    return summary.events
-      .map((e) => String(e ?? '').trim())
-      .filter(Boolean)
-      .join('；');
+    return summary.events.map((e) => String(e ?? '').trim()).filter(Boolean).join('；');
   }
   return '';
 }
 
-function hasUsableChunkSummary(summary: StoryMapChunkSummary | undefined): boolean {
-  if (!summary) return false;
-  return summarizeChunkText(summary).length > 0;
-}
+const hasUsableChunkSummary = (summary: StoryMapChunkSummary | undefined): boolean =>
+  Boolean(summary && summarizeChunkText(summary).length > 0);
 
-function formatSourceRowsJsonl(rows: ReadonlyArray<{ id: string; file?: string; line: number; scene: string; speaker: string; source: string }>): string {
+function formatSourceRowsJsonl(
+  rows: ReadonlyArray<{ id: string; file?: string; line: number; scene: string; speaker: string; source: string }>
+): string {
   return rows
     .map((r) =>
       JSON.stringify({
@@ -1852,15 +1634,10 @@ function formatSourceRowsJsonl(rows: ReadonlyArray<{ id: string; file?: string; 
     .join('\n');
 }
 
-function normalizeStringArray(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.map((v) => String(v ?? '').trim()).filter(Boolean);
-}
+const normalizeStringArray = (raw: unknown): string[] =>
+  Array.isArray(raw) ? raw.map((v) => String(v ?? '').trim()).filter(Boolean) : [];
 
-function normalizeChunkSummaryResponse(
-  chunk: StoryMapChunk,
-  rawText: string
-): StoryMapChunkSummary {
+function normalizeChunkSummaryResponse(chunk: StoryMapChunk, rawText: string): StoryMapChunkSummary {
   const parsed = parseStrictJsonObject(rawText);
   if (!parsed) {
     const fallback = rawText.trim();
@@ -1881,20 +1658,14 @@ function normalizeChunkSummaryResponse(
     : typeof parsed.events === 'string' && parsed.events.trim()
       ? [parsed.events.trim()]
       : normalizeStringArray(parsed.keyEvents);
-  const summaryText =
-    typeof parsed.summary === 'string' && parsed.summary.trim()
-      ? parsed.summary.trim()
-      : eventsList.join('；') || rawText.trim();
+  const summaryText = pickStr(parsed, 'summary') || eventsList.join('；') || rawText.trim();
   const activeCharacters = Array.from(
-    new Set([
-      ...normalizeStringArray(parsed.activeCharacters),
-      ...normalizeStringArray(parsed.charactersPresent),
-    ])
+    new Set([...normalizeStringArray(parsed.activeCharacters), ...normalizeStringArray(parsed.charactersPresent)])
   );
   const branchOrTwistHints = normalizeStringArray(parsed.branchOrTwistHints);
-  const entryState = typeof parsed.entryState === 'string' ? parsed.entryState.trim() : '';
-  const exitState = typeof parsed.exitState === 'string' ? parsed.exitState.trim() : '';
-  const branchHint = typeof parsed.branchHint === 'string' ? parsed.branchHint.trim() : '';
+  const entryState = pickStr(parsed, 'entryState');
+  const exitState = pickStr(parsed, 'exitState');
+  const branchHint = pickStr(parsed, 'branchHint');
 
   return {
     chunkId: chunk.chunkId,
@@ -1906,9 +1677,7 @@ function normalizeChunkSummaryResponse(
     ...(eventsList.length > 0 ? { events: eventsList, keyEvents: eventsList } : {}),
     ...(entryState ? { entryState } : {}),
     ...(exitState ? { exitState } : {}),
-    ...(activeCharacters.length > 0
-      ? { activeCharacters, charactersPresent: activeCharacters }
-      : {}),
+    ...(activeCharacters.length > 0 ? { activeCharacters, charactersPresent: activeCharacters } : {}),
     ...(parsed.characterMoments !== undefined ? { characterMoments: parsed.characterMoments } : {}),
     ...(parsed.addressingCues !== undefined ? { addressingCues: parsed.addressingCues } : {}),
     ...(parsed.speechCues !== undefined ? { speechCues: parsed.speechCues } : {}),
@@ -1919,21 +1688,18 @@ function normalizeChunkSummaryResponse(
 }
 
 function buildSkeletonView(summary: StoryMapChunkSummary): Record<string, unknown> {
-  const out: Record<string, unknown> = {
+  const chars = summary.activeCharacters?.length ? summary.activeCharacters : summary.charactersPresent ?? [];
+  return {
     id: summary.chunkId,
     file: summary.file,
     ...(summary.scenes?.length ? { scenes: summary.scenes } : {}),
     summary: summarizeChunkText(summary),
+    ...(summary.entryState ? { entryState: summary.entryState } : {}),
+    ...(summary.exitState ? { exitState: summary.exitState } : {}),
+    ...(chars.length > 0 ? { activeCharacters: chars } : {}),
+    ...(summary.branchOrTwistHints?.length ? { branchOrTwistHints: summary.branchOrTwistHints } : {}),
+    ...(summary.branchHint ? { branchHint: summary.branchHint } : {}),
   };
-  if (summary.entryState) out.entryState = summary.entryState;
-  if (summary.exitState) out.exitState = summary.exitState;
-  const chars = summary.activeCharacters?.length
-    ? summary.activeCharacters
-    : summary.charactersPresent ?? [];
-  if (chars.length > 0) out.activeCharacters = chars;
-  if (summary.branchOrTwistHints?.length) out.branchOrTwistHints = summary.branchOrTwistHints;
-  if (summary.branchHint) out.branchHint = summary.branchHint;
-  return out;
 }
 
 function expandChunkIds(
@@ -1941,15 +1707,12 @@ function expandChunkIds(
   arcToChunkIds: ReadonlyMap<string, string[]>,
   validChunkIds: ReadonlySet<string>
 ): string[] {
-  const list = normalizeStringArray(rawIds);
   const out: string[] = [];
   const seen = new Set<string>();
   const addId = (id: string) => {
     const expanded = arcToChunkIds.get(id);
-    if (expanded && expanded.length > 0) {
-      for (const child of expanded) {
-        addId(child);
-      }
+    if (expanded?.length) {
+      for (const child of expanded) addId(child);
       return;
     }
     if (!seen.has(id) && (validChunkIds.size === 0 || validChunkIds.has(id))) {
@@ -1957,9 +1720,7 @@ function expandChunkIds(
       out.push(id);
     }
   };
-  for (const id of list) {
-    addId(id);
-  }
+  for (const id of normalizeStringArray(rawIds)) addId(id);
   return out;
 }
 
@@ -1968,36 +1729,26 @@ function normalizeStoryTreeResponse(
   orderedSummaries: readonly StoryMapChunkSummary[],
   arcToChunkIds: ReadonlyMap<string, string[]>
 ): NonNullable<StoryTreeFile['tree']> {
-  const chunkById = new Map<string, StoryMapChunkSummary>();
-  const validChunkIds = new Set<string>();
-  for (const s of orderedSummaries) {
-    chunkById.set(s.chunkId, s);
-    validChunkIds.add(s.chunkId);
-  }
+  const chunkById = new Map(orderedSummaries.map((s) => [s.chunkId, s]));
+  const validChunkIds = new Set(chunkById.keys());
 
   const parsed = parseStrictJsonObject(rawText);
   const rawBranches: Record<string, any>[] = [];
-  let rootBranch = 'common';
+  let rootBranch = pickStr(parsed, 'rootBranch') || 'common';
 
-  if (parsed) {
-    if (typeof parsed.rootBranch === 'string' && parsed.rootBranch.trim()) {
-      rootBranch = parsed.rootBranch.trim();
-    }
-    if (parsed.common && typeof parsed.common === 'object' && !Array.isArray(parsed.common)) {
-      const commonObj = parsed.common as Record<string, any>;
-      rawBranches.push({
-        branchId: typeof commonObj.branchId === 'string' && commonObj.branchId.trim() ? commonObj.branchId.trim() : rootBranch,
-        name: typeof commonObj.name === 'string' && commonObj.name.trim() ? commonObj.name.trim() : '共通线',
-        parentBranchId: null,
-        ...commonObj,
-      });
-    }
-    if (Array.isArray(parsed.branches)) {
-      for (const b of parsed.branches) {
-        if (b && typeof b === 'object' && !Array.isArray(b)) {
-          rawBranches.push(b as Record<string, any>);
-        }
-      }
+  const commonObj = asObj(parsed?.common);
+  if (commonObj) {
+    rawBranches.push({
+      branchId: pickStr(commonObj, 'branchId') || rootBranch,
+      name: pickStr(commonObj, 'name') || '共通线',
+      parentBranchId: null,
+      ...commonObj,
+    });
+  }
+  if (Array.isArray(parsed?.branches)) {
+    for (const b of parsed.branches) {
+      const obj = asObj(b);
+      if (obj) rawBranches.push(obj);
     }
   }
 
@@ -2006,67 +1757,39 @@ function normalizeStoryTreeResponse(
 
   for (let i = 0; i < rawBranches.length; i++) {
     const rb = rawBranches[i];
-    const branchId =
-      typeof rb.branchId === 'string' && rb.branchId.trim()
-        ? rb.branchId.trim()
-        : typeof rb.id === 'string' && rb.id.trim()
-          ? rb.id.trim()
-          : i === 0
-            ? rootBranch
-            : `branch_${i}`;
+    const branchId = pickStr(rb, 'branchId', 'id') || (i === 0 ? rootBranch : `branch_${i}`);
     if (seenBranchIds.has(branchId)) continue;
     seenBranchIds.add(branchId);
 
-    const name =
-      typeof rb.name === 'string' && rb.name.trim()
-        ? rb.name.trim()
-        : branchId === rootBranch
-          ? '共通线'
-          : branchId;
-
+    const name = pickStr(rb, 'name') || (branchId === rootBranch ? '共通线' : branchId);
     const nodes: StoryTreeNode[] = [];
     const branchChunkIds = new Set<string>(expandChunkIds(rb.chunkIds, arcToChunkIds, validChunkIds));
     const branchFiles = new Set<string>(normalizeStringArray(rb.files));
 
     if (Array.isArray(rb.nodes)) {
       for (let nIdx = 0; nIdx < rb.nodes.length; nIdx++) {
-        const rn = rb.nodes[nIdx];
-        if (!rn || typeof rn !== 'object') continue;
-        const nodeId =
-          typeof rn.nodeId === 'string' && rn.nodeId.trim()
-            ? rn.nodeId.trim()
-            : typeof rn.id === 'string' && rn.id.trim()
-              ? rn.id.trim()
-              : `${branchId}_node_${nIdx + 1}`;
+        const rn = asObj(rb.nodes[nIdx]);
+        if (!rn) continue;
+        const nodeId = pickStr(rn, 'nodeId', 'id') || `${branchId}_node_${nIdx + 1}`;
         const nChunkIds = expandChunkIds(rn.chunkIds, arcToChunkIds, validChunkIds);
         const nFiles = new Set<string>(normalizeStringArray(rn.files));
         const nScenes = new Set<string>(normalizeStringArray(rn.scenes));
         for (const cid of nChunkIds) {
           branchChunkIds.add(cid);
           const ch = chunkById.get(cid);
-          if (ch) {
-            if (ch.file) {
-              nFiles.add(ch.file);
-              branchFiles.add(ch.file);
-            }
-            for (const sc of ch.scenes ?? []) {
-              if (sc) nScenes.add(sc);
-            }
+          if (ch?.file) {
+            nFiles.add(ch.file);
+            branchFiles.add(ch.file);
           }
+          for (const sc of ch?.scenes ?? []) if (sc) nScenes.add(sc);
         }
         const nSummary =
-          typeof rn.summary === 'string' && rn.summary.trim()
-            ? rn.summary.trim()
-            : nChunkIds
-                .map((cid) => {
-                  const ch = chunkById.get(cid);
-                  return ch ? summarizeChunkText(ch) : '';
-                })
-                .filter(Boolean)
-                .join(' ');
+          pickStr(rn, 'summary') ||
+          nChunkIds.map((cid) => (chunkById.get(cid) ? summarizeChunkText(chunkById.get(cid)!) : '')).filter(Boolean).join(' ');
+        const title = pickStr(rn, 'title');
         nodes.push({
           nodeId,
-          ...(typeof rn.title === 'string' && rn.title.trim() ? { title: rn.title.trim() } : {}),
+          ...(title ? { title } : {}),
           summary: nSummary,
           chunkIds: nChunkIds,
           ...(nFiles.size > 0 ? { files: Array.from(nFiles) } : {}),
@@ -2080,34 +1803,27 @@ function normalizeStoryTreeResponse(
       if (ch?.file) branchFiles.add(ch.file);
     }
 
+    const rawForkChunk = pickStr(rb, 'forkAfterChunkId');
     let forkAfterChunkId: string | null | undefined;
-    if (typeof rb.forkAfterChunkId === 'string' && rb.forkAfterChunkId.trim()) {
-      const expanded = expandChunkIds([rb.forkAfterChunkId.trim()], arcToChunkIds, validChunkIds);
-      forkAfterChunkId = expanded.length > 0 ? expanded[expanded.length - 1] : rb.forkAfterChunkId.trim();
+    if (rawForkChunk) {
+      const expanded = expandChunkIds([rawForkChunk], arcToChunkIds, validChunkIds);
+      forkAfterChunkId = expanded.length > 0 ? expanded[expanded.length - 1] : rawForkChunk;
     } else if (rb.forkAfterChunkId === null) {
       forkAfterChunkId = null;
     }
 
     const parentBranchId =
-      branchId === rootBranch
-        ? null
-        : typeof rb.parentBranchId === 'string' && rb.parentBranchId.trim()
-          ? rb.parentBranchId.trim()
-          : rb.parentBranchId === null
-            ? null
-            : rootBranch;
+      branchId === rootBranch ? null : pickStr(rb, 'parentBranchId') ?? (rb.parentBranchId === null ? null : rootBranch);
+    const forkAfterNodeId = pickStr(rb, 'forkAfterNodeId') ?? (rb.forkAfterNodeId === null ? null : undefined);
+    const summary = pickStr(rb, 'summary');
 
     branches.push({
       branchId,
       name,
       parentBranchId,
       ...(forkAfterChunkId !== undefined ? { forkAfterChunkId } : {}),
-      ...(typeof rb.forkAfterNodeId === 'string' && rb.forkAfterNodeId.trim()
-        ? { forkAfterNodeId: rb.forkAfterNodeId.trim() }
-        : rb.forkAfterNodeId === null
-          ? { forkAfterNodeId: null }
-          : {}),
-      ...(typeof rb.summary === 'string' && rb.summary.trim() ? { summary: rb.summary.trim() } : {}),
+      ...(forkAfterNodeId !== undefined ? { forkAfterNodeId } : {}),
+      ...(summary ? { summary } : {}),
       chunkIds: Array.from(branchChunkIds),
       ...(branchFiles.size > 0 ? { files: Array.from(branchFiles) } : {}),
       ...(nodes.length > 0 ? { nodes } : {}),
@@ -2115,14 +1831,12 @@ function normalizeStoryTreeResponse(
   }
 
   if (branches.length === 0) {
-    const allChunkIds = orderedSummaries.map((s) => s.chunkId);
-    const allFiles = Array.from(new Set(orderedSummaries.map((s) => s.file).filter(Boolean)));
     branches.push({
       branchId: 'common',
       name: '共通线',
       parentBranchId: null,
-      chunkIds: allChunkIds,
-      files: allFiles,
+      chunkIds: orderedSummaries.map((s) => s.chunkId),
+      files: Array.from(new Set(orderedSummaries.map((s) => s.file).filter(Boolean))),
       nodes: orderedSummaries.map((s) => ({
         nodeId: s.chunkId,
         summary: summarizeChunkText(s),
@@ -2143,16 +1857,7 @@ function normalizeStoryTreeResponse(
 function extractRawPersonaPayload(rawText: string): Record<string, unknown> {
   const parsed = parseStrictJsonObject(rawText);
   if (!parsed) return {};
-  if (parsed.personas && typeof parsed.personas === 'object' && !Array.isArray(parsed.personas)) {
-    return parsed.personas as Record<string, unknown>;
-  }
-  if (parsed.persona && typeof parsed.persona === 'object' && !Array.isArray(parsed.persona)) {
-    return parsed.persona as Record<string, unknown>;
-  }
-  if (parsed.characters && typeof parsed.characters === 'object' && !Array.isArray(parsed.characters)) {
-    return parsed.characters as Record<string, unknown>;
-  }
-  return parsed;
+  return asObj(parsed.personas) ?? asObj(parsed.persona) ?? asObj(parsed.characters) ?? parsed;
 }
 
 function mergeBranchPersonaDelta(
@@ -2160,29 +1865,23 @@ function mergeBranchPersonaDelta(
   branchId: string,
   delta: Record<string, unknown>
 ): void {
+  const tagBranchEntries = (arr: unknown): any[] =>
+    Array.isArray(arr)
+      ? arr
+          .map(asObj)
+          .filter((o): o is Record<string, any> => Boolean(o))
+          .map((obj) => ({ ...obj, branch: pickStr(obj, 'branch') || branchId }))
+      : [];
+
   for (const [charName, rawVal] of Object.entries(delta)) {
     const key = charName.trim();
-    if (!key || !rawVal || typeof rawVal !== 'object' || Array.isArray(rawVal)) continue;
-    const patch = rawVal as Record<string, any>;
-    const existingRaw = target[key];
-
-    const tagBranchEntries = (arr: unknown): any[] => {
-      if (!Array.isArray(arr)) return [];
-      return arr
-        .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
-        .map((item) => {
-          const obj = item as Record<string, any>;
-          return {
-            ...obj,
-            branch: typeof obj.branch === 'string' && obj.branch.trim() ? obj.branch.trim() : branchId,
-          };
-        });
-    };
+    const patch = asObj(rawVal);
+    if (!key || !patch) continue;
 
     const nextStages = tagBranchEntries(patch.stages);
     const nextTwists = tagBranchEntries(patch.twists);
-
-    if (!existingRaw || typeof existingRaw !== 'object' || Array.isArray(existingRaw)) {
+    const baseObj = asObj(target[key]);
+    if (!baseObj) {
       target[key] = {
         ...patch,
         ...(nextStages.length > 0 ? { stages: nextStages } : {}),
@@ -2191,29 +1890,18 @@ function mergeBranchPersonaDelta(
       continue;
     }
 
-    const baseObj = existingRaw as Record<string, any>;
-    const mergedStages = [...(Array.isArray(baseObj.stages) ? baseObj.stages : []), ...nextStages];
-    const mergedTwists = [...(Array.isArray(baseObj.twists) ? baseObj.twists : []), ...nextTwists];
-    const mergedAddressMap =
-      patch.addressMap && typeof patch.addressMap === 'object' && !Array.isArray(patch.addressMap)
-        ? {
-            ...(baseObj.addressMap && typeof baseObj.addressMap === 'object' ? baseObj.addressMap : {}),
-            ...patch.addressMap,
-          }
-        : baseObj.addressMap;
+    const patchAddr = asObj(patch.addressMap);
+    const mergedAddressMap = patchAddr ? { ...(asObj(baseObj.addressMap) ?? {}), ...patchAddr } : baseObj.addressMap;
     const mergedSamples = Array.from(
-      new Set([
-        ...normalizeStringArray(baseObj.sampleLines),
-        ...normalizeStringArray(patch.sampleLines),
-      ])
+      new Set([...normalizeStringArray(baseObj.sampleLines), ...normalizeStringArray(patch.sampleLines)])
     ).slice(0, 4);
 
     target[key] = {
       ...baseObj,
       ...(mergedAddressMap ? { addressMap: mergedAddressMap } : {}),
       ...(mergedSamples.length > 0 ? { sampleLines: mergedSamples } : {}),
-      stages: mergedStages,
-      twists: mergedTwists,
+      stages: [...(Array.isArray(baseObj.stages) ? baseObj.stages : []), ...nextStages],
+      twists: [...(Array.isArray(baseObj.twists) ? baseObj.twists : []), ...nextTwists],
     };
   }
 }
@@ -2223,17 +1911,16 @@ export async function runBuildPersona(
   params: BuildPersonaParams = {}
 ): Promise<BuildPersonaSummary> {
   const startedAt = Date.now();
-  const { cwd, subagentManager } = deps;
-  const usage = emptyUsage();
+  const { cwd } = deps;
+  const usage = createEmptySubagentUsage();
   const subagentTaskIds: string[] = [];
+  const tracking: SubagentCallTracking = { usage, taskIds: subagentTaskIds };
 
   const wsPaths = resolveWorkspacePaths(cwd);
   // Source-only hard isolation: ONLY read .papercup/data/build/scenario.jsonl (NEVER results/ or work/out/)
   const scenarioBuildFile = wsPaths.buildTrackFile('scenario');
   if (!fs.existsSync(scenarioBuildFile) || isSymlinkPath(scenarioBuildFile)) {
-    throw new Error(
-      `Missing source track ${scenarioBuildFile}. Run vn_classify or vn_adapter_run(action="extract") first.`
-    );
+    throw new Error(`Missing source track ${scenarioBuildFile}. Run vn_classify or vn_adapter_run(action="extract") first.`);
   }
 
   const rawScenarioRows = readJsonlRecords(scenarioBuildFile);
@@ -2257,29 +1944,13 @@ export async function runBuildPersona(
     qaFallbackModel
   );
   const storyAnalystThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'story-analyst');
-  const sceneSummarizerThinkingOverride = resolveRoleThinkingOverride(
-    subagentModelsCfg,
-    'scene-summarizer'
-  );
+  const sceneSummarizerThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'scene-summarizer');
   const modelLabel = formatModelLabel(storyAnalystModel);
 
-  const maxChunkLines = Math.max(
-    1,
-    Math.min(500, Math.floor(params.maxChunkLines ?? qaEnhanceCfg.maxMapChunkLines))
-  );
+  const maxChunkLines = Math.max(1, Math.min(500, Math.floor(params.maxChunkLines ?? qaEnhanceCfg.maxMapChunkLines)));
+  const planConfig = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile)?.config;
+  const concurrency = resolveCloudConcurrency(planConfig, params.concurrency);
 
-  const planData = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile);
-  const rawPlanConcurrency = Number(planData?.config?.concurrency);
-  const fallbackConcurrency =
-    Number.isFinite(rawPlanConcurrency) && rawPlanConcurrency > 0
-      ? rawPlanConcurrency
-      : DEFAULT_CLOUD_CONCURRENCY;
-  const concurrency = Math.max(
-    1,
-    Math.min(MAX_CLOUD_CONCURRENCY, Math.floor(params.concurrency ?? fallbackConcurrency))
-  );
-
-  // partitionScenarioForStoryMap projects ONLY { id, file, line, scene, speaker, source } (no target!)
   const chunks = partitionScenarioForStoryMap(rawScenarioRows, {
     maxLines: maxChunkLines,
     ...(params.maxSourceTokens !== undefined ? { maxSourceTokens: params.maxSourceTokens } : {}),
@@ -2287,19 +1958,9 @@ export async function runBuildPersona(
   });
   const projectedRows = chunks.flatMap((c) => c.rows);
   const speakerStats = computeSpeakerStats(
-    projectedRows.map((r) => ({
-      id: r.id,
-      file: r.file,
-      line: r.line,
-      scene: r.scene,
-      speaker: r.speaker,
-      source: r.source,
-    }))
+    projectedRows.map(({ id, file, line, scene, speaker, source }) => ({ id, file, line, scene, speaker, source }))
   );
-  const sortedFiles = Array.from(new Set(chunks.map((c) => c.file).filter(Boolean))).sort(
-    compareNaturalStrings
-  );
-
+  const sortedFiles = Array.from(new Set(chunks.map((c) => c.file).filter(Boolean))).sort(compareNaturalStrings);
   const loc = loadLocalizationContext(cwd, undefined, undefined, deps.homeDir);
 
   const existingTree = params.force ? null : readStoryTreeFile(cwd);
@@ -2314,30 +1975,46 @@ export async function runBuildPersona(
         ...(existingTree.tree ? { tree: existingTree.tree } : {}),
         updatedAt: existingTree.updatedAt || new Date().toISOString(),
       }
-    : {
-        schema: 1,
-        worldPrimer: '',
-        initialTiers: {},
-        chunks: {},
-        updatedAt: new Date().toISOString(),
-      };
+    : { schema: 1, worldPrimer: '', initialTiers: {}, chunks: {}, updatedAt: new Date().toISOString() };
 
-  const makeEarlyReturn = (overrides: Partial<BuildPersonaSummary>): BuildPersonaSummary => ({
+  const runStoryAnalyst = (prompt: string, opts?: { thinkingLevel?: ThinkingLevel; signal?: AbortSignal }) =>
+    runTrackedSubagent(deps, tracking, {
+      role: 'story-analyst',
+      prompt,
+      model: storyAnalystModel,
+      thinkingLevel: opts?.thinkingLevel ?? storyAnalystThinkingOverride,
+      signal: opts?.signal ?? deps.signal,
+      usageKind: 'subagent:story-analyst',
+    });
+
+  let stage0Cached = false;
+  let stage1ReusedChunks = 0;
+  let stage1ProcessedChunks = 0;
+  let stage1FailedChunks = 0;
+  let stage1PendingChunks = chunks.length;
+  let stage2Cached: boolean | undefined;
+  let stage2HierarchicalFold = false;
+  let stage2FoldRounds = 0;
+  let stage3MultiPass = false;
+  let stage3CharacterCount = 0;
+
+  const buildSummary = (overrides: Partial<BuildPersonaSummary> = {}): BuildPersonaSummary => ({
     ok: false,
     storyTreePath: WORKSPACE_STORY_TREE_REL,
     personaPath: WORKSPACE_PERSONA_REL,
     totalSourceRows: projectedRows.length,
     totalChunks: chunks.length,
-    stage0Cached: false,
-    stage1ReusedChunks: 0,
-    stage1ProcessedChunks: 0,
-    stage1FailedChunks: 0,
-    stage1PendingChunks: chunks.length,
-    stage2HierarchicalFold: false,
-    stage2FoldRounds: 0,
+    stage0Cached,
+    stage1ReusedChunks,
+    stage1ProcessedChunks,
+    stage1FailedChunks,
+    stage1PendingChunks,
+    ...(stage2Cached !== undefined ? { stage2Cached } : {}),
+    stage2HierarchicalFold,
+    stage2FoldRounds,
     stage2BranchCount: storyTree.tree?.branches?.length ?? 0,
-    stage3CharacterCount: 0,
-    stage3MultiPass: false,
+    stage3CharacterCount,
+    stage3MultiPass,
     ...(modelLabel ? { model: modelLabel } : {}),
     durationMs: Date.now() - startedAt,
     usage,
@@ -2345,9 +2022,29 @@ export async function runBuildPersona(
     ...overrides,
   });
 
-  // -------------------------------------------------------------------------
-  // Stage 0: World Primer & initial character tier hints (single story-analyst)
-  // -------------------------------------------------------------------------
+  const makeErrorEarlyReturn = (err: any, label: string): BuildPersonaSummary => {
+    const cls = classifyTrackedError(err, deps);
+    return buildSummary({
+      interrupted: true,
+      interruptKind: deps.signal?.aborted ? 'aborted' : cls.kind,
+      interruptReason: `${label}: ${cls.safeErr}`,
+      resumable: true,
+    });
+  };
+
+  const formatSpeakerStatsJson = (limit: number) =>
+    JSON.stringify(
+      speakerStats.slice(0, limit).map((s) => ({
+        speaker: s.speaker,
+        lineCount: s.lineCount,
+        fileCount: s.fileCount,
+        samples: s.sampleOpeningLines,
+      })),
+      null,
+      2
+    );
+
+  // Stage 0: World Primer & initial character tier hints
   const openingRows = projectedRows.slice(0, 200);
   const stage0Digest = sha256Text(
     JSON.stringify({
@@ -2359,34 +2056,23 @@ export async function runBuildPersona(
     })
   );
 
-  let stage0Cached = false;
   if (!params.force && storyTree.worldPrimer.trim() && storyTree.stage0Digest === stage0Digest) {
     stage0Cached = true;
   } else {
     if (deps.signal?.aborted) {
-      return makeEarlyReturn({
+      return buildSummary({
         interrupted: true,
         interruptKind: 'aborted',
         interruptReason: 'Build persona aborted before Stage 0.',
         resumable: true,
       });
     }
-    const speakerStatsText = JSON.stringify(
-      speakerStats.slice(0, 50).map((s) => ({
-        speaker: s.speaker,
-        lineCount: s.lineCount,
-        fileCount: s.fileCount,
-        samples: s.sampleOpeningLines,
-      })),
-      null,
-      2
-    );
     const stage0Prompt = [
       'TASK: STAGE_0_WORLD_PRIMER',
-      loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
-      loc.glossaryText ? `<glossary>\n${loc.glossaryText}\n</glossary>` : '',
+      xmlBlock('character_roster', loc.characterRosterText),
+      xmlBlock('glossary', loc.glossaryText),
       `<script_files count="${sortedFiles.length}">\n${sortedFiles.slice(0, 200).join('\n')}\n</script_files>`,
-      `<speaker_stats>\n${speakerStatsText}\n</speaker_stats>`,
+      xmlBlock('speaker_stats', formatSpeakerStatsJson(50)),
       `<opening_source_lines count="${openingRows.length}">\n${formatSourceRowsJsonl(openingRows)}\n</opening_source_lines>`,
       'Produce STRICT JSON ONLY: {"worldPrimer": "150-350 Chinese chars summarizing world setting, premise, protagonist role, and key factions/locations", "initialTiers": {"<characterName>": "main" | "supporting" | "minor"}}.',
     ]
@@ -2394,74 +2080,31 @@ export async function runBuildPersona(
       .join('\n\n');
 
     try {
-      const res = await subagentManager.runSubagentWithMetrics('story-analyst', stage0Prompt, {
-        cwd,
-        model: storyAnalystModel,
-        modelRuntime: deps.modelRuntime,
-        resolveModelById: deps.resolveModelById,
-        ...(storyAnalystThinkingOverride ? { thinkingLevel: storyAnalystThinkingOverride } : {}),
-        signal: deps.signal,
-        sessionId: deps.sessionId,
-        parentCallId: deps.parentCallId,
-        recordDiagnostics: deps.recordDiagnostics,
-        getKnownSecrets: deps.getKnownSecrets,
-        onDelta: (d) => deps.onDelta?.('story-analyst', d),
-        onTaskUpdated: deps.onTaskUpdated,
-        usageKind: 'subagent:story-analyst',
-      });
-      subagentTaskIds.push(res.taskId);
-      addUsage(usage, res.metrics.usage);
+      const res = await runStoryAnalyst(stage0Prompt);
       const parsed = parseStrictJsonObject(res.text);
-      const primer =
-        typeof parsed?.worldPrimer === 'string' && parsed.worldPrimer.trim()
-          ? parsed.worldPrimer.trim()
-          : typeof parsed?.world_primer === 'string' && parsed.world_primer.trim()
-            ? parsed.world_primer.trim()
-            : res.text.trim();
-      const rawTiers =
-        parsed?.initialTiers && typeof parsed.initialTiers === 'object' && !Array.isArray(parsed.initialTiers)
-          ? (parsed.initialTiers as Record<string, unknown>)
-          : parsed?.initial_tiers && typeof parsed.initial_tiers === 'object' && !Array.isArray(parsed.initial_tiers)
-            ? (parsed.initial_tiers as Record<string, unknown>)
-            : {};
+      const rawTiers = asObj(parsed?.initialTiers) ?? asObj(parsed?.initial_tiers) ?? {};
       const tiers: Record<string, CharacterRoleTier> = {};
       for (const [k, v] of Object.entries(rawTiers)) {
         const tier = normalizeRoleTierValue(v);
         if (k.trim() && tier) tiers[k.trim()] = tier;
       }
-      storyTree.worldPrimer = primer;
+      storyTree.worldPrimer = pickStr(parsed, 'worldPrimer', 'world_primer') || res.text.trim();
       storyTree.initialTiers = tiers;
       storyTree.stage0Digest = stage0Digest;
       storyTree.updatedAt = new Date().toISOString();
       writeStoryTreeFile(cwd, storyTree);
     } catch (err: any) {
-      if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-      addUsage(usage, err?.metrics?.usage);
-      const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-      const cls = classifySubagentError(
-        safeErr,
-        Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
-      );
-      return makeEarlyReturn({
-        interrupted: true,
-        interruptKind: deps.signal?.aborted ? 'aborted' : cls.kind,
-        interruptReason: `Stage 0 failed: ${safeErr}`,
-        resumable: true,
-      });
+      return makeErrorEarlyReturn(err, 'Stage 0 failed');
     }
   }
 
-  // -------------------------------------------------------------------------
   // Stage 1: Concurrent scene-summarizer pool with fixed prefix & resume cache
-  // -------------------------------------------------------------------------
-  const tierLines = Object.entries(storyTree.initialTiers)
-    .map(([name, tier]) => `${name}: ${tier}`)
-    .join('\n');
+  const tierLines = Object.entries(storyTree.initialTiers).map(([name, tier]) => `${name}: ${tier}`).join('\n');
   const fixedStage1Prefix = [
-    `<world_primer>\n${storyTree.worldPrimer || '(empty)'}\n</world_primer>`,
-    tierLines ? `<initial_character_tiers>\n${tierLines}\n</initial_character_tiers>` : '',
-    loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
-    loc.glossaryText ? `<glossary>\n${loc.glossaryText}\n</glossary>` : '',
+    xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
+    xmlBlock('initial_character_tiers', tierLines),
+    xmlBlock('character_roster', loc.characterRosterText),
+    xmlBlock('glossary', loc.glossaryText),
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -2476,7 +2119,6 @@ export async function runBuildPersona(
   }
 
   const todoChunks: StoryMapChunk[] = [];
-  let stage1ReusedChunks = 0;
   for (const chunk of chunks) {
     const cached = storyTree.chunks[chunk.chunkId];
     if (!params.force && cached && cached.contentHash === chunk.contentHash && hasUsableChunkSummary(cached)) {
@@ -2493,117 +2135,70 @@ export async function runBuildPersona(
   let treeWriteLock = Promise.resolve();
   const enqueuePersistTree = () => {
     storyTree.updatedAt = new Date().toISOString();
-    const snapshot: StoryTreeFile = {
-      ...storyTree,
-      chunks: { ...storyTree.chunks },
-      initialTiers: { ...storyTree.initialTiers },
-    };
+    const snapshot: StoryTreeFile = { ...storyTree, chunks: { ...storyTree.chunks }, initialTiers: { ...storyTree.initialTiers } };
     treeWriteLock = treeWriteLock.then(() => {
       writeStoryTreeFile(cwd, snapshot);
     });
     return treeWriteLock;
   };
+  if (prunedOldChunks) void enqueuePersistTree();
 
-  if (prunedOldChunks) {
-    void enqueuePersistTree();
-  }
-
-  let stage1ProcessedChunks = 0;
-  let stage1FailedChunks = 0;
-  let chunkCursor = 0;
-  const stage1Tracker = createPoolInterruptTracker(deps.signal);
-
-  const runStage1Worker = async () => {
-    while (true) {
-      if (deps.signal?.aborted) {
-        stage1Tracker.trigger('aborted', 'Build persona Stage 1 aborted.');
-        break;
-      }
-      if (stage1Tracker.isAborted()) break;
-      const idx = chunkCursor++;
-      if (idx >= todoChunks.length) break;
-      const chunk = todoChunks[idx];
-
-      const overlapBlock =
-        chunk.prevOverlap.length > 0
-          ? `<prev_overlap note="context only, do not re-summarize">\n${formatSourceRowsJsonl(chunk.prevOverlap)}\n</prev_overlap>`
-          : '';
-      const chunkPrompt = [
-        fixedStage1Prefix,
-        overlapBlock,
-        `<source_chunk id="${chunk.chunkId}" file="${chunk.file}" scenes="${chunk.scenes.join(',')}" lines="${chunk.lineRange[0]}-${chunk.lineRange[1]}">\n${formatSourceRowsJsonl(chunk.rows)}\n</source_chunk>`,
-        'Summarize this read-only source chunk as STRICT JSON ONLY: {"events": [...], "entryState": "...", "exitState": "...", "activeCharacters": [...], "characterMoments": [...], "addressingCues": [...], "speechCues": [...], "branchOrTwistHints": [...]}.',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      try {
-        const res = await subagentManager.runSubagentWithMetrics('scene-summarizer', chunkPrompt, {
-          cwd,
-          model: sceneSummarizerModel,
-          modelRuntime: deps.modelRuntime,
-          resolveModelById: deps.resolveModelById,
-          ...(sceneSummarizerThinkingOverride ? { thinkingLevel: sceneSummarizerThinkingOverride } : {}),
-          signal: stage1Tracker.signal,
-          sessionId: deps.sessionId,
-          parentCallId: deps.parentCallId,
-          recordDiagnostics: deps.recordDiagnostics,
-          getKnownSecrets: deps.getKnownSecrets,
-          onDelta: (d) => deps.onDelta?.('scene-summarizer', d),
-          onTaskUpdated: deps.onTaskUpdated,
-          usageKind: 'subagent:scene-summarizer',
-        });
-        subagentTaskIds.push(res.taskId);
-        addUsage(usage, res.metrics.usage);
-        storyTree.chunks[chunk.chunkId] = normalizeChunkSummaryResponse(chunk, res.text);
-        stage1ProcessedChunks++;
-        void enqueuePersistTree();
-        deps.onBatchProgress?.({
-          type: 'build_persona',
-          completed: stage1ReusedChunks + stage1ProcessedChunks,
-          total: chunks.length,
-          status: 'stage1_map',
-          summary: `Story map ${stage1ReusedChunks + stage1ProcessedChunks}/${chunks.length}`,
-          timestamp: new Date().toISOString(),
-        });
-      } catch (err: any) {
-        if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-        addUsage(usage, err?.metrics?.usage);
-        const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-        const cls = classifySubagentError(
-          safeErr,
-          Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
-        );
-        stage1FailedChunks++;
-        if (deps.signal?.aborted || cls.fatalForPool) {
-          const kind: SubagentInterruptKind = deps.signal?.aborted ? 'aborted' : cls.kind;
-          stage1Tracker.trigger(kind, safeErr || 'Build persona Stage 1 interrupted.');
-          break;
+  const stage1Tracker = await (async () => {
+    try {
+      return await runConcurrentItems(
+        todoChunks,
+        concurrency,
+        deps.signal,
+        'Build persona Stage 1 aborted.',
+        async (chunk, _idx, tracker) => {
+          const chunkPrompt = [
+            fixedStage1Prefix,
+            chunk.prevOverlap.length > 0
+              ? `<prev_overlap note="context only, do not re-summarize">\n${formatSourceRowsJsonl(chunk.prevOverlap)}\n</prev_overlap>`
+              : '',
+            `<source_chunk id="${chunk.chunkId}" file="${chunk.file}" scenes="${chunk.scenes.join(',')}" lines="${chunk.lineRange[0]}-${chunk.lineRange[1]}">\n${formatSourceRowsJsonl(chunk.rows)}\n</source_chunk>`,
+            'Summarize this read-only source chunk as STRICT JSON ONLY: {"events": [...], "entryState": "...", "exitState": "...", "activeCharacters": [...], "characterMoments": [...], "addressingCues": [...], "speechCues": [...], "branchOrTwistHints": [...]}.',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
+          try {
+            const res = await runTrackedSubagent(deps, tracking, {
+              role: 'scene-summarizer',
+              prompt: chunkPrompt,
+              model: sceneSummarizerModel,
+              thinkingLevel: sceneSummarizerThinkingOverride,
+              signal: tracker.signal,
+              usageKind: 'subagent:scene-summarizer',
+            });
+            storyTree.chunks[chunk.chunkId] = normalizeChunkSummaryResponse(chunk, res.text);
+            stage1ProcessedChunks++;
+            void enqueuePersistTree();
+            deps.onBatchProgress?.({
+              type: 'build_persona',
+              completed: stage1ReusedChunks + stage1ProcessedChunks,
+              total: chunks.length,
+              status: 'stage1_map',
+              summary: `Story map ${stage1ReusedChunks + stage1ProcessedChunks}/${chunks.length}`,
+              timestamp: new Date().toISOString(),
+            });
+          } catch (err: any) {
+            const cls = classifyTrackedError(err, deps);
+            stage1FailedChunks++;
+            if (deps.signal?.aborted || cls.fatalForPool) {
+              tracker.trigger(deps.signal?.aborted ? 'aborted' : cls.kind, cls.safeErr || 'Build persona Stage 1 interrupted.');
+            }
+          }
         }
-      }
-    }
-  };
-
-  try {
-    if (todoChunks.length > 0) {
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, todoChunks.length) }, () => runStage1Worker())
       );
+    } finally {
+      await treeWriteLock;
     }
-  } finally {
-    stage1Tracker.cleanup();
-    await treeWriteLock;
-  }
+  })();
 
-  const stage1PendingChunks = Math.max(0, todoChunks.length - stage1ProcessedChunks);
+  stage1PendingChunks = Math.max(0, todoChunks.length - stage1ProcessedChunks);
   const stage1Interrupt = stage1Tracker.getInterrupt();
   if (stage1Interrupt || deps.signal?.aborted || stage1PendingChunks > 0 || stage1FailedChunks > 0) {
-    return makeEarlyReturn({
-      stage0Cached,
-      stage1ReusedChunks,
-      stage1ProcessedChunks,
-      stage1FailedChunks,
-      stage1PendingChunks,
+    return buildSummary({
       interrupted: Boolean(stage1Interrupt || deps.signal?.aborted),
       ...(stage1Interrupt || deps.signal?.aborted
         ? {
@@ -2619,9 +2214,7 @@ export async function runBuildPersona(
     .map((c) => storyTree.chunks[c.chunkId])
     .filter((s): s is StoryMapChunkSummary => Boolean(s));
 
-  // -------------------------------------------------------------------------
   // Stage 2: Story Tree (direct OR iterative hierarchical Arc Merge folding)
-  // -------------------------------------------------------------------------
   const foldOpts = {
     ...(params.maxDirectChunks !== undefined ? { maxDirectChunks: params.maxDirectChunks } : {}),
     ...(params.maxSkeletonTokens !== undefined ? { maxSkeletonTokens: params.maxSkeletonTokens } : {}),
@@ -2632,338 +2225,194 @@ export async function runBuildPersona(
   };
   const willFold = needsHierarchicalFold(orderedSummaries, foldOpts);
   const stage2Digest = sha256Text(
-    JSON.stringify({
-      stage0Digest,
-      chunks: orderedSummaries.map((s) => [s.chunkId, s.contentHash]),
-      willFold,
-      foldOpts,
-      bucketOpts,
-    })
+    JSON.stringify({ stage0Digest, chunks: orderedSummaries.map((s) => [s.chunkId, s.contentHash]), willFold, foldOpts, bucketOpts })
   );
   const existingTreeCoversAllChunks = (() => {
-    if (!storyTree.tree || !Array.isArray(storyTree.tree.branches) || storyTree.tree.branches.length === 0) {
-      return false;
-    }
+    if (!storyTree.tree?.branches?.length) return false;
     const covered = new Set<string>();
     for (const b of storyTree.tree.branches) {
       for (const cid of b.chunkIds ?? []) covered.add(cid);
-      for (const n of b.nodes ?? []) {
-        for (const cid of n.chunkIds ?? []) covered.add(cid);
-      }
+      for (const n of b.nodes ?? []) for (const cid of n.chunkIds ?? []) covered.add(cid);
     }
     return orderedSummaries.every((s) => covered.has(s.chunkId));
   })();
-  const hasExplicitFoldOverrides =
-    Object.keys(foldOpts).length > 0 || Object.keys(bucketOpts).length > 0;
   const legacyTreeCompatible =
     !storyTree.stage2Digest &&
     existingTreeCoversAllChunks &&
-    !hasExplicitFoldOverrides &&
-    (!willFold || (Array.isArray(storyTree.arcs) && storyTree.arcs.length > 0));
+    Object.keys(foldOpts).length === 0 &&
+    Object.keys(bucketOpts).length === 0 &&
+    (!willFold || Boolean(storyTree.arcs?.length));
 
-  let stage2Cached = false;
-  let stage2HierarchicalFold = false;
-  let stage2FoldRounds = 0;
-
-  if (
-    !params.force &&
-    storyTree.tree &&
-    Array.isArray(storyTree.tree.branches) &&
-    storyTree.tree.branches.length > 0 &&
-    (storyTree.stage2Digest === stage2Digest || legacyTreeCompatible)
-  ) {
+  stage2Cached = false;
+  if (!params.force && storyTree.tree?.branches?.length && (storyTree.stage2Digest === stage2Digest || legacyTreeCompatible)) {
     stage2Cached = true;
-    stage2HierarchicalFold = Boolean(storyTree.arcs && storyTree.arcs.length > 0);
+    stage2HierarchicalFold = Boolean(storyTree.arcs?.length);
     if (storyTree.stage2Digest !== stage2Digest) {
       storyTree.stage2Digest = stage2Digest;
       storyTree.updatedAt = new Date().toISOString();
       writeStoryTreeFile(cwd, storyTree);
     }
   } else {
-  let currentForTree: StoryMapChunkSummary[] = orderedSummaries;
-  const arcToChunkIds = new Map<string, string[]>();
-  let latestArcs: StoryArcNode[] = [];
+    let currentForTree: StoryMapChunkSummary[] = orderedSummaries;
+    const arcToChunkIds = new Map<string, string[]>();
 
-  if (needsHierarchicalFold(currentForTree, foldOpts)) {
-    stage2HierarchicalFold = true;
-    while (needsHierarchicalFold(currentForTree, foldOpts) && stage2FoldRounds < 6) {
-      const buckets = bucketSummariesForFold(currentForTree, bucketOpts);
-      if (buckets.length === 0 || (stage2FoldRounds > 0 && buckets.length >= currentForTree.length)) {
-        break;
-      }
-      stage2FoldRounds++;
-      const roundNum = stage2FoldRounds;
-      const foldedResults: Array<{ arc: StoryArcNode; summary: StoryMapChunkSummary } | null> = new Array(
-        buckets.length
-      ).fill(null);
-      let bucketCursor = 0;
-      const foldTracker = createPoolInterruptTracker(deps.signal);
-      let foldFailed = 0;
+    if (needsHierarchicalFold(currentForTree, foldOpts)) {
+      stage2HierarchicalFold = true;
+      while (needsHierarchicalFold(currentForTree, foldOpts) && stage2FoldRounds < 6) {
+        const buckets = bucketSummariesForFold(currentForTree, bucketOpts);
+        if (buckets.length === 0 || (stage2FoldRounds > 0 && buckets.length >= currentForTree.length)) break;
+        const roundNum = ++stage2FoldRounds;
+        const foldedResults: Array<{ arc: StoryArcNode; summary: StoryMapChunkSummary } | null> = new Array(buckets.length).fill(null);
+        let foldFailed = 0;
 
-      const runFoldWorker = async () => {
-        while (true) {
-          if (deps.signal?.aborted) {
-            foldTracker.trigger('aborted', 'Build persona Stage 2 fold aborted.');
-            break;
-          }
-          if (foldTracker.isAborted()) break;
-          const bIdx = bucketCursor++;
-          if (bIdx >= buckets.length) break;
-          const bucket = buckets[bIdx];
-          const arcId = `arc_r${roundNum}_${String(bIdx + 1).padStart(4, '0')}`;
+        const foldTracker = await runConcurrentItems(
+          buckets,
+          concurrency,
+          deps.signal,
+          'Build persona Stage 2 fold aborted.',
+          async (bucket, bIdx, tracker) => {
+            const arcId = `arc_r${roundNum}_${String(bIdx + 1).padStart(4, '0')}`;
+            const foldPrompt = [
+              'TASK: STAGE_2_ARC_MERGE',
+              xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
+              xmlBlock('character_roster', loc.characterRosterText),
+              `<arc_bucket id="${arcId}" prefix="${bucket.prefix}" files="${bucket.files.join(',')}">\n${JSON.stringify(bucket.summaries.map(buildSkeletonView), null, 2)}\n</arc_bucket>`,
+              'Fold these sequential summaries into ONE deduplicated arc summary, accurately chaining entryState (from first item) -> exitState (from last item) and preserving branch/twist hints. Return STRICT JSON ONLY: {"title": "...", "summary": "...", "events": [...], "entryState": "...", "exitState": "...", "activeCharacters": [...], "branchHint": "...", "branchOrTwistHints": [...]}.',
+            ]
+              .filter(Boolean)
+              .join('\n\n');
 
-          const foldPrompt = [
-            'TASK: STAGE_2_ARC_MERGE',
-            `<world_primer>\n${storyTree.worldPrimer || '(empty)'}\n</world_primer>`,
-            loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
-            `<arc_bucket id="${arcId}" prefix="${bucket.prefix}" files="${bucket.files.join(',')}">\n${JSON.stringify(bucket.summaries.map(buildSkeletonView), null, 2)}\n</arc_bucket>`,
-            'Fold these sequential summaries into ONE deduplicated arc summary, accurately chaining entryState (from first item) -> exitState (from last item) and preserving branch/twist hints. Return STRICT JSON ONLY: {"title": "...", "summary": "...", "events": [...], "entryState": "...", "exitState": "...", "activeCharacters": [...], "branchHint": "...", "branchOrTwistHints": [...]}.',
-          ]
-            .filter(Boolean)
-            .join('\n\n');
+            try {
+              const res = await runStoryAnalyst(foldPrompt, { signal: tracker.signal });
+              const parsed = parseStrictJsonObject(res.text);
+              const memberChunkIds = expandChunkIds(bucket.summaries.map((s) => s.chunkId), arcToChunkIds, validChunkIds);
+              arcToChunkIds.set(arcId, memberChunkIds);
+              const mergedScenes = Array.from(new Set(bucket.summaries.flatMap((s) => s.scenes ?? []).filter(Boolean)));
+              const events = Array.isArray(parsed?.events)
+                ? normalizeStringArray(parsed.events)
+                : normalizeStringArray(parsed?.keyEvents);
+              const sumText = pickStr(parsed, 'summary') || events.join('；') || res.text.trim();
+              const entryState = pickStr(parsed, 'entryState') || bucket.summaries[0]?.entryState;
+              const exitState = pickStr(parsed, 'exitState') || bucket.summaries[bucket.summaries.length - 1]?.exitState;
+              const activeChars = Array.from(
+                new Set([...normalizeStringArray(parsed?.activeCharacters), ...normalizeStringArray(parsed?.charactersPresent)])
+              );
+              const twistHints = normalizeStringArray(parsed?.branchOrTwistHints);
+              const branchHint = pickStr(parsed, 'branchHint');
+              const title = pickStr(parsed, 'title') || arcId;
 
-          try {
-            const res = await subagentManager.runSubagentWithMetrics('story-analyst', foldPrompt, {
-              cwd,
-              model: storyAnalystModel,
-              modelRuntime: deps.modelRuntime,
-              resolveModelById: deps.resolveModelById,
-              ...(storyAnalystThinkingOverride ? { thinkingLevel: storyAnalystThinkingOverride } : {}),
-              signal: foldTracker.signal,
-              sessionId: deps.sessionId,
-              parentCallId: deps.parentCallId,
-              recordDiagnostics: deps.recordDiagnostics,
-              getKnownSecrets: deps.getKnownSecrets,
-              onDelta: (d) => deps.onDelta?.('story-analyst', d),
-              onTaskUpdated: deps.onTaskUpdated,
-              usageKind: 'subagent:story-analyst',
-            });
-            subagentTaskIds.push(res.taskId);
-            addUsage(usage, res.metrics.usage);
-            const parsed = parseStrictJsonObject(res.text);
-            const memberChunkIds = expandChunkIds(
-              bucket.summaries.map((s) => s.chunkId),
-              arcToChunkIds,
-              validChunkIds
-            );
-            arcToChunkIds.set(arcId, memberChunkIds);
-            const mergedScenes = Array.from(
-              new Set(bucket.summaries.flatMap((s) => s.scenes ?? []).filter(Boolean))
-            );
-            const events = Array.isArray(parsed?.events)
-              ? normalizeStringArray(parsed.events)
-              : normalizeStringArray(parsed?.keyEvents);
-            const sumText =
-              typeof parsed?.summary === 'string' && parsed.summary.trim()
-                ? parsed.summary.trim()
-                : events.join('；') || res.text.trim();
-            const entryState =
-              typeof parsed?.entryState === 'string' && parsed.entryState.trim()
-                ? parsed.entryState.trim()
-                : bucket.summaries[0]?.entryState;
-            const exitState =
-              typeof parsed?.exitState === 'string' && parsed.exitState.trim()
-                ? parsed.exitState.trim()
-                : bucket.summaries[bucket.summaries.length - 1]?.exitState;
-            const activeChars = Array.from(
-              new Set([
-                ...normalizeStringArray(parsed?.activeCharacters),
-                ...normalizeStringArray(parsed?.charactersPresent),
-              ])
-            );
-            const twistHints = normalizeStringArray(parsed?.branchOrTwistHints);
-            const branchHint =
-              typeof parsed?.branchHint === 'string' && parsed.branchHint.trim()
-                ? parsed.branchHint.trim()
-                : undefined;
-            const title =
-              typeof parsed?.title === 'string' && parsed.title.trim() ? parsed.title.trim() : arcId;
-
-            const arcNode: StoryArcNode = {
-              arcId,
-              title,
-              chunkIds: memberChunkIds,
-              files: [...bucket.files],
-              summary: sumText,
-              ...(entryState ? { entryState } : {}),
-              ...(exitState ? { exitState } : {}),
-              ...(branchHint ? { branchHint } : {}),
-              ...(events.length > 0 ? { keyEvents: events } : {}),
-              ...(activeChars.length > 0 ? { charactersPresent: activeChars } : {}),
-            };
-            const foldedSummary: StoryMapChunkSummary = {
-              chunkId: arcId,
-              contentHash: sha256Text(arcId + sumText),
-              file: bucket.files[0] || bucket.prefix,
-              scenes: mergedScenes,
-              summary: sumText,
-              ...(events.length > 0 ? { events, keyEvents: events } : {}),
-              ...(entryState ? { entryState } : {}),
-              ...(exitState ? { exitState } : {}),
-              ...(activeChars.length > 0
-                ? { activeCharacters: activeChars, charactersPresent: activeChars }
-                : {}),
-              ...(twistHints.length > 0 ? { branchOrTwistHints: twistHints } : {}),
-              ...(branchHint ? { branchHint } : {}),
-              updatedAt: new Date().toISOString(),
-            };
-            foldedResults[bIdx] = { arc: arcNode, summary: foldedSummary };
-          } catch (err: any) {
-            if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-            addUsage(usage, err?.metrics?.usage);
-            const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-            const cls = classifySubagentError(
-              safeErr,
-              Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
-            );
-            foldFailed++;
-            if (deps.signal?.aborted || cls.fatalForPool) {
-              foldTracker.trigger(deps.signal?.aborted ? 'aborted' : cls.kind, safeErr);
-              break;
+              foldedResults[bIdx] = {
+                arc: {
+                  arcId,
+                  title,
+                  chunkIds: memberChunkIds,
+                  files: [...bucket.files],
+                  summary: sumText,
+                  ...(entryState ? { entryState } : {}),
+                  ...(exitState ? { exitState } : {}),
+                  ...(branchHint ? { branchHint } : {}),
+                  ...(events.length > 0 ? { keyEvents: events } : {}),
+                  ...(activeChars.length > 0 ? { charactersPresent: activeChars } : {}),
+                },
+                summary: {
+                  chunkId: arcId,
+                  contentHash: sha256Text(arcId + sumText),
+                  file: bucket.files[0] || bucket.prefix,
+                  scenes: mergedScenes,
+                  summary: sumText,
+                  ...(events.length > 0 ? { events, keyEvents: events } : {}),
+                  ...(entryState ? { entryState } : {}),
+                  ...(exitState ? { exitState } : {}),
+                  ...(activeChars.length > 0 ? { activeCharacters: activeChars, charactersPresent: activeChars } : {}),
+                  ...(twistHints.length > 0 ? { branchOrTwistHints: twistHints } : {}),
+                  ...(branchHint ? { branchHint } : {}),
+                  updatedAt: new Date().toISOString(),
+                },
+              };
+            } catch (err: any) {
+              const cls = classifyTrackedError(err, deps);
+              foldFailed++;
+              if (deps.signal?.aborted || cls.fatalForPool) {
+                tracker.trigger(deps.signal?.aborted ? 'aborted' : cls.kind, cls.safeErr);
+              }
             }
           }
-        }
-      };
-
-      try {
-        await Promise.all(
-          Array.from({ length: Math.min(concurrency, buckets.length) }, () => runFoldWorker())
         );
-      } finally {
-        foldTracker.cleanup();
-      }
 
-      const foldInterrupt = foldTracker.getInterrupt();
-      if (foldInterrupt || deps.signal?.aborted || foldFailed > 0 || foldedResults.some((r) => !r)) {
-        return makeEarlyReturn({
-          stage0Cached,
-          stage1ReusedChunks,
-          stage1ProcessedChunks,
-          stage1FailedChunks: 0,
-          stage1PendingChunks: 0,
-          stage2HierarchicalFold,
-          stage2FoldRounds,
-          interrupted: Boolean(foldInterrupt || deps.signal?.aborted),
-          ...(foldInterrupt || deps.signal?.aborted
-            ? {
-                interruptKind: foldInterrupt?.kind ?? 'aborted',
-                interruptReason: foldInterrupt?.reason ?? 'Build persona Stage 2 fold interrupted.',
-              }
-            : {}),
-          resumable: true,
-        });
-      }
+        const foldInterrupt = foldTracker.getInterrupt();
+        if (foldInterrupt || deps.signal?.aborted || foldFailed > 0 || foldedResults.some((r) => !r)) {
+          stage2Cached = undefined;
+          return buildSummary({
+            interrupted: Boolean(foldInterrupt || deps.signal?.aborted),
+            ...(foldInterrupt || deps.signal?.aborted
+              ? {
+                  interruptKind: foldInterrupt?.kind ?? 'aborted',
+                  interruptReason: foldInterrupt?.reason ?? 'Build persona Stage 2 fold interrupted.',
+                }
+              : {}),
+            resumable: true,
+          });
+        }
 
-      latestArcs = foldedResults.map((r) => r!.arc);
-      currentForTree = foldedResults.map((r) => r!.summary);
-      storyTree.arcs = latestArcs;
+        storyTree.arcs = foldedResults.map((r) => r!.arc);
+        currentForTree = foldedResults.map((r) => r!.summary);
+        storyTree.updatedAt = new Date().toISOString();
+        writeStoryTreeFile(cwd, storyTree);
+      }
+    }
+
+    if (deps.signal?.aborted) {
+      stage2Cached = undefined;
+      return buildSummary({
+        interrupted: true,
+        interruptKind: 'aborted',
+        interruptReason: 'Build persona aborted before Stage 2 tree build.',
+        resumable: true,
+      });
+    }
+
+    const stage2Prompt = [
+      'TASK: STAGE_2_STORY_TREE',
+      xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
+      xmlBlock('character_roster', loc.characterRosterText),
+      `<skeleton_summaries count="${currentForTree.length}">\n${JSON.stringify(currentForTree.map(buildSkeletonView), null, 2)}\n</skeleton_summaries>`,
+      'Synthesize the visual novel Story Tree with a common trunk ("common") and parallel heroine/ending branches ("branches[]"). Keep branch-specific chunks strictly inside their own branch (set parentBranchId="common" and forkAfterChunkId when branching). Return STRICT JSON ONLY: {"rootBranch": "common", "branches": [{"branchId": "common", "name": "共通线", "parentBranchId": null, "forkAfterChunkId": null, "summary": "...", "chunkIds": [...], "files": [...], "nodes": [{"nodeId": "...", "title": "...", "summary": "...", "chunkIds": [...]}]}]}.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    try {
+      const res = await runStoryAnalyst(stage2Prompt);
+      storyTree.tree = normalizeStoryTreeResponse(res.text, orderedSummaries, arcToChunkIds);
+      storyTree.stage2Digest = stage2Digest;
       storyTree.updatedAt = new Date().toISOString();
       writeStoryTreeFile(cwd, storyTree);
+    } catch (err: any) {
+      return makeErrorEarlyReturn(err, 'Stage 2 Story Tree failed');
     }
   }
 
-  // Final Stage 2 single story-analyst call to build Story Tree (common + branches[])
-  if (deps.signal?.aborted) {
-    return makeEarlyReturn({
-      stage0Cached,
-      stage1ReusedChunks,
-      stage1ProcessedChunks,
-      stage1FailedChunks: 0,
-      stage1PendingChunks: 0,
-      stage2HierarchicalFold,
-      stage2FoldRounds,
-      interrupted: true,
-      interruptKind: 'aborted',
-      interruptReason: 'Build persona aborted before Stage 2 tree build.',
-      resumable: true,
-    });
-  }
-
-  const stage2Prompt = [
-    'TASK: STAGE_2_STORY_TREE',
-    `<world_primer>\n${storyTree.worldPrimer || '(empty)'}\n</world_primer>`,
-    loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
-    `<skeleton_summaries count="${currentForTree.length}">\n${JSON.stringify(currentForTree.map(buildSkeletonView), null, 2)}\n</skeleton_summaries>`,
-    'Synthesize the visual novel Story Tree with a common trunk ("common") and parallel heroine/ending branches ("branches[]"). Keep branch-specific chunks strictly inside their own branch (set parentBranchId="common" and forkAfterChunkId when branching). Return STRICT JSON ONLY: {"rootBranch": "common", "branches": [{"branchId": "common", "name": "共通线", "parentBranchId": null, "forkAfterChunkId": null, "summary": "...", "chunkIds": [...], "files": [...], "nodes": [{"nodeId": "...", "title": "...", "summary": "...", "chunkIds": [...]}]}]}.',
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-
-  try {
-    const res = await subagentManager.runSubagentWithMetrics('story-analyst', stage2Prompt, {
-      cwd,
-      model: storyAnalystModel,
-      modelRuntime: deps.modelRuntime,
-      resolveModelById: deps.resolveModelById,
-      ...(storyAnalystThinkingOverride ? { thinkingLevel: storyAnalystThinkingOverride } : {}),
-      signal: deps.signal,
-      sessionId: deps.sessionId,
-      parentCallId: deps.parentCallId,
-      recordDiagnostics: deps.recordDiagnostics,
-      getKnownSecrets: deps.getKnownSecrets,
-      onDelta: (d) => deps.onDelta?.('story-analyst', d),
-      onTaskUpdated: deps.onTaskUpdated,
-      usageKind: 'subagent:story-analyst',
-    });
-    subagentTaskIds.push(res.taskId);
-    addUsage(usage, res.metrics.usage);
-    storyTree.tree = normalizeStoryTreeResponse(res.text, orderedSummaries, arcToChunkIds);
-    storyTree.stage2Digest = stage2Digest;
-    storyTree.updatedAt = new Date().toISOString();
-    writeStoryTreeFile(cwd, storyTree);
-  } catch (err: any) {
-    if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-    addUsage(usage, err?.metrics?.usage);
-    const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-    const cls = classifySubagentError(
-      safeErr,
-      Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
-    );
-    return makeEarlyReturn({
-      stage0Cached,
-      stage1ReusedChunks,
-      stage1ProcessedChunks,
-      stage1FailedChunks: 0,
-      stage1PendingChunks: 0,
-      stage2Cached: false,
-      stage2HierarchicalFold,
-      stage2FoldRounds,
-      interrupted: true,
-      interruptKind: deps.signal?.aborted ? 'aborted' : cls.kind,
-      interruptReason: `Stage 2 Story Tree failed: ${safeErr}`,
-      resumable: true,
-    });
-  }
-  }
-
-  // -------------------------------------------------------------------------
   // Stage 3: Holistic Joint Persona Reduce (auto-fallback to common + per-branch)
-  // -------------------------------------------------------------------------
   const chunkToBranch = new Map<string, string>();
   const rootBranchId = storyTree.tree?.rootBranch || 'common';
   for (const branch of storyTree.tree?.branches ?? []) {
-    for (const cid of branch.chunkIds ?? []) {
-      if (!chunkToBranch.has(cid) || branch.branchId !== rootBranchId) {
-        chunkToBranch.set(cid, branch.branchId);
-      }
-    }
-    for (const node of branch.nodes ?? []) {
-      for (const cid of node.chunkIds ?? []) {
-        if (!chunkToBranch.has(cid) || branch.branchId !== rootBranchId) {
-          chunkToBranch.set(cid, branch.branchId);
-        }
-      }
-    }
+    const assign = (cid: string) => {
+      if (!chunkToBranch.has(cid) || branch.branchId !== rootBranchId) chunkToBranch.set(cid, branch.branchId);
+    };
+    for (const cid of branch.chunkIds ?? []) assign(cid);
+    for (const node of branch.nodes ?? []) for (const cid of node.chunkIds ?? []) assign(cid);
   }
 
   const cueRecords = orderedSummaries
     .map((s) => {
-      const hasCues =
-        s.characterMoments !== undefined ||
-        s.addressingCues !== undefined ||
-        s.speechCues !== undefined ||
-        (s.branchOrTwistHints && s.branchOrTwistHints.length > 0);
-      if (!hasCues) return null;
+      if (
+        s.characterMoments === undefined &&
+        s.addressingCues === undefined &&
+        s.speechCues === undefined &&
+        !s.branchOrTwistHints?.length
+      ) {
+        return null;
+      }
       return {
         chunkId: s.chunkId,
         branchId: chunkToBranch.get(s.chunkId) ?? s.branchHint ?? rootBranchId,
@@ -2977,17 +2426,7 @@ export async function runBuildPersona(
     })
     .filter((x): x is NonNullable<typeof x> => Boolean(x));
 
-  const compactSpeakerStats = JSON.stringify(
-    speakerStats.slice(0, 60).map((s) => ({
-      speaker: s.speaker,
-      lineCount: s.lineCount,
-      fileCount: s.fileCount,
-      samples: s.sampleOpeningLines,
-    })),
-    null,
-    2
-  );
-  const compactTreeJson = JSON.stringify(storyTree.tree, null, 2);
+  const compactSpeakerStats = formatSpeakerStatsJson(60);
   const personaSchemaHint = [
     'Return STRICT JSON ONLY mapping each character key (PREFER the exact original source speaker name from <speaker_stats> / <character_roster>, e.g. source name rather than translated alias) to its Persona Card:',
     '- For "main" or "supporting" characters (keep every field concise so the entire JSON fits well within output token limits): {"base": "<=80 Chinese chars persona/voice baseline", "roleTier": "main"|"supporting", "firstPerson": "Chinese/source first-person pronoun", "speechStyle": "<=60 chars tone/register/catchphrases", "addressMap": {"<OtherChar>": "<locked Chinese address form>"}, "sampleLines": ["at most 2 short verbatim source quotes"], "stages": [{"fromScene": "...", "voice": "...", "branch": "common|<branchId>"}], "twists": [{"atScene": "...", "note": "...", "reveals": "...", "branch": "common|<branchId>"}]}.',
@@ -2995,71 +2434,36 @@ export async function runBuildPersona(
     '- Ensure mutually consistent addressMap across main/supporting characters, tag every route-specific stage/twist with its exact branchId, keep reasoning concise, and guarantee valid closed JSON.',
   ].join('\n');
 
+  const stage3CommonPrefix = [
+    xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
+    xmlBlock('character_roster', loc.characterRosterText),
+    xmlBlock('glossary', loc.glossaryText),
+    xmlBlock('speaker_stats', compactSpeakerStats),
+  ].filter(Boolean);
+
   const holisticPrompt = [
     'TASK: STAGE_3_HOLISTIC_PERSONA',
-    `<world_primer>\n${storyTree.worldPrimer || '(empty)'}\n</world_primer>`,
-    loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
-    loc.glossaryText ? `<glossary>\n${loc.glossaryText}\n</glossary>` : '',
-    `<speaker_stats>\n${compactSpeakerStats}\n</speaker_stats>`,
-    `<story_tree>\n${compactTreeJson}\n</story_tree>`,
+    ...stage3CommonPrefix,
+    xmlBlock('story_tree', JSON.stringify(storyTree.tree, null, 2)),
     `<character_cues count="${cueRecords.length}">\n${JSON.stringify(cueRecords, null, 2)}\n</character_cues>`,
     personaSchemaHint,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
+  ].join('\n\n');
 
-  const maxPersonaPromptChars = Math.max(
-    4000,
-    Math.floor(params.personaMaxPromptChars ?? DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS)
-  );
-  let stage3MultiPass = false;
+  const maxPersonaPromptChars = Math.max(4000, Math.floor(params.personaMaxPromptChars ?? DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS));
   let rawPersonaMap: Record<string, unknown> = {};
   const stage3Warnings: string[] = [];
 
   try {
     if (holisticPrompt.length <= maxPersonaPromptChars) {
-      const res = await subagentManager.runSubagentWithMetrics('story-analyst', holisticPrompt, {
-        cwd,
-        model: storyAnalystModel,
-        modelRuntime: deps.modelRuntime,
-        resolveModelById: deps.resolveModelById,
-        thinkingLevel: storyAnalystThinkingOverride ?? 'medium',
-        signal: deps.signal,
-        sessionId: deps.sessionId,
-        parentCallId: deps.parentCallId,
-        recordDiagnostics: deps.recordDiagnostics,
-        getKnownSecrets: deps.getKnownSecrets,
-        onDelta: (d) => deps.onDelta?.('story-analyst', d),
-        onTaskUpdated: deps.onTaskUpdated,
-        usageKind: 'subagent:story-analyst',
-      });
-      subagentTaskIds.push(res.taskId);
-      addUsage(usage, res.metrics.usage);
+      const res = await runStoryAnalyst(holisticPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'medium' });
       rawPersonaMap = extractRawPersonaPayload(res.text);
 
-      // Automatic compact retry with thinkingLevel='low' if holistic JSON failed/truncated
       if (Object.keys(rawPersonaMap).length === 0 && !deps.signal?.aborted) {
         const retryPrompt = [
           holisticPrompt,
           '<retry_notice>\nPrevious Stage 3 response was truncated or invalid JSON (likely hit output token limit). Output ULTRA-COMPACT strict JSON ONLY: keep every "minor" character strictly to {"base":"...","roleTier":"minor"}, keep "main"/"supporting" descriptions concise (1 sentence each, <=2 sampleLines, only essential stages/twists), minimize reasoning, and ensure the JSON object is completely closed.\n</retry_notice>',
         ].join('\n\n');
-        const retryRes = await subagentManager.runSubagentWithMetrics('story-analyst', retryPrompt, {
-          cwd,
-          model: storyAnalystModel,
-          modelRuntime: deps.modelRuntime,
-          resolveModelById: deps.resolveModelById,
-          thinkingLevel: storyAnalystThinkingOverride ?? 'low',
-          signal: deps.signal,
-          sessionId: deps.sessionId,
-          parentCallId: deps.parentCallId,
-          recordDiagnostics: deps.recordDiagnostics,
-          getKnownSecrets: deps.getKnownSecrets,
-          onDelta: (d) => deps.onDelta?.('story-analyst', d),
-          onTaskUpdated: deps.onTaskUpdated,
-          usageKind: 'subagent:story-analyst',
-        });
-        subagentTaskIds.push(retryRes.taskId);
-        addUsage(usage, retryRes.metrics.usage);
+        const retryRes = await runStoryAnalyst(retryPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'low' });
         rawPersonaMap = extractRawPersonaPayload(retryRes.text);
 
         if (Object.keys(rawPersonaMap).length === 0) {
@@ -3080,40 +2484,17 @@ export async function runBuildPersona(
       const branches = storyTree.tree?.branches ?? [];
       const rootBranchObj = branches.find((b) => b.branchId === rootBranchId) ?? branches[0];
       const childBranches = branches.filter((b) => b.branchId !== (rootBranchObj?.branchId ?? rootBranchId));
-      const commonCues = cueRecords.filter(
-        (c) => c.branchId === rootBranchId || c.branchId === rootBranchObj?.branchId
-      );
+      const commonCues = cueRecords.filter((c) => c.branchId === rootBranchId || c.branchId === rootBranchObj?.branchId);
 
       const commonPrompt = [
         'TASK: STAGE_3_COMMON_BASE_PERSONA',
-        `<world_primer>\n${storyTree.worldPrimer || '(empty)'}\n</world_primer>`,
-        loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
-        loc.glossaryText ? `<glossary>\n${loc.glossaryText}\n</glossary>` : '',
-        `<speaker_stats>\n${compactSpeakerStats}\n</speaker_stats>`,
+        ...stage3CommonPrefix,
         `<common_branch>\n${JSON.stringify(rootBranchObj ?? {}, null, 2)}\n</common_branch>`,
         `<character_cues branch="${rootBranchId}" count="${commonCues.length}">\n${JSON.stringify(commonCues, null, 2).slice(0, maxPersonaPromptChars)}\n</character_cues>`,
         personaSchemaHint,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
+      ].join('\n\n');
 
-      const baseRes = await subagentManager.runSubagentWithMetrics('story-analyst', commonPrompt, {
-        cwd,
-        model: storyAnalystModel,
-        modelRuntime: deps.modelRuntime,
-        resolveModelById: deps.resolveModelById,
-        thinkingLevel: storyAnalystThinkingOverride ?? 'medium',
-        signal: deps.signal,
-        sessionId: deps.sessionId,
-        parentCallId: deps.parentCallId,
-        recordDiagnostics: deps.recordDiagnostics,
-        getKnownSecrets: deps.getKnownSecrets,
-        onDelta: (d) => deps.onDelta?.('story-analyst', d),
-        onTaskUpdated: deps.onTaskUpdated,
-        usageKind: 'subagent:story-analyst',
-      });
-      subagentTaskIds.push(baseRes.taskId);
-      addUsage(usage, baseRes.metrics.usage);
+      const baseRes = await runStoryAnalyst(commonPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'medium' });
       rawPersonaMap = extractRawPersonaPayload(baseRes.text);
       if (Object.keys(rawPersonaMap).length === 0) {
         const rescuedBase = rescueTruncatedTopLevelJsonObject(baseRes.text);
@@ -3124,14 +2505,12 @@ export async function runBuildPersona(
       }
 
       for (const child of childBranches) {
-        if (deps.signal?.aborted) {
-          throw new Error('Build persona Stage 3 aborted.');
-        }
+        if (deps.signal?.aborted) throw new Error('Build persona Stage 3 aborted.');
         const branchCues = cueRecords.filter((c) => c.branchId === child.branchId);
         const branchPrompt = [
           `TASK: STAGE_3_BRANCH_PERSONA_DELTA (branchId="${child.branchId}")`,
-          `<world_primer>\n${storyTree.worldPrimer || '(empty)'}\n</world_primer>`,
-          loc.characterRosterText ? `<character_roster>\n${loc.characterRosterText}\n</character_roster>` : '',
+          xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
+          xmlBlock('character_roster', loc.characterRosterText),
           `<existing_base_personas>\n${JSON.stringify(rawPersonaMap, null, 2).slice(0, Math.floor(maxPersonaPromptChars * 0.45))}\n</existing_base_personas>`,
           `<branch_story>\n${JSON.stringify(child, null, 2)}\n</branch_story>`,
           `<character_cues branch="${child.branchId}" count="${branchCues.length}">\n${JSON.stringify(branchCues, null, 2).slice(0, Math.floor(maxPersonaPromptChars * 0.45))}\n</character_cues>`,
@@ -3140,59 +2519,19 @@ export async function runBuildPersona(
           .filter(Boolean)
           .join('\n\n');
 
-        const branchRes = await subagentManager.runSubagentWithMetrics('story-analyst', branchPrompt, {
-          cwd,
-          model: storyAnalystModel,
-          modelRuntime: deps.modelRuntime,
-          resolveModelById: deps.resolveModelById,
-          thinkingLevel: storyAnalystThinkingOverride ?? 'medium',
-          signal: deps.signal,
-          sessionId: deps.sessionId,
-          parentCallId: deps.parentCallId,
-          recordDiagnostics: deps.recordDiagnostics,
-          getKnownSecrets: deps.getKnownSecrets,
-          onDelta: (d) => deps.onDelta?.('story-analyst', d),
-          onTaskUpdated: deps.onTaskUpdated,
-          usageKind: 'subagent:story-analyst',
-        });
-        subagentTaskIds.push(branchRes.taskId);
-        addUsage(usage, branchRes.metrics.usage);
+        const branchRes = await runStoryAnalyst(branchPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'medium' });
         let branchDelta = extractRawPersonaPayload(branchRes.text);
-        if (Object.keys(branchDelta).length === 0) {
-          branchDelta = rescueTruncatedTopLevelJsonObject(branchRes.text);
-        }
+        if (Object.keys(branchDelta).length === 0) branchDelta = rescueTruncatedTopLevelJsonObject(branchRes.text);
         mergeBranchPersonaDelta(rawPersonaMap, child.branchId, branchDelta);
       }
     }
   } catch (err: any) {
-    if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-    addUsage(usage, err?.metrics?.usage);
-    const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-    const cls = classifySubagentError(
-      safeErr,
-      Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
-    );
-    return makeEarlyReturn({
-      stage0Cached,
-      stage1ReusedChunks,
-      stage1ProcessedChunks,
-      stage1FailedChunks: 0,
-      stage1PendingChunks: 0,
-      stage2Cached,
-      stage2HierarchicalFold,
-      stage2FoldRounds,
-      stage2BranchCount: storyTree.tree?.branches?.length ?? 0,
-      stage3MultiPass,
-      interrupted: true,
-      interruptKind: deps.signal?.aborted ? 'aborted' : cls.kind,
-      interruptReason: `Stage 3 Persona synthesis failed: ${safeErr}`,
-      resumable: true,
-    });
+    return makeErrorEarlyReturn(err, 'Stage 3 Persona synthesis failed');
   }
 
   const parsedPersona = parsePersonaMap(rawPersonaMap);
   const allPersonaErrors = [...stage3Warnings, ...parsedPersona.errors];
-  const stage3CharacterCount = Object.keys(parsedPersona.cards).length;
+  stage3CharacterCount = Object.keys(parsedPersona.cards).length;
   if (stage3CharacterCount > 0) {
     if (isSymlinkPath(wsPaths.personaFile) || isSymlinkPath(wsPaths.vnDir)) {
       throw new Error(`Refusing to write symlink persona.json: ${wsPaths.personaFile}`);
@@ -3200,23 +2539,8 @@ export async function runBuildPersona(
     atomicWriteJson(wsPaths.personaFile, parsedPersona.cards);
   }
 
-  const result: BuildPersonaSummary = {
+  const result = buildSummary({
     ok: stage3CharacterCount > 0,
-    storyTreePath: WORKSPACE_STORY_TREE_REL,
-    personaPath: WORKSPACE_PERSONA_REL,
-    totalSourceRows: projectedRows.length,
-    totalChunks: chunks.length,
-    stage0Cached,
-    stage1ReusedChunks,
-    stage1ProcessedChunks,
-    stage1FailedChunks: 0,
-    stage1PendingChunks: 0,
-    stage2Cached,
-    stage2HierarchicalFold,
-    stage2FoldRounds,
-    stage2BranchCount: storyTree.tree?.branches?.length ?? 0,
-    stage3CharacterCount,
-    stage3MultiPass,
     ...(allPersonaErrors.length > 0 ? { personaErrors: allPersonaErrors } : {}),
     ...(stage3CharacterCount === 0
       ? {
@@ -3225,11 +2549,7 @@ export async function runBuildPersona(
           resumable: true,
         }
       : {}),
-    ...(modelLabel ? { model: modelLabel } : {}),
-    durationMs: Date.now() - startedAt,
-    usage,
-    ...(subagentTaskIds.length > 0 ? { subagentTaskIds } : {}),
-  };
+  });
 
   deps.onBatchProgress?.({
     type: 'build_persona',
@@ -3239,9 +2559,12 @@ export async function runBuildPersona(
     summary: `Built story tree (${result.stage2BranchCount} branches) & persona (${stage3CharacterCount} characters)`,
     timestamp: new Date().toISOString(),
   });
-
   return result;
 }
+
+// ---------------------------------------------------------------------------
+// Pipeline 3: runPostQaParallel (deterministic QA + role-checker + autoApply)
+// ---------------------------------------------------------------------------
 
 function parseRoleCheckerOutput(rawText: string): {
   parsed: boolean;
@@ -3251,27 +2574,20 @@ function parseRoleCheckerOutput(rawText: string): {
 } {
   const obj = parseStrictJsonObject(rawText);
   if (!obj || (typeof obj.consistent !== 'boolean' && !Array.isArray(obj.issues))) {
-    return {
-      parsed: false,
-      issues: [],
-      summary: rawText,
-    };
+    return { parsed: false, issues: [], summary: rawText };
   }
 
-  const rawIssues = Array.isArray(obj.issues) ? obj.issues : [];
   const issues: StructuredQaIssue[] = [];
-  for (const item of rawIssues) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const rec = item as Record<string, any>;
-    const id = typeof rec.id === 'string' ? rec.id.trim() : typeof rec.rowId === 'string' ? rec.rowId.trim() : '';
-    const reason = typeof rec.reason === 'string' ? rec.reason.trim() : '';
+  for (const item of Array.isArray(obj.issues) ? obj.issues : []) {
+    const rec = asObj(item);
+    if (!rec) continue;
+    const id = pickStr(rec, 'id', 'rowId') || '';
+    const reason = pickStr(rec, 'reason') || '';
     if (!id && !reason) continue;
     const rawSeverity = typeof rec.severity === 'string' ? rec.severity.trim().toLowerCase() : 'medium';
-    const severity =
-      rawSeverity === 'high' || rawSeverity === 'medium' || rawSeverity === 'low' ? rawSeverity : 'medium';
-    const category = typeof rec.category === 'string' && rec.category.trim() ? rec.category.trim() : undefined;
-    const suggestedTarget =
-      typeof rec.suggestedTarget === 'string' ? rec.suggestedTarget : undefined;
+    const severity = rawSeverity === 'high' || rawSeverity === 'medium' || rawSeverity === 'low' ? rawSeverity : 'medium';
+    const category = pickStr(rec, 'category');
+    const suggestedTarget = typeof rec.suggestedTarget === 'string' ? rec.suggestedTarget : undefined;
     issues.push({
       ...(id ? { id } : {}),
       severity,
@@ -3289,13 +2605,7 @@ function parseRoleCheckerOutput(rawText: string): {
           .slice(0, 6)
           .map((it) => `[${it.severity}${it.category ? `/${it.category}` : ''}] ${it.id ?? it.rowId ?? '?'}: ${it.reason}`)
           .join('; ')}`;
-
-  return {
-    parsed: true,
-    consistent,
-    issues,
-    summary,
-  };
+  return { parsed: true, consistent, issues, summary };
 }
 
 function sliceRowsBySceneBoundary(
@@ -3306,13 +2616,11 @@ function sliceRowsBySceneBoundary(
   const flushThreshold = Math.max(1, Math.floor(chunkSize / 2));
   const slices: Array<Array<Record<string, any>>> = [];
   let current: Array<Record<string, any>> = [];
-
   for (const row of rows) {
     if (current.length > 0) {
       const prev = current[current.length - 1];
       const boundaryChanged =
-        String(prev.file ?? '') !== String(row.file ?? '') ||
-        String(prev.scene ?? '') !== String(row.scene ?? '');
+        String(prev.file ?? '') !== String(row.file ?? '') || String(prev.scene ?? '') !== String(row.scene ?? '');
       if (current.length >= chunkSize || (boundaryChanged && current.length >= flushThreshold)) {
         slices.push(current);
         current = [];
@@ -3320,9 +2628,7 @@ function sliceRowsBySceneBoundary(
     }
     current.push(row);
   }
-  if (current.length > 0) {
-    slices.push(current);
-  }
+  if (current.length > 0) slices.push(current);
   return slices;
 }
 
@@ -3331,22 +2637,17 @@ export async function runPostQaParallel(
   params: PostQaParallelParams = {}
 ): Promise<PostQaParallelSummary> {
   const startedAt = Date.now();
-  const { cwd, subagentManager } = deps;
-  const usage = emptyUsage();
-
-  let mergeJson = mergeVnBatches(cwd, {
-    track: params.track?.trim() || undefined,
-  });
-
+  const { cwd } = deps;
+  const usage = createEmptySubagentUsage();
+  const subagentTaskIds: string[] = [];
+  const tracking: SubagentCallTracking = { usage, taskIds: subagentTaskIds };
   const wsPaths = resolveWorkspacePaths(cwd);
-  const manifest = readJsonFileSafe<{ batches?: BatchManifestEntry[] }>(
-    wsPaths.batchesManifestFile
-  );
+
+  let mergeJson = mergeVnBatches(cwd, { track: params.track?.trim() || undefined });
+  const manifest = readJsonFileSafe<{ batches?: BatchManifestEntry[] }>(wsPaths.batchesManifestFile);
   const idToBatch = new Map<string, string>();
   for (const b of manifest?.batches ?? []) {
-    for (const id of b.ids ?? []) {
-      idToBatch.set(String(id), b.batch_id);
-    }
+    for (const id of b.ids ?? []) idToBatch.set(String(id), b.batch_id);
   }
 
   const collectMergedSnapshot = (mergeRes: ReturnType<typeof mergeVnBatches>) => {
@@ -3361,20 +2662,19 @@ export async function runPostQaParallel(
       const rows = readJsonlRecords(resultsFile);
       mergedTracks.push({ track: trackName, rows });
       for (const row of rows) {
-        if (row.ok === false) {
-          const rowId = String(row.id ?? `${row.file || ''}#${row.line || ''}`);
-          const batchId = idToBatch.get(rowId) || 'unknown';
-          if (batchId !== 'unknown') affectedBatchSet.add(batchId);
-          if (sampleDeterministicIssues.length < 40) {
-            sampleDeterministicIssues.push({
-              batchId,
-              track: trackName,
-              id: rowId,
-              source: String(row.source ?? ''),
-              target: String(row.target ?? ''),
-              findings: Array.isArray(row.findings) ? row.findings : [],
-            });
-          }
+        if (row.ok !== false) continue;
+        const rowId = rowIdOf(row);
+        const batchId = idToBatch.get(rowId) || 'unknown';
+        if (batchId !== 'unknown') affectedBatchSet.add(batchId);
+        if (sampleDeterministicIssues.length < 40) {
+          sampleDeterministicIssues.push({
+            batchId,
+            track: trackName,
+            id: rowId,
+            source: String(row.source ?? ''),
+            target: String(row.target ?? ''),
+            findings: Array.isArray(row.findings) ? row.findings : [],
+          });
         }
       }
     }
@@ -3383,20 +2683,9 @@ export async function runPostQaParallel(
 
   let { affectedBatchSet, sampleDeterministicIssues, mergedTracks } = collectMergedSnapshot(mergeJson);
 
-  const planData = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile);
-  const rawPostQaPlanConcurrency = Number(planData?.config?.concurrency);
-  const fallbackPostQaConcurrency =
-    Number.isFinite(rawPostQaPlanConcurrency) && rawPostQaPlanConcurrency > 0
-      ? rawPostQaPlanConcurrency
-      : DEFAULT_CLOUD_CONCURRENCY;
-  const concurrency = Math.max(
-    1,
-    Math.min(MAX_CLOUD_CONCURRENCY, Math.floor(params.concurrency ?? fallbackPostQaConcurrency))
-  );
-  const chunkSize = Math.max(
-    1,
-    Math.min(200, Math.floor(params.batchMaxLines ?? DEFAULT_POST_QA_CHUNK_LINES))
-  );
+  const planConfig = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile)?.config;
+  const concurrency = resolveCloudConcurrency(planConfig, params.concurrency);
+  const chunkSize = Math.max(1, Math.min(200, Math.floor(params.batchMaxLines ?? DEFAULT_POST_QA_CHUNK_LINES)));
 
   const qaEnhanceCfg = getQaEnhanceConfigState(cwd, deps.homeDir ?? null).effective;
   const qaFallbackModel = resolveQaEnhanceEffectiveModel(deps, qaEnhanceCfg, { requireEnabled: true });
@@ -3418,19 +2707,9 @@ export async function runPostQaParallel(
   const loc = loadLocalizationContext(cwd, undefined, undefined, deps.homeDir);
   const storyTree = readStoryTreeFile(cwd);
   const storyTreeHash = storyTree
-    ? sha256Text(
-        JSON.stringify({
-          worldPrimer: storyTree.worldPrimer ?? '',
-          tree: storyTree.tree ?? null,
-          chunks: Object.keys(storyTree.chunks ?? {}).sort(),
-        })
-      )
+    ? sha256Text(JSON.stringify({ worldPrimer: storyTree.worldPrimer ?? '', tree: storyTree.tree ?? null, chunks: Object.keys(storyTree.chunks ?? {}).sort() }))
     : '';
-  const locHash = sha256Text(
-    `${loc.rulesText}\0${loc.characterRosterText}\0${loc.glossaryText}\0${loc.personaText}\0${storyTreeHash}`
-  );
-  const stateRel = WORKSPACE_POST_QA_STATE_REL;
-  const stateAbs = wsPaths.postQaStateFile;
+  const locHash = sha256Text(`${loc.rulesText}\0${loc.characterRosterText}\0${loc.glossaryText}\0${loc.personaText}\0${storyTreeHash}`);
 
   interface QaReviewChunk {
     key: string;
@@ -3450,18 +2729,10 @@ export async function runPostQaParallel(
     const slices = sliceRowsBySceneBoundary(item.rows, chunkSize);
     for (let idx = 0; idx < slices.length; idx++) {
       const slice = slices[idx];
-      const batchIds = Array.from(
-        new Set(
-          slice
-            .map((r) => idToBatch.get(String(r.id ?? `${r.file || ''}#${r.line || ''}`)))
-            .filter((v): v is string => Boolean(v))
-        )
-      );
+      const batchIds = Array.from(new Set(slice.map((r) => idToBatch.get(rowIdOf(r))).filter((v): v is string => Boolean(v))));
       const storyCtx = resolveStoryContextForQaRows(storyTree, slice);
       const storyContextParts: string[] = [];
-      if (storyTree?.worldPrimer?.trim()) {
-        storyContextParts.push(`世界观：${storyTree.worldPrimer.trim()}`);
-      }
+      if (storyTree?.worldPrimer?.trim()) storyContextParts.push(`世界观：${storyTree.worldPrimer.trim()}`);
       if (storyCtx.branchId || storyCtx.branchName) {
         const label = storyCtx.branchName
           ? storyCtx.branchId && storyCtx.branchName !== storyCtx.branchId
@@ -3471,21 +2742,14 @@ export async function runPostQaParallel(
         storyContextParts.push(`当前分支：${label}`);
       }
       if (storyCtx.precedingSummaries.length > 0) {
-        storyContextParts.push(
-          `前情提要：\n${storyCtx.precedingSummaries.map((s, i) => `${i + 1}. ${s}`).join('\n')}`
-        );
+        storyContextParts.push(`前情提要：\n${storyCtx.precedingSummaries.map((s, i) => `${i + 1}. ${s}`).join('\n')}`);
       }
-      const storyContextText = storyContextParts.join('\n');
 
-      const activeSpeakers = slice.map((r) => String(r.speaker ?? '').trim()).filter(Boolean);
-      const activeText = slice
-        .map((r) => `${String(r.source ?? '')}\n${String(r.target ?? '')}`)
-        .join('\n');
       const personaPromptText =
         Object.keys(safeLoc.memory.persona).length > 0
           ? formatPersonaForPrompt(safeLoc.memory.persona, {
-              activeSpeakers,
-              activeText,
+              activeSpeakers: slice.map((r) => String(r.speaker ?? '').trim()).filter(Boolean),
+              activeText: slice.map((r) => `${String(r.source ?? '')}\n${String(r.target ?? '')}`).join('\n'),
               characters: loc.characters,
               branch: storyCtx.branchId,
               maxChars: MAX_CONTEXT_CHARS,
@@ -3493,34 +2757,27 @@ export async function runPostQaParallel(
           : loc.personaText;
 
       const rowSig = slice
-        .map(
-          (r) =>
-            `${String(r.id ?? `${r.file || ''}#${r.line || ''}`)}\0${String(r.file ?? '')}\0${String(r.speaker ?? '')}\0${String(r.scene ?? '')}\0${String(r.source ?? '')}\0${String(r.target ?? '')}`
-        )
+        .map((r) => `${rowIdOf(r)}\0${String(r.file ?? '')}\0${String(r.speaker ?? '')}\0${String(r.scene ?? '')}\0${String(r.source ?? '')}\0${String(r.target ?? '')}`)
         .join('\n');
-      const key = `${item.track}:${idx}`;
       allChunks.push({
-        key,
+        key: `${item.track}:${idx}`,
         track: item.track,
         chunkIndex: idx,
         rows: slice,
         batchIds,
         ...(storyCtx.branchId ? { branchId: storyCtx.branchId } : {}),
-        storyContextText,
+        storyContextText: storyContextParts.join('\n'),
         personaPromptText,
-        contentHash: sha256Text(
-          `${item.track}\0${locHash}\0${storyTreeHash}\0${storyCtx.branchId ?? ''}\0${sha256Text(personaPromptText)}\0${rowSig}`
-        ),
+        contentHash: sha256Text(`${item.track}\0${locHash}\0${storyTreeHash}\0${storyCtx.branchId ?? ''}\0${sha256Text(personaPromptText)}\0${rowSig}`),
       });
     }
     trackChunkCounts.set(item.track, slices.length);
   }
 
+  const stateAbs = wsPaths.postQaStateFile;
   const existingState = readJsonFileSafe<PostQaStateFile>(stateAbs);
   const persistedChunks: Record<string, PersistedPostQaChunkRecord> =
-    existingState?.version === 1 && existingState.chunks && typeof existingState.chunks === 'object'
-      ? { ...existingState.chunks }
-      : {};
+    existingState?.version === 1 && asObj(existingState.chunks) ? { ...existingState.chunks } : {};
 
   let stateMutated = false;
   for (const key of Object.keys(persistedChunks)) {
@@ -3533,7 +2790,6 @@ export async function runPostQaParallel(
   }
 
   const semanticFindings: PostQaParallelSummary['semanticFindings'] = [];
-  const subagentTaskIds: string[] = [];
   const todoChunks: QaReviewChunk[] = [];
   let reusedCount = 0;
 
@@ -3567,12 +2823,7 @@ export async function runPostQaParallel(
 
   let stateWriteLock = Promise.resolve();
   const enqueuePersistState = () => {
-    const payload: PostQaStateFile = {
-      version: 1,
-      locHash,
-      chunks: { ...persistedChunks },
-      updatedAt: new Date().toISOString(),
-    };
+    const payload: PostQaStateFile = { version: 1, locHash, chunks: { ...persistedChunks }, updatedAt: new Date().toISOString() };
     stateWriteLock = stateWriteLock.then(() => {
       try {
         atomicWriteJson(stateAbs, payload);
@@ -3582,157 +2833,113 @@ export async function runPostQaParallel(
     });
     return stateWriteLock;
   };
-
-  if (stateMutated) {
-    enqueuePersistState();
-  }
+  if (stateMutated) enqueuePersistState();
 
   let roleCheckerErrors = 0;
   let newlySucceeded = 0;
-  let todoCursor = 0;
-  const poolTracker = createPoolInterruptTracker(deps.signal);
+  const poolTracker = await (async () => {
+    try {
+      if (!params.skipRoleChecker && todoChunks.length > 0) {
+        return await runConcurrentItems(
+          todoChunks,
+          concurrency,
+          deps.signal,
+          'Post-QA review aborted.',
+          async (chunk, _idx, tracker) => {
+            const payloadLines = chunk.rows
+              .map((r) =>
+                JSON.stringify({
+                  id: rowIdOf(r),
+                  ...(r.file ? { file: r.file } : {}),
+                  ...(r.speaker ? { speaker: r.speaker } : {}),
+                  ...(r.scene ? { scene: r.scene } : {}),
+                  source: r.source ?? '',
+                  target: r.target ?? '',
+                })
+              )
+              .join('\n');
 
-  const runReviewWorker = async () => {
-    while (true) {
-      if (deps.signal?.aborted) {
-        poolTracker.trigger('aborted', 'Post-QA review aborted.');
-        break;
-      }
-      if (poolTracker.isAborted()) {
-        break;
-      }
-      const idx = todoCursor++;
-      if (idx >= todoChunks.length) break;
-      const chunk = todoChunks[idx];
-      const payloadLines = chunk.rows
-        .map((r) =>
-          JSON.stringify({
-            id: r.id ?? `${r.file || ''}#${r.line || ''}`,
-            ...(r.file ? { file: r.file } : {}),
-            ...(r.speaker ? { speaker: r.speaker } : {}),
-            ...(r.scene ? { scene: r.scene } : {}),
-            source: r.source ?? '',
-            target: r.target ?? '',
-          })
-        )
-        .join('\n');
+            const chunkRosterText = loc.characters.length
+              ? formatCharacterRosterForPrompt(loc.characters, {
+                  activeSpeakers: chunk.rows.map((r) => String(r.speaker ?? '').trim()).filter(Boolean),
+                  activeText: chunk.rows.map((r) => String(r.source ?? '')).join('\n'),
+                })
+              : loc.characterRosterText;
+            const reviewTask = [
+              xmlBlock('story_context', chunk.storyContextText),
+              xmlBlock('character_roster', chunkRosterText),
+              xmlBlock('glossary', loc.glossaryText, '(empty)'),
+              xmlBlock('persona', chunk.personaPromptText, '(empty)'),
+              `Review track=${chunk.track} chunk=${chunk.chunkIndex} (${chunk.rows.length} lines). Return STRICT JSON ONLY {"consistent": boolean, "issues": [{"id": "...", "category": "persona_voice"|"addressing"|"register"|"glossary"|"character_name", "severity": "high"|"medium"|"low", "reason": "...", "suggestedTarget": "..."}]}:\n${payloadLines}`,
+            ]
+              .filter(Boolean)
+              .join('\n\n');
 
-      const chunkRosterText = loc.characters.length
-        ? formatCharacterRosterForPrompt(loc.characters, {
-            activeSpeakers: chunk.rows.map((r) => String(r.speaker ?? '').trim()).filter(Boolean),
-            activeText: chunk.rows.map((r) => String(r.source ?? '')).join('\n'),
-          })
-        : loc.characterRosterText;
-      const reviewTask = [
-        chunk.storyContextText ? `<story_context>\n${chunk.storyContextText}\n</story_context>` : '',
-        chunkRosterText ? `<character_roster>\n${chunkRosterText}\n</character_roster>` : '',
-        loc.glossaryText ? `<glossary>\n${loc.glossaryText}\n</glossary>` : '<glossary>(empty)</glossary>',
-        chunk.personaPromptText ? `<persona>\n${chunk.personaPromptText}\n</persona>` : '<persona>(empty)</persona>',
-        `Review track=${chunk.track} chunk=${chunk.chunkIndex} (${chunk.rows.length} lines). Return STRICT JSON ONLY {"consistent": boolean, "issues": [{"id": "...", "category": "persona_voice"|"addressing"|"register"|"glossary"|"character_name", "severity": "high"|"medium"|"low", "reason": "...", "suggestedTarget": "..."}]}:\n${payloadLines}`,
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-
-      try {
-        const res = await subagentManager.runSubagentWithMetrics('role-checker', reviewTask, {
-          cwd,
-          model: roleCheckerModel,
-          modelRuntime: deps.modelRuntime,
-          resolveModelById: deps.resolveModelById,
-          ...(roleCheckerThinkingOverride ? { thinkingLevel: roleCheckerThinkingOverride } : {}),
-          signal: poolTracker.signal,
-          sessionId: deps.sessionId,
-          parentCallId: deps.parentCallId,
-          recordDiagnostics: deps.recordDiagnostics,
-          getKnownSecrets: deps.getKnownSecrets,
-          onDelta: (d) => deps.onDelta?.('role-checker', d),
-          onTaskUpdated: deps.onTaskUpdated,
-          usageKind: 'subagent:role-checker',
-        });
-        subagentTaskIds.push(res.taskId);
-        addUsage(usage, res.metrics.usage);
-        newlySucceeded++;
-        const parsedReview = parseRoleCheckerOutput(res.text);
-        persistedChunks[chunk.key] = {
-          track: chunk.track,
-          chunkIndex: chunk.chunkIndex,
-          batchIds: chunk.batchIds,
-          contentHash: chunk.contentHash,
-          status: 'ok',
-          summary: parsedReview.summary,
-          ...(chunk.branchId ? { branchId: chunk.branchId } : {}),
-          ...(parsedReview.parsed
-            ? { consistent: parsedReview.consistent, issues: parsedReview.issues }
-            : {}),
-          taskId: res.taskId,
-          updatedAt: new Date().toISOString(),
-        };
-        void enqueuePersistState();
-        semanticFindings.push({
-          track: chunk.track,
-          chunkIndex: chunk.chunkIndex,
-          batchIds: chunk.batchIds,
-          summary: parsedReview.summary,
-          ...(chunk.branchId ? { branchId: chunk.branchId } : {}),
-          ...(parsedReview.parsed
-            ? { consistent: parsedReview.consistent, issues: parsedReview.issues }
-            : {}),
-        });
-      } catch (err: any) {
-        if (err?.taskId) subagentTaskIds.push(String(err.taskId));
-        addUsage(usage, err?.metrics?.usage);
-        const safeErr = redactSecrets(String(err?.message || err), deps.getKnownSecrets?.());
-        const cls = classifySubagentError(
-          safeErr,
-          Boolean(deps.signal?.aborted || err?.metrics?.status === 'aborted')
+            try {
+              const res = await runTrackedSubagent(deps, tracking, {
+                role: 'role-checker',
+                prompt: reviewTask,
+                model: roleCheckerModel,
+                thinkingLevel: roleCheckerThinkingOverride,
+                signal: tracker.signal,
+                usageKind: 'subagent:role-checker',
+              });
+              newlySucceeded++;
+              const parsedReview = parseRoleCheckerOutput(res.text);
+              const finding = {
+                track: chunk.track,
+                chunkIndex: chunk.chunkIndex,
+                batchIds: chunk.batchIds,
+                summary: parsedReview.summary,
+                ...(chunk.branchId ? { branchId: chunk.branchId } : {}),
+                ...(parsedReview.parsed ? { consistent: parsedReview.consistent, issues: parsedReview.issues } : {}),
+              };
+              persistedChunks[chunk.key] = {
+                ...finding,
+                contentHash: chunk.contentHash,
+                status: 'ok',
+                taskId: res.taskId,
+                updatedAt: new Date().toISOString(),
+              };
+              void enqueuePersistState();
+              semanticFindings.push(finding);
+            } catch (err: any) {
+              const cls = classifyTrackedError(err, deps);
+              roleCheckerErrors++;
+              semanticFindings.push({
+                track: chunk.track,
+                chunkIndex: chunk.chunkIndex,
+                batchIds: chunk.batchIds,
+                summary: `ERROR (${cls.kind}): ${cls.safeErr}`,
+                ...(chunk.branchId ? { branchId: chunk.branchId } : {}),
+              });
+              if (deps.signal?.aborted || cls.fatalForPool) {
+                tracker.trigger(deps.signal?.aborted ? 'aborted' : cls.kind, cls.safeErr || 'Post-QA review interrupted.');
+              }
+            }
+          }
         );
-        roleCheckerErrors++;
-        semanticFindings.push({
-          track: chunk.track,
-          chunkIndex: chunk.chunkIndex,
-          batchIds: chunk.batchIds,
-          summary: `ERROR (${cls.kind}): ${safeErr}`,
-          ...(chunk.branchId ? { branchId: chunk.branchId } : {}),
-        });
-        if (deps.signal?.aborted || cls.fatalForPool) {
-          const kind: SubagentInterruptKind = deps.signal?.aborted ? 'aborted' : cls.kind;
-          poolTracker.trigger(kind, safeErr || 'Post-QA review interrupted.');
-          break;
-        }
       }
+      const idleTracker = createPoolInterruptTracker(deps.signal);
+      if (deps.signal?.aborted) idleTracker.trigger('aborted', 'Post-QA review aborted.');
+      idleTracker.cleanup();
+      return idleTracker;
+    } finally {
+      await stateWriteLock;
     }
-  };
+  })();
 
-  try {
-    if (!params.skipRoleChecker && todoChunks.length > 0) {
-      await Promise.all(Array.from({ length: Math.min(concurrency, todoChunks.length) }, () => runReviewWorker()));
-    } else if (deps.signal?.aborted) {
-      poolTracker.trigger('aborted', 'Post-QA review aborted.');
-    }
-  } finally {
-    poolTracker.cleanup();
-    await stateWriteLock;
-  }
-
-  // -------------------------------------------------------------------------
   // Optional autoApplyFixes: deterministic anti-degradation gate + atomic batch_out patch + re-merge
-  // -------------------------------------------------------------------------
   const appliedFixes: AcceptedQaFix[] = [];
   const rejectedFixes: RejectedQaFix[] = [];
   let skippedIssueCount = 0;
-
-  const allStructuredIssues: StructuredQaIssue[] = [];
-  for (const finding of semanticFindings) {
-    if (Array.isArray(finding.issues) && finding.issues.length > 0) {
-      allStructuredIssues.push(...finding.issues);
-    }
-  }
+  const allStructuredIssues = semanticFindings.flatMap((f) => (Array.isArray(f.issues) ? f.issues : []));
 
   if (effectiveAutoApply && allStructuredIssues.length > 0) {
     const rowLookup = new Map<string, QaRowCandidate>();
     for (const item of mergedTracks) {
       for (const row of item.rows) {
-        const rowId = String(row.id ?? `${row.file || ''}#${row.line || ''}`);
+        const rowId = rowIdOf(row);
         rowLookup.set(rowId, {
           id: rowId,
           source: String(row.source ?? ''),
@@ -3746,45 +2953,26 @@ export async function runPostQaParallel(
       }
     }
 
-    const manifestEngine = String(readManifest(cwd)?.engine || '');
     const controlPattern =
-      resolveWorkspaceControlPattern(
-        cwd,
-        deps.homeDir ?? resolveHomeDir(),
-        manifestEngine || undefined
-      ) || '';
-
-    const partitioned = validateAndPartitionQaFixes(
-      allStructuredIssues,
-      rowLookup,
-      safeLoc.profile,
-      safeLoc.memory,
-      { controlPattern }
-    );
+      resolveWorkspaceControlPattern(cwd, deps.homeDir ?? resolveHomeDir(), String(readManifest(cwd)?.engine || '') || undefined) || '';
+    const partitioned = validateAndPartitionQaFixes(allStructuredIssues, rowLookup, safeLoc.profile, safeLoc.memory, { controlPattern });
     rejectedFixes.push(...partitioned.rejectedFixes);
     skippedIssueCount = partitioned.skippedIssues.length;
 
     if (partitioned.acceptedFixes.length > 0) {
       const fixesByBatch = new Map<string, Map<string, AcceptedQaFix>>();
+      const pushRejected = (fix: AcceptedQaFix, reason: string) =>
+        rejectedFixes.push({ rowId: fix.rowId, issue: fix.issue, suggestedTarget: fix.suggestedTarget, reasons: [reason] });
+
       for (const fix of partitioned.acceptedFixes) {
         const batchId = idToBatch.get(fix.rowId);
         if (!batchId) {
-          rejectedFixes.push({
-            rowId: fix.rowId,
-            issue: fix.issue,
-            suggestedTarget: fix.suggestedTarget,
-            reasons: [`无法映射行 ${fix.rowId} 到批次输出文件，已跳过自动写回`],
-          });
+          pushRejected(fix, `无法映射行 ${fix.rowId} 到批次输出文件，已跳过自动写回`);
           continue;
         }
         const batchOutFile = wsPaths.batchOutFile(batchId);
         if (!fs.existsSync(batchOutFile) || isSymlinkPath(batchOutFile)) {
-          rejectedFixes.push({
-            rowId: fix.rowId,
-            issue: fix.issue,
-            suggestedTarget: fix.suggestedTarget,
-            reasons: [`找不到可写回的批次输出文件：${wsPaths.batchOutRel(batchId)}`],
-          });
+          pushRejected(fix, `找不到可写回的批次输出文件：${wsPaths.batchOutRel(batchId)}`);
           continue;
         }
         let batchMap = fixesByBatch.get(batchId);
@@ -3798,32 +2986,19 @@ export async function runPostQaParallel(
       let anyBatchUpdated = false;
       for (const [batchId, rowFixes] of fixesByBatch.entries()) {
         const outFile = wsPaths.batchOutFile(batchId);
-        const batchRows = readJsonlRecords(outFile);
         const appliedInBatch = new Set<string>();
-        const updatedRows = batchRows.map((row) => {
-          const rowId = String(row.id ?? `${row.file || ''}#${row.line || ''}`);
+        const updatedRows = readJsonlRecords(outFile).map((row) => {
+          const rowId = rowIdOf(row);
           const fix = rowFixes.get(rowId);
           if (!fix) return row;
           appliedInBatch.add(rowId);
-          return {
-            ...row,
-            target: fix.suggestedTarget,
-          };
+          return { ...row, target: fix.suggestedTarget };
         });
 
         for (const [rowId, fix] of rowFixes.entries()) {
-          if (appliedInBatch.has(rowId)) {
-            appliedFixes.push(fix);
-          } else {
-            rejectedFixes.push({
-              rowId: fix.rowId,
-              issue: fix.issue,
-              suggestedTarget: fix.suggestedTarget,
-              reasons: [`批次文件 ${wsPaths.batchOutRel(batchId)} 中未找到行 ${rowId}`],
-            });
-          }
+          if (appliedInBatch.has(rowId)) appliedFixes.push(fix);
+          else pushRejected(fix, `批次文件 ${wsPaths.batchOutRel(batchId)} 中未找到行 ${rowId}`);
         }
-
         if (appliedInBatch.size > 0) {
           atomicWriteJsonl(outFile, updatedRows);
           anyBatchUpdated = true;
@@ -3831,10 +3006,7 @@ export async function runPostQaParallel(
       }
 
       if (anyBatchUpdated) {
-        // Re-run mergeVnBatches to refresh .papercup/data/results/<track>.jsonl safely (NEVER mutating results directly)
-        mergeJson = mergeVnBatches(cwd, {
-          track: params.track?.trim() || undefined,
-        });
+        mergeJson = mergeVnBatches(cwd, { track: params.track?.trim() || undefined });
         ({ affectedBatchSet, sampleDeterministicIssues, mergedTracks } = collectMergedSnapshot(mergeJson));
       }
     }
@@ -3845,10 +3017,6 @@ export async function runPostQaParallel(
   const pendingChunks = Math.max(0, todoChunks.length - newlySucceeded);
   const interruptInfo = poolTracker.getInterrupt();
   const interrupted = Boolean(interruptInfo || deps.signal?.aborted);
-  const semanticQaComplete = totalChunks === 0 || (!interrupted && pendingChunks === 0 && roleCheckerErrors === 0);
-
-  const reportRel = WORKSPACE_POST_QA_REPORT_REL;
-  const reportAbs = wsPaths.postQaReportFile;
   const deterministicPassed = Number(mergeJson.total_passed || 0);
   const deterministicFailed = Number(mergeJson.total_failed || 0);
 
@@ -3867,7 +3035,7 @@ export async function runPostQaParallel(
     roleCheckerErrors,
     ...(params.skipRoleChecker ? { roleCheckerSkipped: true } : {}),
     ...(roleCheckerModelLabel ? { roleCheckerModel: roleCheckerModelLabel } : {}),
-    semanticQaComplete,
+    semanticQaComplete: totalChunks === 0 || (!interrupted && pendingChunks === 0 && roleCheckerErrors === 0),
     semanticFindings: semanticFindings.sort((a, b) =>
       a.track === b.track ? a.chunkIndex - b.chunkIndex : a.track.localeCompare(b.track)
     ),
@@ -3877,8 +3045,8 @@ export async function runPostQaParallel(
     appliedFixCount: appliedFixes.length,
     rejectedFixCount: rejectedFixes.length,
     ...(skippedIssueCount > 0 ? { skippedIssueCount } : {}),
-    reportPath: reportRel,
-    statePath: stateRel,
+    reportPath: WORKSPACE_POST_QA_REPORT_REL,
+    statePath: WORKSPACE_POST_QA_STATE_REL,
     durationMs: Date.now() - startedAt,
     usage,
     ...(subagentTaskIds.length > 0 ? { subagentTaskIds } : {}),
@@ -3890,12 +3058,10 @@ export async function runPostQaParallel(
           resumable: pendingChunks > 0,
         }
       : roleCheckerErrors > 0 || (pendingChunks > 0 && !params.skipRoleChecker)
-        ? {
-            resumable: pendingChunks > 0,
-          }
+        ? { resumable: pendingChunks > 0 }
         : {}),
   };
-  atomicWriteJson(reportAbs, reportPayload);
+  atomicWriteJson(wsPaths.postQaReportFile, reportPayload);
 
   deps.onBatchProgress?.({
     type: 'post_qa',
@@ -3905,6 +3071,5 @@ export async function runPostQaParallel(
     status: reportPayload.ok ? 'qa_passed' : interrupted ? 'interrupted' : 'qa_failed',
     timestamp: new Date().toISOString(),
   });
-
   return reportPayload;
 }

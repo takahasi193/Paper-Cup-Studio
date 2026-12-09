@@ -4,10 +4,10 @@
  * from `profile.ts`, `patch.ts`, or `smoke.ts` to avoid circular dependencies.
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { safeIsFile, sha256Hex } from './fs-safe.js';
 
 export const SUPPORTED_PROXY_DLLS = ['version.dll', 'winmm.dll'] as const;
 export type ProxyDllName = (typeof SUPPORTED_PROXY_DLLS)[number];
@@ -24,14 +24,6 @@ const MAX_PE_SECTIONS = 256;
 const MAX_IMPORT_DESCRIPTORS = 256;
 const MAX_DLL_NAME_BYTES = 260;
 
-function isSymlinkSafe(filePath: string): boolean {
-  try {
-    return fs.lstatSync(filePath).isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
 export function normalizeProxyDllName(raw?: unknown): ProxyDllName | undefined {
   if (typeof raw !== 'string') return undefined;
   const low = raw.trim().toLowerCase();
@@ -41,24 +33,13 @@ export function normalizeProxyDllName(raw?: unknown): ProxyDllName | undefined {
   return undefined;
 }
 
-export function readPeMachineArch(filePath: string): 'x86' | 'x64' | 'unknown' {
+function withReadFd<T>(filePath: string, fallback: T, fn: (fd: number) => T): T {
   let fd: number | null = null;
   try {
     fd = fs.openSync(filePath, 'r');
-    const dos = Buffer.alloc(64);
-    if (fs.readSync(fd, dos, 0, 64, 0) < 64) return 'unknown';
-    if (dos[0] !== 0x4d || dos[1] !== 0x5a) return 'unknown'; // 'MZ'
-    const peOffset = dos.readUInt32LE(0x3c);
-    if (peOffset < 64 || peOffset > 16 * 1024 * 1024) return 'unknown';
-    const pe = Buffer.alloc(6);
-    if (fs.readSync(fd, pe, 0, 6, peOffset) < 6) return 'unknown';
-    if (pe[0] !== 0x50 || pe[1] !== 0x45 || pe[2] !== 0x00 || pe[3] !== 0x00) return 'unknown'; // 'PE\0\0'
-    const machine = pe.readUInt16LE(4);
-    if (machine === 0x014c) return 'x86';
-    if (machine === 0x8664) return 'x64';
-    return 'unknown';
+    return fn(fd);
   } catch {
-    return 'unknown';
+    return fallback;
   } finally {
     if (fd !== null) {
       try {
@@ -70,27 +51,37 @@ export function readPeMachineArch(filePath: string): 'x86' | 'x64' | 'unknown' {
   }
 }
 
+export function readPeMachineArch(filePath: string): 'x86' | 'x64' | 'unknown' {
+  return withReadFd(filePath, 'unknown', (fd) => {
+    const dos = Buffer.alloc(64);
+    if (fs.readSync(fd, dos, 0, 64, 0) < 64 || dos[0] !== 0x4d || dos[1] !== 0x5a) return 'unknown'; // 'MZ'
+    const peOffset = dos.readUInt32LE(0x3c);
+    if (peOffset < 64 || peOffset > 16 * 1024 * 1024) return 'unknown';
+    const pe = Buffer.alloc(6);
+    if (fs.readSync(fd, pe, 0, 6, peOffset) < 6) return 'unknown';
+    if (pe[0] !== 0x50 || pe[1] !== 0x45 || pe[2] !== 0x00 || pe[3] !== 0x00) return 'unknown'; // 'PE\0\0'
+    const machine = pe.readUInt16LE(4);
+    return machine === 0x014c ? 'x86' : machine === 0x8664 ? 'x64' : 'unknown';
+  });
+}
+
 /**
  * Pure Node.js PE32 (0x10b) / PE32+ (0x20b) Import Directory parser using bounded
  * file descriptor reads. Never throws on malformed or non-PE inputs.
  */
 export function readPeImportedDlls(filePath: string): string[] {
-  let fd: number | null = null;
-  try {
-    fd = fs.openSync(filePath, 'r');
+  return withReadFd(filePath, [], (fd) => {
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size < 64) return [];
     const fileSize = st.size;
 
     const readExact = (offset: number, length: number): Buffer | null => {
-      if (!Number.isFinite(offset) || !Number.isFinite(length) || offset < 0 || length <= 0) {
-        return null;
-      }
+      if (!Number.isFinite(offset) || !Number.isFinite(length) || offset < 0 || length <= 0) return null;
       if (offset + length > fileSize) return null;
       const buf = Buffer.alloc(length);
       let total = 0;
       while (total < length) {
-        const n = fs.readSync(fd!, buf, total, length - total, offset + total);
+        const n = fs.readSync(fd, buf, total, length - total, offset + total);
         if (n <= 0) return null;
         total += n;
       }
@@ -98,12 +89,10 @@ export function readPeImportedDlls(filePath: string): string[] {
     };
 
     const readPartial = (offset: number, maxLength: number): Buffer | null => {
-      if (!Number.isFinite(offset) || offset < 0 || offset >= fileSize || maxLength <= 0) {
-        return null;
-      }
+      if (!Number.isFinite(offset) || offset < 0 || offset >= fileSize || maxLength <= 0) return null;
       const len = Math.min(maxLength, fileSize - offset);
       const buf = Buffer.alloc(len);
-      const n = fs.readSync(fd!, buf, 0, len, offset);
+      const n = fs.readSync(fd, buf, 0, len, offset);
       return n > 0 ? buf.subarray(0, n) : null;
     };
 
@@ -235,22 +224,12 @@ export function readPeImportedDlls(filePath: string): string[] {
     }
 
     return out;
-  } catch {
-    return [];
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore close failure
-      }
-    }
-  }
+  });
 }
 
 export function chooseProxyDllName(exePath: string | null, explicitProxyDll?: ProxyDllName): ProxyDllName {
   if (explicitProxyDll) return explicitProxyDll;
-  if (exePath && !isSymlinkSafe(exePath) && fs.existsSync(exePath)) {
+  if (exePath && safeIsFile(exePath)) {
     const imported = readPeImportedDlls(exePath);
     if (imported.includes('version.dll')) return 'version.dll';
     if (imported.includes('winmm.dll')) return 'winmm.dll';
@@ -296,18 +275,15 @@ export function resolvePrebuiltProxyDll(
   for (const root of candidateRoots) {
     const cand = path.join(root, arch, proxyDllName);
     try {
-      if (isSymlinkSafe(cand) || !fs.existsSync(cand)) continue;
-      const st = fs.statSync(cand);
-      if (!st.isFile() || st.size <= 0) continue;
-      if (readPeMachineArch(cand) !== arch) continue;
+      if (!safeIsFile(cand)) continue;
+      if (fs.statSync(cand).size <= 0 || readPeMachineArch(cand) !== arch) continue;
       const buf = fs.readFileSync(cand);
       if (buf.length <= 0) continue;
-      const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
       return {
         path: cand,
         arch,
         name: proxyDllName,
-        sha256,
+        sha256: sha256Hex(buf),
         bytes: buf.length,
       };
     } catch {
@@ -316,4 +292,105 @@ export function resolvePrebuiltProxyDll(
   }
 
   return null;
+}
+
+function formatIniValue(val: string | number | boolean): string | null {
+  if (typeof val === 'boolean') return val ? '1' : '0';
+  if (typeof val === 'number') return Number.isFinite(val) ? String(val) : null;
+  const cleaned = val.replace(/[\r\n\x00]/g, '').trim();
+  return cleaned;
+}
+
+/**
+ * Deterministically create or update key=value entries inside the `[patch]` section
+ * of a `papercup_patch.ini` file, preserving existing comments, sections, and untouched keys.
+ */
+export function mergePatchIniSection(
+  existingContent: string | null | undefined,
+  updates: Readonly<Record<string, string | number | boolean | undefined>>
+): string {
+  const orderedUpdates: Array<[string, string]> = [];
+  const updateMap = new Map<string, { key: string; value: string }>();
+  for (const [rawKey, rawVal] of Object.entries(updates)) {
+    if (rawVal === undefined) continue;
+    const key = rawKey.trim();
+    if (!key) continue;
+    const formatted = formatIniValue(rawVal);
+    if (formatted === null) continue;
+    const low = key.toLowerCase();
+    if (!updateMap.has(low)) {
+      orderedUpdates.push([low, key]);
+    }
+    updateMap.set(low, { key, value: formatted });
+  }
+
+  const normalized = (existingContent ?? '').replace(/^\uFEFF/, '');
+  if (!normalized.trim()) {
+    const lines = [
+      '; Paper Cup Localization Patch Configuration',
+      '[patch]',
+      ...orderedUpdates.map(([low]) => {
+        const entry = updateMap.get(low)!;
+        return `${entry.key}=${entry.value}`;
+      }),
+    ];
+    return lines.join('\r\n') + '\r\n';
+  }
+
+  const rawLines = normalized.split(/\r?\n/);
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1] === '') {
+    rawLines.pop();
+  }
+
+  const outLines: string[] = [];
+  const applied = new Set<string>();
+  let inPatchSection = false;
+  let sawPatchSection = false;
+
+  const flushRemaining = () => {
+    for (const [low] of orderedUpdates) {
+      if (applied.has(low)) continue;
+      const entry = updateMap.get(low)!;
+      outLines.push(`${entry.key}=${entry.value}`);
+      applied.add(low);
+    }
+  };
+
+  for (const line of rawLines) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      if (inPatchSection) {
+        flushRemaining();
+      }
+      const secName = trimmed.slice(1, -1).trim().toLowerCase();
+      inPatchSection = secName === 'patch';
+      if (inPatchSection) sawPatchSection = true;
+      outLines.push(line);
+      continue;
+    }
+
+    if (inPatchSection && trimmed && !trimmed.startsWith(';') && !trimmed.startsWith('#')) {
+      const eqIdx = line.indexOf('=');
+      if (eqIdx > 0) {
+        const keyLow = line.slice(0, eqIdx).trim().toLowerCase();
+        const replacement = updateMap.get(keyLow);
+        if (replacement) {
+          outLines.push(`${replacement.key}=${replacement.value}`);
+          applied.add(keyLow);
+          continue;
+        }
+      }
+    }
+
+    outLines.push(line);
+  }
+
+  if (inPatchSection) {
+    flushRemaining();
+  } else if (!sawPatchSection) {
+    outLines.push('[patch]');
+    flushRemaining();
+  }
+
+  return outLines.join('\r\n') + '\r\n';
 }

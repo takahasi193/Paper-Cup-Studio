@@ -3,7 +3,14 @@
  * Japanese kana residue detection, and longest-match glossary checks.
  */
 
-import type { CharacterRosterEntry, LocalizationProfile } from './profile.js';
+import {
+  CONTROL_PATTERN,
+  DEFAULT_CONTROL_PATTERN,
+  RPGMAKER_CONTROL_PATTERN,
+  type CharacterRosterEntry,
+  type LocalizationProfile,
+} from './types.js';
+export { CONTROL_PATTERN, DEFAULT_CONTROL_PATTERN, RPGMAKER_CONTROL_PATTERN };
 
 export interface QaFinding {
   rule: string;
@@ -20,12 +27,6 @@ export interface QaReport {
     findings: QaFinding[];
   };
 }
-
-export const DEFAULT_CONTROL_PATTERN =
-  /\[(?:\/?[A-Za-z_][^\]\n]*|%[^\]\n]*)\]|%[A-Za-z_][A-Za-z0-9_]*%|\\n|\\[A-Za-z]+(?:\[[^\]\n]*\])?/g;
-export const CONTROL_PATTERN = DEFAULT_CONTROL_PATTERN;
-export const RPGMAKER_CONTROL_PATTERN =
-  String.raw`\\[A-Za-z]+\[[^\]\n]*\]|\\(?:[Gg]|[Ff][BbIiRr])(?![A-Za-z0-9_])|\\[\{\}\$\.\|\!\>\<^\\]|%[1-9]|\b(?:if|en)\([^)\n]+\)`;
 
 export function isReflowableRpgMakerRowId(
   id: string | null | undefined,
@@ -91,6 +92,38 @@ export function extractControls(text: string, customPattern?: string | null): st
 
 export function stripControls(text: string, customPattern?: string | null): string {
   return text.replace(buildControlPattern(customPattern), '').replace(PLACEHOLDER_PATTERN, '');
+}
+
+/**
+ * Longest-match non-overlapping glossary scan on control-stripped plain text.
+ * `sortedTerms` must be sorted in descending length order.
+ */
+export function matchGlossaryTermsInPlainText(plain: string, sortedTerms: readonly string[]): string[] {
+  if (!plain || !sortedTerms.length) return [];
+  const occupied = new Uint8Array(plain.length);
+  const matched: string[] = [];
+  for (const srcTerm of sortedTerms) {
+    let searchFrom = 0;
+    let hit = false;
+    while (searchFrom < plain.length) {
+      const pos = plain.indexOf(srcTerm, searchFrom);
+      if (pos < 0) break;
+      let overlap = false;
+      for (let i = pos; i < pos + srcTerm.length; i++) {
+        if (occupied[i]) {
+          overlap = true;
+          break;
+        }
+      }
+      if (!overlap) {
+        for (let i = pos; i < pos + srcTerm.length; i++) occupied[i] = 1;
+        hit = true;
+      }
+      searchFrom = pos + srcTerm.length;
+    }
+    if (hit) matched.push(srcTerm);
+  }
+  return matched;
 }
 
 export function qaReport(
@@ -180,37 +213,16 @@ export function qaReport(
     .filter((k) => k.trim().length > 0 && glossary[k]?.trim().length > 0)
     .sort((a, b) => b.length - a.length);
   if (terms.length > 0 && target.trim()) {
-    const occupied = new Uint8Array(srcPlain.length);
-    for (const srcTerm of terms) {
-      let searchFrom = 0;
-      let matchedTerm = false;
-      while (searchFrom < srcPlain.length) {
-        const pos = srcPlain.indexOf(srcTerm, searchFrom);
-        if (pos < 0) break;
-        let overlap = false;
-        for (let i = pos; i < pos + srcTerm.length; i++) {
-          if (occupied[i]) {
-            overlap = true;
-            break;
-          }
-        }
-        if (!overlap) {
-          for (let i = pos; i < pos + srcTerm.length; i++) occupied[i] = 1;
-          matchedTerm = true;
-        }
-        searchFrom = pos + srcTerm.length;
-      }
-      if (matchedTerm) {
-        const expectedTgt = glossary[srcTerm];
-        // General invariant: never create an impossible deadlock between `glossary.missing` and `source.residue`
-        // when a glossary entry's target itself contains Japanese kana under zh* + residueCheck=true.
-        const contradictsResidue =
-          profile.residueCheck &&
-          profile.targetLang.toLowerCase().startsWith('zh') &&
-          KANA_PATTERN.test(expectedTgt);
-        if (!contradictsResidue && !target.includes(expectedTgt)) {
-          add('glossary.missing', 'error', `术语「${srcTerm}」未按术语表译为「${expectedTgt}」。`);
-        }
+    for (const srcTerm of matchGlossaryTermsInPlainText(srcPlain, terms)) {
+      const expectedTgt = glossary[srcTerm];
+      // General invariant: never create an impossible deadlock between `glossary.missing` and `source.residue`
+      // when a glossary entry's target itself contains Japanese kana under zh* + residueCheck=true.
+      const contradictsResidue =
+        profile.residueCheck &&
+        profile.targetLang.toLowerCase().startsWith('zh') &&
+        KANA_PATTERN.test(expectedTgt);
+      if (!contradictsResidue && !target.includes(expectedTgt)) {
+        add('glossary.missing', 'error', `术语「${srcTerm}」未按术语表译为「${expectedTgt}」。`);
       }
     }
   }

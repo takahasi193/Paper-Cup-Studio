@@ -5,42 +5,26 @@ import { CopyButton } from '@/components/ui/CopyButton.js';
 import { cn } from '@/lib/utils.js';
 
 const REMARK_PLUGINS = [remarkGfm];
+const UNSAFE_LEADING_SLASH_RE = /^(?:\/[\\/]|\\)/;
 
 export function safeUrlTransform(url: string): string {
   const raw = String(url ?? '').trim();
-  // Explicitly reject protocol-relative URLs (//evil.example) and backslash variants (/\evil, \\evil)
-  if (!raw || /^\/[\\/]/.test(raw) || raw.startsWith('\\')) {
-    return '';
-  }
+  if (!raw || UNSAFE_LEADING_SLASH_RE.test(raw)) return '';
   const transformed = defaultUrlTransform(raw);
-  if (!transformed) return '';
   const trimmed = transformed.trim();
-  if (!trimmed || /^\/[\\/]/.test(trimmed) || trimmed.startsWith('\\')) {
-    return '';
-  }
-  if (trimmed.startsWith('#') || trimmed.startsWith('/')) {
-    return transformed;
-  }
+  if (!trimmed || UNSAFE_LEADING_SLASH_RE.test(trimmed)) return '';
+  if (trimmed.startsWith('#') || trimmed.startsWith('/')) return transformed;
   const colonIdx = trimmed.indexOf(':');
-  if (colonIdx === -1) {
-    return transformed;
-  }
+  if (colonIdx === -1) return transformed;
   const scheme = trimmed.slice(0, colonIdx).toLowerCase();
-  if (scheme === 'http' || scheme === 'https' || scheme === 'mailto') {
-    return transformed;
-  }
-  return '';
+  return scheme === 'http' || scheme === 'https' || scheme === 'mailto' ? transformed : '';
 }
 
 function extractLanguageFromChildren(children: React.ReactNode): string {
-  const list = React.Children.toArray(children);
-  for (const child of list) {
-    if (React.isValidElement<{ className?: string }>(child)) {
-      const cls = child.props?.className;
-      if (typeof cls === 'string') {
-        const match = cls.match(/language-([A-Za-z0-9_+-]+)/);
-        if (match?.[1]) return match[1];
-      }
+  for (const child of React.Children.toArray(children)) {
+    if (React.isValidElement<{ className?: string }>(child) && typeof child.props?.className === 'string') {
+      const match = child.props.className.match(/language-([A-Za-z0-9_+-]+)/);
+      if (match?.[1]) return match[1];
     }
   }
   return '';

@@ -24,17 +24,14 @@ import {
   UNPACK_DIGEST,
   commitHarness,
   findUnpackManifests,
-  globalEnginesDir,
   isEngineName,
   listHarnessVersions,
   loadEngineProfile,
   loadProjectHarnessEngineJson,
   matchLibrary,
-  resolveEngineJson,
   runPythonScript,
   scanWorkspace,
   sha256Hex,
-  skillBinding,
   staysInside,
   testBuiltinArchiveUnpackable,
   type ArchiveHit,
@@ -67,9 +64,29 @@ import {
   type LocalizationProfile,
   type ProjectMemory,
 } from './profile.js';
+import {
+  ExportCopyError,
+  copyTreeRecursive,
+  isBackupOrNonOriginalArchiveRel,
+  resolveReadyDirectSkill,
+  resolveReadySkillScript,
+  unlinkBaksRecursive,
+} from './fs-ops.js';
+export {
+  ExportCopyError,
+  copyTreeRecursive,
+  isBackupOrNonOriginalArchiveRel,
+  resolveReadyDirectSkill,
+  resolveReadySkillScript,
+  unlinkBaksRecursive,
+};
 import { qaReport } from './qa.js';
-import type { SmokeReport, SmokeStageSummary } from './smoke.js';
-import { getSmokeConfigState, readSmokeReport } from './smoke-config.js';
+import {
+  getSmokeConfigState,
+  readSmokeReport,
+  type SmokeReport,
+  type SmokeStageSummary,
+} from './smoke-config.js';
 import {
   WORKSPACE_ACCEPTANCE_REL,
   WORKSPACE_BUILD_REL,
@@ -82,15 +99,37 @@ import {
   resolveWorkspacePaths,
 } from './workspace-paths.js';
 import {
-  bindSkillToWorkspace,
-  discoverSkillPackages,
+  readJsonObjectSafe,
+  renderJsonl,
+  safeIsDir,
+  safeIsFile,
+} from './fs-safe.js';
+import {
   exportSanitizedSkillPackage,
-  findSkillPackageByEngine,
-  resolveDynamicDirectRoot,
   sanitizeSkillMarkdownForExport,
 } from './skill-registry.js';
 
 const execFileAsync = promisify(execFile);
+const asObj = (v: unknown): Record<string, unknown> =>
+  v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+const isoNowSec = (): string => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+function readFileSlice(filePath: string, offset: number, length: number): Buffer | null {
+  const buf = Buffer.alloc(length);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    return fs.readSync(fd, buf, 0, length, offset) === length ? buf : null;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseMagicHexOrNull(rawHex: string | undefined): { hex: string; buf: Buffer } | 'invalid' {
+  const hex = (rawHex || '').replace(/\s+/g, '').toLowerCase();
+  if (!hex) return { hex: '', buf: Buffer.alloc(0) };
+  if (hex.length % 2 !== 0 || hex.length > 64 || !/^[0-9a-f]+$/.test(hex)) return 'invalid';
+  return { hex, buf: Buffer.from(hex, 'hex') };
+}
 
 export const BINARY_CLASSIFY_EXTS = new Set(['.bin', '.ain', '.dat', '.arc', '.pak', '.xp3', '.rpa', '.nsa', '.exe', '.dll']);
 
@@ -111,7 +150,6 @@ const SECRET_PAIR_RE =
 const RESERVED_ENGINES = new Set(['renpy', 'kirikiri', 'nscripter']);
 
 export class LearnError extends Error {}
-export class ExportCopyError extends Error {}
 export class CheckpointError extends Error {}
 export class AcceptanceError extends Error {}
 export class ReleaseError extends Error {}
@@ -183,24 +221,13 @@ function snapshotsEqual(a: Map<string, Buffer>, b: Map<string, Buffer>): boolean
 
 function readLocalScript(workspace: string, relOrAbs: string): string {
   const full = insideWorkspace(workspace, relOrAbs);
-  if (!full || isSymlinkPath(full) || !fs.existsSync(full) || !fs.statSync(full).isFile()) {
-    throw new LearnError(`脚本不存在或是符号链接：${relOrAbs}。`);
-  }
+  if (!full || !safeIsFile(full)) throw new LearnError(`脚本不存在或是符号链接：${relOrAbs}。`);
   const st = fs.statSync(full);
   if (st.size <= 0 || st.size > MAX_SCRIPT_BYTES) throw new LearnError('脚本大小不合法。');
   const text = fs.readFileSync(full, 'utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   if (text.includes('PAPERCUP_DRAFT')) throw new LearnError('草稿脚本不能学习。');
   if (containsSecret(text)) throw new LearnError('脚本包含疑似凭据。');
   return text.endsWith('\n') ? text : text + '\n';
-}
-
-export function unlinkBaksRecursive(dir: string): void {
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, ent.name);
-    if (isSymlinkPath(full)) continue;
-    if (ent.isDirectory()) unlinkBaksRecursive(full);
-    else if (ent.isFile() && ent.name.endsWith('.bak')) fs.rmSync(full, { force: true });
-  }
 }
 
 function firstTextProbe(dir: string): Record<string, unknown> | null {
@@ -249,44 +276,6 @@ const EXTRACT_KIND_ALIASES: Record<string, string> = {
   dialogue: 'say',
   ui: 'system',
 };
-const BACKUP_OR_INTERNAL_TOP_DIRS = new Set([
-  '.papercup',
-  '.git',
-  '.hg',
-  '.svn',
-  'patch',
-  'work',
-  'build',
-  'results',
-  'release',
-  'classify-src',
-]);
-const BACKUP_DIR_SEGMENTS = new Set(['backup', 'backups', '.papercup_backup', 'papercup_backup']);
-
-export function isBackupOrNonOriginalArchiveRel(relPosix: string): boolean {
-  const cleaned = relPosix.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
-  if (!cleaned) return false;
-  const segs = cleaned.split('/').filter(Boolean);
-  if (!segs.length) return false;
-  const firstLow = segs[0].toLowerCase();
-  if (
-    BACKUP_OR_INTERNAL_TOP_DIRS.has(firstLow) ||
-    (firstLow.startsWith('.') && firstLow !== '.') ||
-    /^unpacked(?:$|[0-9._-])/i.test(firstLow)
-  ) {
-    return true;
-  }
-  for (let i = 0; i < segs.length - 1; i++) {
-    if (BACKUP_DIR_SEGMENTS.has(segs[i].toLowerCase())) {
-      return true;
-    }
-  }
-  const baseLow = segs[segs.length - 1].toLowerCase();
-  if (baseLow.endsWith('.bak') || baseLow.endsWith('.backup') || baseLow.endsWith('.orig')) {
-    return true;
-  }
-  return false;
-}
 
 const HEAVY_MEDIA_SUFFIXES = new Set([
   '.ogg', '.wav', '.mp3', '.flac', '.m4a', '.mp4', '.webm', '.avi', '.wmv', '.mkv', '.mpg', '.mov',
@@ -342,7 +331,7 @@ function copyAnalysisStageDir(
 }
 
 export function parseExtractOutputJsonl(filePath: string, baseDir: string, existingIds: Set<string>): TextLine[] {
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return [];
+  if (!safeIsFile(filePath)) return [];
   const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
   const out: TextLine[] = [];
   raw.split(/\r?\n/).forEach((line, idx) => {
@@ -358,22 +347,16 @@ export function parseExtractOutputJsonl(filePath: string, baseDir: string, exist
     }
     const rec = obj as Record<string, unknown>;
     const rel = typeof rec.file === 'string' ? rec.file.trim().replace(/\\/g, '/') : '';
-    if (!rel) {
-      throw new LearnError(`extract.py 第 ${idx + 1} 行缺少有效的 file 字段（需为相对路径）。`);
-    }
+    if (!rel) throw new LearnError(`extract.py 第 ${idx + 1} 行缺少有效的 file 字段（需为相对路径）。`);
     const lineNum = typeof rec.line === 'number' && Number.isInteger(rec.line) && rec.line >= 1 ? rec.line : 0;
-    if (!lineNum) {
-      throw new LearnError(`extract.py 第 ${idx + 1} 行缺少有效的正整数 line 字段（不能用 offset 替代 line）。`);
-    }
+    if (!lineNum) throw new LearnError(`extract.py 第 ${idx + 1} 行缺少有效的正整数 line 字段（不能用 offset 替代 line）。`);
     const source = typeof rec.source === 'string' ? rec.source : '';
-    if (!source.trim()) {
-      throw new LearnError(`extract.py 第 ${idx + 1} 行 source 为空或仅含空白字符，请过滤空白行。`);
-    }
+    if (!source.trim()) throw new LearnError(`extract.py 第 ${idx + 1} 行 source 为空或仅含空白字符，请过滤空白行。`);
     if (source.includes('\n') || source.includes('\r')) {
       throw new LearnError(`extract.py 第 ${idx + 1} 行 source 包含原始换行符，请转义为字面量 \\n。`);
     }
     const targetFile = insideWorkspace(baseDir, rel);
-    if (!targetFile || isSymlinkPath(targetFile) || !fs.existsSync(targetFile) || !fs.statSync(targetFile).isFile()) {
+    if (!targetFile || !safeIsFile(targetFile)) {
       throw new LearnError(`extract.py 第 ${idx + 1} 行引用了不存在或越界的脚本文件：${rel}`);
     }
     let kind = 'system';
@@ -391,7 +374,7 @@ export function parseExtractOutputJsonl(filePath: string, baseDir: string, exist
     if (existingIds.has(id)) return;
     existingIds.add(id);
     out.push({
-      ...(rec as Record<string, unknown>),
+      ...rec,
       id,
       file: rel,
       line: lineNum,
@@ -419,42 +402,6 @@ export async function runSkillExtractRows(
   } finally {
     fs.rmSync(tmpOutDir, { recursive: true, force: true });
   }
-}
-
-export function resolveReadySkillScript(
-  workspace: string,
-  homeDir: string | null,
-  manifests: string[],
-  scriptName: string,
-  fallbackEngine = ''
-): { engine: string; scriptPath: string } | null {
-  const engineCandidates: string[] = [];
-  for (const m of manifests) {
-    try {
-      const data = JSON.parse(fs.readFileSync(m, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-      const eng = typeof data.engine === 'string' ? data.engine.trim().toLowerCase() : '';
-      if (eng && eng !== 'pe-zip' && !engineCandidates.includes(eng)) engineCandidates.push(eng);
-    } catch {
-      // ignore invalid manifest
-    }
-  }
-  const fb = fallbackEngine.trim().toLowerCase();
-  if (fb && !engineCandidates.includes(fb)) engineCandidates.push(fb);
-
-  for (const eng of engineCandidates) {
-    const binding = skillBinding(workspace, homeDir, eng);
-    if (binding.state === 'mismatch') {
-      const reason = binding.errors?.length ? `（${binding.errors.join('；')}）` : '';
-      throw new Error(`${eng} 的技能 SHA-256 完整性校验失败，拒绝执行 ${scriptName}${reason}`);
-    }
-    if (binding.state === 'ready' && binding.directory) {
-      const cand = path.join(binding.directory, scriptName);
-      if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-        return { engine: eng, scriptPath: cand };
-      }
-    }
-  }
-  return null;
 }
 
 export interface LearnOptions {
@@ -687,42 +634,79 @@ async function verifyWritebackRoundtrip(params: {
   };
   const permissiveMem: ProjectMemory = { glossary: {}, persona: {}, lessons: [], personaErrors: [] };
 
+  const toIdentityRow = (row: TextLine): Record<string, unknown> => ({
+    ...row,
+    track: row.kind === 'say' ? 'scenario' : 'ui',
+    target: row.source,
+    ok: true,
+  });
+
   const collectRows = async (unpackedDir: string) => {
     let baseRows: Array<Record<string, unknown>> = [];
     if (!skipClassify) {
       try {
-        const cls = classifyUnpacked(unpackedDir, {
+        baseRows = classifyUnpacked(unpackedDir, {
           engine,
           engineProfile: classifySpec ? { classify: classifySpec } : null,
-        });
-        baseRows = cls.lines.map((row) => ({
-          ...row,
-          track: row.kind === 'say' ? 'scenario' : 'ui',
-          target: row.source,
-          ok: true,
-        }));
+        }).lines.map(toIdentityRow);
       } catch (err) {
         if (!applyText && !extractText) throw new LearnError(`写回验证分类失败：${(err as Error).message}`);
       }
     }
     const existingIds = new Set(baseRows.map((r) => String(r.id || '')));
     const extraRows = extractText
-      ? (await runSkillExtractRows(unpackedDir, extractPy, existingIds, signal, sourceExtractEnv)).map((row) => ({
-          ...row,
-          track: row.kind === 'say' ? 'scenario' : 'ui',
-          target: row.source,
-          ok: true,
-        }))
+      ? (await runSkillExtractRows(unpackedDir, extractPy, existingIds, signal, sourceExtractEnv)).map(toIdentityRow)
       : [];
     const allRows = [...baseRows, ...extraRows];
     if (!allRows.length && applyText) {
       const probe = firstTextProbe(unpackedDir);
       if (probe) allRows.push(probe);
     }
-    if (!allRows.length) {
-      throw new LearnError('未抽出任何可写回文本行，无法完成写回双验证。');
-    }
+    if (!allRows.length) throw new LearnError('未抽出任何可写回文本行，无法完成写回双验证。');
     return { allRows, baseRows, extraRows };
+  };
+
+  const applyAndVerifyDir = async (
+    wsSub: string,
+    jsonlName: string,
+    rowsToApply: Array<Record<string, unknown>>,
+    singleFirstTrack: boolean,
+    repackPrefix: string,
+    existingDir?: string
+  ): Promise<string> => {
+    const dir = existingDir ?? path.join(wsSub, 'unpacked');
+    if (!existingDir) {
+      fs.mkdirSync(dir, { recursive: true });
+      await prepareUnpackedDir(dir);
+    }
+    const jsonlPath = path.join(wsSub, jsonlName);
+    fs.writeFileSync(jsonlPath, renderJsonl(rowsToApply), 'utf8');
+    if (applyText) {
+      await runPythonScript(applyPy, [jsonlPath, dir], dir, undefined, signal, extraEnv);
+    } else if (singleFirstTrack) {
+      const firstTrack = String(rowsToApply[0].track);
+      applyResults(wsSub, dir, rowsToApply.filter((r) => r.track === firstTrack), permissiveProfile, permissiveMem, firstTrack, {
+        encoding: encoding || undefined,
+      });
+    } else {
+      const byTrack = new Map<string, Array<Record<string, unknown>>>();
+      for (const row of rowsToApply) {
+        const tr = String(row.track || 'scenario');
+        const arr = byTrack.get(tr);
+        if (arr) arr.push(row);
+        else byTrack.set(tr, [row]);
+      }
+      for (const [tr, trRows] of byTrack) {
+        applyResults(wsSub, dir, trRows, permissiveProfile, permissiveMem, tr, { encoding: encoding || undefined });
+      }
+    }
+    unlinkBaksRecursive(dir);
+    if (!repackAndVerify) return dir;
+    const rebuilt = path.join(tmpDir, `${repackPrefix}.bin`);
+    const again = path.join(tmpDir, `${repackPrefix}_out`);
+    fs.mkdirSync(again, { recursive: true });
+    await repackAndVerify(dir, rebuilt, again);
+    return again;
   };
 
   // 1) Identity writeback roundtrip
@@ -731,82 +715,30 @@ async function verifyWritebackRoundtrip(params: {
   fs.mkdirSync(dirId, { recursive: true });
   await prepareUnpackedDir(dirId);
   const { allRows: idRows, extraRows: idExtraRows } = await collectRows(dirId);
-  const idJsonl = path.join(wsId, 'identity.jsonl');
-  fs.writeFileSync(idJsonl, idRows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
-  if (applyText) {
-    await runPythonScript(applyPy, [idJsonl, dirId], dirId, undefined, signal, extraEnv);
-  } else {
-    const firstTrack = String(idRows[0].track);
-    applyResults(wsId, dirId, idRows.filter((r) => r.track === firstTrack), permissiveProfile, permissiveMem, firstTrack, {
-      encoding: encoding || undefined,
-    });
-  }
-  unlinkBaksRecursive(dirId);
-  if (repackAndVerify) {
-    const rebuiltId = path.join(tmpDir, 'wb_id.bin');
-    const againId = path.join(tmpDir, 'wb_id_out');
-    fs.mkdirSync(againId, { recursive: true });
-    await repackAndVerify(dirId, rebuiltId, againId);
-    if (!snapshotsEqual(snapshotDir(againId), baselineSnapshot)) {
-      throw new LearnError('原样写回并重打包后再解包，与原始提取内容不一致');
-    }
-  } else if (!snapshotsEqual(snapshotDir(dirId), baselineSnapshot)) {
-    throw new LearnError('原样写回后文件内容发生意外改动，未通过身份保真校验');
+  const idCheckDir = await applyAndVerifyDir(wsId, 'identity.jsonl', idRows, true, 'wb_id', dirId);
+  if (!snapshotsEqual(snapshotDir(idCheckDir), baselineSnapshot)) {
+    throw new LearnError(
+      repackAndVerify
+        ? '原样写回并重打包后再解包，与原始提取内容不一致'
+        : '原样写回后文件内容发生意外改动，未通过身份保真校验'
+    );
   }
 
   // 2) Per-format randomized variable-length target mutation + readback roundtrip
   const wsMut = path.join(tmpDir, 'ws_mut');
-  const dirMut = path.join(wsMut, 'unpacked');
-  fs.mkdirSync(dirMut, { recursive: true });
-  await prepareUnpackedDir(dirMut);
   const mutFromExtra = idExtraRows.length > 0;
-  const sampledFormats = pickMutationRowsByFormat(mutFromExtra ? idExtraRows : idRows);
-  const mutItems = sampledFormats.map(({ ext, row }) => {
+  const mutItems = pickMutationRowsByFormat(mutFromExtra ? idExtraRows : idRows).map(({ ext, row }) => {
     const originalSource = String(row.source);
     const mutatedTarget = buildMutatedTargetText(originalSource);
-    return {
-      ext,
-      origRow: row,
-      originalSource,
-      mutatedTarget,
-      mutRow: {
-        ...row,
-        source: originalSource,
-        target: mutatedTarget,
-      } as Record<string, unknown>,
-    };
+    return { ext, origRow: row, originalSource, mutatedTarget, mutRow: { ...row, source: originalSource, target: mutatedTarget } as Record<string, unknown> };
   });
-  const mutJsonl = path.join(wsMut, 'mut.jsonl');
-  fs.writeFileSync(mutJsonl, mutItems.map((m) => JSON.stringify(m.mutRow)).join('\n') + '\n', 'utf8');
-  if (applyText) {
-    await runPythonScript(applyPy, [mutJsonl, dirMut], dirMut, undefined, signal, extraEnv);
-  } else {
-    const byTrack = new Map<string, Array<Record<string, unknown>>>();
-    for (const item of mutItems) {
-      const tr = String(item.mutRow.track || 'scenario');
-      const arr = byTrack.get(tr) ?? [];
-      arr.push(item.mutRow);
-      byTrack.set(tr, arr);
-    }
-    for (const [tr, trRows] of byTrack.entries()) {
-      applyResults(wsMut, dirMut, trRows, permissiveProfile, permissiveMem, tr, {
-        encoding: encoding || undefined,
-      });
-    }
-  }
-  unlinkBaksRecursive(dirMut);
-  let verifyReadbackDir = dirMut;
-  if (repackAndVerify) {
-    const rebuiltMut = path.join(tmpDir, 'wb_mut.bin');
-    const againMut = path.join(tmpDir, 'wb_mut_out');
-    fs.mkdirSync(againMut, { recursive: true });
-    await repackAndVerify(dirMut, rebuiltMut, againMut);
-    if (snapshotsEqual(snapshotDir(againMut), baselineSnapshot)) {
-      throw new LearnError('微改写回并重打包后解包结果未发生任何变化，写回脚本未生效（请确认 apply.py 真正读取并写入了 target 字段）');
-    }
-    verifyReadbackDir = againMut;
-  } else if (snapshotsEqual(snapshotDir(dirMut), baselineSnapshot)) {
-    throw new LearnError('微改写回后文件内容未发生任何变化，写回未生效（请确认 apply.py 真正读取并写入了 target 字段）');
+  const verifyReadbackDir = await applyAndVerifyDir(wsMut, 'mut.jsonl', mutItems.map((m) => m.mutRow), false, 'wb_mut');
+  if (snapshotsEqual(snapshotDir(verifyReadbackDir), baselineSnapshot)) {
+    throw new LearnError(
+      repackAndVerify
+        ? '微改写回并重打包后解包结果未发生任何变化，写回脚本未生效（请确认 apply.py 真正读取并写入了 target 字段）'
+        : '微改写回后文件内容未发生任何变化，写回未生效（请确认 apply.py 真正读取并写入了 target 字段）'
+    );
   }
 
   // Re-run extract.py on the mutated output to prove apply.py truly persisted variable-length `target`
@@ -875,7 +807,7 @@ export function buildUnpackNoMatchGuidance(params: {
         .slice(0, 5)
         .map((u) => `${u.path} (${u.reason})`)
         .join('、');
-      return `检测到内置格式变体/受保护封包但内置解包器不支持：${desc}。请先通过 vn_detect 查看详情并分析注册项目级适配器或覆盖技能（vn_learn_skill），再运行 vn_unpack。`;
+      return `检测到内置格式变体/受保护封包但内置解包器不支持：${desc}。请先通过 vn_detect 查看详情并优先在 .papercup/adapters/<name>/ 编写 v2 GameAdapter（可调用 vn_adapter_run(action="schema") 查看契约）或使用 vn_oss_tool。`;
     }
     return '没有可解包的 RPA、XP3、PE+ZIP、NSA 或已就绪自定义技能封包。';
   }
@@ -915,75 +847,59 @@ export async function learnUnpackSkill(
   if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) throw new LearnError(`工作区不存在：${workspace}`);
   const engineArg = (options.engine || '').trim().toLowerCase();
   if (engineArg && !isEngineName(engineArg)) throw new LearnError(`引擎名不合法：${options.engine}`);
+  const diag = (summary: string, engine = engineArg) => ({ status: 'diagnosed', engine, summary });
 
   const hasArchivePackers = Boolean(options.unpackScript?.trim() || options.repackScript?.trim());
   if (hasArchivePackers && (!options.unpackScript?.trim() || !options.repackScript?.trim())) {
-    return { status: 'diagnosed', engine: engineArg, summary: '自定义解包学习必须同时提供 --unpack 与 --repack 脚本。未写入技能。' };
+    return diag('自定义解包学习必须同时提供 --unpack 与 --repack 脚本。未写入技能。');
   }
   if (!hasArchivePackers && !options.unpackedDir?.trim()) {
-    return {
-      status: 'diagnosed',
-      engine: engineArg,
-      summary: '未提供解包/重打包脚本时，必须提供 --unpackedDir 进行内置解包后系统文本/写回分析学习。未写入技能。',
-    };
+    return diag('未提供解包/重打包脚本时，必须提供 --unpackedDir 进行内置解包后系统文本/写回分析学习。未写入技能。');
   }
 
   const scan = scanWorkspace(root, options.homeDir);
   const requestedPipeline = (options.pipeline || '').trim().toLowerCase();
   if (requestedPipeline && !['skill', 'builtin', 'direct'].includes(requestedPipeline)) {
-    return { status: 'diagnosed', engine: engineArg, summary: `pipeline 只能是 skill、builtin 或 direct：${options.pipeline}。未写入技能。` };
+    return diag(`pipeline 只能是 skill、builtin 或 direct：${options.pipeline}。未写入技能。`);
   }
   if (hasArchivePackers && (requestedPipeline === 'builtin' || requestedPipeline === 'direct')) {
-    return { status: 'diagnosed', engine: engineArg, summary: `提供 unpackScript/repackScript 时 pipeline 不能设为 ${requestedPipeline}。未写入技能。` };
+    return diag(`提供 unpackScript/repackScript 时 pipeline 不能设为 ${requestedPipeline}。未写入技能。`);
   }
 
   let chosenHit: ArchiveHit | null = null;
   let isCustom = false;
   let overrideBuiltin = false;
-  let builtinCheck: ReturnType<typeof testBuiltinArchiveUnpackable> = {
-    isBuiltinFormat: false,
-    canUnpack: false,
-    reason: '',
-  };
+  let builtinCheck: ReturnType<typeof testBuiltinArchiveUnpackable> = { isBuiltinFormat: false, canUnpack: false, reason: '' };
   let directMode = false;
   let unpackedAbs = '';
 
   if (hasArchivePackers) {
     if (options.archive) {
       const resolvedArch = insideWorkspace(root, options.archive);
-      if (!resolvedArch || isSymlinkPath(resolvedArch) || !fs.existsSync(resolvedArch) || !fs.statSync(resolvedArch).isFile()) {
-        return { status: 'diagnosed', engine: engineArg, summary: `样本封包不存在或是符号链接：${options.archive}。未写入技能。` };
+      if (!resolvedArch || !safeIsFile(resolvedArch)) {
+        return diag(`样本封包不存在或是符号链接：${options.archive}。未写入技能。`);
       }
       const relArch = path.relative(root, resolvedArch).replace(/\\/g, '/');
       if (!relArch || relArch.startsWith('..') || path.isAbsolute(relArch) || isBackupOrNonOriginalArchiveRel(relArch)) {
-        return {
-          status: 'diagnosed',
-          engine: engineArg,
-          summary: `样本封包「${options.archive}」位于内部临时、备份或非原始目录，拒绝作为学习样本以防伪造魔数或路径错位。请指定工作区内的原始游戏封包。未写入技能。`,
-        };
+        return diag(`样本封包「${options.archive}」位于内部临时、备份或非原始目录，拒绝作为学习样本以防伪造魔数或路径错位。请指定工作区内的原始游戏封包。未写入技能。`);
       }
       const matched = scan.hits.filter((h) => path.resolve(root, h.path) === resolvedArch);
       const matchedBuiltin = matched.find((h) => BUILTIN_ARCHIVE_KINDS.has(h.kind) && h.extra?.override_builtin !== 1) ?? null;
       builtinCheck = testBuiltinArchiveUnpackable(resolvedArch, matchedBuiltin);
       const archStatForBuiltin = fs.statSync(resolvedArch);
       if (builtinCheck.isBuiltinFormat && builtinCheck.canUnpack && (archStatForBuiltin.size <= MAX_ARCHIVE_LEARN_BYTES || !options.sampleArchive?.trim())) {
-        return { status: 'diagnosed', engine: engineArg, summary: '这些封包已有内置解包器，不改写成技能。未写入技能。' };
+        return diag('这些封包已有内置解包器，不改写成技能。未写入技能。');
       }
-      if (builtinCheck.isBuiltinFormat && !builtinCheck.canUnpack) {
-        overrideBuiltin = true;
-      }
+      if (builtinCheck.isBuiltinFormat && !builtinCheck.canUnpack) overrideBuiltin = true;
       const targetEngine = engineArg || (matched[0]?.engine ?? '');
-      if (!targetEngine) {
-        return { status: 'diagnosed', engine: '', summary: '指定 --archive 学习未知封包时必须同时提供 --engine 引擎名。未写入技能。' };
-      }
+      if (!targetEngine) return diag('指定 --archive 学习未知封包时必须同时提供 --engine 引擎名。未写入技能。', '');
       if (RESERVED_ENGINES.has(targetEngine)) {
-        return {
-          status: 'diagnosed',
-          engine: targetEngine,
-          summary: overrideBuiltin
+        return diag(
+          overrideBuiltin
             ? `引擎 ${targetEngine} 为内置引擎保留名称，请改用自定义引擎名（如 ${targetEngine}-custom）注册项目级覆盖技能。未写入技能。`
             : `引擎 ${targetEngine} 为内置引擎保留名称，拒绝改写成技能。未写入技能。`,
-        };
+          targetEngine
+        );
       }
       const exact = matched.find((h) => h.engine === targetEngine);
       if (exact && !overrideBuiltin) {
@@ -1003,99 +919,61 @@ export async function learnUnpackSkill(
       const learnable = hits.filter((h) => !BUILTIN_ARCHIVE_KINDS.has(h.kind) && h.kind !== 'nscript' && !(h.engine === 'unity' && h.kind === 'serialized'));
       if (learnable.length > 0) {
         const names = Array.from(new Set(learnable.map((h) => h.engine))).sort();
-        if (!engineArg && names.length > 1) {
-          return { status: 'diagnosed', engine: '', summary: `有多个可学习的引擎（${names.join('、')}）。请用 --engine 指定一个。未写入技能。` };
-        }
+        if (!engineArg && names.length > 1) return diag(`有多个可学习的引擎（${names.join('、')}）。请用 --engine 指定一个。未写入技能。`, '');
         chosenHit = learnable[0];
       } else {
-        // Check if an unrecognized/failed builtin archive can be overridden with an explicit non-reserved engine
         const failedBuiltinHit =
           engineArg && !RESERVED_ENGINES.has(engineArg)
-            ? scan.hits.find((h) => {
-                if (!BUILTIN_ARCHIVE_KINDS.has(h.kind)) return false;
+            ? scan.hits.find((h) => BUILTIN_ARCHIVE_KINDS.has(h.kind) && (() => {
                 const chk = testBuiltinArchiveUnpackable(path.join(root, h.path), h);
                 return chk.isBuiltinFormat && !chk.canUnpack;
-              })
+              })())
             : undefined;
         if (failedBuiltinHit) {
           overrideBuiltin = true;
           isCustom = true;
           builtinCheck = { isBuiltinFormat: true, builtinKind: failedBuiltinHit.kind, canUnpack: false, reason: 'builtin failed' };
-          chosenHit = {
-            engine: engineArg,
-            path: failedBuiltinHit.path,
-            kind: failedBuiltinHit.kind,
-            version: '',
-            extra: { override_builtin: 1 },
-          };
+          chosenHit = { engine: engineArg, path: failedBuiltinHit.path, kind: failedBuiltinHit.kind, version: '', extra: { override_builtin: 1 } };
+        } else if (!hits.length) {
+          return diag(engineArg ? `没有引擎 ${engineArg} 的封包。未写入技能。` : '没有可以交给技能学习的封包。未写入技能。');
         } else {
-          if (!hits.length) {
-            return {
-              status: 'diagnosed',
-              engine: engineArg,
-              summary: engineArg ? `没有引擎 ${engineArg} 的封包。未写入技能。` : '没有可以交给技能学习的封包。未写入技能。',
-            };
-          }
-          return { status: 'diagnosed', engine: engineArg, summary: '这些封包已有内置解包器或不支持自定义脚本学习。未写入技能。' };
+          return diag('这些封包已有内置解包器或不支持自定义脚本学习。未写入技能。');
         }
       }
     }
   } else {
     const resolvedDir = insideWorkspace(root, options.unpackedDir!.trim());
-    if (!resolvedDir || isSymlinkPath(resolvedDir) || !fs.existsSync(resolvedDir) || !fs.statSync(resolvedDir).isDirectory()) {
-      return { status: 'diagnosed', engine: engineArg, summary: `解包分析目录不存在或不是目录：${options.unpackedDir}。未写入技能。` };
+    if (!resolvedDir || !safeIsDir(resolvedDir)) {
+      return diag(`解包分析目录不存在或不是目录：${options.unpackedDir}。未写入技能。`);
     }
     unpackedAbs = resolvedDir;
     let manifestEngine = '';
     const dirManifests = findUnpackManifests(resolvedDir);
     for (const mp of dirManifests) {
-      try {
-        const obj = JSON.parse(fs.readFileSync(mp, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-        const eng = typeof obj.engine === 'string' ? obj.engine.trim().toLowerCase() : '';
-        if (eng && eng !== 'pe-zip') {
-          manifestEngine = eng;
-          break;
-        }
-      } catch {
-        // ignore invalid manifest
-      }
+      const obj = readJsonObjectSafe(mp);
+      const eng = typeof obj?.engine === 'string' ? obj.engine.trim().toLowerCase() : '';
+      if (eng && eng !== 'pe-zip') { manifestEngine = eng; break; }
     }
     const matchingHits = scan.hits.filter((h) => (!engineArg || h.engine === engineArg) && (!options.archive || h.path === options.archive));
     const targetEngine = engineArg || manifestEngine || matchingHits[0]?.engine || '';
     if (!targetEngine || !isEngineName(targetEngine)) {
-      return { status: 'diagnosed', engine: engineArg, summary: '无解包脚本学习时必须提供或可推断合法的 engine 引擎名。未写入技能。' };
+      return diag('无解包脚本学习时必须提供或可推断合法的 engine 引擎名。未写入技能。');
     }
     const hasBuiltinHit = matchingHits.some((h) => BUILTIN_ARCHIVE_KINDS.has(h.kind));
     if (requestedPipeline === 'direct') {
       if (!options.extractScript?.trim() || !options.applyScript?.trim()) {
-        return {
-          status: 'diagnosed',
-          engine: targetEngine,
-          summary: 'direct 管道技能必须同时提供 extractScript 与 applyScript。未写入技能。',
-        };
+        return diag('direct 管道技能必须同时提供 extractScript 与 applyScript。未写入技能。', targetEngine);
       }
       directMode = true;
-    } else if (
-      !requestedPipeline &&
-      dirManifests.length === 0 &&
-      !hasBuiltinHit &&
-      Boolean(options.extractScript?.trim()) &&
-      Boolean(options.applyScript?.trim())
-    ) {
+    } else if (!requestedPipeline && dirManifests.length === 0 && !hasBuiltinHit && options.extractScript?.trim() && options.applyScript?.trim()) {
       directMode = true;
     }
-
     if (directMode) {
       const candDirectRel = path.relative(root, resolvedDir).replace(/\\/g, '/') || '.';
       if (candDirectRel !== '.' && isBackupOrNonOriginalArchiveRel(candDirectRel)) {
-        return {
-          status: 'diagnosed',
-          engine: targetEngine,
-          summary: `direct 模式学习目录「${candDirectRel}」位于内部临时或备份目录，会导致后续 vn_writeback 的 install_rel 错位。请直接指向工作区内的原始游戏目录后重试。未写入技能。`,
-        };
+        return diag(`direct 模式学习目录「${candDirectRel}」位于内部临时或备份目录，会导致后续 vn_writeback 的 install_rel 错位。请直接指向工作区内的原始游戏目录后重试。未写入技能。`, targetEngine);
       }
     }
-
     const matchedHit = matchingHits.find((h) => h.engine === targetEngine) ?? matchingHits[0];
     chosenHit = {
       engine: targetEngine,
@@ -1106,6 +984,7 @@ export async function learnUnpackSkill(
     };
   }
 
+  const diagEng = (summary: string) => diag(summary, chosenHit!.engine);
   const systemTextFiles = cleanStringList(options.systemTextFiles);
   let matchSpec: Record<string, unknown> | null = null;
   const archiveAbs = hasArchivePackers ? path.join(root, chosenHit.path) : '';
@@ -1116,11 +995,10 @@ export async function learnUnpackSkill(
   if (hasArchivePackers && !sampleArchiveArg) {
     const backupRelPosix = `.papercup_backup/${chosenHit.path.replace(/\\/g, '/').replace(/^\/+/, '')}`;
     const backupAbs = insideWorkspace(root, backupRelPosix);
-    if (backupAbs && !isSymlinkPath(backupAbs) && fs.existsSync(backupAbs) && fs.statSync(backupAbs).isFile()) {
+    if (backupAbs && safeIsFile(backupAbs)) {
       const backupStat = fs.statSync(backupAbs);
       if (backupStat.size > 0 && backupStat.size <= MAX_ARCHIVE_LEARN_BYTES) {
-        const canReadLive =
-          archiveStat && archiveStat.isFile() && archiveStat.size > 0 && archiveStat.size <= MAX_ARCHIVE_LEARN_BYTES;
+        const canReadLive = archiveStat && archiveStat.isFile() && archiveStat.size > 0 && archiveStat.size <= MAX_ARCHIVE_LEARN_BYTES;
         const liveBuf = canReadLive ? fs.readFileSync(archiveAbs) : null;
         const backupBuf = fs.readFileSync(backupAbs);
         if (!liveBuf || sha256Hex(backupBuf) !== sha256Hex(liveBuf)) {
@@ -1130,71 +1008,42 @@ export async function learnUnpackSkill(
       }
     }
   }
+  const parsedMagic = parseMagicHexOrNull(options.magicHex);
+  const magicOff = options.magicOffset ?? 0;
+
   if (hasArchivePackers && sampleArchiveArg) {
     if (!archiveStat || archiveStat.size <= MAX_ARCHIVE_LEARN_BYTES) {
-      return {
-        status: 'diagnosed',
-        engine: chosenHit.engine,
-        summary: '真实封包 archive 未超过 64 MiB，请直接使用真实 archive 验证，无需传入 sampleArchive。未写入技能。',
-      };
+      return diagEng('真实封包 archive 未超过 64 MiB，请直接使用真实 archive 验证，无需传入 sampleArchive。未写入技能。');
     }
     const sampleAbs = insideWorkspace(root, sampleArchiveArg);
-    if (!sampleAbs || isSymlinkPath(sampleAbs) || !fs.existsSync(sampleAbs) || !fs.statSync(sampleAbs).isFile()) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: `子集样本 sampleArchive 不存在或是符号链接：${sampleArchiveArg}。未写入技能。` };
+    if (!sampleAbs || !safeIsFile(sampleAbs)) {
+      return diagEng(`子集样本 sampleArchive 不存在或是符号链接：${sampleArchiveArg}。未写入技能。`);
     }
     const sampleStat = fs.statSync(sampleAbs);
     if (sampleStat.size <= 0 || sampleStat.size > MAX_ARCHIVE_LEARN_BYTES) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: `sampleArchive 为空或超过 64 MiB 上限：${sampleArchiveArg}。未写入技能。` };
+      return diagEng(`sampleArchive 为空或超过 64 MiB 上限：${sampleArchiveArg}。未写入技能。`);
     }
     const realExt = path.extname(archiveAbs).toLowerCase();
     const sampleExt = path.extname(sampleAbs).toLowerCase();
     if (realExt !== sampleExt) {
-      return {
-        status: 'diagnosed',
-        engine: chosenHit.engine,
-        summary: `sampleArchive 扩展名（${sampleExt || '无'}）与真实 archive（${realExt || '无'}）不一致，拒绝校验。未写入技能。`,
-      };
+      return diagEng(`sampleArchive 扩展名（${sampleExt || '无'}）与真实 archive（${realExt || '无'}）不一致，拒绝校验。未写入技能。`);
     }
-    const magicOff = options.magicOffset ?? 0;
-    const hex = (options.magicHex || '').replace(/\s+/g, '').toLowerCase();
-    if (hex && (hex.length % 2 !== 0 || hex.length > 64 || !/^[0-9a-f]+$/.test(hex))) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: 'magic-hex 格式不合法。未写入技能。' };
+    if (parsedMagic === 'invalid') return diagEng('magic-hex 格式不合法。未写入技能。');
+    const cmpLen = parsedMagic.buf.length || Math.min(16, archiveStat.size - magicOff, sampleStat.size - magicOff);
+    if (cmpLen <= 0 || (!parsedMagic.buf.length && cmpLen < Math.min(4, sampleStat.size))) {
+      return diagEng('sampleArchive 或真实 archive 长度不足以完成 magicOffset 处魔数比对。未写入技能。');
     }
-    const cmpLen = hex
-      ? hex.length / 2
-      : Math.min(16, archiveStat.size - magicOff, sampleStat.size - magicOff);
-    if (cmpLen <= 0 || (!hex && cmpLen < Math.min(4, sampleStat.size))) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: 'sampleArchive 或真实 archive 长度不足以完成 magicOffset 处魔数比对。未写入技能。' };
-    }
-    const archMagic = Buffer.alloc(cmpLen);
-    const sampleMagic = Buffer.alloc(cmpLen);
-    const fdArch = fs.openSync(archiveAbs, 'r');
-    try {
-      if (fs.readSync(fdArch, archMagic, 0, cmpLen, magicOff) !== cmpLen) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: '读取真实 archive 魔数失败。未写入技能。' };
-      }
-    } finally {
-      fs.closeSync(fdArch);
-    }
-    const fdSample = fs.openSync(sampleAbs, 'r');
-    try {
-      if (fs.readSync(fdSample, sampleMagic, 0, cmpLen, magicOff) !== cmpLen) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: '读取 sampleArchive 魔数失败。未写入技能。' };
-      }
-    } finally {
-      fs.closeSync(fdSample);
-    }
+    const archMagic = readFileSlice(archiveAbs, magicOff, cmpLen);
+    if (!archMagic) return diagEng('读取真实 archive 魔数失败。未写入技能。');
+    const sampleMagic = readFileSlice(sampleAbs, magicOff, cmpLen);
+    if (!sampleMagic) return diagEng('读取 sampleArchive 魔数失败。未写入技能。');
     if (!archMagic.equals(sampleMagic)) {
-      return {
-        status: 'diagnosed',
-        engine: chosenHit.engine,
-        summary: `sampleArchive 在偏移 ${magicOff} 处的魔数与真实 archive 不一致（${sampleMagic.toString('hex')} != ${archMagic.toString('hex')}），拒绝作为大封包校验样本。未写入技能。`,
-      };
+      return diagEng(`sampleArchive 在偏移 ${magicOff} 处的魔数与真实 archive 不一致（${sampleMagic.toString('hex')} != ${archMagic.toString('hex')}），拒绝作为大封包校验样本。未写入技能。`);
     }
     if (builtinCheck.isBuiltinFormat && builtinCheck.canUnpack) {
       const sampleBuiltin = testBuiltinArchiveUnpackable(sampleAbs);
       if (sampleBuiltin.isBuiltinFormat && sampleBuiltin.canUnpack) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: '这些封包已有内置解包器，不改写成技能。未写入技能。' };
+        return diagEng('这些封包已有内置解包器，不改写成技能。未写入技能。');
       }
       overrideBuiltin = true;
       isCustom = true;
@@ -1204,82 +1053,42 @@ export async function learnUnpackSkill(
     verifyArchiveAbs = sampleAbs;
   }
 
-  if (hasArchivePackers && (isCustom || overrideBuiltin || (options.suffix || '').trim() || (options.magicHex || '').trim())) {
-    const magicOff = options.magicOffset ?? 0;
-    const hex = (options.magicHex || '').replace(/\s+/g, '').toLowerCase();
-    let magicBuf = Buffer.alloc(0);
-    if (hex) {
-      if (hex.length % 2 !== 0 || hex.length > 64 || !/^[0-9a-f]+$/.test(hex)) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: 'magic-hex 格式不合法。未写入技能。' };
-      }
-      magicBuf = Buffer.from(hex, 'hex');
-      const magicTargetAbs = usedBackupVerifyRel ? verifyArchiveAbs : archiveAbs;
-      const fd = fs.openSync(magicTargetAbs, 'r');
-      const actual = Buffer.alloc(magicBuf.length);
-      try {
-        fs.readSync(fd, actual, 0, magicBuf.length, magicOff);
-      } finally {
-        fs.closeSync(fd);
-      }
-      if (!actual.equals(magicBuf)) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: '样本封包在指定偏移处与 magic-hex 不一致。未写入技能。' };
-      }
-    }
-    const ext = (options.suffix || '').trim() ? normalizeExt(options.suffix!) : path.extname(archiveAbs).toLowerCase();
-    const extensions = ext && !(ext === '.exe' && magicBuf.length === 0) ? [ext] : [];
-    if (!extensions.length && !magicBuf.length) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: '无扩展名未知封包至少需要提供 --suffix 或 --magic 识别特征。未写入技能。' };
-    }
-    matchSpec = {};
-    if (extensions.length) matchSpec.extensions = extensions;
-    if (magicBuf.length) {
-      matchSpec.magic_hex = hex;
-      if (magicOff) matchSpec.magic_offset = magicOff;
-    }
-  } else if (directMode) {
-    const extRaw = (options.suffix || '').trim()
-      ? normalizeExt(options.suffix!)
-      : systemTextFiles.length
-        ? path.extname(systemTextFiles[0]).toLowerCase()
-        : '';
-    const hex = (options.magicHex || '').replace(/\s+/g, '').toLowerCase();
-    const magicOff = options.magicOffset ?? 0;
-    let magicBuf = Buffer.alloc(0);
-    if (hex) {
-      if (hex.length % 2 !== 0 || hex.length > 64 || !/^[0-9a-f]+$/.test(hex)) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: 'magic-hex 格式不合法。未写入技能。' };
-      }
-      magicBuf = Buffer.from(hex, 'hex');
-      if (systemTextFiles.length) {
-        const sampleCand = insideWorkspace(unpackedAbs, systemTextFiles[0]);
-        if (sampleCand && !isSymlinkPath(sampleCand) && fs.existsSync(sampleCand) && fs.statSync(sampleCand).isFile()) {
-          const fd = fs.openSync(sampleCand, 'r');
-          const actual = Buffer.alloc(magicBuf.length);
-          try {
-            fs.readSync(fd, actual, 0, magicBuf.length, magicOff);
-          } finally {
-            fs.closeSync(fd);
-          }
-          if (!actual.equals(magicBuf)) {
-            return { status: 'diagnosed', engine: chosenHit.engine, summary: '直写样本文件在指定偏移处与 magic-hex 不一致。未写入技能。' };
-          }
+  const wantsArchiveMatch = hasArchivePackers && (isCustom || overrideBuiltin || (options.suffix || '').trim() || (options.magicHex || '').trim());
+  if (wantsArchiveMatch || directMode) {
+    if (parsedMagic === 'invalid') return diagEng('magic-hex 格式不合法。未写入技能。');
+    if (parsedMagic.buf.length) {
+      const magicTargetAbs = wantsArchiveMatch
+        ? (usedBackupVerifyRel ? verifyArchiveAbs : archiveAbs)
+        : (systemTextFiles.length ? insideWorkspace(unpackedAbs, systemTextFiles[0]) : null);
+      if (magicTargetAbs && (!directMode || safeIsFile(magicTargetAbs))) {
+        const actual = readFileSlice(magicTargetAbs, magicOff, parsedMagic.buf.length);
+        if (!actual || !actual.equals(parsedMagic.buf)) {
+          return diagEng(wantsArchiveMatch ? '样本封包在指定偏移处与 magic-hex 不一致。未写入技能。' : '直写样本文件在指定偏移处与 magic-hex 不一致。未写入技能。');
         }
       }
     }
-    const extensions = extRaw && !(extRaw === '.exe' && magicBuf.length === 0) ? [extRaw] : [];
-    if (extensions.length || magicBuf.length) {
-      matchSpec = {};
-      if (extensions.length) matchSpec.extensions = extensions;
-      if (magicBuf.length) {
-        matchSpec.magic_hex = hex;
-        if (magicOff) matchSpec.magic_offset = magicOff;
-      }
+    const ext = (options.suffix || '').trim()
+      ? normalizeExt(options.suffix!)
+      : wantsArchiveMatch
+        ? path.extname(archiveAbs).toLowerCase()
+        : systemTextFiles.length
+          ? path.extname(systemTextFiles[0]).toLowerCase()
+          : '';
+    const extensions = ext && !(ext === '.exe' && parsedMagic.buf.length === 0) ? [ext] : [];
+    if (wantsArchiveMatch && !extensions.length && !parsedMagic.buf.length) {
+      return diagEng('无扩展名未知封包至少需要提供 --suffix 或 --magic 识别特征。未写入技能。');
+    }
+    if (extensions.length || parsedMagic.buf.length) {
+      matchSpec = {
+        ...(extensions.length ? { extensions } : {}),
+        ...(parsedMagic.buf.length ? { magic_hex: parsedMagic.hex, ...(magicOff ? { magic_offset: magicOff } : {}) } : {}),
+      };
     }
   }
 
   const classifyProfile = (options.classifyProfile || '').trim().toLowerCase();
   if (classifyProfile && !['kag', 'renpy', 'plain'].includes(classifyProfile)) {
-    return { status: 'diagnosed', engine: chosenHit.engine, summary: 'classify-profile 只能是 kag、renpy 或 plain。未写入技能。' };
+    return diagEng('classify-profile 只能是 kag、renpy 或 plain。未写入技能。');
   }
   let classifyExts: string[] = [];
   for (const raw of options.classifyExtensions || []) {
@@ -1290,24 +1099,16 @@ export async function learnUnpackSkill(
     }
   }
   const classifyTags: Record<string, string> = {};
-  if (options.classifyTags) {
-    for (const [tag, kind] of Object.entries(options.classifyTags)) {
-      if (!IDENT_RE.test(tag)) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: `classifyTags 含有非法标签名：${tag}。未写入技能。` };
-      }
-      if (!VALID_CLASSIFY_KINDS.has(kind)) {
-        return { status: 'diagnosed', engine: chosenHit.engine, summary: `classifyTags.${tag} 不是合法分类：${kind}。未写入技能。` };
-      }
-      classifyTags[tag] = kind;
-    }
+  for (const [tag, kind] of Object.entries(options.classifyTags || {})) {
+    if (!IDENT_RE.test(tag)) return diagEng(`classifyTags 含有非法标签名：${tag}。未写入技能。`);
+    if (!VALID_CLASSIFY_KINDS.has(kind)) return diagEng(`classifyTags.${tag} 不是合法分类：${kind}。未写入技能。`);
+    classifyTags[tag] = kind;
   }
   const classifyTextAttrs: string[] = [];
   for (const attr of options.classifyTextAttrs || []) {
     const trimmed = String(attr || '').trim();
     if (!trimmed) continue;
-    if (!IDENT_RE.test(trimmed)) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: `classifyTextAttrs 含有非法属性名：${trimmed}。未写入技能。` };
-    }
+    if (!IDENT_RE.test(trimmed)) return diagEng(`classifyTextAttrs 含有非法属性名：${trimmed}。未写入技能。`);
     if (!classifyTextAttrs.includes(trimmed)) classifyTextAttrs.push(trimmed);
   }
   // When extract.py handles binary containers and no text-script classify rules exist, drop binary extensions so vn_classify won't run the plain-text scanner over binaries.
@@ -1353,15 +1154,11 @@ export async function learnUnpackSkill(
     if (options.extractScript) extractText = readLocalScript(root, options.extractScript);
     if (options.applyScript) applyText = readLocalScript(root, options.applyScript);
   } catch (err) {
-    return { status: 'diagnosed', engine: chosenHit.engine, summary: `${(err as Error).message}未写入技能。` };
+    return diagEng(`${(err as Error).message}未写入技能。`);
   }
 
   if (options.requireWriteback && !applyText && !(classifySpec && classifySpec.profile)) {
-    return {
-      status: 'diagnosed',
-      engine: chosenHit.engine,
-      summary: '技能验证失败：必须提供 --apply 写回脚本或 --classify-profile 文本规则以完成原样/微改写回双重验证。未写入技能。',
-    };
+    return diagEng('技能验证失败：必须提供 --apply 写回脚本或 --classify-profile 文本规则以完成原样/微改写回双重验证。未写入技能。');
   }
 
   const encodingVal = (options.encoding || '').trim() || 'auto';
@@ -1392,22 +1189,19 @@ export async function learnUnpackSkill(
       })()
     : Buffer.alloc(0);
   if (hasArchivePackers && !origArchive) {
-    return {
-      status: 'diagnosed',
-      engine: chosenHit.engine,
-      summary:
-        archiveStat && archiveStat.size > MAX_ARCHIVE_LEARN_BYTES && !sampleArchiveArg
-          ? '技能验证失败：真实封包超过 64 MiB，请提供工作区内 <= 64 MiB 且扩展名与魔数完全一致的 sampleArchive 完成往返校验。未写入技能。'
-          : '技能验证失败：封包为空或超过 64 MiB。未写入技能。',
-    };
+    return diagEng(
+      archiveStat && archiveStat.size > MAX_ARCHIVE_LEARN_BYTES && !sampleArchiveArg
+        ? '技能验证失败：真实封包超过 64 MiB，请提供工作区内 <= 64 MiB 且扩展名与魔数完全一致的 sampleArchive 完成往返校验。未写入技能。'
+        : '技能验证失败：封包为空或超过 64 MiB。未写入技能。'
+    );
   }
   const verifyArchiveBuf: Buffer = origArchive ?? Buffer.alloc(0);
 
   let extracted: Map<string, Buffer>;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-learn-'));
   try {
-    let writebackVerified = false;
-    let wbStats: WritebackRoundtripStats = { totalRows: 0, scenarioRows: 0, uiRows: 0, kindCounts: {} };
+    let prepareUnpackedDir: (dir: string) => Promise<void>;
+    let repackAndVerify: ((dir: string, rebuiltBin: string, outDir: string) => Promise<void>) | undefined;
     if (hasArchivePackers) {
       const unpackPy = path.join(tmpDir, 'unpack.py');
       const repackPy = path.join(tmpDir, 'repack.py');
@@ -1421,15 +1215,11 @@ export async function learnUnpackSkill(
       fs.writeFileSync(path.join(dest, SKILL_MANIFEST), '{}\n', 'utf8');
       const rebuilt = path.join(tmpDir, 'rebuilt.bin');
       await runPythonScript(repackPy, [dest, rebuilt], dest, undefined, options.signal);
-      if (isSymlinkPath(rebuilt) || !fs.existsSync(rebuilt) || fs.statSync(rebuilt).size <= 0) {
-        throw new LearnError('回包没有写出封包');
-      }
+      if (!safeIsFile(rebuilt) || fs.statSync(rebuilt).size <= 0) throw new LearnError('回包没有写出封包');
       const again = path.join(tmpDir, 'out2');
       fs.mkdirSync(again);
       await runPythonScript(unpackPy, [rebuilt, again], again, undefined, options.signal);
-      if (!snapshotsEqual(snapshotDir(again), extracted)) {
-        throw new LearnError('回包后再解包，文件内容不一致');
-      }
+      if (!snapshotsEqual(snapshotDir(again), extracted)) throw new LearnError('回包后再解包，文件内容不一致');
 
       const positions = Array.from(new Set([0, Math.floor(verifyArchiveBuf.length / 2), verifyArchiveBuf.length - 1]));
       let anyChangedOrFailed = false;
@@ -1442,41 +1232,21 @@ export async function learnUnpackSkill(
         fs.mkdirSync(mutOut);
         try {
           await runPythonScript(unpackPy, [mutBin, mutOut], mutOut, undefined, options.signal);
-          if (!snapshotsEqual(snapshotDir(mutOut), extracted)) {
-            anyChangedOrFailed = true;
-            break;
-          }
+          if (!snapshotsEqual(snapshotDir(mutOut), extracted)) { anyChangedOrFailed = true; break; }
         } catch {
-          anyChangedOrFailed = true;
-          break;
+          anyChangedOrFailed = true; break;
         }
       }
-      if (!anyChangedOrFailed) {
-        throw new LearnError('改一个字节后解包结果不变，脚本没有读取封包');
-      }
+      if (!anyChangedOrFailed) throw new LearnError('改一个字节后解包结果不变，脚本没有读取封包');
 
-      const wbOutcome = await verifyWritebackRoundtrip({
-        tmpDir,
-        engine: chosenHit.engine,
-        prepareUnpackedDir: async (dir) => {
-          await runPythonScript(unpackPy, [verifyArchiveAbs, dir], dir, undefined, options.signal);
-        },
-        baselineSnapshot: extracted,
-        repackAndVerify: async (dir, rebuiltBin, outDir) => {
-          fs.writeFileSync(path.join(dir, SKILL_MANIFEST), '{}\n', 'utf8');
-          await runPythonScript(repackPy, [dir, rebuiltBin], dir, undefined, options.signal);
-          await runPythonScript(unpackPy, [rebuiltBin, outDir], outDir, undefined, options.signal);
-        },
-        extractText,
-        applyText,
-        classifySpec,
-        skipClassify: !classifySpec && Boolean(extractText) && Boolean(applyText),
-        encoding: encodingVal === 'auto' ? '' : encodingVal,
-        extraEnv: applyExtraEnv,
-        signal: options.signal,
-      });
-      writebackVerified = wbOutcome.verified;
-      wbStats = wbOutcome.stats;
+      prepareUnpackedDir = async (dir) => {
+        await runPythonScript(unpackPy, [verifyArchiveAbs, dir], dir, undefined, options.signal);
+      };
+      repackAndVerify = async (dir, rebuiltBin, outDir) => {
+        fs.writeFileSync(path.join(dir, SKILL_MANIFEST), '{}\n', 'utf8');
+        await runPythonScript(repackPy, [dir, rebuiltBin], dir, undefined, options.signal);
+        await runPythonScript(unpackPy, [rebuiltBin, outDir], outDir, undefined, options.signal);
+      };
     } else {
       const keepTargets = new Set<string>();
       for (const rel of systemTextFiles) {
@@ -1492,25 +1262,23 @@ export async function learnUnpackSkill(
       const baseStage = path.join(tmpDir, 'base_unpacked');
       copyAnalysisStageDir(unpackedAbs, baseStage, keepTargets, '', skipTopDirs);
       extracted = snapshotDir(baseStage);
-
-      const wbOutcome = await verifyWritebackRoundtrip({
-        tmpDir,
-        engine: chosenHit.engine,
-        prepareUnpackedDir: async (dir) => {
-          copyAnalysisStageDir(unpackedAbs, dir, keepTargets, '', skipTopDirs);
-        },
-        baselineSnapshot: extracted,
-        extractText,
-        applyText,
-        classifySpec,
-        skipClassify: directMode || (!classifySpec && Boolean(extractText) && Boolean(applyText)),
-        encoding: encodingVal === 'auto' ? '' : encodingVal,
-        extraEnv: applyExtraEnv,
-        signal: options.signal,
-      });
-      writebackVerified = wbOutcome.verified;
-      wbStats = wbOutcome.stats;
+      prepareUnpackedDir = async (dir) => { copyAnalysisStageDir(unpackedAbs, dir, keepTargets, '', skipTopDirs); };
     }
+
+    const { verified: writebackVerified, stats: wbStats } = await verifyWritebackRoundtrip({
+      tmpDir,
+      engine: chosenHit.engine,
+      prepareUnpackedDir,
+      baselineSnapshot: extracted,
+      repackAndVerify,
+      extractText,
+      applyText,
+      classifySpec,
+      skipClassify: directMode || (!classifySpec && Boolean(extractText) && Boolean(applyText)),
+      encoding: encodingVal === 'auto' ? '' : encodingVal,
+      extraEnv: applyExtraEnv,
+      signal: options.signal,
+    });
 
     // General VN completeness invariant: for full-extraction pipelines (skill / direct),
     // reject skills that extract many UI/system rows yet almost zero scenario dialogue (`say`)
@@ -1535,13 +1303,11 @@ export async function learnUnpackSkill(
       );
     }
 
-    if (!options.homeDir) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: '验证通过，但没有用户目录，未写入技能。' };
-    }
+    if (!options.homeDir) return diagEng('验证通过，但没有用户目录，未写入技能。');
     const skillName = `engine-${chosenHit.engine}`;
     const existingGlobal = loadEngineProfile(options.homeDir, chosenHit.engine);
     if (hasArchivePackers && existingGlobal && String(existingGlobal.pipeline || '').toLowerCase() === 'builtin') {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: '已有内置画像，拒绝覆盖。未写入技能。' };
+      return diagEng('已有内置画像，拒绝覆盖。未写入技能。');
     }
     const existingProjHarness = loadProjectHarnessEngineJson(root, options.homeDir);
     const existingProjMatches =
@@ -1552,24 +1318,17 @@ export async function learnUnpackSkill(
     const occupied =
       existingProjMatches ||
       ['SKILL.md', 'unpack.py', 'repack.py', 'extract.py', 'apply.py'].some((f) => fs.existsSync(path.join(skillDir, f)));
-    if (occupied && !options.overwrite) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: '已有技能或画像。加 --overwrite 才会覆盖。未写入技能。' };
-    }
+    if (occupied && !options.overwrite) return diagEng('已有技能或画像。加 --overwrite 才会覆盖。未写入技能。');
 
     const pipelineMode = hasArchivePackers ? 'skill' : directMode ? 'direct' : 'builtin';
-    const sampleSha =
-      hasArchivePackers && verifyArchiveBuf.length > 0 ? sha256Hex(verifyArchiveBuf) : '';
+    const sampleSha = hasArchivePackers && verifyArchiveBuf.length > 0 ? sha256Hex(verifyArchiveBuf) : '';
     const wbMode = applyText ? 'skill_apply' : classifySpec ? 'builtin_apply' : 'unspecified';
     const declaredCustomEncodings: string[] = [];
     for (const rawEnc of options.customEncodings ?? []) {
       const cleaned = String(rawEnc || '').trim().toLowerCase();
       if (!cleaned) continue;
       if (!isSafeCustomEncodingName(cleaned)) {
-        return {
-          status: 'diagnosed',
-          engine: chosenHit.engine,
-          summary: `customEncodings 包含非法编码标识：${rawEnc}（仅允许字母/数字/._- 或 custom:<名称>）。未写入技能。`,
-        };
+        return diagEng(`customEncodings 包含非法编码标识：${rawEnc}（仅允许字母/数字/._- 或 custom:<名称>）。未写入技能。`);
       }
       if (!declaredCustomEncodings.includes(cleaned)) declaredCustomEncodings.push(cleaned);
     }
@@ -1645,7 +1404,7 @@ export async function learnUnpackSkill(
         `name: ${skillName}`,
         `description: Verified ${hasArchivePackers ? 'unpack, system-text & writeback' : directMode ? 'direct script extraction & writeback' : 'system-text analysis & writeback'} skill for ${chosenHit.engine} (${chosenHit.kind}).`,
         'generated-by: vn_learn_skill',
-        `generated-at: ${new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')}`,
+        `generated-at: ${isoNowSec()}`,
         `source-engine: ${chosenHit.engine}`,
         `source-sample: ${chosenHit.path}`,
         ...(sampleSha ? [`source-sha256: ${sampleSha}`] : []),
@@ -1697,44 +1456,41 @@ export async function learnUnpackSkill(
 
     fs.mkdirSync(skillDir, { recursive: true });
     fs.writeFileSync(path.join(skillDir, 'SKILL.md'), publishedMd, 'utf8');
-    if (hasArchivePackers) {
-      fs.writeFileSync(path.join(skillDir, 'unpack.py'), unpackText, 'utf8');
-      fs.writeFileSync(path.join(skillDir, 'repack.py'), repackText, 'utf8');
-    } else {
-      fs.rmSync(path.join(skillDir, 'unpack.py'), { force: true });
-      fs.rmSync(path.join(skillDir, 'repack.py'), { force: true });
-    }
-    if (extractText) fs.writeFileSync(path.join(skillDir, 'extract.py'), extractText, 'utf8');
-    else fs.rmSync(path.join(skillDir, 'extract.py'), { force: true });
-    if (applyText) fs.writeFileSync(path.join(skillDir, 'apply.py'), applyText, 'utf8');
-    else fs.rmSync(path.join(skillDir, 'apply.py'), { force: true });
+    const syncSkillFile = (name: string, content: string) => {
+      const p = path.join(skillDir, name);
+      if (content) fs.writeFileSync(p, content, 'utf8');
+      else fs.rmSync(p, { force: true });
+    };
+    syncSkillFile('unpack.py', hasArchivePackers ? unpackText : '');
+    syncSkillFile('repack.py', hasArchivePackers ? repackText : '');
+    syncSkillFile('extract.py', extractText);
+    syncSkillFile('apply.py', applyText);
 
     const engRoot = projectHarnessDir(root, options.homeDir);
-    const harnessUpdates: Record<string, string> = { 'engine.json': engineJsonText };
-    if (!hasArchivePackers && systemTextSpec) {
-      harnessUpdates['structure.md'] = publishedMd;
-    }
+    const harnessUpdates: Record<string, string> = {
+      'engine.json': engineJsonText,
+      ...(!hasArchivePackers && systemTextSpec ? { 'structure.md': publishedMd } : {}),
+    };
     commitHarness(engRoot, harnessUpdates, noteText || `learn skill ${skillName}`);
 
     const harnessEngineJsonPath = path.join(engRoot, 'engine.json').replace(/\\/g, '/');
     const trackSummary =
       wbStats.totalRows > 0 ? `，样本抽取共 ${wbStats.totalRows} 行（剧情 ${wbStats.scenarioRows} / 界面 ${wbStats.uiRows}）` : '';
+    const harnessNote = `（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`;
+    const shortDigest = skillDigest.slice(0, 12);
     return {
       status: 'adopted',
       engine: chosenHit.engine,
       skill: skillName,
       digest: skillDigest,
       summary: hasArchivePackers
-        ? `已把 ${chosenHit.engine} 的解包与规则写成技能 ${skillName}（${extracted.size} 个文件，回包一致${trackSummary}）。pipeline 为 skill，vn_unpack 会执行技能目录里的脚本。SHA-256 ${skillDigest.slice(0, 12)}。${backupVerifyNote}（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`
+        ? `已把 ${chosenHit.engine} 的解包与规则写成技能 ${skillName}（${extracted.size} 个文件，回包一致${trackSummary}）。pipeline 为 skill，vn_unpack 会执行技能目录里的脚本。SHA-256 ${shortDigest}。${backupVerifyNote}${harnessNote}`
         : directMode
-          ? `已把 ${chosenHit.engine} 的直抽/直写脚本写成技能 ${skillName}（pipeline 为 direct，${extracted.size} 个样本文件，双写回校验通过${trackSummary}）。跳过 vn_unpack，直接走 vn_classify -> vn_writeback。SHA-256 ${skillDigest.slice(0, 12)}。（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`
-          : `已把 ${chosenHit.engine} 的系统文本分析与写回写成技能 ${skillName}（${extracted.size} 个文件，双写回校验通过${trackSummary}）。SHA-256 ${skillDigest.slice(0, 12)}。（engine.json 已写入 harness 目录 ${harnessEngineJsonPath}，不在 .papercup/skills/${skillName}/ 下）`,
+          ? `已把 ${chosenHit.engine} 的直抽/直写脚本写成技能 ${skillName}（pipeline 为 direct，${extracted.size} 个样本文件，双写回校验通过${trackSummary}）。跳过 vn_unpack，直接走 vn_classify -> vn_writeback。SHA-256 ${shortDigest}。${harnessNote}`
+          : `已把 ${chosenHit.engine} 的系统文本分析与写回写成技能 ${skillName}（${extracted.size} 个文件，双写回校验通过${trackSummary}）。SHA-256 ${shortDigest}。${harnessNote}`,
     };
   } catch (err) {
-    if (err instanceof LearnError) {
-      return { status: 'diagnosed', engine: chosenHit.engine, summary: `技能验证失败：${err.message}。未写入技能。` };
-    }
-    return { status: 'diagnosed', engine: chosenHit.engine, summary: `技能验证失败：${(err as Error).message}。未写入技能。` };
+    return diagEng(`技能验证失败：${(err as Error).message}。未写入技能。`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1773,43 +1529,28 @@ export function promoteSkill(
 
   const sourceDir = resolveWorkspacePaths(workspace).skillDir(chosen);
   const sourceMd = path.join(sourceDir, 'SKILL.md');
-  if (isSymlinkPath(sourceMd) || !fs.existsSync(sourceMd) || !fs.statSync(sourceMd).isFile()) {
-    throw new Error(`项目级技能不存在：${sourceMd}。`);
-  }
+  if (!safeIsFile(sourceMd)) throw new Error(`项目级技能不存在：${sourceMd}。`);
 
-  const targetDir = explicitExport
-    ? path.resolve(workspace, explicitExport)
-    : path.join(homeDir!, 'skills', chosen);
+  const targetDir = explicitExport ? path.resolve(workspace, explicitExport) : path.join(homeDir!, 'skills', chosen);
 
   // Locate engine.json from co-located workspace skill dir first, then project harness
   let sourceEngineJson: Record<string, unknown> | null = null;
   const localEngineJsonPath = path.join(sourceDir, 'engine.json');
-  if (!isSymlinkPath(localEngineJsonPath) && fs.existsSync(localEngineJsonPath) && fs.statSync(localEngineJsonPath).isFile()) {
+  if (safeIsFile(localEngineJsonPath)) {
     try {
-      const parsed = JSON.parse(fs.readFileSync(localEngineJsonPath, 'utf8')) as Record<string, unknown>;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        sourceEngineJson = parsed;
-      }
+      const parsed = JSON.parse(fs.readFileSync(localEngineJsonPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) sourceEngineJson = parsed as Record<string, unknown>;
     } catch {
       throw new Error(`项目级技能 engine.json 解析失败：${localEngineJsonPath}`);
     }
   }
   if (!sourceEngineJson && homeDir) {
-    const projEngJsonPath = path.join(projectHarnessDir(workspace, homeDir), 'engine.json');
-    if (!isSymlinkPath(projEngJsonPath) && fs.existsSync(projEngJsonPath) && fs.statSync(projEngJsonPath).isFile()) {
-      try {
-        const projObj = JSON.parse(fs.readFileSync(projEngJsonPath, 'utf8')) as Record<string, unknown>;
-        const engName = typeof projObj.name === 'string' ? projObj.name.trim().toLowerCase() : '';
-        if (engName && projObj.skill === chosen && isEngineName(engName)) {
-          sourceEngineJson = projObj;
-        }
-      } catch {
-        // ignore invalid harness engine.json
-      }
-    }
+    const projObj = readJsonObjectSafe(path.join(projectHarnessDir(workspace, homeDir), 'engine.json'));
+    const engName = typeof projObj?.name === 'string' ? projObj.name.trim().toLowerCase() : '';
+    if (projObj && engName && projObj.skill === chosen && isEngineName(engName)) sourceEngineJson = projObj;
   }
 
-  // Self-contained engine skill export/promotion with full sanitization & fresh SHA-256 digests
+  const doneStatus = explicitExport ? 'exported' : 'promoted';
   if (sourceEngineJson) {
     const exported = exportSanitizedSkillPackage({
       sourceSkillDir: sourceDir,
@@ -1819,29 +1560,18 @@ export function promoteSkill(
       dryRun: Boolean(options.dryRun),
       includeTestFixture: options.includeTestFixture ?? true,
     });
-    const strippedNote = exported.strippedFields.length
-      ? `已自动脱敏剥离：${exported.strippedFields.join('、')}。`
-      : '';
-    const filesNote = exported.files.length ? `包含文件：${exported.files.join('、')}。` : '';
-    if (options.dryRun) {
-      return {
-        status: 'dry-run',
-        name: chosen,
-        targetDir: exported.targetDir,
-        strippedFields: exported.strippedFields,
-        files: exported.files,
-        summary: `dry-run，未写入 ${exported.targetDir}。${filesNote}${strippedNote}`,
-      };
-    }
+    const suffix =
+      (exported.files.length ? `包含文件：${exported.files.join('、')}。` : '') +
+      (exported.strippedFields.length ? `已自动脱敏剥离：${exported.strippedFields.join('、')}。` : '');
     return {
-      status: explicitExport ? 'exported' : 'promoted',
+      status: options.dryRun ? 'dry-run' : doneStatus,
       name: chosen,
       targetDir: exported.targetDir,
       strippedFields: exported.strippedFields,
       files: exported.files,
-      summary: explicitExport
-        ? `已脱敏导出自包含技能包 ${chosen} 到 ${exported.targetDir}。${filesNote}${strippedNote}`
-        : `已脱敏提升自包含技能包 ${chosen} 到 ${exported.targetDir}。${filesNote}${strippedNote}`,
+      summary: options.dryRun
+        ? `dry-run，未写入 ${exported.targetDir}。${suffix}`
+        : `已脱敏${explicitExport ? '导出' : '提升'}自包含技能包 ${chosen} 到 ${exported.targetDir}。${suffix}`,
     };
   }
 
@@ -1850,209 +1580,72 @@ export function promoteSkill(
   if (Buffer.byteLength(rawMdText, 'utf8') > 32 * 1024) throw new Error('技能全文超过 32 KiB，拒绝提升。');
   const { markdown: sanitizedMd, strippedFields } = sanitizeSkillMarkdownForExport(rawMdText);
   const targetMd = path.join(targetDir, 'SKILL.md');
-  if (options.dryRun) {
-    return {
-      status: 'dry-run',
-      name: chosen,
-      targetDir,
-      strippedFields,
-      files: ['SKILL.md'],
-      summary: `dry-run，未写入 ${targetMd}。`,
-    };
+  if (!options.dryRun) {
+    if (fs.existsSync(targetMd) && !options.overwrite) throw new Error(`用户级技能已存在：${targetMd}。加 --overwrite 才会覆盖。`);
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.writeFileSync(targetMd, sanitizedMd, 'utf8');
   }
-  if (fs.existsSync(targetMd) && !options.overwrite) {
-    throw new Error(`用户级技能已存在：${targetMd}。加 --overwrite 才会覆盖。`);
-  }
-  fs.mkdirSync(targetDir, { recursive: true });
-  fs.writeFileSync(targetMd, sanitizedMd, 'utf8');
   return {
-    status: explicitExport ? 'exported' : 'promoted',
+    status: options.dryRun ? 'dry-run' : doneStatus,
     name: chosen,
     targetDir,
     strippedFields,
     files: ['SKILL.md'],
-    summary: `已提升 ${chosen} 到 ${targetMd}。`,
+    summary: options.dryRun ? `dry-run，未写入 ${targetMd}。` : `已提升 ${chosen} 到 ${targetMd}。`,
   };
-}
-
-/* ========================= Shared Staging Helpers ========================= */
-
-export function copyTreeRecursive(srcDir: string, dstDir: string): void {
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const ent of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    const full = path.join(srcDir, ent.name);
-    if (isSymlinkPath(full)) continue;
-    if (ent.isDirectory()) copyTreeRecursive(full, path.join(dstDir, ent.name));
-    else if (ent.isFile()) fs.copyFileSync(full, path.join(dstDir, ent.name));
-  }
-}
-
-function workspaceHasDirectSkillTargets(workspace: string, engineJson: Record<string, unknown>): string[] {
-  const ws = realpathSafe(workspace);
-  const sysText = engineJson.system_text;
-  const targetFiles =
-    sysText && typeof sysText === 'object' && !Array.isArray(sysText) && Array.isArray((sysText as Record<string, unknown>).files)
-      ? ((sysText as Record<string, unknown>).files as unknown[])
-          .filter((f): f is string => typeof f === 'string' && Boolean(f.trim()) && !f.includes('*'))
-          .map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, ''))
-      : [];
-  if (!targetFiles.length) return [];
-  const found: string[] = [];
-  for (const rel of targetFiles) {
-    const cand = path.join(ws, rel);
-    if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-      found.push(rel);
-    }
-  }
-  if (found.length) return found;
-  try {
-    for (const ent of fs.readdirSync(ws, { withFileTypes: true })) {
-      if (!ent.isDirectory() || ent.name.startsWith('.') || isBackupOrNonOriginalArchiveRel(ent.name)) continue;
-      for (const rel of targetFiles) {
-        const cand = path.join(ws, ent.name, rel);
-        if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-          found.push(`${ent.name}/${rel}`);
-        }
-      }
-      if (found.length) return found;
-    }
-  } catch {
-    // ignore unreadable workspace
-  }
-  return found;
-}
-
-export function resolveReadyDirectSkill(
-  workspace: string,
-  homeDir: string | null,
-  fallbackEngine = ''
-): { engine: string; profile: Record<string, unknown>; applyPy: string } | null {
-  const candidates: Array<{ engine: string; matchedPaths: string[]; explicit: boolean }> = [];
-  const seen = new Set<string>();
-  const addCandidate = (eng: string, matchedPaths: string[], explicit: boolean) => {
-    const norm = eng.trim().toLowerCase();
-    if (!norm || seen.has(norm)) return;
-    seen.add(norm);
-    candidates.push({ engine: norm, matchedPaths, explicit });
-  };
-
-  const fb = fallbackEngine.trim().toLowerCase();
-  if (fb) addCandidate(fb, [], true);
-  const proj = loadProjectHarnessEngineJson(workspace, homeDir);
-  const projName = typeof proj?.name === 'string' ? proj.name.trim().toLowerCase() : '';
-  if (projName) addCandidate(projName, [], true);
-
-  const scan = scanWorkspace(workspace, homeDir);
-  const hitsByEngine = new Map<string, string[]>();
-  for (const hit of scan.hits) {
-    const eng = hit.engine.trim().toLowerCase();
-    if (!eng) continue;
-    const list = hitsByEngine.get(eng) ?? [];
-    list.push(hit.path);
-    hitsByEngine.set(eng, list);
-  }
-  for (const [eng, paths] of hitsByEngine.entries()) {
-    addCandidate(eng, paths, true);
-  }
-
-  // Also discover global/repo/workspace self-contained direct skills matching files in this workspace
-  for (const pkg of discoverSkillPackages(workspace, { homeDir })) {
-    if (!pkg.engineJson || String(pkg.engineJson.pipeline || '').trim().toLowerCase() !== 'direct') continue;
-    if (seen.has(pkg.engine.toLowerCase())) continue;
-    const matched = workspaceHasDirectSkillTargets(workspace, pkg.engineJson);
-    if (matched.length > 0) {
-      addCandidate(pkg.engine, matched, false);
-    }
-  }
-
-  for (const cand of candidates) {
-    const prof = resolveEngineJson(workspace, cand.engine, homeDir);
-    if (!prof || String(prof.pipeline || '').trim().toLowerCase() !== 'direct') continue;
-    const binding = skillBinding(workspace, homeDir, cand.engine);
-    if (binding.state === 'mismatch') {
-      const reason = binding.errors?.length ? `（${binding.errors.join('；')}）` : '';
-      throw new Error(`${cand.engine} 的技能 SHA-256 完整性校验失败，拒绝执行 direct 写回${reason}`);
-    }
-    if (binding.state !== 'ready' || !binding.directory) continue;
-    const applyPy = path.join(binding.directory, 'apply.py');
-    if (isSymlinkPath(applyPy) || !fs.existsSync(applyPy) || !fs.statSync(applyPy).isFile()) continue;
-
-    // Dynamically bind direct_root at runtime when the skill package omits machine-local direct_root
-    let runtimeProfile = prof;
-    if (!String(prof.direct_root || '').trim()) {
-      const pkg = findSkillPackageByEngine(cand.engine, workspace, { homeDir });
-      if (pkg) {
-        const dynamic = bindSkillToWorkspace(pkg, workspace, {
-          matchedPaths: cand.matchedPaths.length ? cand.matchedPaths : hitsByEngine.get(cand.engine) ?? [],
-          engineJsonOverride: prof,
-        });
-        runtimeProfile = dynamic.runtimeEngineJson;
-      } else {
-        const dynamicRoot = resolveDynamicDirectRoot(
-          workspace,
-          prof,
-          cand.matchedPaths.length ? cand.matchedPaths : hitsByEngine.get(cand.engine) ?? []
-        );
-        runtimeProfile = { ...prof, ...(dynamicRoot ? { direct_root: dynamicRoot } : {}) };
-      }
-    }
-    return { engine: cand.engine, profile: runtimeProfile, applyPy };
-  }
-  return null;
 }
 
 /* ========================= Local Git Checkpoints ========================= */
 
-const DEFAULT_GITIGNORE = [
-  '.git/',
-  'patch/',
-  '.env',
-  '.env.*',
-  '*.bak',
-  '*.rpa',
-  '*.xp3',
-  '*.nsa',
-  '*.sar',
-  '*.pak',
-  '*.pac',
-  '*.ypf',
-  '*.dat',
-  '*.bin',
-  '*.ain',
-  '*.ald',
-  '*.alm',
-  '*.arc',
-  '*.pfs',
-  '*.pck',
-  '*.wolf',
-  '*.bgi',
-  '*.wai',
-  '*.exe',
-  '*.dll',
-  '*.png',
-  '*.jpg',
-  '*.jpeg',
-  '*.webp',
-  '*.bmp',
-  '*.tlg',
-  '*.mp3',
-  '*.ogg',
-  '*.wav',
-  '*.flac',
-  '*.mp4',
-  '*.wmv',
-  '*.avi',
-  '*.mpg',
-  '*.mpeg',
-  '*.webm',
-  '*.zip',
-  '*.7z',
-  '*.rar',
-  '.papercup/tmp/',
-  `${WORKSPACE_CHECKPOINTS_REL}`,
-  '.papercup_backup/',
-  '',
-].join('\n');
+const DEFAULT_GITIGNORE =
+  `.git/
+patch/
+.env
+.env.*
+*.bak
+*.rpa
+*.xp3
+*.nsa
+*.sar
+*.pak
+*.pac
+*.ypf
+*.dat
+*.bin
+*.ain
+*.ald
+*.alm
+*.arc
+*.pfs
+*.pck
+*.wolf
+*.bgi
+*.wai
+*.exe
+*.dll
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.bmp
+*.tlg
+*.mp3
+*.ogg
+*.wav
+*.flac
+*.mp4
+*.wmv
+*.avi
+*.mpg
+*.mpeg
+*.webm
+*.zip
+*.7z
+*.rar
+.papercup/tmp/
+${WORKSPACE_CHECKPOINTS_REL}
+.papercup_backup/
+`;
 
 async function runGit(args: string[], cwd: string): Promise<{ stdout: string; stderr: string }> {
   try {
@@ -2079,14 +1672,8 @@ export async function ensureLocalGitRepo(workspace: string): Promise<string> {
 }
 
 export function listCheckpoints(workspace: string): Array<Record<string, unknown>> {
-  const p = path.join(workspace, CHECKPOINTS_REL);
-  if (isSymlinkPath(p) || !fs.existsSync(p)) return [];
-  try {
-    const data = JSON.parse(fs.readFileSync(p, 'utf8')) as { checkpoints?: unknown };
-    return Array.isArray(data.checkpoints) ? (data.checkpoints as Array<Record<string, unknown>>) : [];
-  } catch {
-    return [];
-  }
+  const data = readJsonObjectSafe<{ checkpoints?: unknown }>(path.join(workspace, CHECKPOINTS_REL));
+  return Array.isArray(data?.checkpoints) ? (data.checkpoints as Array<Record<string, unknown>>) : [];
 }
 
 export async function createCheckpoint(
@@ -2136,7 +1723,7 @@ export async function createCheckpoint(
     commitHash = head.trim();
   }
 
-  const ts = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const ts = isoNowSec();
   const existing = listCheckpoints(ws);
   existing.push({
     commit: commitHash,
@@ -2194,7 +1781,7 @@ export function delegatedReport(
 ): Record<string, unknown> | null {
   if (!TRACKS.includes(track as TrackName)) throw new AcceptanceError('报告轨道只能是 scenario 或 ui。');
   const source = insideWorkspace(workspace, resultsPath);
-  if (!source || isSymlinkPath(source) || !fs.existsSync(source) || !fs.statSync(source).isFile()) {
+  if (!source || !safeIsFile(source)) {
     throw new AcceptanceError(`译文结果必须是工作区内的普通文件：${resultsPath}`);
   }
   const controlPattern =
@@ -2258,6 +1845,50 @@ export function delegatedReport(
   };
 }
 
+export type PatchArtifactIssueCode = 'invalid' | 'outside' | 'missing' | 'digest';
+
+export function verifyPatchManifestArtifacts(
+  patchDir: string,
+  artifacts: readonly unknown[],
+  onIssue: (code: PatchArtifactIssueCode, rel: string, detail: string) => void
+): void {
+  const realPatchDir = realpathSafe(patchDir);
+  for (const item of artifacts) {
+    if (!item || typeof item !== 'object') {
+      onIssue('invalid', '', '补丁产物条目格式错误。');
+      continue;
+    }
+    const rec = item as Record<string, unknown>;
+    const pRel = typeof rec.patch_rel === 'string' ? rec.patch_rel.trim() : '';
+    const iRel = typeof rec.install_rel === 'string' ? rec.install_rel.trim() : '';
+    const expSha = typeof rec.sha256 === 'string' ? rec.sha256.trim().toLowerCase() : '';
+    const expBytes = Number(rec.bytes ?? -1);
+    if (!pRel || !iRel || !expSha || !Number.isFinite(expBytes) || expBytes <= 0) {
+      onIssue('invalid', pRel, `补丁产物元数据不完整：${pRel || '(空路径)'}`);
+      continue;
+    }
+    try {
+      staysInside('.', iRel);
+    } catch {
+      onIssue('outside', iRel, `补丁安装目标路径越界：${iRel}`);
+      continue;
+    }
+    const artFull = insideWorkspace(patchDir, pRel);
+    if (!artFull || artFull === realPatchDir) {
+      onIssue('outside', pRel, `补丁产物路径越界或经由符号链接逃逸：${pRel}`);
+      continue;
+    }
+    if (!safeIsFile(artFull)) {
+      onIssue('missing', pRel, `补丁产物不存在：${pRel}`);
+      continue;
+    }
+    const artBuf = fs.readFileSync(artFull);
+    if (artBuf.length !== expBytes || sha256Hex(artBuf).toLowerCase() !== expSha) {
+      onIssue('digest', pRel, `补丁产物哈希或字节数与清单不一致：${pRel}`);
+    }
+  }
+}
+
 export function validateAcceptance(
   workspace: string,
   homeDir: string | null,
@@ -2287,7 +1918,7 @@ export function validateAcceptance(
       }
     } else {
       const rp = insideWorkspace(ws, options.reportPath);
-      if (!rp || isSymlinkPath(rp) || !fs.existsSync(rp) || !fs.statSync(rp).isFile()) {
+      if (!rp || !safeIsFile(rp)) {
         if (!isPartialScope) {
           add('accept.report.missing', 'error', `翻译报告必须在工作区内且为普通文件：${options.reportPath}`);
           return { ok: false, blocked: true, findings, record: null };
@@ -2324,6 +1955,17 @@ export function validateAcceptance(
       add('accept.report.invalid', 'error', '翻译报告 schema 必须是 2。');
       return { ok: false, blocked: true, findings, record: null };
     }
+  } else {
+    add(
+      'accept.scope.partial',
+      'warning',
+      hasSchema2Report
+        ? '当前验收范围为 partial（部分/开头补丁），已跳过全轨 100% 覆盖率门禁。'
+        : '当前验收范围为 partial（部分/开头补丁），未要求 Schema 2 全量翻译报告。'
+    );
+  }
+
+  if ((!isPartialScope || hasSchema2Report) && report) {
     track = String(report.track || '');
     if (!TRACKS.includes(track as TrackName)) {
       add('accept.track.invalid', 'error', '翻译报告是混轨或未标注轨道。');
@@ -2340,15 +1982,8 @@ export function validateAcceptance(
     } else if (reportQuality !== 'ok') {
       add('accept.quality', 'error', `翻译质量标记无效：${reportQuality || '(空)'}；补齐术语表与记忆后重新翻译。`);
     }
-    if (!profile.residueCheck) {
-      if (!options.allowNoResidueCheck) {
-        add('accept.residue.disabled', 'error', 'profile 设置了 residue_check=false；请恢复或传 --allow-no-residue-check。');
-      } else {
-        add('accept.residue.disabled_override', 'warning', '已显式绕过 residue_check=false 门禁。');
-      }
-    }
 
-    const segs = (report.segments && typeof report.segments === 'object' ? report.segments : {}) as Record<string, unknown>;
+    const segs = asObj(report.segments);
     total = Number(segs.total ?? 0);
     const passed = Number(segs.passed ?? 0);
     const failed = Number(segs.failed ?? 0);
@@ -2356,16 +1991,16 @@ export function validateAcceptance(
     else if (failed > 0) add('accept.segments.failed', 'error', `${failed} 段译文未通过；先修好并重新生成报告。`);
 
     expectedTotal = manifestTrackCount(ws, track);
-    if (expectedTotal !== null && expectedTotal > 0 && total > 0 && total < expectedTotal) {
+    if (!isPartialScope && expectedTotal !== null && expectedTotal > 0 && total > 0 && total < expectedTotal) {
       add('accept.coverage.incomplete', 'error', `${TRACK_LABELS[track]}仅覆盖 ${total}/${expectedTotal} 段。`);
     }
 
-    const output = (report.output && typeof report.output === 'object' ? report.output : {}) as Record<string, unknown>;
+    const output = asObj(report.output);
     outRel = String(output.path || '');
     expectedDigest = String(output.sha256 || '').toLowerCase();
     expectedBytes = Number(output.bytes ?? 0);
     const cand = outRel ? insideWorkspace(ws, outRel) : null;
-    if (!cand || isSymlinkPath(cand) || !fs.existsSync(cand) || !fs.statSync(cand).isFile()) {
+    if (!cand || !safeIsFile(cand)) {
       add('accept.output.missing', 'error', `译文输出文件不存在：${outRel}`);
     } else {
       const outBuf = fs.readFileSync(cand);
@@ -2373,61 +2008,13 @@ export function validateAcceptance(
         add('accept.output.digest', 'error', '译文输出文件与报告的哈希不一致；重新生成报告。');
       }
     }
-  } else {
-    add(
-      'accept.scope.partial',
-      'warning',
-      hasSchema2Report
-        ? '当前验收范围为 partial（部分/开头补丁），已跳过全轨 100% 覆盖率门禁。'
-        : '当前验收范围为 partial（部分/开头补丁），未要求 Schema 2 全量翻译报告。'
-    );
-    if (hasSchema2Report && report) {
-      track = String(report.track || '');
-      if (!TRACKS.includes(track as TrackName)) {
-        add('accept.track.invalid', 'error', '翻译报告是混轨或未标注轨道。');
-        return { ok: false, blocked: true, findings, record: null };
-      }
-      if (report.profile_digest !== profileDigest(profile)) add('accept.profile.stale', 'error', '报告生成后本地化 profile 已变更；先重新翻译。');
-      if (report.memory_digest !== memoryDigest(memory)) add('accept.memory.stale', 'error', '报告生成后术语表、人设或教训已变更；先重新翻译。');
-      if (report.persona_digest !== personaDigest(memory.persona)) add('accept.persona.stale', 'error', '报告生成后人设的阶段或转折已变更；先重新翻译。');
-      reportQuality = String(report.quality || '');
-      if (reportQuality === 'degraded') {
-        add('accept.quality', 'error', '翻译质量标记为 degraded；修复 profile 或记忆错误后重新翻译。');
-      } else if (reportQuality === 'unreviewed') {
-        add('accept.quality.unreviewed', 'warning', '当前未配置术语表或人设记忆（quality=unreviewed），建议补充以提升一致性。');
-      } else if (reportQuality !== 'ok') {
-        add('accept.quality', 'error', `翻译质量标记无效：${reportQuality || '(空)'}；补齐术语表与记忆后重新翻译。`);
-      }
+  }
 
-      const segs = (report.segments && typeof report.segments === 'object' ? report.segments : {}) as Record<string, unknown>;
-      total = Number(segs.total ?? 0);
-      const passed = Number(segs.passed ?? 0);
-      const failed = Number(segs.failed ?? 0);
-      if (total < 1 || passed + failed !== total) add('accept.segments.invalid', 'error', '报告的段落统计不完整或不合法。');
-      else if (failed > 0) add('accept.segments.failed', 'error', `${failed} 段译文未通过；先修好并重新生成报告。`);
-
-      expectedTotal = manifestTrackCount(ws, track);
-
-      const output = (report.output && typeof report.output === 'object' ? report.output : {}) as Record<string, unknown>;
-      outRel = String(output.path || '');
-      expectedDigest = String(output.sha256 || '').toLowerCase();
-      expectedBytes = Number(output.bytes ?? 0);
-      const cand = outRel ? insideWorkspace(ws, outRel) : null;
-      if (!cand || isSymlinkPath(cand) || !fs.existsSync(cand) || !fs.statSync(cand).isFile()) {
-        add('accept.output.missing', 'error', `译文输出文件不存在：${outRel}`);
-      } else {
-        const outBuf = fs.readFileSync(cand);
-        if (sha256Hex(outBuf) !== expectedDigest || outBuf.length !== expectedBytes) {
-          add('accept.output.digest', 'error', '译文输出文件与报告的哈希不一致；重新生成报告。');
-        }
-      }
-    }
-    if (!profile.residueCheck) {
-      if (!options.allowNoResidueCheck) {
-        add('accept.residue.disabled', 'error', 'profile 设置了 residue_check=false；请恢复或传 --allow-no-residue-check。');
-      } else {
-        add('accept.residue.disabled_override', 'warning', '已显式绕过 residue_check=false 门禁。');
-      }
+  if (!profile.residueCheck) {
+    if (!options.allowNoResidueCheck) {
+      add('accept.residue.disabled', 'error', 'profile 设置了 residue_check=false；请恢复或传 --allow-no-residue-check。');
+    } else {
+      add('accept.residue.disabled_override', 'warning', '已显式绕过 residue_check=false 门禁。');
     }
   }
 
@@ -2445,7 +2032,7 @@ export function validateAcceptance(
   let archiveBytes = 0;
   let patchSummary: Record<string, unknown> | null = null;
   if (arch) {
-    if (isSymlinkPath(arch) || !fs.existsSync(arch) || !fs.statSync(arch).isFile()) {
+    if (!safeIsFile(arch)) {
       add('accept.archive.missing', 'error', `回包或补丁清单不存在：${archivePath}`);
     } else {
       archiveRel = external ? arch.replace(/\\/g, '/') : displayRel(arch, ws);
@@ -2467,41 +2054,15 @@ export function validateAcceptance(
           } else if (!Array.isArray(pm.artifacts) || pm.artifacts.length === 0) {
             add('accept.patch.empty', 'error', '补丁清单不包含任何有效产物（artifacts 为空）。');
           } else {
-            const patchDir = path.dirname(arch);
-            for (const item of pm.artifacts) {
-              if (!item || typeof item !== 'object') {
-                add('accept.patch.artifact_invalid', 'error', '补丁产物条目格式错误。');
-                continue;
-              }
-              const rec = item as Record<string, unknown>;
-              const pRel = typeof rec.patch_rel === 'string' ? rec.patch_rel.trim() : '';
-              const iRel = typeof rec.install_rel === 'string' ? rec.install_rel.trim() : '';
-              const expectedArtSha = typeof rec.sha256 === 'string' ? rec.sha256.trim().toLowerCase() : '';
-              const expectedArtBytes = Number(rec.bytes ?? -1);
-              if (!pRel || !iRel || !expectedArtSha || !Number.isFinite(expectedArtBytes) || expectedArtBytes <= 0) {
-                add('accept.patch.artifact_invalid', 'error', `补丁产物元数据不完整：${pRel || '(空路径)'}`);
-                continue;
-              }
-              try {
-                staysInside('.', iRel);
-              } catch {
-                add('accept.patch.artifact_outside', 'error', `补丁安装目标路径越界：${iRel}`);
-                continue;
-              }
-              const artFull = insideWorkspace(patchDir, pRel);
-              if (!artFull || artFull === realpathSafe(patchDir)) {
-                add('accept.patch.artifact_outside', 'error', `补丁产物路径越界或经由符号链接逃逸：${pRel}`);
-                continue;
-              }
-              if (isSymlinkPath(artFull) || !fs.existsSync(artFull) || !fs.statSync(artFull).isFile()) {
-                add('accept.patch.artifact_missing', 'error', `补丁产物不存在：${pRel}`);
-                continue;
-              }
-              const artBuf = fs.readFileSync(artFull);
-              if (artBuf.length !== expectedArtBytes || sha256Hex(artBuf) !== expectedArtSha) {
-                add('accept.patch.artifact_digest', 'error', `补丁产物哈希或字节数与清单不一致：${pRel}`);
-              }
-            }
+            const codeMap: Record<PatchArtifactIssueCode, string> = {
+              invalid: 'accept.patch.artifact_invalid',
+              outside: 'accept.patch.artifact_outside',
+              missing: 'accept.patch.artifact_missing',
+              digest: 'accept.patch.artifact_digest',
+            };
+            verifyPatchManifestArtifacts(path.dirname(arch), pm.artifacts, (code, _rel, detail) => {
+              add(codeMap[code], 'error', detail);
+            });
             patchSummary = {
               manifest: archiveRel,
               strategy: String(pm.strategy || ''),
@@ -2564,7 +2125,7 @@ export function validateAcceptance(
     }
     try {
       const mp = path.resolve(smokeReport.patchManifestPath);
-      if (isSymlinkPath(mp) || !fs.existsSync(mp) || !fs.statSync(mp).isFile()) return false;
+      if (!safeIsFile(mp)) return false;
       const raw = fs.readFileSync(mp);
       if (sha256Hex(raw).toLowerCase() !== smokeReport.patchManifestSha256.toLowerCase()) return false;
       const pm = JSON.parse(raw.toString('utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
@@ -2607,7 +2168,7 @@ export function validateAcceptance(
         'error',
         isPartialScope && !smokeCfg.enabled
           ? 'partial 范围验收需要运行时冒烟报告；请先运行 vn_smoke_test / vn_smoke_live 验证补丁，或经用户确认传 allowSkipSmoke=true 跳过。'
-          : '已启用冒烟测试门禁，尚未运行 vn_smoke_test；请先运行 vn_smoke_test 验证补丁，或经用户确认传 allowSkipSmoke=true 跳过。'
+          : '已启用冒烟测试门禁，尚未运行冒烟验证；请先运行 vn_smoke_test 或 vn_smoke_live(..., commit_report) 验证补丁，或经用户确认传 allowSkipSmoke=true 跳过。'
       );
     } else if (!smokeTargetMatches) {
       add(
@@ -2615,8 +2176,8 @@ export function validateAcceptance(
         'error',
         patchSummary
           ? isOverlayReport
-            ? '当前冒烟报告为免清单覆盖直测模式，与待验收的 patch_manifest.json 不匹配；请针对该 patch_manifest.json 运行 vn_smoke_test。'
-            : '补丁清单在冒烟测试后已变更或缺少清单哈希，当前冒烟报告已过期；请重新运行 vn_smoke_test。'
+            ? '当前冒烟报告为免清单覆盖直测模式，与待验收的 patch_manifest.json 不匹配；请针对该 patch_manifest.json 运行 vn_smoke_test 或 vn_smoke_live(..., commit_report)。'
+            : '补丁清单在冒烟测试后已变更或缺少清单哈希，当前冒烟报告已过期；请重新运行 vn_smoke_test 或 vn_smoke_live(..., commit_report)。'
           : isOverlayReport
             ? '待验收封包的 SHA-256 未命中最近一次覆盖直测冒烟报告（产物可能已变更）；请使用该文件或所在目录重新运行 vn_smoke_test(overlayPath=...)。'
             : '待验收独立封包的 SHA-256 未命中最近一次冒烟测试的覆盖文件或补丁清单产物；请针对该封包运行 vn_smoke_test(overlayPath=...)。'
@@ -2630,13 +2191,13 @@ export function validateAcceptance(
       add(
         'accept.smoke.failed',
         'error',
-        `冒烟测试未通过（${smokeReport.errorCount} error：${errRules || 'unknown'}${offsetNote}）；先修复并重跑 vn_smoke_test，或经用户确认传 allowSkipSmoke=true 跳过。`
+        `冒烟测试未通过（${smokeReport.errorCount} error：${errRules || 'unknown'}${offsetNote}）；先修复并重跑 vn_smoke_test / vn_smoke_live，或经用户确认传 allowSkipSmoke=true 跳过。`
       );
     } else if (smokeReport.vision?.skippedByParam === true && !smokeReport.usedTextractor) {
       add(
         'accept.smoke.unverified',
         'error',
-        '冒烟测试显式传入了 skipVision=true 且 Textractor 未捕获渲染文本，缺少有效的运行时画面/文本验证；请去掉 skipVision=true 重新运行 vn_smoke_test，或经用户确认传 allowSkipSmoke=true 跳过。'
+        '冒烟测试显式传入了 skipVision=true 且 Textractor 未捕获渲染文本，缺少有效的运行时画面/文本验证；请去掉 skipVision=true 重新运行 vn_smoke_test / vn_smoke_live，或经用户确认传 allowSkipSmoke=true 跳过。'
       );
     } else {
       smokeRecord = buildSmokeRecord();
@@ -2691,7 +2252,7 @@ export function validateAcceptance(
   const record: Record<string, unknown> = {
     schema: 2,
     ...(isPartialScope ? { scope: 'partial' } : {}),
-    accepted: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    accepted: isoNowSec(),
     model: String(report?.model || ''),
     quality: hasSchema2Report ? reportQuality || 'ok' : String(report?.quality || 'partial'),
     track: hasSchema2Report ? track : 'partial',
@@ -2718,14 +2279,8 @@ export function validateAcceptance(
 }
 
 export function readAcceptance(workspace: string): Record<string, unknown> | null {
-  const p = path.join(workspace, ACCEPTANCE_REL);
-  if (isSymlinkPath(p) || !fs.existsSync(p)) return null;
-  try {
-    const data = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-    return data && data.schema === 2 ? data : null;
-  } catch {
-    return null;
-  }
+  const data = readJsonObjectSafe<Record<string, unknown>>(path.join(workspace, ACCEPTANCE_REL));
+  return data && data.schema === 2 ? data : null;
 }
 
 export function mergeAcceptance(prev: Record<string, unknown> | null, next: Record<string, unknown>): Record<string, unknown> {
@@ -2766,7 +2321,7 @@ export function acceptanceState(workspace: string, profile: LocalizationProfile,
   const p = path.join(ws, ACCEPTANCE_REL);
   const record = readAcceptance(ws);
   if (!record) return { state: fs.existsSync(p) || isSymlinkPath(p) ? 'invalid' : 'none', record: null };
-  const pBlock = (record.profile && typeof record.profile === 'object' ? record.profile : {}) as Record<string, unknown>;
+  const pBlock = asObj(record.profile);
   if (pBlock.digest !== profileDigest(profile) || pBlock.memory_digest !== memoryDigest(memory)) {
     return { state: 'stale', record };
   }
@@ -2779,15 +2334,12 @@ export function acceptanceState(workspace: string, profile: LocalizationProfile,
   const tracks = record.tracks as Record<string, unknown> | undefined;
   if (tracks && typeof tracks === 'object') {
     for (const [tName, val] of Object.entries(tracks)) {
-      const tb = (val && typeof val === 'object' ? val : {}) as Record<string, unknown>;
+      const tb = asObj(val);
       if (curDigest && tb.manifest_digest && tb.manifest_digest !== curDigest) return { state: 'stale', record };
       if (applied && applied.track === tName && applied.stale) return { state: 'stale', record };
       if (TRACKS.includes(tName as TrackName) && typeof tb.sha256 === 'string' && tb.sha256) {
         const rf = resolveWorkspacePaths(ws).resultsTrackFile(tName);
-        if (isSymlinkPath(rf) || !fs.existsSync(rf) || !fs.statSync(rf).isFile()) {
-          return { state: 'stale', record };
-        }
-        if (sha256Hex(fs.readFileSync(rf)) !== tb.sha256.toLowerCase()) {
+        if (!safeIsFile(rf) || sha256Hex(fs.readFileSync(rf)) !== tb.sha256.toLowerCase()) {
           return { state: 'stale', record };
         }
       }

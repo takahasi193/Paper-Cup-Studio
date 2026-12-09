@@ -200,6 +200,17 @@ export function resolvePapercupConfigDir(): string {
   return homeRoot ? path.join(homeRoot, '.papercup') : config.configDir;
 }
 
+let cachedBashPath: string | undefined;
+let bashPathResolved = false;
+
+export function getResolvedBashPath(): string | undefined {
+  if (!bashPathResolved) {
+    cachedBashPath = resolveBash();
+    bashPathResolved = true;
+  }
+  return cachedBashPath;
+}
+
 const homeDir = os.homedir();
 const defaultDir = path.join(homeDir, '.papercup');
 
@@ -209,5 +220,11 @@ export const config: ServerConfig = {
   defaultWorkspace: process.cwd(),
   configDir: defaultDir,
   pythonPath: process.env.PAPERCUP_PYTHON || resolvePython(),
-  bashPath: resolveBash(),
+  get bashPath(): string | undefined {
+    return getResolvedBashPath();
+  },
+  set bashPath(value: string | undefined) {
+    cachedBashPath = value;
+    bashPathResolved = true;
+  },
 };

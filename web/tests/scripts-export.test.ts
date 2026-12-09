@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -431,19 +433,6 @@ describe('scripts/start.mjs — port validation, dynamic version, and dist stale
     assert.equal(cliOverridesEnv.open, false);
   });
 
-  it('reads version dynamically from root package.json rather than hardcoding', () => {
-    const rootPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.equal(startMod.readAppVersion(REPO_ROOT), rootPkg.version);
-
-    const tmp = makeTempDir('pc-start-ver-');
-    try {
-      fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ version: '9.8.7-custom' }), 'utf8');
-      assert.equal(startMod.readAppVersion(tmp), '9.8.7-custom');
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
   it('detects missing and stale dist artifacts relative to nested source files', () => {
     const tmp = makeTempDir('pc-stale-');
     try {
@@ -474,6 +463,336 @@ describe('scripts/start.mjs — port validation, dynamic version, and dist stale
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('scripts/start.mjs — direct HTTP probe, waitForUrl, port diagnostics, and QuickEdit guard', () => {
+  it('probeHttpUrlOnce returns true for local HTTP 200 even with broken HTTP_PROXY/ALL_PROXY, false for 500/refused/hung timeout/invalid URL', async () => {
+    const openSockets = new Set<net.Socket>();
+    const server = http.createServer((req, res) => {
+      if (req.url === '/ok') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+        return;
+      }
+      if (req.url === '/err') {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('internal error');
+        return;
+      }
+      if (req.url === '/hang') {
+        // Intentionally never respond so client timeout path is exercised
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    server.on('connection', (socket) => {
+      openSockets.add(socket);
+      socket.once('close', () => openSockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    const serverPort = address.port;
+
+    // Reserve and immediately release an ephemeral port to get a refused/unreachable target
+    const closedServer = net.createServer();
+    await new Promise<void>((resolve) => closedServer.listen(0, '127.0.0.1', resolve));
+    const closedAddr = closedServer.address();
+    assert.ok(closedAddr && typeof closedAddr === 'object');
+    const closedPort = closedAddr.port;
+    await new Promise<void>((resolve) => closedServer.close(() => resolve()));
+
+    const proxyKeys = ['HTTP_PROXY', 'ALL_PROXY', 'http_proxy', 'all_proxy'] as const;
+    const savedProxyEnv: Record<string, string | undefined> = {};
+    for (const k of proxyKeys) {
+      savedProxyEnv[k] = process.env[k];
+      process.env[k] = 'http://127.0.0.1:1';
+    }
+
+    try {
+      // 1) HTTP 200 succeeds directly over loopback despite broken proxy env vars
+      assert.equal(
+        await startMod.probeHttpUrlOnce(`http://127.0.0.1:${serverPort}/ok`, 2000),
+        true,
+        'Expected direct loopback HTTP 200 probe to bypass HTTP_PROXY/ALL_PROXY'
+      );
+
+      // 2) HTTP 500 returns false
+      assert.equal(
+        await startMod.probeHttpUrlOnce(`http://127.0.0.1:${serverPort}/err`, 2000),
+        false,
+        'Expected HTTP 500 response to report unhealthy (false)'
+      );
+
+      // 3) Refused / unreachable port returns false promptly
+      assert.equal(
+        await startMod.probeHttpUrlOnce(`http://127.0.0.1:${closedPort}/health`, 1500),
+        false,
+        'Expected refused loopback port to return false'
+      );
+
+      // 4) Hung server times out cleanly without hanging the caller
+      const hangStart = Date.now();
+      const hangResult = await startMod.probeHttpUrlOnce(`http://127.0.0.1:${serverPort}/hang`, 150);
+      const hangElapsedMs = Date.now() - hangStart;
+      assert.equal(hangResult, false, 'Expected hung server request to time out as false');
+      assert.ok(
+        hangElapsedMs < 2000,
+        `Expected hung probe to abort quickly near 150ms timeout, took ${hangElapsedMs}ms`
+      );
+
+      // 5) Malformed URL returns false safely
+      assert.equal(await startMod.probeHttpUrlOnce('not-a-valid-url', 200), false);
+    } finally {
+      for (const k of proxyKeys) {
+        if (savedProxyEnv[k] === undefined) delete process.env[k];
+        else process.env[k] = savedProxyEnv[k];
+      }
+      for (const socket of openSockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('waitForUrl waits until delayed probe succeeds, emits periodic heartbeats, and aborts immediately when shouldAbort turns true', async () => {
+    // 1) Delayed readiness with periodic heartbeat logging
+    let attempts = 0;
+    const heartbeatLogs: string[] = [];
+    const ready = await startMod.waitForUrl('http://127.0.0.1:3100/health', 3000, () => false, {
+      probeFn: async () => {
+        attempts += 1;
+        return attempts >= 5;
+      },
+      pollIntervalMs: 25,
+      heartbeatIntervalMs: 40,
+      label: 'demo-health',
+      log: (msg: string) => heartbeatLogs.push(msg),
+    });
+    assert.equal(ready, true);
+    assert.equal(attempts, 5);
+    assert.ok(
+      heartbeatLogs.length >= 1,
+      `Expected at least one periodic heartbeat log while waiting, got ${heartbeatLogs.length}`
+    );
+    assert.ok(
+      heartbeatLogs.every((line) => line.includes('仍在等待服务就绪') && line.includes('demo-health')),
+      `Unexpected heartbeat log format: ${JSON.stringify(heartbeatLogs)}`
+    );
+
+    // 2) Already aborted before first probe -> returns false with 0 probe calls
+    let preAbortCalls = 0;
+    const preAborted = await startMod.waitForUrl('http://127.0.0.1:3100/health', 5000, () => true, {
+      probeFn: async () => {
+        preAbortCalls += 1;
+        return true;
+      },
+      pollIntervalMs: 1000,
+    });
+    assert.equal(preAborted, false);
+    assert.equal(preAbortCalls, 0);
+
+    // 3) shouldAbort flips true right after first failed probe -> exits immediately without sleeping pollIntervalMs
+    let shouldStop = false;
+    let midAbortCalls = 0;
+    const abortStart = Date.now();
+    const midAborted = await startMod.waitForUrl(
+      'http://127.0.0.1:3100/health',
+      10_000,
+      () => shouldStop,
+      {
+        probeFn: async () => {
+          midAbortCalls += 1;
+          shouldStop = true;
+          return false;
+        },
+        pollIntervalMs: 5000,
+        heartbeatIntervalMs: 0,
+      }
+    );
+    const abortElapsedMs = Date.now() - abortStart;
+    assert.equal(midAborted, false);
+    assert.equal(midAbortCalls, 1);
+    assert.ok(
+      abortElapsedMs < 1000,
+      `Expected waitForUrl to exit immediately upon abort instead of sleeping 5000ms, took ${abortElapsedMs}ms`
+    );
+  });
+
+  it('probePortStatus detects free vs EADDRINUSE ports and ensurePortAvailableOrRestartOwnServer diagnoses EACCES & polls post-kill with exclusive=false', async () => {
+    // 1) Real loopback probePortStatus: occupied (EADDRINUSE) vs free
+    const holder = net.createServer();
+    await new Promise<void>((resolve) => holder.listen(0, '127.0.0.1', resolve));
+    const holderAddr = holder.address();
+    assert.ok(holderAddr && typeof holderAddr === 'object');
+    const port = holderAddr.port;
+    try {
+      const occupiedStatus = await startMod.probePortStatus('127.0.0.1', port, { exclusive: true });
+      assert.equal(occupiedStatus.occupied, true);
+      assert.equal(occupiedStatus.code, 'EADDRINUSE');
+    } finally {
+      await new Promise<void>((resolve) => holder.close(() => resolve()));
+    }
+
+    const freeStatus = await startMod.probePortStatus('127.0.0.1', port, { exclusive: true });
+    assert.equal(freeStatus.occupied, false);
+    assert.equal(freeStatus.code, '');
+
+    // 2) EACCES with no listening PIDs produces actionable Windows reserved-port diagnostic
+    await assert.rejects(
+      () =>
+        startMod.ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+          probePortStatus: async () => ({ occupied: true, code: 'EACCES' }),
+          findListeningPidsOnPort: () => [],
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /EACCES/);
+        assert.match(err.message, /Hyper-V\/WSL2\/WinNAT/);
+        assert.match(err.message, /--port=/);
+        return true;
+      }
+    );
+
+    // 3) Restarting own server polls post-kill release with { exclusive: false }
+    const probeCalls: Array<{ host: string; port: number; exclusive: boolean | undefined }> = [];
+    const killedPids: number[] = [];
+    const fakeOwnPid = process.pid + 12345;
+    const fakeOwnCmd = `node "${path.join(REPO_ROOT, 'server', 'dist', 'index.js')}"`;
+
+    const restartResult = await startMod.ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
+      rootDir: REPO_ROOT,
+      waitMs: 3000,
+      probePortStatus: async (h: string, p: number, opts?: { exclusive?: boolean }) => {
+        probeCalls.push({ host: h, port: p, exclusive: opts?.exclusive });
+        // Call 1 (initial): occupied; Call 2 (post-kill #1): still releasing; Call 3 (post-kill #2): free
+        if (probeCalls.length <= 2) {
+          return { occupied: true, code: 'EADDRINUSE' };
+        }
+        return { occupied: false, code: '' };
+      },
+      findListeningPidsOnPort: () => [fakeOwnPid],
+      readProcessCommandLine: (pid: number) => (pid === fakeOwnPid ? fakeOwnCmd : ''),
+      terminatePid: (pid: number) => {
+        killedPids.push(pid);
+      },
+    });
+
+    assert.deepEqual(restartResult, { restartedPids: [fakeOwnPid] });
+    assert.deepEqual(killedPids, [fakeOwnPid]);
+    assert.equal(probeCalls.length, 3);
+    assert.equal(probeCalls[0].exclusive, true, 'Initial port check must use exclusive: true');
+    assert.equal(probeCalls[1].exclusive, false, 'Post-kill release poll #1 must use exclusive: false');
+    assert.equal(probeCalls[2].exclusive, false, 'Post-kill release poll #2 must use exclusive: false');
+  });
+
+  it('disableWindowsQuickEditNonBlocking skips on non-win32/non-TTY/opt-out env and spawns non-blocking CONIN$ PowerShell command on Windows TTY', () => {
+    let skippedSpawns = 0;
+    const unexpectedSpawn = () => {
+      skippedSpawns += 1;
+      throw new Error('spawnImpl must not be called when guard skips');
+    };
+
+    assert.equal(
+      startMod.disableWindowsQuickEditNonBlocking({
+        platform: 'linux',
+        isTTY: true,
+        env: {},
+        spawnImpl: unexpectedSpawn,
+      }),
+      false
+    );
+    assert.equal(
+      startMod.disableWindowsQuickEditNonBlocking({
+        platform: 'darwin',
+        isTTY: true,
+        env: {},
+        spawnImpl: unexpectedSpawn,
+      }),
+      false
+    );
+    assert.equal(
+      startMod.disableWindowsQuickEditNonBlocking({
+        platform: 'win32',
+        isTTY: false,
+        env: {},
+        spawnImpl: unexpectedSpawn,
+      }),
+      false
+    );
+    assert.equal(
+      startMod.disableWindowsQuickEditNonBlocking({
+        platform: 'win32',
+        isTTY: true,
+        env: { PAPERCUP_KEEP_QUICK_EDIT: '1' },
+        spawnImpl: unexpectedSpawn,
+      }),
+      false
+    );
+    assert.equal(
+      startMod.disableWindowsQuickEditNonBlocking({
+        platform: 'win32',
+        isTTY: true,
+        env: { PAPERCUP_KEEP_QUICK_EDIT: 'true' },
+        spawnImpl: unexpectedSpawn,
+      }),
+      false
+    );
+    assert.equal(skippedSpawns, 0);
+
+    // Simulated Windows TTY invokes spawnImpl asynchronously with CONIN$ PowerShell command
+    const spawnCalls: Array<{ cmd: string; args: string[]; opts: Record<string, unknown> }> = [];
+    const registeredEvents: string[] = [];
+    let unrefCalled = false;
+
+    const ok = startMod.disableWindowsQuickEditNonBlocking({
+      platform: 'win32',
+      isTTY: true,
+      env: {},
+      spawnImpl: (cmd: string, args: string[], opts: Record<string, unknown>) => {
+        spawnCalls.push({ cmd, args, opts });
+        return {
+          on: (event: string) => {
+            registeredEvents.push(event);
+          },
+          unref: () => {
+            unrefCalled = true;
+          },
+        };
+      },
+    });
+
+    assert.equal(ok, true);
+    assert.equal(spawnCalls.length, 1);
+    assert.equal(spawnCalls[0].cmd, 'powershell');
+    assert.ok(spawnCalls[0].args.includes('-NoProfile'));
+    assert.ok(spawnCalls[0].args.includes('-NonInteractive'));
+    const cmdIdx = spawnCalls[0].args.indexOf('-Command');
+    assert.ok(cmdIdx >= 0 && typeof spawnCalls[0].args[cmdIdx + 1] === 'string');
+    const psScript = spawnCalls[0].args[cmdIdx + 1];
+    assert.match(psScript, /CONIN\$/);
+    assert.match(psScript, /GetConsoleMode/);
+    assert.match(psScript, /SetConsoleMode/);
+    assert.equal(spawnCalls[0].opts.stdio, 'ignore');
+    assert.equal(spawnCalls[0].opts.windowsHide, true);
+    assert.ok(registeredEvents.includes('error'), 'Expected non-blocking error listener on spawned PowerShell child');
+    assert.equal(unrefCalled, true, 'Expected spawned PowerShell child to be unref()d');
+
+    // Throwing spawnImpl fails safely as false
+    assert.equal(
+      startMod.disableWindowsQuickEditNonBlocking({
+        platform: 'win32',
+        isTTY: true,
+        env: {},
+        spawnImpl: () => {
+          throw new Error('spawn ENOENT');
+        },
+      }),
+      false
+    );
   });
 });
 

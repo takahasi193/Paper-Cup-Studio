@@ -25,6 +25,7 @@ goto done
 
 :bootstrap_node
 echo [Paper Cup] Node.js 22.19.0 or later not found. Bootstrapping isolated Node.js into .runtime\node ...
+echo [Paper Cup] Using China mirror by default with automatic fallback; progress will be shown below.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap-node.ps1" -RootDir "%~dp0."
 if errorlevel 1 goto bootstrap_failed
 if not exist "%LOCAL_NODE%" goto bootstrap_failed
@@ -41,7 +42,7 @@ exit /b %errorlevel%
 :bootstrap_failed
 echo.
 echo [Paper Cup] Failed to bootstrap Node.js automatically.
-echo [Paper Cup] Please check your network or install Node.js 22.19.0+ from https://nodejs.org/
+echo [Paper Cup] Please check your network/proxy, optionally set PAPERCUP_NODE_MIRROR, or install Node.js 22.19.0+ from https://nodejs.org/
 pause
 exit /b 1
 

@@ -8,22 +8,22 @@ export type ResolvedColorScheme = 'light' | 'dark';
 export const COLOR_SCHEME_STORAGE_KEY = 'papercup:color-scheme';
 const LEGACY_THEME_STORAGE_KEY = 'papercup:theme';
 
+const parsePreference = (raw: string | null): ColorSchemePreference =>
+  raw === 'light' || raw === 'dark' ? raw : 'system';
+
 function readStoredPreference(): ColorSchemePreference {
   if (typeof window === 'undefined') return 'system';
   try {
-    const raw = window.localStorage.getItem(COLOR_SCHEME_STORAGE_KEY);
-    if (raw === 'light' || raw === 'dark') return raw;
+    return parsePreference(window.localStorage.getItem(COLOR_SCHEME_STORAGE_KEY));
   } catch {
-    // Ignore storage errors
+    return 'system';
   }
-  return 'system';
 }
 
 function applySchemeMeta(preference: ColorSchemePreference): void {
   if (typeof document === 'undefined') return;
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
-  if (!meta) return;
-  meta.content = preference === 'system' ? 'light dark' : preference;
+  if (meta) meta.content = preference === 'system' ? 'light dark' : preference;
 }
 
 type ViewTransitionDoc = Document & {
@@ -50,8 +50,7 @@ export function useColorScheme() {
   useEffect(() => {
     const handleStorage = (e: StorageEvent) => {
       if (e.key !== null && e.key !== COLOR_SCHEME_STORAGE_KEY) return;
-      const next: ColorSchemePreference =
-        e.newValue === 'light' || e.newValue === 'dark' ? e.newValue : 'system';
+      const next = parsePreference(e.newValue);
       applySchemeMeta(next);
       setPreferenceState(next);
     };
@@ -62,11 +61,8 @@ export function useColorScheme() {
   const setPreference = useCallback(
     (next: ColorSchemePreference, origin?: { x: number; y: number }) => {
       try {
-        if (next === 'system') {
-          window.localStorage.removeItem(COLOR_SCHEME_STORAGE_KEY);
-        } else {
-          window.localStorage.setItem(COLOR_SCHEME_STORAGE_KEY, next);
-        }
+        if (next === 'system') window.localStorage.removeItem(COLOR_SCHEME_STORAGE_KEY);
+        else window.localStorage.setItem(COLOR_SCHEME_STORAGE_KEY, next);
       } catch {
         // Ignore storage persistence errors while applying in memory
       }
@@ -81,19 +77,12 @@ export function useColorScheme() {
         const root = document.documentElement;
         const x = origin?.x ?? window.innerWidth / 2;
         const y = origin?.y ?? window.innerHeight / 2;
-        const radius = Math.hypot(
-          Math.max(x, window.innerWidth - x),
-          Math.max(y, window.innerHeight - y)
-        );
+        const radius = Math.hypot(Math.max(x, window.innerWidth - x), Math.max(y, window.innerHeight - y));
         root.style.setProperty('--vt-x', `${Math.round(x)}px`);
         root.style.setProperty('--vt-y', `${Math.round(y)}px`);
         root.style.setProperty('--vt-r', `${Math.ceil(radius)}px`);
         root.classList.add('pc-vt-radial');
-
-        const vt = doc.startViewTransition(() => {
-          flushSync(applyUpdate);
-        });
-        vt.finished.finally(() => {
+        doc.startViewTransition(() => flushSync(applyUpdate)).finished.finally(() => {
           root.classList.remove('pc-vt-radial');
         });
       } else {
@@ -106,20 +95,10 @@ export function useColorScheme() {
   const toggleQuickScheme = useCallback(
     (origin?: { x: number; y: number }) => {
       const target: ResolvedColorScheme = resolvedScheme === 'dark' ? 'light' : 'dark';
-      if (target === systemScheme) {
-        setPreference('system', origin);
-      } else {
-        setPreference(target, origin);
-      }
+      setPreference(target === systemScheme ? 'system' : target, origin);
     },
     [resolvedScheme, setPreference, systemScheme]
   );
 
-  return {
-    preference,
-    setPreference,
-    toggleQuickScheme,
-    systemScheme,
-    resolvedScheme,
-  };
+  return { preference, setPreference, toggleQuickScheme, systemScheme, resolvedScheme };
 }

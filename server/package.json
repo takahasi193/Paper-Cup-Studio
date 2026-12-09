@@ -10,7 +10,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
-    "test": "tsx tests/server.test.ts && tsx --test tests/vn-contracts.test.ts tests/security-invariants.test.ts",
+    "test": "tsx tests/server.test.ts && tsx --test tests/vn-contracts.test.ts tests/security-invariants.test.ts tests/architecture-invariants.test.ts",
     "bench:reverser": "tsx bench/reverser/cli.ts"
   },
   "dependencies": {

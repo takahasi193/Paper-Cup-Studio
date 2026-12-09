@@ -16,14 +16,16 @@ import { CupMark } from '@/components/brand/CupMark.js';
 import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
 import { ColorSchemePreference, ResolvedColorScheme } from '@/hooks/useColorScheme.js';
 import {
+  lookupWorkspaceMapEntry,
   normalizeWorkspaceKey,
   SessionSummary,
   SubagentTaskSummary,
   WorkspaceRuntimeStatus,
 } from '@/lib/api.js';
-import { gsap } from '@/lib/gsap.js';
+import { useStaggerReveal } from '@/lib/gsap.js';
 import { getPathBase, splitPathTail } from '@/lib/paths.js';
 import { formatRelativeTime } from '@/lib/relativeTime.js';
+import { prefetchSubagentTask } from '@/lib/subagentTaskCache.js';
 import { cn } from '@/lib/utils.js';
 
 export interface OtherWorkspaceSessionsState {
@@ -35,24 +37,17 @@ export interface OtherWorkspaceSessionsState {
 
 export type WorkspaceAlertStatus = 'completed' | 'error';
 
+const WORKSPACE_PHASE_BADGES: Record<string, string> = {
+  compacting: '压缩中',
+  translating: '批译中',
+  subagent: '子代理',
+  tool: '工具',
+  thinking: '思考中',
+  retrying: '重试中',
+};
+
 export function formatWorkspaceRuntimeBadge(rt: WorkspaceRuntimeStatus | undefined): string | null {
-  if (!rt?.busy) return null;
-  switch (rt.phase) {
-    case 'compacting':
-      return '压缩中';
-    case 'translating':
-      return '批译中';
-    case 'subagent':
-      return '子代理';
-    case 'tool':
-      return '工具';
-    case 'thinking':
-      return '思考中';
-    case 'retrying':
-      return '重试中';
-    default:
-      return '运行中';
-  }
+  return rt?.busy ? (WORKSPACE_PHASE_BADGES[rt.phase] ?? '运行中') : null;
 }
 
 interface SidebarProps {
@@ -88,40 +83,36 @@ interface SidebarProps {
 
 const BUILTIN_ROLES = ['translator', 'role-checker'] as const;
 
-function SectionLabel({
-  id,
-  inline = false,
-  children,
-}: {
-  id?: string;
-  inline?: boolean;
-  children: React.ReactNode;
-}) {
+function SectionLabel({ id, inline = false, children }: { id?: string; inline?: boolean; children: React.ReactNode }) {
   return (
-    <h2
-      id={id}
-      className={cn(
-        'px-2 text-[11px] font-semibold tracking-wide text-ink-3',
-        !inline && 'pb-1.5'
-      )}
-    >
+    <h2 id={id} className={cn('px-2 text-[11px] font-semibold tracking-wide text-ink-3', !inline && 'pb-1.5')}>
       {children}
     </h2>
   );
 }
 
-function lookupWorkspaceSessionsState(
-  map: Record<string, OtherWorkspaceSessionsState>,
-  wsPath: string
-): OtherWorkspaceSessionsState | undefined {
-  if (map[wsPath]) return map[wsPath];
-  const targetKey = normalizeWorkspaceKey(wsPath);
-  if (!targetKey) return undefined;
-  if (map[targetKey]) return map[targetKey];
-  for (const [k, v] of Object.entries(map)) {
-    if (normalizeWorkspaceKey(k) === targetKey) return v;
+function describeRoleStatus(
+  working: boolean,
+  runningTask: SubagentTaskSummary | undefined,
+  latestTask: SubagentTaskSummary | undefined,
+  count: number
+): { text: string; tone: string } {
+  if (working) {
+    const text =
+      runningTask?.activityState === 'running_tool'
+        ? `执行工具 (${runningTask.toolCallCount})`
+        : runningTask?.activityState === 'waiting_model'
+          ? runningTask.toolCallCount > 0
+            ? `等待模型 (${runningTask.toolCallCount})`
+            : '等待模型'
+          : '工作中';
+    return { text, tone: 'font-medium text-string-ink' };
   }
-  return undefined;
+  if (!latestTask) return { text: '待命', tone: 'text-ink-3' };
+  if (latestTask.activityState === 'unknown') return { text: `状态未知 (${count})`, tone: 'text-warn' };
+  if (latestTask.status === 'aborted') return { text: `已中止 (${count})`, tone: 'text-warn' };
+  if (latestTask.status === 'error') return { text: `异常 (${count})`, tone: 'text-danger' };
+  return { text: `已完成 (${count})`, tone: 'text-ok' };
 }
 
 export function Sidebar({
@@ -159,12 +150,8 @@ export function Sidebar({
   const { prefix: wsPrefix, base: wsBase } = splitPathTail(activeWorkspace);
   const fallbackBase = getPathBase(activeWorkspace);
   const activeKey = normalizeWorkspaceKey(activeWorkspace);
-  const otherWorkspaces = recentWorkspaces.filter(
-    (ws) => ws.trim() && normalizeWorkspaceKey(ws) !== activeKey
-  );
-  const backgroundRunningList = otherWorkspaces.filter(
-    (ws) => workspaceRuntimes[normalizeWorkspaceKey(ws)]?.busy
-  );
+  const otherWorkspaces = recentWorkspaces.filter((ws) => ws.trim() && normalizeWorkspaceKey(ws) !== activeKey);
+  const backgroundRunningList = otherWorkspaces.filter((ws) => workspaceRuntimes[normalizeWorkspaceKey(ws)]?.busy);
 
   const schemeSummary =
     schemePreference === 'system'
@@ -174,49 +161,24 @@ export function Sidebar({
         : '纸 · 浅色';
 
   const rolesList: string[] = [...BUILTIN_ROLES];
-  for (const role of activeSubagentRoles) {
-    if (!rolesList.includes(role)) {
-      rolesList.push(role);
-    }
-  }
-  for (const task of subagentTasks) {
-    if (task.role && !rolesList.includes(task.role)) {
-      rolesList.push(task.role);
-    }
-  }
+  for (const role of activeSubagentRoles) if (!rolesList.includes(role)) rolesList.push(role);
+  for (const task of subagentTasks) if (task.role && !rolesList.includes(task.role)) rolesList.push(task.role);
 
-  React.useLayoutEffect(() => {
-    const list = rolesListRef.current;
-    if (!list) return undefined;
-    const mm = gsap.matchMedia();
-    mm.add('(prefers-reduced-motion: no-preference)', () => {
-      gsap.from(Array.from(list.children), {
-        y: 6,
-        opacity: 0,
-        duration: 0.28,
-        stagger: 0.045,
-        ease: 'power2.out',
-        clearProps: 'transform,opacity',
-      });
-    });
-    return () => mm.revert();
-  }, []);
+  useStaggerReveal(rolesListRef, { y: 6, duration: 0.28, stagger: 0.045 });
+
+  const actAndClose = (fn?: () => void) => () => {
+    fn?.();
+    onCloseDrawer?.();
+  };
 
   return (
-    <div
-      className={cn(
-        'flex h-full flex-col text-ink select-none',
-        inDrawer ? 'bg-sheet' : 'bg-transparent'
-      )}
-    >
+    <div className={cn('flex h-full flex-col text-ink select-none', inDrawer ? 'bg-sheet' : 'bg-transparent')}>
       <div className="flex h-14 shrink-0 items-center justify-between gap-2 px-4 pt-1">
         <div className="flex items-center gap-2.5">
           <CupMark className="size-6 shrink-0" />
           <div className="flex items-baseline gap-1.5">
             <span className="pc-display text-[1.45rem] leading-none text-ink">Paper Cup</span>
-            <span className="font-mono text-[9.5px] font-medium tracking-[0.16em] text-ink-3 uppercase">
-              Studio
-            </span>
+            <span className="font-mono text-[9.5px] font-medium tracking-[0.16em] text-ink-3 uppercase">Studio</span>
           </div>
         </div>
         {onCloseDrawer && (
@@ -235,10 +197,7 @@ export function Sidebar({
       <div className="px-3 pb-3">
         <button
           type="button"
-          onClick={() => {
-            onCloseDrawer?.();
-            onOpenWorkspaceSwitcher();
-          }}
+          onClick={actAndClose(onOpenWorkspaceSwitcher)}
           aria-haspopup="dialog"
           title={activeWorkspace || '点击切换工作区'}
           className="flex w-full items-center gap-2.5 rounded-xl border border-line bg-sheet/90 px-3 py-2 text-left transition-colors hover:border-line-strong cursor-pointer"
@@ -265,9 +224,7 @@ export function Sidebar({
               )}
             </span>
             {activeWorkspace && wsPrefix && (
-              <span className="mt-0.5 truncate font-mono text-[10px] text-ink-3">
-                {wsPrefix}
-              </span>
+              <span className="mt-0.5 truncate font-mono text-[10px] text-ink-3">{wsPrefix}</span>
             )}
           </span>
           <ChevronsUpDown className="size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
@@ -284,10 +241,7 @@ export function Sidebar({
             </div>
             <button
               type="button"
-              onClick={() => {
-                onNewSession();
-                onCloseDrawer?.();
-              }}
+              onClick={actAndClose(onNewSession)}
               disabled={busy}
               aria-label="新建对话"
               title="新建对话"
@@ -304,15 +258,11 @@ export function Sidebar({
               {sessions.map((s) => {
                 const active = s.id === activeSessionId;
                 const relTime = formatRelativeTime(s.updatedAt);
-
                 return (
                   <li key={s.id} className="pc-reveal-row relative">
                     <button
                       type="button"
-                      onClick={() => {
-                        onSelectSession(s.id);
-                        onCloseDrawer?.();
-                      }}
+                      onClick={actAndClose(() => onSelectSession(s.id))}
                       disabled={busy}
                       aria-current={active ? 'true' : undefined}
                       title={s.title}
@@ -323,31 +273,13 @@ export function Sidebar({
                           : 'border-transparent text-ink-2 hover:bg-sheet/70 hover:text-ink'
                       )}
                     >
-                      {active && (
-                        <span
-                          className="h-4 w-0.5 shrink-0 rounded-full bg-string"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <MessageSquare
-                        className={cn(
-                          'size-3.5 shrink-0',
-                          active ? 'text-string' : 'text-ink-3'
-                        )}
-                        aria-hidden="true"
-                      />
+                      {active && <span className="h-4 w-0.5 shrink-0 rounded-full bg-string" aria-hidden="true" />}
+                      <MessageSquare className={cn('size-3.5 shrink-0', active ? 'text-string' : 'text-ink-3')} aria-hidden="true" />
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[0.8125rem] font-medium">
-                          {s.title}
-                        </span>
-                        {relTime && (
-                          <span className="block truncate text-[10.5px] text-ink-3">
-                            {relTime}
-                          </span>
-                        )}
+                        <span className="block truncate text-[0.8125rem] font-medium">{s.title}</span>
+                        {relTime && <span className="block truncate text-[10.5px] text-ink-3">{relTime}</span>}
                       </span>
                     </button>
-
                     <button
                       type="button"
                       onClick={(e) => {
@@ -371,20 +303,16 @@ export function Sidebar({
         {otherWorkspaces.length > 0 && (
           <section aria-labelledby={otherWsHeadingId}>
             <div className="flex items-center justify-between gap-2 pb-1.5 pr-0.5">
-              <SectionLabel id={otherWsHeadingId} inline>
-                其他工作区
-              </SectionLabel>
+              <SectionLabel id={otherWsHeadingId} inline>其他工作区</SectionLabel>
               {backgroundRunningList.length > 0 && (
-                <span className="font-mono text-[10px] font-medium text-string-ink">
-                  {backgroundRunningList.length} 运行中
-                </span>
+                <span className="font-mono text-[10px] font-medium text-string-ink">{backgroundRunningList.length} 运行中</span>
               )}
             </div>
             <div className="space-y-1">
               {otherWorkspaces.map((wsPath) => {
                 const wsKey = normalizeWorkspaceKey(wsPath);
                 const wsBaseName = getPathBase(wsPath) || wsPath;
-                const wsState = lookupWorkspaceSessionsState(otherWorkspaceSessions, wsPath);
+                const wsState = lookupWorkspaceMapEntry(otherWorkspaceSessions, wsPath);
                 const wsRuntime = workspaceRuntimes[wsKey];
                 const wsRunningBadge = formatWorkspaceRuntimeBadge(wsRuntime);
                 const wsAlert = !wsRuntime?.busy ? unreadWorkspaceAlerts[wsKey] : undefined;
@@ -394,33 +322,19 @@ export function Sidebar({
                     key={wsPath}
                     className="pc-ws-details rounded-lg"
                     onToggle={(e) => {
-                      if (e.currentTarget.open) {
-                        onExpandOtherWorkspace?.(wsPath);
-                      }
+                      if (e.currentTarget.open) onExpandOtherWorkspace?.(wsPath);
                     }}
                   >
                     <summary
                       title={wsPath}
                       className="flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[0.8125rem] text-ink-2 transition-colors hover:bg-well hover:text-ink"
                     >
-                      <ChevronRight
-                        className="pc-ws-chevron size-3.5 shrink-0 text-ink-3"
-                        aria-hidden="true"
-                      />
-                      <Folder
-                        className={cn(
-                          'size-3.5 shrink-0',
-                          wsRuntime?.busy ? 'text-string' : 'text-ink-3'
-                        )}
-                        aria-hidden="true"
-                      />
+                      <ChevronRight className="pc-ws-chevron size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
+                      <Folder className={cn('size-3.5 shrink-0', wsRuntime?.busy ? 'text-string' : 'text-ink-3')} aria-hidden="true" />
                       <span className="min-w-0 flex-1 truncate font-medium">{wsBaseName}</span>
                       {wsRunningBadge ? (
                         <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-string-soft px-1.5 py-px text-[10px] font-medium text-string-ink">
-                          <span
-                            className="size-1.5 rounded-full bg-string animate-pulse"
-                            aria-hidden="true"
-                          />
+                          <span className="size-1.5 rounded-full bg-string animate-pulse" aria-hidden="true" />
                           <span>{wsRunningBadge}</span>
                         </span>
                       ) : wsAlert === 'completed' ? (
@@ -439,16 +353,11 @@ export function Sidebar({
                     <div className="mt-1 ml-3 space-y-1 border-l border-line pl-2.5 pb-1">
                       <button
                         type="button"
-                        onClick={() => {
-                          onSwitchWorkspace?.(wsPath);
-                          onCloseDrawer?.();
-                        }}
+                        onClick={actAndClose(() => onSwitchWorkspace?.(wsPath))}
                         className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-[11.5px] font-medium text-string-ink transition-colors hover:bg-string-soft cursor-pointer"
                       >
                         <ArrowRightLeft className="size-3 shrink-0" aria-hidden="true" />
-                        <span>
-                          {wsRuntime?.busy ? '切换到此工作区（查看实时进度）' : '切换到此工作区'}
-                        </span>
+                        <span>{wsRuntime?.busy ? '切换到此工作区（查看实时进度）' : '切换到此工作区'}</span>
                       </button>
 
                       {wsState?.loading ? (
@@ -470,12 +379,9 @@ export function Sidebar({
                         <ul className="pc-scroller max-h-44 space-y-0.5 overflow-y-auto">
                           {wsState.sessions.map((s) => {
                             const relTime = formatRelativeTime(s.updatedAt);
-                            const isRunningSession = Boolean(
-                              wsRuntime?.busy && wsRuntime.sessionId === s.id
-                            );
-                            const targetSessionDisabled = Boolean(
-                              wsRuntime?.busy && wsRuntime.sessionId !== s.id
-                            );
+                            const isRunningSession = Boolean(wsRuntime?.busy && wsRuntime.sessionId === s.id);
+                            const isBusyUnknownSession = Boolean(wsRuntime?.busy && !wsRuntime.sessionId);
+                            const targetSessionDisabled = Boolean(wsRuntime?.busy && wsRuntime.sessionId && wsRuntime.sessionId !== s.id);
                             return (
                               <li key={s.id}>
                                 <button
@@ -486,23 +392,14 @@ export function Sidebar({
                                       ? `${wsBaseName} 正在运行中，请先切换到该工作区`
                                       : `${wsBaseName} / ${s.title}`
                                   }
-                                  onClick={() => {
-                                    if (isRunningSession) {
-                                      onSwitchWorkspace?.(wsPath);
-                                    } else {
-                                      onOpenWorkspaceSession?.(wsPath, s.id);
-                                    }
-                                    onCloseDrawer?.();
-                                  }}
+                                  onClick={actAndClose(() =>
+                                    isRunningSession || isBusyUnknownSession
+                                      ? onSwitchWorkspace?.(wsPath)
+                                      : onOpenWorkspaceSession?.(wsPath, s.id)
+                                  )}
                                   className="flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left text-ink-2 transition-colors hover:bg-well hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
                                 >
-                                  <MessageSquare
-                                    className={cn(
-                                      'size-3 shrink-0',
-                                      isRunningSession ? 'text-string' : 'text-ink-3'
-                                    )}
-                                    aria-hidden="true"
-                                  />
+                                  <MessageSquare className={cn('size-3 shrink-0', isRunningSession ? 'text-string' : 'text-ink-3')} aria-hidden="true" />
                                   <span className="min-w-0 flex-1">
                                     <span className="block truncate text-xs">{s.title}</span>
                                     {relTime && (
@@ -529,10 +426,7 @@ export function Sidebar({
           <SectionLabel>工程</SectionLabel>
           <button
             type="button"
-            onClick={() => {
-              onToggleEngineering();
-              onCloseDrawer?.();
-            }}
+            onClick={actAndClose(onToggleEngineering)}
             aria-pressed={isEngineeringActive}
             className={cn(
               'flex w-full items-center gap-2.5 rounded-lg border px-2.5 py-2 text-[0.8125rem] font-medium transition-colors cursor-pointer',
@@ -555,45 +449,19 @@ export function Sidebar({
               const runningTask = roleTasks.find((t) => t.status === 'running');
               const working = Boolean(runningTask) || activeSubagentRoles.has(role);
               const isSelected = activeSubagentRole === role;
-
-              let statusText = '待命';
-              let statusTone = 'text-ink-3';
-              if (working) {
-                if (runningTask?.activityState === 'running_tool') {
-                  statusText = `执行工具 (${runningTask.toolCallCount})`;
-                } else if (runningTask?.activityState === 'waiting_model') {
-                  statusText =
-                    runningTask.toolCallCount > 0
-                      ? `等待模型 (${runningTask.toolCallCount})`
-                      : '等待模型';
-                } else {
-                  statusText = '工作中';
-                }
-                statusTone = 'font-medium text-string-ink';
-              } else if (latestTask) {
-                if (latestTask.activityState === 'unknown') {
-                  statusText = `状态未知 (${roleTasks.length})`;
-                  statusTone = 'text-warn';
-                } else if (latestTask.status === 'aborted') {
-                  statusText = `已中止 (${roleTasks.length})`;
-                  statusTone = 'text-warn';
-                } else if (latestTask.status === 'error') {
-                  statusText = `异常 (${roleTasks.length})`;
-                  statusTone = 'text-danger';
-                } else {
-                  statusText = `已完成 (${roleTasks.length})`;
-                  statusTone = 'text-ok';
-                }
-              }
+              const statusInfo = describeRoleStatus(working, runningTask, latestTask, roleTasks.length);
+              const prefetchPreferred = () => {
+                const preferred = runningTask ?? latestTask;
+                if (preferred) prefetchSubagentTask(preferred.taskId, { workspace: activeWorkspace, summary: preferred });
+              };
 
               return (
                 <li key={role}>
                   <button
                     type="button"
-                    onClick={() => {
-                      onOpenSubagentRole?.(role);
-                      onCloseDrawer?.();
-                    }}
+                    onPointerEnter={prefetchPreferred}
+                    onFocus={prefetchPreferred}
+                    onClick={actAndClose(() => onOpenSubagentRole?.(role))}
                     aria-current={isSelected ? 'page' : undefined}
                     className={cn(
                       'flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer',
@@ -625,7 +493,7 @@ export function Sidebar({
                       <span className="truncate font-mono text-[12px]">{role}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
-                      <span className={cn('text-[10.5px]', statusTone)}>{statusText}</span>
+                      <span className={cn('text-[10.5px]', statusInfo.tone)}>{statusInfo.text}</span>
                       <ChevronRight className="size-3 text-ink-3" aria-hidden="true" />
                     </span>
                   </button>
@@ -639,10 +507,7 @@ export function Sidebar({
       <div className="flex items-center gap-1.5 border-t border-line p-3">
         <button
           type="button"
-          onClick={() => {
-            onCloseDrawer?.();
-            onOpenSettings();
-          }}
+          onClick={actAndClose(onOpenSettings)}
           aria-haspopup="dialog"
           className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-xl border border-line bg-sheet/90 px-3 py-2 text-left text-xs transition-colors hover:border-line-strong cursor-pointer"
         >
@@ -657,10 +522,7 @@ export function Sidebar({
           <button
             type="button"
             disabled={busy}
-            onClick={() => {
-              onCloseDrawer?.();
-              onOpenApiKey();
-            }}
+            onClick={actAndClose(onOpenApiKey)}
             aria-haspopup="dialog"
             aria-label="管理 API Key"
             title="管理 API Key"

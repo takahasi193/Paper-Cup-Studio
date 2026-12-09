@@ -3,147 +3,109 @@
  * Pure TypeScript, zero external dependencies.
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import {
+  DecodeError,
+  EncodeError,
+  decodeBytes,
+  decodeCp932Bytes,
+  detectEncoding,
+  encodeCp932Bytes,
+  encodeText,
+  isSafeCustomEncodingName,
+  normalizeEncodingName,
+  normalizeGbkCompatText,
+  normalizeRuntimeCharsetHint,
+  tryNormalizeBuiltinEncoding,
+} from './encoding.js';
+import {
+  displayRel,
+  insideWorkspace,
+  isSymlinkPath,
+  readJsonObjectSafe,
+  readJsonlRecords,
+  realpathSafe,
+  resolveHomeDir,
+  resolvePathWithAncestors,
+  safeIsDir,
+  safeIsFile,
+  sha256Hex,
+} from './fs-safe.js';
 import { WORKSPACE_CHARACTERS_REL, WORKSPACE_PERSONA_REL, resolveWorkspacePaths } from './workspace-paths.js';
 import { findSkillPackageByEngine } from './skill-registry.js';
-import { RPGMAKER_CONTROL_PATTERN } from './qa.js';
+import {
+  RPGMAKER_CONTROL_PATTERN,
+  type CharacterAlias,
+  type CharacterGender,
+  type CharacterRoleTier,
+  type CharacterRosterEntry,
+  type CharacterRosterStore,
+  type LocalMtPreset,
+  type LocalizationProfile,
+  type PatchHookMode,
+  type PersonaCard,
+  type PersonaStage,
+  type PersonaTwist,
+  type ProfileLoad,
+  type ProjectMemory,
+  type ReadinessState,
+  type RuntimeCharsetHint,
+  type TranslatorMode,
+  type TranslatorOverrideConfig,
+} from './types.js';
 import { normalizeProxyDllName, type ProxyDllName } from './win32-proxy.js';
+
+export {
+  DecodeError,
+  EncodeError,
+  decodeBytes,
+  decodeCp932Bytes,
+  detectEncoding,
+  displayRel,
+  encodeCp932Bytes,
+  encodeText,
+  insideWorkspace,
+  isSafeCustomEncodingName,
+  isSymlinkPath,
+  normalizeEncodingName,
+  normalizeGbkCompatText,
+  normalizeRuntimeCharsetHint,
+  realpathSafe,
+  resolveHomeDir,
+  resolvePathWithAncestors,
+  tryNormalizeBuiltinEncoding,
+  type CharacterAlias,
+  type CharacterGender,
+  type CharacterRoleTier,
+  type CharacterRosterEntry,
+  type CharacterRosterStore,
+  type LocalMtPreset,
+  type LocalizationProfile,
+  type PatchHookMode,
+  type PersonaCard,
+  type PersonaStage,
+  type PersonaTwist,
+  type ProfileLoad,
+  type ProjectMemory,
+  type ReadinessState,
+  type RuntimeCharsetHint,
+  type TranslatorMode,
+  type TranslatorOverrideConfig,
+};
 
 export const POV_VALUES = new Set(['first', 'second', 'third', 'mixed', 'source']);
 const SLUG_BAD = /[^A-Za-z0-9._-]+/g;
 const MAX_LESSONS = 3;
 const MAX_JSON_BYTES = 2 * 1024 * 1024;
-const UTF8_BOM = Buffer.from([0xef, 0xbb, 0xbf]);
-const UTF16LE_BOM = Buffer.from([0xff, 0xfe]);
 
 export class ProfileError extends Error {}
-export class DecodeError extends Error {
-  constructor(public readonly encoding: string) {
-    super(`无法用编码 ${encoding} 解码脚本`);
-  }
-}
-export class EncodeError extends Error {
-  constructor(public readonly encoding: string, detail?: string) {
-    super(detail ? `无法用编码 ${encoding} 表示发布稿：${detail}` : `无法用编码 ${encoding} 表示发布稿`);
-  }
-}
-
-export interface LocalizationProfile {
-  narrativePov: string;
-  playerAddress: string;
-  mixedRules: string;
-  sourceLang: string;
-  targetLang: string;
-  maxLenRatio: number;
-  maxLenAbs: number;
-  requireGlossary: boolean;
-  residueCheck: boolean;
-  requireCharacterConfirmation?: boolean;
-  glossaryFile: string;
-  personaFile: string;
-}
 
 export const CHARACTERS_REL = WORKSPACE_CHARACTERS_REL;
-
-export type CharacterGender = 'female' | 'male' | 'unknown' | 'other';
-
-export interface CharacterAlias {
-  source: string;
-  target: string;
-}
-
-export interface CharacterRosterEntry {
-  id: string;
-  sourceName: string;
-  targetName: string;
-  speakerIds: string[];
-  aliases: CharacterAlias[];
-  gender: CharacterGender;
-  note?: string;
-  occurrences: number;
-  samples: string[];
-}
-
-export interface CharacterRosterStore {
-  schema: 1;
-  status: 'draft' | 'locked';
-  classifyDigest: string;
-  updatedAt: string;
-  confirmedAt?: string;
-  formId?: string;
-  characters: CharacterRosterEntry[];
-  dismissedNames?: string[];
-}
-
-export interface ProfileLoad {
-  configured: boolean;
-  path: string | null;
-  profile: LocalizationProfile | null;
-  errors: string[];
-}
-
-export type CharacterRoleTier = 'main' | 'supporting' | 'minor';
-
-export interface PersonaStage {
-  fromScene: string;
-  voice: string;
-  branch?: string;
-}
-
-export interface PersonaTwist {
-  atScene: string;
-  note: string;
-  reveals: string;
-  branch?: string;
-}
-
-export interface PersonaCard {
-  base: string;
-  stages: PersonaStage[];
-  twists: PersonaTwist[];
-  roleTier?: CharacterRoleTier;
-  firstPerson?: string;
-  speechStyle?: string;
-  addressMap?: Record<string, string>;
-  sampleLines?: string[];
-}
-
-export interface ProjectMemory {
-  glossary: Record<string, string>;
-  persona: Record<string, PersonaCard>;
-  lessons: Array<{ cue: string; lesson: string; evidence: string }>;
-  personaErrors: string[];
-  characters?: CharacterRosterEntry[];
-  charactersStatus?: 'none' | 'draft' | 'locked';
-}
-
-export interface ReadinessState {
-  ready: boolean;
-  quality: 'ok' | 'unreviewed' | 'degraded';
-  reasons: string[];
-}
-
-export function resolveHomeDir(): string {
-  const override = (process.env.PAPERCUP_HOME || '').trim();
-  if (override) return path.resolve(override);
-  const home = (process.env.USERPROFILE || process.env.HOME || os.homedir()).trim();
-  return path.join(home, '.papercup');
-}
 
 function slug(name: string): string {
   const cleaned = name.replace(SLUG_BAD, '_').replace(/^[._-]+|[._-]+$/g, '');
   return cleaned || 'project';
-}
-
-export function realpathSafe(target: string): string {
-  try {
-    return fs.realpathSync.native(target);
-  } catch {
-    return path.resolve(target);
-  }
 }
 
 function normCaseForHash(p: string): string {
@@ -155,10 +117,8 @@ function normCaseForHash(p: string): string {
 
 export function projectStorageDir(workspace: string, homeDir?: string | null): string {
   const resolved = realpathSafe(workspace);
-  if (!homeDir) {
-    return resolveWorkspacePaths(resolved).sessionsDir;
-  }
-  const digest = crypto.createHash('sha256').update(normCaseForHash(resolved), 'utf8').digest('hex').slice(0, 8);
+  if (!homeDir) return resolveWorkspacePaths(resolved).sessionsDir;
+  const digest = sha256Hex(normCaseForHash(resolved)).slice(0, 8);
   return path.join(homeDir, 'projects', `${slug(path.basename(resolved))}_${digest}`, 'sessions');
 }
 
@@ -168,70 +128,6 @@ export function projectExperienceDir(workspace: string, homeDir?: string | null)
 
 export function projectHarnessDir(workspace: string, homeDir?: string | null): string {
   return path.join(path.dirname(projectStorageDir(workspace, homeDir)), 'harness');
-}
-
-export function resolvePathWithAncestors(targetPath: string, maxSymlinkHops = 16): string | null {
-  let cur = path.resolve(targetPath);
-  const tail: string[] = [];
-  let hops = 0;
-
-  while (true) {
-    if (isSymlinkPath(cur)) {
-      if (hops >= maxSymlinkHops) return null;
-      hops++;
-      try {
-        const rawTarget = fs.readlinkSync(cur);
-        const cleanedTarget = process.platform === 'win32' ? rawTarget.replace(/^\\\\\?\\/, '') : rawTarget;
-        cur = path.resolve(path.dirname(cur), cleanedTarget);
-        continue;
-      } catch {
-        return null;
-      }
-    }
-    if (fs.existsSync(cur)) {
-      const real = realpathSafe(cur);
-      return tail.length ? path.resolve(real, ...tail.reverse()) : real;
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) {
-      return tail.length ? path.resolve(cur, ...tail.reverse()) : cur;
-    }
-    tail.push(path.basename(cur));
-    cur = parent;
-  }
-}
-
-export function insideWorkspace(workspace: string, candidatePath: string): string | null {
-  try {
-    const base = realpathSafe(workspace);
-    const abs = path.isAbsolute(candidatePath) ? path.resolve(candidatePath) : path.resolve(base, candidatePath);
-    const resolved = resolvePathWithAncestors(abs);
-    if (!resolved) return null;
-    const rel = path.relative(base, resolved);
-    if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
-      return resolved;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export function displayRel(targetPath: string, workspace: string): string {
-  try {
-    const rel = path.relative(realpathSafe(workspace), realpathSafe(targetPath));
-    return rel ? rel.replace(/\\/g, '/') : path.basename(targetPath);
-  } catch {
-    return path.basename(targetPath);
-  }
-}
-
-export function isSymlinkPath(p: string): boolean {
-  try {
-    return fs.lstatSync(p).isSymbolicLink();
-  } catch {
-    return false;
-  }
 }
 
 function stripTomlComment(line: string): string {
@@ -277,57 +173,6 @@ function parseTomlValue(raw: string): unknown {
     if (!Number.isNaN(n)) return n;
   }
   return s;
-}
-
-export type TranslatorMode = 'cloud_subagent' | 'local_mt';
-export type LocalMtPreset = 'sakura' | 'hy-mt' | 'plain-lines';
-
-export interface TranslatorOverrideConfig {
-  mode?: TranslatorMode;
-  baseUrl?: string;
-  model?: string;
-  ollamaPath?: string;
-  preset?: LocalMtPreset;
-  packetLines?: number;
-  concurrency?: number;
-  contextWindow?: number;
-  timeoutMs?: number;
-  escalateFailedRows?: boolean;
-  useTmCache?: boolean;
-  disableThinking?: boolean;
-}
-
-export type PatchHookMode = 'auto' | 'win32_proxy' | 'none';
-export type RuntimeCharsetHint = 'shift_jis' | 'gbk' | 'unicode';
-
-export function normalizeRuntimeCharsetHint(raw?: unknown): RuntimeCharsetHint | undefined {
-  if (typeof raw === 'number') {
-    if (raw === 128) return 'shift_jis';
-    if (raw === 134) return 'gbk';
-    return undefined;
-  }
-  if (typeof raw !== 'string') return undefined;
-  const s = raw.trim().toLowerCase();
-  if (!s) return undefined;
-  if (s === 'shift_jis' || s === 'shift-jis' || s === 'sjis' || s === 'cp932' || s === '0x80' || s === '128') {
-    return 'shift_jis';
-  }
-  if (s === 'gbk' || s === 'cp936' || s === 'gb2312' || s === '0x86' || s === '134') {
-    return 'gbk';
-  }
-  if (
-    s === 'unicode' ||
-    s === 'utf-8' ||
-    s === 'utf8' ||
-    s === 'utf-16' ||
-    s === 'utf16' ||
-    s === 'utf-16le' ||
-    s === 'utf-16le-bom' ||
-    s === 'utf-8-bom'
-  ) {
-    return 'unicode';
-  }
-  return undefined;
 }
 
 export interface PatchConfig {
@@ -405,18 +250,11 @@ export function pickTomlInt(
 
 export function readWorkspaceTomlSection(workspace: string, section: string): Record<string, unknown> | null {
   const wsPaths = resolveWorkspacePaths(workspace);
-  const candidates = [
-    wsPaths.profileTomlFile,
-    wsPaths.papercupTomlFile,
-  ];
-  for (const cand of candidates) {
-    if (isSymlinkPath(cand) || !fs.existsSync(cand)) continue;
+  for (const cand of [wsPaths.profileTomlFile, wsPaths.papercupTomlFile]) {
+    if (!safeIsFile(cand)) continue;
     try {
-      if (!fs.statSync(cand).isFile()) continue;
-      const raw = fs.readFileSync(cand, 'utf8');
-      const tbl = parseTomlSections(raw)[section];
-      if (!tbl || Object.keys(tbl).length === 0) continue;
-      return tbl;
+      const tbl = parseTomlSections(fs.readFileSync(cand, 'utf8'))[section];
+      if (tbl && Object.keys(tbl).length > 0) return tbl;
     } catch {
       // Ignore unreadable override file
     }
@@ -560,20 +398,8 @@ export function loadWorkspacePatchConfig(workspace: string): PatchConfig {
 
 export function loadProfile(workspace: string): ProfileLoad {
   const wsPaths = resolveWorkspacePaths(workspace);
-  const candidates = [
-    wsPaths.profileTomlFile,
-    wsPaths.papercupTomlFile,
-  ];
-  let chosen: string | null = null;
-  for (const cand of candidates) {
-    if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-      chosen = cand;
-      break;
-    }
-  }
-  if (!chosen) {
-    return { configured: false, path: null, profile: null, errors: [] };
-  }
+  const chosen = [wsPaths.profileTomlFile, wsPaths.papercupTomlFile].find((cand) => safeIsFile(cand)) ?? null;
+  if (!chosen) return { configured: false, path: null, profile: null, errors: [] };
   let raw = '';
   try {
     raw = fs.readFileSync(chosen, 'utf8');
@@ -581,19 +407,15 @@ export function loadProfile(workspace: string): ProfileLoad {
     return { configured: true, path: chosen, profile: null, errors: [`无法读取配置文件：${err}`] };
   }
   const tbl = parseLocalizationToml(raw);
-  if (Object.keys(tbl).length === 0) {
-    return { configured: false, path: chosen, profile: null, errors: [] };
-  }
+  if (Object.keys(tbl).length === 0) return { configured: false, path: chosen, profile: null, errors: [] };
 
   const errors: string[] = [];
-  const pov = typeof tbl.narrative_pov === 'string' ? tbl.narrative_pov.trim().toLowerCase() : '';
+  const pov = (pickTomlString(tbl, 'narrative_pov') ?? '').toLowerCase();
   if (!pov || !POV_VALUES.has(pov)) {
     errors.push('narrative_pov 必须是 first、second、third、mixed 或 source（跟随原文）。');
   }
-  const playerAddress = typeof tbl.player_address === 'string' ? tbl.player_address.trim() : '';
-  const mixedRules = typeof tbl.mixed_rules === 'string' ? tbl.mixed_rules.trim() : '';
-  const sourceLang = typeof tbl.source_lang === 'string' && tbl.source_lang.trim() ? tbl.source_lang.trim() : 'ja';
-  const targetLang = typeof tbl.target_lang === 'string' && tbl.target_lang.trim() ? tbl.target_lang.trim() : 'zh';
+  if (errors.length > 0) return { configured: true, path: chosen, profile: null, errors };
+
   const maxLenRatio =
     typeof tbl.max_len_ratio === 'number' && Number.isFinite(tbl.max_len_ratio) && tbl.max_len_ratio >= 0
       ? tbl.max_len_ratio
@@ -602,79 +424,39 @@ export function loadProfile(workspace: string): ProfileLoad {
     typeof tbl.max_len_abs === 'number' && Number.isInteger(tbl.max_len_abs) && tbl.max_len_abs >= 0
       ? tbl.max_len_abs
       : 0;
-  const requireGlossary = typeof tbl.require_glossary === 'boolean' ? tbl.require_glossary : false;
-  const residueCheck = typeof tbl.residue_check === 'boolean' ? tbl.residue_check : true;
-  const requireCharacterConfirmation =
-    typeof tbl.require_character_confirmation === 'boolean' ? tbl.require_character_confirmation : true;
-  const glossaryFile = typeof tbl.glossary_file === 'string' ? tbl.glossary_file.trim() : '';
-  const personaFile = typeof tbl.persona_file === 'string' ? tbl.persona_file.trim() : '';
 
-  if (errors.length > 0) {
-    return { configured: true, path: chosen, profile: null, errors };
-  }
   return {
     configured: true,
     path: chosen,
     profile: {
       narrativePov: pov,
-      playerAddress,
-      mixedRules,
-      sourceLang,
-      targetLang,
+      playerAddress: pickTomlString(tbl, 'player_address') ?? '',
+      mixedRules: pickTomlString(tbl, 'mixed_rules') ?? '',
+      sourceLang: pickTomlString(tbl, 'source_lang') ?? 'ja',
+      targetLang: pickTomlString(tbl, 'target_lang') ?? 'zh',
       maxLenRatio,
       maxLenAbs,
-      requireGlossary,
-      residueCheck,
-      requireCharacterConfirmation,
-      glossaryFile,
-      personaFile,
+      requireGlossary: pickTomlBool(tbl, 'require_glossary') ?? false,
+      residueCheck: pickTomlBool(tbl, 'residue_check') ?? true,
+      requireCharacterConfirmation: pickTomlBool(tbl, 'require_character_confirmation') ?? true,
+      glossaryFile: pickTomlString(tbl, 'glossary_file') ?? '',
+      personaFile: pickTomlString(tbl, 'persona_file') ?? '',
     },
     errors: [],
   };
 }
 
-function readJsonObject(filePath: string): Record<string, unknown> | null {
-  try {
-    if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return null;
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > MAX_JSON_BYTES) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
-
 const ENGINE_NAME_SAFE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const RPGMAKER_CONTROL_ENGINES = new Set(['rpgmaker-mv', 'rpgmaker-mz', 'rpgmaker-xp', 'rpgmaker-vx', 'rpgmaker-vxace']);
 
 function extractControlPatternFromEngineJson(obj: Record<string, unknown> | null): string | null {
   if (!obj) return null;
   const wb = obj.writeback;
   if (wb && typeof wb === 'object' && !Array.isArray(wb)) {
     const wbPat = (wb as Record<string, unknown>).control_pattern;
-    if (typeof wbPat === 'string' && wbPat.trim()) {
-      return wbPat.trim();
-    }
+    if (typeof wbPat === 'string' && wbPat.trim()) return wbPat.trim();
   }
-  const topPat = obj.control_pattern;
-  if (typeof topPat === 'string' && topPat.trim()) {
-    return topPat.trim();
-  }
-  return null;
-}
-
-function readSmallEngineJsonObject(filePath: string): Record<string, unknown> | null {
-  try {
-    if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return null;
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > 32 * 1024) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+  return typeof obj.control_pattern === 'string' && obj.control_pattern.trim() ? obj.control_pattern.trim() : null;
 }
 
 export function resolveWorkspaceControlPattern(
@@ -687,7 +469,7 @@ export function resolveWorkspaceControlPattern(
   const normExplicit = (explicitEngine || '').trim().toLowerCase();
 
   // 1) Project-level harness engine.json takes precedence when engine matches or is unspecified
-  const projJson = readSmallEngineJsonObject(path.join(projectHarnessDir(ws, effectiveHome), 'engine.json'));
+  const projJson = readJsonObjectSafe<Record<string, unknown>>(path.join(projectHarnessDir(ws, effectiveHome), 'engine.json'), 32 * 1024);
   const projEngine = typeof projJson?.name === 'string' ? projJson.name.trim().toLowerCase() : '';
   if (projJson && (!normExplicit || !projEngine || projEngine === normExplicit)) {
     const pat = extractControlPatternFromEngineJson(projJson);
@@ -699,63 +481,40 @@ export function resolveWorkspaceControlPattern(
   const candidateEngines: string[] = [];
   const pushEng = (val: unknown) => {
     const s = typeof val === 'string' ? val.trim().toLowerCase() : '';
-    if (s && ENGINE_NAME_SAFE_RE.test(s) && !candidateEngines.includes(s)) {
-      candidateEngines.push(s);
-    }
+    if (s && ENGINE_NAME_SAFE_RE.test(s) && !candidateEngines.includes(s)) candidateEngines.push(s);
   };
   pushEng(normExplicit);
-  const textManifest = readJsonObject(wsPaths.textManifestFile);
-  pushEng(textManifest?.engine);
+  pushEng(readJsonObjectSafe<Record<string, unknown>>(wsPaths.textManifestFile, MAX_JSON_BYTES)?.engine);
   pushEng(projEngine);
 
-  if (candidateEngines.length === 0) {
-    const unpackedDir = wsPaths.unpackedDir;
-    if (!isSymlinkPath(unpackedDir) && fs.existsSync(unpackedDir)) {
-      try {
-        if (fs.statSync(unpackedDir).isDirectory()) {
-          const directManifest = readSmallEngineJsonObject(path.join(unpackedDir, '.skill-manifest.json'));
-          pushEng(directManifest?.engine);
-          for (const ent of fs.readdirSync(unpackedDir, { withFileTypes: true })) {
-            if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-            const subManifest = readSmallEngineJsonObject(path.join(unpackedDir, ent.name, '.skill-manifest.json'));
-            pushEng(subManifest?.engine);
-          }
-        }
-      } catch {
-        // Ignore unreadable unpacked directory
+  if (candidateEngines.length === 0 && safeIsDir(wsPaths.unpackedDir)) {
+    try {
+      pushEng(readJsonObjectSafe<Record<string, unknown>>(path.join(wsPaths.unpackedDir, '.skill-manifest.json'), 32 * 1024)?.engine);
+      for (const ent of fs.readdirSync(wsPaths.unpackedDir, { withFileTypes: true })) {
+        if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+        pushEng(readJsonObjectSafe<Record<string, unknown>>(path.join(wsPaths.unpackedDir, ent.name, '.skill-manifest.json'), 32 * 1024)?.engine);
       }
+    } catch {
+      // Ignore unreadable unpacked directory
     }
   }
 
   // 3) 3-tier self-contained skill registry (workspace > global > repo)
   for (const eng of candidateEngines) {
-    const pkg = findSkillPackageByEngine(eng, ws, { homeDir: effectiveHome });
-    const pat = extractControlPatternFromEngineJson(pkg?.engineJson ?? null);
+    const pat = extractControlPatternFromEngineJson(findSkillPackageByEngine(eng, ws, { homeDir: effectiveHome })?.engineJson ?? null);
     if (pat) return pat;
   }
-
   if (effectiveHome) {
     for (const eng of candidateEngines) {
-      const globalJson = readSmallEngineJsonObject(path.join(effectiveHome, 'engines', eng, 'engine.json'));
-      const pat = extractControlPatternFromEngineJson(globalJson);
+      const pat = extractControlPatternFromEngineJson(
+        readJsonObjectSafe<Record<string, unknown>>(path.join(effectiveHome, 'engines', eng, 'engine.json'), 32 * 1024)
+      );
       if (pat) return pat;
     }
   }
 
   // 4) Built-in deterministic engine control patterns
-  if (
-    candidateEngines.some(
-      (eng) =>
-        eng === 'rpgmaker-mv' ||
-        eng === 'rpgmaker-mz' ||
-        eng === 'rpgmaker-xp' ||
-        eng === 'rpgmaker-vx' ||
-        eng === 'rpgmaker-vxace'
-    )
-  ) {
-    return RPGMAKER_CONTROL_PATTERN;
-  }
-  return null;
+  return candidateEngines.some((eng) => RPGMAKER_CONTROL_ENGINES.has(eng)) ? RPGMAKER_CONTROL_PATTERN : null;
 }
 
 const PERSONA_ROLE_TIERS = new Set<CharacterRoleTier>(['main', 'supporting', 'minor']);
@@ -798,23 +557,16 @@ export function parsePersonaMap(data: Record<string, unknown>): {
       }
     }
 
-    let firstPerson: string | undefined;
-    if (obj.firstPerson !== undefined) {
-      if (typeof obj.firstPerson !== 'string') {
-        errors.push(`人设「${name}」的 firstPerson 必须是字符串。`);
-      } else if (obj.firstPerson.trim()) {
-        firstPerson = obj.firstPerson.trim();
+    const optStrField = (key: string): string | undefined => {
+      if (obj[key] === undefined) return undefined;
+      if (typeof obj[key] !== 'string') {
+        errors.push(`人设「${name}」的 ${key} 必须是字符串。`);
+        return undefined;
       }
-    }
-
-    let speechStyle: string | undefined;
-    if (obj.speechStyle !== undefined) {
-      if (typeof obj.speechStyle !== 'string') {
-        errors.push(`人设「${name}」的 speechStyle 必须是字符串。`);
-      } else if (obj.speechStyle.trim()) {
-        speechStyle = obj.speechStyle.trim();
-      }
-    }
+      return (obj[key] as string).trim() || undefined;
+    };
+    const firstPerson = optStrField('firstPerson');
+    const speechStyle = optStrField('speechStyle');
 
     let addressMap: Record<string, string> | undefined;
     if (obj.addressMap !== undefined) {
@@ -938,46 +690,33 @@ export function parsePersonaMap(data: Record<string, unknown>): {
 }
 
 function readLessons(filePath: string): Array<{ cue: string; lesson: string; evidence: string }> {
+  if (!safeIsFile(filePath)) return [];
   try {
-    if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return [];
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > MAX_JSON_BYTES) return [];
-    const lines = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
-    const out: Array<{ cue: string; lesson: string; evidence: string }> = [];
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      const obj = JSON.parse(line);
-      if (obj && typeof obj === 'object') {
-        out.push({
-          cue: String((obj as Record<string, unknown>).cue ?? ''),
-          lesson: String((obj as Record<string, unknown>).lesson ?? ''),
-          evidence: String((obj as Record<string, unknown>).evidence ?? ''),
-        });
-      }
-    }
-    return out;
+    if (fs.statSync(filePath).size > MAX_JSON_BYTES) return [];
+    return readJsonlRecords(filePath).map((obj) => ({
+      cue: String(obj.cue ?? ''),
+      lesson: String(obj.lesson ?? ''),
+      evidence: String(obj.evidence ?? ''),
+    }));
   } catch {
     return [];
   }
 }
 
-export function loadMemory(workspace: string, homeDir?: string | null): ProjectMemory {
-  const root = projectExperienceDir(workspace, homeDir);
-  const rawPersona = readJsonObject(path.join(root, 'persona.json')) || {};
-  const { cards, errors } = parsePersonaMap(rawPersona);
-  const rawGlossary = readJsonObject(path.join(root, 'glossary.json')) || {};
-  const glossary: Record<string, string> = {};
-  for (const [k, v] of Object.entries(rawGlossary)) {
+function mergeGlossaryMap(target: Record<string, string>, raw: Record<string, unknown>): void {
+  for (const [k, v] of Object.entries(raw)) {
     const ks = String(k).trim();
     const vs = typeof v === 'string' ? v.trim() : String(v ?? '').trim();
-    if (ks && vs) glossary[ks] = vs;
+    if (ks && vs) target[ks] = vs;
   }
-  return {
-    glossary,
-    persona: cards,
-    lessons: readLessons(path.join(root, 'lessons.jsonl')),
-    personaErrors: errors,
-  };
+}
+
+export function loadMemory(workspace: string, homeDir?: string | null): ProjectMemory {
+  const root = projectExperienceDir(workspace, homeDir);
+  const { cards, errors } = parsePersonaMap(readJsonObjectSafe<Record<string, unknown>>(path.join(root, 'persona.json'), MAX_JSON_BYTES) || {});
+  const glossary: Record<string, string> = {};
+  mergeGlossaryMap(glossary, readJsonObjectSafe<Record<string, unknown>>(path.join(root, 'glossary.json'), MAX_JSON_BYTES) || {});
+  return { glossary, persona: cards, lessons: readLessons(path.join(root, 'lessons.jsonl')), personaErrors: errors };
 }
 
 export function normalizeCharacterGender(raw: unknown): CharacterGender {
@@ -988,29 +727,24 @@ export function normalizeCharacterGender(raw: unknown): CharacterGender {
   return 'unknown';
 }
 
+function cleanSingleLine(v: unknown): string {
+  return String(v ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+
 export function readCharacterRoster(workspace: string): CharacterRosterStore | null {
-  const wsPaths = resolveWorkspacePaths(workspace);
-  const raw = readJsonObject(wsPaths.charactersFile);
+  const raw = readJsonObjectSafe<Record<string, unknown>>(resolveWorkspacePaths(workspace).charactersFile, MAX_JSON_BYTES);
   if (!raw || raw.schema !== 1 || !Array.isArray(raw.characters)) return null;
   const status: 'draft' | 'locked' = raw.status === 'locked' ? 'locked' : 'draft';
   const characters: CharacterRosterEntry[] = [];
   for (const item of raw.characters) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
-    const sourceName = String(rec.sourceName ?? '').replace(/[\r\n]+/g, ' ').trim();
-    const targetName = String(rec.targetName ?? '').replace(/[\r\n]+/g, ' ').trim();
+    const sourceName = cleanSingleLine(rec.sourceName);
     if (!sourceName) continue;
-    const id =
-      String(rec.id ?? '').replace(/[\r\n]+/g, ' ').trim() ||
-      `ch_${crypto.createHash('sha256').update(sourceName, 'utf8').digest('hex').slice(0, 8)}`;
+    const targetName = cleanSingleLine(rec.targetName);
+    const id = cleanSingleLine(rec.id) || `ch_${sha256Hex(sourceName).slice(0, 8)}`;
     const speakerIds = Array.isArray(rec.speakerIds)
-      ? Array.from(
-          new Set(
-            rec.speakerIds
-              .map((s) => String(s ?? '').replace(/[\r\n]+/g, ' ').trim())
-              .filter(Boolean)
-          )
-        )
+      ? Array.from(new Set(rec.speakerIds.map(cleanSingleLine).filter(Boolean)))
       : [];
     const aliases: CharacterAlias[] = [];
     const seenAlias = new Set<string>();
@@ -1018,23 +752,17 @@ export function readCharacterRoster(workspace: string): CharacterRosterStore | n
       for (const a of rec.aliases) {
         if (!a || typeof a !== 'object') continue;
         const ar = a as Record<string, unknown>;
-        const as = String(ar.source ?? '').replace(/[\r\n]+/g, ' ').trim();
-        const at = String(ar.target ?? '').replace(/[\r\n]+/g, ' ').trim();
+        const as = cleanSingleLine(ar.source);
+        const at = cleanSingleLine(ar.target);
         if (!as || !at || as === sourceName || seenAlias.has(as)) continue;
         seenAlias.add(as);
         aliases.push({ source: as, target: at });
       }
     }
     const samples = Array.isArray(rec.samples)
-      ? Array.from(
-          new Set(
-            rec.samples
-              .map((s) => String(s ?? '').replace(/[\r\n]+/g, ' ').trim().slice(0, 80))
-              .filter(Boolean)
-          )
-        ).slice(0, 3)
+      ? Array.from(new Set(rec.samples.map((s) => cleanSingleLine(s).slice(0, 80)).filter(Boolean))).slice(0, 3)
       : [];
-    const note = String(rec.note ?? '').replace(/[\r\n]+/g, ' ').trim();
+    const note = cleanSingleLine(rec.note);
     const occ =
       typeof rec.occurrences === 'number' && Number.isFinite(rec.occurrences) && rec.occurrences >= 0
         ? Math.floor(rec.occurrences)
@@ -1052,13 +780,7 @@ export function readCharacterRoster(workspace: string): CharacterRosterStore | n
     });
   }
   const dismissedNames = Array.isArray(raw.dismissedNames)
-    ? Array.from(
-        new Set(
-          raw.dismissedNames
-            .map((s) => String(s ?? '').replace(/[\r\n]+/g, ' ').trim())
-            .filter(Boolean)
-        )
-      )
+    ? Array.from(new Set(raw.dismissedNames.map(cleanSingleLine).filter(Boolean)))
     : [];
   return {
     schema: 1,
@@ -1073,91 +795,21 @@ export function readCharacterRoster(workspace: string): CharacterRosterStore | n
 }
 
 const PURE_KANA_READING_RE = /^[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\u30FC・･\s]+$/;
-
 const SPEAKER_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
-  ['【', '】'],
-  ['『', '』'],
-  ['「', '」'],
-  ['（', '）'],
-  ['(', ')'],
-  ['[', ']'],
+  ['【', '】'], ['『', '』'], ['「', '」'], ['（', '）'], ['(', ')'], ['[', ']'],
 ];
 
 const GENERIC_SPEAKER_LABELS = new Set([
   // Generic Japanese role / mob / system labels (non-proper-nouns)
-  '先生',
-  '少女',
-  '少年',
-  '女の子',
-  '男の子',
-  '老婆',
-  '老人',
-  '子供',
-  '子供たち',
-  '子供達',
-  'ガキ共',
-  '店員',
-  '警官',
-  '駐在',
-  '町長',
-  '村長',
-  '看護師',
-  '医者',
-  '運転手',
-  '通行人',
-  '女学生',
-  '男学生',
-  '生徒',
-  '教師',
-  '学生',
-  '男性',
-  '女性',
-  '男子',
-  '女子',
-  '男たち',
-  '女たち',
-  '男達',
-  '女達',
-  '兵士',
-  'みんな',
-  '全員',
-  '一同',
-  'アナウンス',
-  'アナウンサー',
-  'ナレーション',
-  'ナレーター',
-  'モノローグ',
-  'システム',
-  'スタッフ',
-  '？？？',
-  '???',
+  '先生', '少女', '少年', '女の子', '男の子', '老婆', '老人', '子供', '子供たち', '子供達', 'ガキ共',
+  '店員', '警官', '駐在', '町長', '村長', '看護師', '医者', '運転手', '通行人', '女学生', '男学生',
+  '生徒', '教師', '学生', '男性', '女性', '男子', '女子', '男たち', '女たち', '男達', '女達', '兵士',
+  'みんな', '全員', '一同', 'アナウンス', 'アナウンサー', 'ナレーション', 'ナレーター', 'モノローグ',
+  'システム', 'スタッフ', '？？？', '???',
   // Generic ASCII labels (matched lowercased)
-  'voice',
-  'man',
-  'woman',
-  'boy',
-  'girl',
-  'narrator',
-  'system',
-  'unknown',
-  'everyone',
-  'all',
-  'announcer',
-  'announcement',
-  'monologue',
-  'crowd',
-  'mob',
-  'staff',
-  'doctor',
-  'nurse',
-  'police',
-  'teacher',
-  'student',
-  'students',
-  'clerk',
-  'driver',
-  'villager',
-  'mayor',
+  'voice', 'man', 'woman', 'boy', 'girl', 'narrator', 'system', 'unknown', 'everyone', 'all',
+  'announcer', 'announcement', 'monologue', 'crowd', 'mob', 'staff', 'doctor', 'nurse', 'police',
+  'teacher', 'student', 'students', 'clerk', 'driver', 'villager', 'mayor',
 ]);
 
 /**
@@ -1166,18 +818,7 @@ const GENERIC_SPEAKER_LABELS = new Set([
  * that should be excluded from dialogue substring glossary enforcement.
  */
 export function isGenericSpeakerForSubstringGlossary(rawName: string): boolean {
-  let s = rawName.trim();
-  let stripped = true;
-  while (stripped && s.length >= 2) {
-    stripped = false;
-    for (const [open, close] of SPEAKER_BRACKET_PAIRS) {
-      if (s.startsWith(open) && s.endsWith(close)) {
-        s = s.slice(open.length, s.length - close.length).trim();
-        stripped = true;
-        break;
-      }
-    }
-  }
+  const s = stripSpeakerOuterBrackets(rawName);
   if (!s) return false;
   if (Array.from(s).length === 1) return true;
   return GENERIC_SPEAKER_LABELS.has(s.toLowerCase());
@@ -1217,53 +858,34 @@ export function loadProfileMemory(workspace: string, homeDir: string | null, pro
   let persona = { ...base.persona };
   const personaErrors = [...base.personaErrors];
 
+  const loadWorkspaceJsonFile = (relPath: string, fieldName: string): Record<string, unknown> => {
+    const resolved = insideWorkspace(workspace, relPath);
+    if (!resolved || !safeIsFile(resolved)) throw new ProfileError(`${fieldName} 不存在或不在工作区内：${relPath}`);
+    const obj = readJsonObjectSafe<Record<string, unknown>>(resolved, MAX_JSON_BYTES);
+    if (!obj) throw new ProfileError(`${fieldName} 不是合法的 JSON 对象：${relPath}`);
+    return obj;
+  };
+
   if (profile.glossaryFile) {
-    const resolved = insideWorkspace(workspace, profile.glossaryFile);
-    if (!resolved || isSymlinkPath(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      throw new ProfileError(`glossary_file 不存在或不在工作区内：${profile.glossaryFile}`);
-    }
-    const extra = readJsonObject(resolved);
-    if (!extra) {
-      throw new ProfileError(`glossary_file 不是合法的 JSON 对象：${profile.glossaryFile}`);
-    }
-    for (const [k, v] of Object.entries(extra)) {
-      const ks = String(k).trim();
-      const vs = typeof v === 'string' ? v.trim() : String(v ?? '').trim();
-      if (ks && vs) glossary[ks] = vs;
-    }
+    mergeGlossaryMap(glossary, loadWorkspaceJsonFile(profile.glossaryFile, 'glossary_file'));
   }
 
   // Merge workspace persona (.papercup/data/vn/persona.json) over global experience persona,
   // before explicit profile.personaFile so precedence is: global < workspace < explicit persona_file.
-  const wsPaths = resolveWorkspacePaths(workspace);
-  const wsPersonaPath = wsPaths.personaFile;
-  if (!isSymlinkPath(wsPersonaPath) && fs.existsSync(wsPersonaPath)) {
-    try {
-      if (fs.statSync(wsPersonaPath).isFile()) {
-        const wsPersonaObj = readJsonObject(wsPersonaPath);
-        if (wsPersonaObj) {
-          const parsedWs = parsePersonaMap(wsPersonaObj);
-          persona = { ...persona, ...parsedWs.cards };
-          personaErrors.push(...parsedWs.errors);
-        } else {
-          personaErrors.push(`工作区人设文件不是合法的 JSON 对象：${WORKSPACE_PERSONA_REL}`);
-        }
-      }
-    } catch {
-      // Ignore unreadable workspace persona file
+  const wsPersonaPath = resolveWorkspacePaths(workspace).personaFile;
+  if (safeIsFile(wsPersonaPath)) {
+    const wsPersonaObj = readJsonObjectSafe<Record<string, unknown>>(wsPersonaPath, MAX_JSON_BYTES);
+    if (wsPersonaObj) {
+      const parsedWs = parsePersonaMap(wsPersonaObj);
+      persona = { ...persona, ...parsedWs.cards };
+      personaErrors.push(...parsedWs.errors);
+    } else {
+      personaErrors.push(`工作区人设文件不是合法的 JSON 对象：${WORKSPACE_PERSONA_REL}`);
     }
   }
 
   if (profile.personaFile) {
-    const resolved = insideWorkspace(workspace, profile.personaFile);
-    if (!resolved || isSymlinkPath(resolved) || !fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      throw new ProfileError(`persona_file 不存在或不在工作区内：${profile.personaFile}`);
-    }
-    const extraPersona = readJsonObject(resolved);
-    if (!extraPersona) {
-      throw new ProfileError(`persona_file 不是合法的 JSON 对象：${profile.personaFile}`);
-    }
-    const parsed = parsePersonaMap(extraPersona);
+    const parsed = parsePersonaMap(loadWorkspaceJsonFile(profile.personaFile, 'persona_file'));
     persona = { ...persona, ...parsed.cards };
     personaErrors.push(...parsed.errors);
   }
@@ -1278,22 +900,14 @@ export function loadProfileMemory(workspace: string, homeDir: string | null, pro
       Object.assign(
         glossary,
         compileRosterToGlossary(roster, {
-          skipKanaIdentityAliases:
-            profile.residueCheck && profile.targetLang.toLowerCase().startsWith('zh'),
+          skipKanaIdentityAliases: profile.residueCheck && profile.targetLang.toLowerCase().startsWith('zh'),
           excludeGenericSpeakers: true,
         })
       );
     }
   }
 
-  return {
-    glossary,
-    persona,
-    lessons: base.lessons,
-    personaErrors,
-    characters,
-    charactersStatus,
-  };
+  return { glossary, persona, lessons: base.lessons, personaErrors, characters, charactersStatus };
 }
 
 export function readiness(profile: LocalizationProfile, memory: ProjectMemory): ReadinessState {
@@ -1336,7 +950,7 @@ export function profileDigest(profile: LocalizationProfile): string {
     source_lang: profile.sourceLang,
     target_lang: profile.targetLang,
   };
-  return crypto.createHash('sha256').update(stableJson(payload), 'utf8').digest('hex');
+  return sha256Hex(stableJson(payload));
 }
 
 function digestCard(name: string, card: PersonaCard): unknown[] {
@@ -1553,7 +1167,7 @@ export function personaDigest(persona: Record<string, PersonaCard>): string {
   const arr = Object.entries(persona)
     .map(([n, c]) => digestCard(n, c))
     .sort((a, b) => String(a[0]).localeCompare(String(b[0])));
-  return crypto.createHash('sha256').update(stableJson(arr), 'utf8').digest('hex');
+  return sha256Hex(stableJson(arr));
 }
 
 export function memoryDigest(memory: ProjectMemory): string {
@@ -1564,7 +1178,7 @@ export function memoryDigest(memory: ProjectMemory): string {
       .map(([n, c]) => digestCard(n, c))
       .sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
   };
-  return crypto.createHash('sha256').update(stableJson(payload), 'utf8').digest('hex');
+  return sha256Hex(stableJson(payload));
 }
 
 /* ---------- Skeleton, Line Split & CP932/UTF-8 Encoding ---------- */
@@ -1636,64 +1250,33 @@ export function lexInline(inputText: string, profile: EngineProfile = 'kag'): Sk
   const pieces: Piece[] = [];
   let text = '';
   let i = 0;
+  const emitControl = (value: string, advance: number) => {
+    pushTextPiece(text, pieces);
+    text = '';
+    pieces.push({ kind: 'control', value });
+    i += advance;
+  };
   while (i < inputText.length) {
     const ch = inputText[i];
-    if (ch === '\\' && inputText[i + 1] === 'n') {
-      pushTextPiece(text, pieces);
-      text = '';
-      pieces.push({ kind: 'control', value: '\\n' });
-      i += 2;
-      continue;
-    }
-    if (ch === '\r') {
-      pushTextPiece(text, pieces);
-      text = '';
-      if (inputText[i + 1] === '\n') {
-        pieces.push({ kind: 'control', value: '\r\n' });
-        i += 2;
-      } else {
-        pieces.push({ kind: 'control', value: '\r' });
-        i += 1;
-      }
-      continue;
-    }
-    if (ch === '\n') {
-      pushTextPiece(text, pieces);
-      text = '';
-      pieces.push({ kind: 'control', value: '\n' });
+    const next = inputText[i + 1];
+    if (ch === '\\' && next === 'n') {
+      emitControl('\\n', 2);
+    } else if (ch === '\r') {
+      emitControl(next === '\n' ? '\r\n' : '\r', next === '\n' ? 2 : 1);
+    } else if (ch === '\n') {
+      emitControl('\n', 1);
+    } else if (profile === 'renpy' && (ch === '{' || ch === '}' || ch === '[' || ch === ']') && next === ch) {
+      emitControl(ch + ch, 2);
+    } else if (ch === '[' || (profile === 'renpy' && ch === '{')) {
+      const closeIdx = inputText.indexOf(ch === '[' ? ']' : '}', i + 1);
+      const val = closeIdx < 0 ? inputText.slice(i) : inputText.slice(i, closeIdx + 1);
+      emitControl(val, val.length);
+    } else if (ch === ']' || (profile === 'renpy' && ch === '}')) {
+      emitControl(ch, 1);
+    } else {
+      text += ch;
       i += 1;
-      continue;
     }
-    if (profile === 'renpy' && ((ch === '{' && inputText[i + 1] === '{') || (ch === '}' && inputText[i + 1] === '}') || (ch === '[' && inputText[i + 1] === '[') || (ch === ']' && inputText[i + 1] === ']'))) {
-      pushTextPiece(text, pieces);
-      text = '';
-      pieces.push({ kind: 'control', value: ch + ch });
-      i += 2;
-      continue;
-    }
-    if (ch === '[' || (profile === 'renpy' && ch === '{')) {
-      pushTextPiece(text, pieces);
-      text = '';
-      const closer = ch === '[' ? ']' : '}';
-      const closeIdx = inputText.indexOf(closer, i + 1);
-      if (closeIdx < 0) {
-        pieces.push({ kind: 'control', value: inputText.slice(i) });
-        i = inputText.length;
-      } else {
-        pieces.push({ kind: 'control', value: inputText.slice(i, closeIdx + 1) });
-        i = closeIdx + 1;
-      }
-      continue;
-    }
-    if (ch === ']' || (profile === 'renpy' && ch === '}')) {
-      pushTextPiece(text, pieces);
-      text = '';
-      pieces.push({ kind: 'control', value: ch });
-      i += 1;
-      continue;
-    }
-    text += ch;
-    i += 1;
   }
   pushTextPiece(text, pieces);
   return new Skeleton(pieces, profile);
@@ -1737,311 +1320,4 @@ export function parseKsLine(line: string): ParsedLine {
   const pieces = prefix ? [prefix, ...skel.pieces] : skel.pieces;
   const full = new Skeleton(pieces, 'kag');
   return { locked: !full.hasText(), speaker, anchor: null, skeleton: full };
-}
-
-function tryDecode(buf: Buffer, encoding: 'utf-8' | 'shift_jis' | 'gbk'): string | null {
-  try {
-    return new TextDecoder(encoding, { fatal: true }).decode(buf);
-  } catch {
-    return null;
-  }
-}
-
-function hasKana(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if ((c >= 0x3041 && c <= 0x3096) || (c >= 0x30a1 && c <= 0x30fa)) return true;
-  }
-  return false;
-}
-
-function cjkScore(text: string): number {
-  if (!text) return 0;
-  let hits = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (
-      (code >= 0x2000 && code <= 0x206f) ||
-      (code >= 0x3000 && code <= 0x303f) ||
-      (code >= 0x3040 && code <= 0x309f) ||
-      (code >= 0x30a0 && code <= 0x30ff) ||
-      (code >= 0x4e00 && code <= 0x9fff) ||
-      (code >= 0xff01 && code <= 0xff60)
-    ) {
-      hits += 1;
-    }
-  }
-  return hits / text.length;
-}
-
-function isAsciiBuffer(buf: Buffer): boolean {
-  for (let i = 0; i < buf.length; i++) {
-    if (buf[i] > 0x7f) return false;
-  }
-  return true;
-}
-
-export function detectEncoding(data: Buffer): string {
-  if (data.length === 0) return 'utf-8';
-  if (data.subarray(0, 3).equals(UTF8_BOM)) return 'utf-8-bom';
-  if (data.length >= 2 && data.subarray(0, 2).equals(UTF16LE_BOM) && (data.length - 2) % 2 === 0) {
-    return 'utf-16le-bom';
-  }
-  if (isAsciiBuffer(data)) return 'utf-8';
-  const utf8 = tryDecode(data, 'utf-8');
-  const cp932 = tryDecode(data, 'shift_jis');
-  const gbk = tryDecode(data, 'gbk');
-
-  if (utf8 !== null) {
-    if (cp932 === null && gbk === null) return 'utf-8';
-    const utfScore = cjkScore(utf8);
-    const maxLegacyScore = Math.max(cp932 !== null ? cjkScore(cp932) : -1, gbk !== null ? cjkScore(gbk) : -1);
-    if (hasKana(utf8) || utfScore >= maxLegacyScore) {
-      return 'utf-8';
-    }
-  }
-
-  if (cp932 !== null && gbk === null) return 'cp932';
-  if (gbk !== null && cp932 === null) return 'gbk';
-  if (cp932 !== null && gbk !== null) {
-    if (hasKana(cp932)) return 'cp932';
-    if (cjkScore(gbk) > cjkScore(cp932)) return 'gbk';
-    return 'cp932';
-  }
-  throw new DecodeError('unknown');
-}
-
-export function decodeBytes(data: Buffer, encoding?: string | null): { text: string; encoding: string } {
-  const chosen = (encoding || '').trim().toLowerCase() || detectEncoding(data);
-  if (chosen === 'utf-8-bom' || chosen === 'utf-8-sig') {
-    const slice = data.subarray(0, 3).equals(UTF8_BOM) ? data.subarray(3) : data;
-    const text = tryDecode(slice, 'utf-8');
-    if (text === null) throw new DecodeError(chosen);
-    return { text, encoding: 'utf-8-bom' };
-  }
-  if (chosen === 'utf-8' || chosen === 'utf8') {
-    const slice = data.subarray(0, 3).equals(UTF8_BOM) ? data.subarray(3) : data;
-    const text = tryDecode(slice, 'utf-8');
-    if (text === null) throw new DecodeError('utf-8');
-    return { text, encoding: 'utf-8' };
-  }
-  if (chosen === 'cp932' || chosen === 'shift_jis' || chosen === 'shift-jis' || chosen === 'sjis') {
-    const text = tryDecode(data, 'shift_jis');
-    if (text === null) throw new DecodeError(chosen);
-    return { text, encoding: 'cp932' };
-  }
-  if (chosen === 'utf-16le-bom' || chosen === 'utf-16' || chosen === 'utf16') {
-    const slice = data.subarray(0, 2).equals(UTF16LE_BOM) ? data.subarray(2) : data;
-    return { text: slice.toString('utf16le'), encoding: 'utf-16le-bom' };
-  }
-  if (chosen === 'utf-16le' || chosen === 'utf16le') {
-    const slice = data.subarray(0, 2).equals(UTF16LE_BOM) ? data.subarray(2) : data;
-    return { text: slice.toString('utf16le'), encoding: 'utf-16le' };
-  }
-  const isGbk = chosen === 'gbk' || chosen === 'cp936' || chosen === 'gb2312';
-  try {
-    const text = new TextDecoder(isGbk ? 'gbk' : chosen, { fatal: true }).decode(data);
-    return { text, encoding: isGbk ? 'gbk' : chosen };
-  } catch {
-    throw new DecodeError(chosen);
-  }
-}
-
-let cp932ReverseMap: Map<string, number[]> | null = null;
-function getCp932EncodeMap(): Map<string, number[]> {
-  if (cp932ReverseMap) return cp932ReverseMap;
-  const map = new Map<string, number[]>();
-  const dec = new TextDecoder('shift_jis', { fatal: true });
-  // Half-width katakana 0xA1..0xDF
-  const single = Buffer.alloc(1);
-  for (let b = 0xa1; b <= 0xdf; b++) {
-    single[0] = b;
-    try {
-      const ch = dec.decode(single);
-      if (!map.has(ch)) map.set(ch, [b]);
-    } catch {
-      // ignore unmapped
-    }
-  }
-  // Double-byte Shift_JIS / CP932
-  const dbl = Buffer.alloc(2);
-  for (let b1 = 0x81; b1 <= 0xfc; b1++) {
-    if (b1 > 0x9f && b1 < 0xe0) continue;
-    dbl[0] = b1;
-    for (let b2 = 0x40; b2 <= 0xfc; b2++) {
-      if (b2 === 0x7f) continue;
-      dbl[1] = b2;
-      try {
-        const ch = dec.decode(dbl);
-        if (!map.has(ch)) map.set(ch, [b1, b2]);
-      } catch {
-        // ignore unmapped
-      }
-    }
-  }
-  cp932ReverseMap = map;
-  return map;
-}
-
-const GBK_COMPAT_FALLBACK: Record<string, string> = {
-  '\u301C': '\uFF5E', // 〜 -> ～
-  '\u30FB': '\u00B7', // ・ -> ·
-  '\u266A': '\u2606', // ♪ -> ☆
-  '\u2661': '\u2606', // ♡ -> ☆
-  '\u2665': '\u2605', // ♥ -> ★
-};
-
-export function normalizeGbkCompatText(text: string): string {
-  if (!text) return text;
-  let changed = false;
-  let out = '';
-  for (const ch of text) {
-    const mapped = GBK_COMPAT_FALLBACK[ch];
-    if (mapped) {
-      out += mapped;
-      changed = true;
-    } else {
-      out += ch;
-    }
-  }
-  return changed ? out : text;
-}
-
-let gbkReverseMap: Map<string, number[]> | null = null;
-function getGbkEncodeMap(): Map<string, number[]> {
-  if (gbkReverseMap) return gbkReverseMap;
-  const map = new Map<string, number[]>();
-  const dec = new TextDecoder('gbk', { fatal: true });
-  const euro = Buffer.from([0x80]);
-  try {
-    const ch = dec.decode(euro);
-    if (!map.has(ch)) map.set(ch, [0x80]);
-  } catch {
-    // ignore
-  }
-  const dbl = Buffer.alloc(2);
-  for (let b1 = 0x81; b1 <= 0xfe; b1++) {
-    dbl[0] = b1;
-    for (let b2 = 0x40; b2 <= 0xfe; b2++) {
-      if (b2 === 0x7f) continue;
-      dbl[1] = b2;
-      try {
-        const ch = dec.decode(dbl);
-        if (!map.has(ch)) map.set(ch, [b1, b2]);
-      } catch {
-        // ignore unmapped
-      }
-    }
-  }
-  gbkReverseMap = map;
-  return map;
-}
-
-function encodeDoubleByteText(
-  text: string,
-  encoding: string,
-  rev: Map<string, number[]>,
-  fallback?: Record<string, string>
-): Buffer {
-  const out: number[] = [];
-  for (const ch of text) {
-    const code = ch.codePointAt(0)!;
-    if (code <= 0x7f) {
-      out.push(code);
-      continue;
-    }
-    const mapped = rev.get(ch) ?? (fallback?.[ch] ? rev.get(fallback[ch]) : undefined);
-    if (!mapped) {
-      throw new EncodeError(encoding, `无法编码字符 U+${code.toString(16).toUpperCase().padStart(4, '0')} (${ch})`);
-    }
-    for (const byte of mapped) out.push(byte);
-  }
-  return Buffer.from(out);
-}
-
-const SAFE_CUSTOM_ENCODING_BARE_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
-const SAFE_CUSTOM_ENCODING_PREFIXED_RE = /^custom:[a-z0-9][a-z0-9._-]{0,63}$/i;
-
-export function isSafeCustomEncodingName(value?: string | null): boolean {
-  if (!value) return false;
-  const trimmed = value.trim();
-  return SAFE_CUSTOM_ENCODING_PREFIXED_RE.test(trimmed) || SAFE_CUSTOM_ENCODING_BARE_RE.test(trimmed);
-}
-
-export function tryNormalizeBuiltinEncoding(value?: string | null): string | null {
-  if (!value) return null;
-  const name = value.trim().toLowerCase();
-  if (!name) return null;
-  if (name === 'utf-8-bom' || name === 'utf-8-sig') return 'utf-8-bom';
-  if (name === 'utf-8' || name === 'utf8') return 'utf-8';
-  if (name === 'cp932' || name === 'shift_jis' || name === 'shift-jis' || name === 'sjis') return 'cp932';
-  if (name === 'utf-16le-bom' || name === 'utf-16' || name === 'utf16') return 'utf-16le-bom';
-  if (name === 'utf-16le' || name === 'utf16le') return 'utf-16le';
-  if (name === 'gbk' || name === 'cp936' || name === 'gb2312') return 'gbk';
-  return null;
-}
-
-export function normalizeEncodingName(
-  value?: string | null,
-  options?: { allowCustom?: boolean; allowedCustomEncodings?: readonly string[] }
-): string | null {
-  if (!value) return null;
-  const name = value.trim().toLowerCase();
-  if (!name) return null;
-  const builtin = tryNormalizeBuiltinEncoding(name);
-  if (builtin) return builtin;
-
-  if (options?.allowCustom) {
-    if (SAFE_CUSTOM_ENCODING_PREFIXED_RE.test(name)) {
-      return name;
-    }
-    const allowedSet = new Set(
-      (options.allowedCustomEncodings ?? [])
-        .map((s) => s.trim().toLowerCase())
-        .filter((s) => SAFE_CUSTOM_ENCODING_BARE_RE.test(s) || SAFE_CUSTOM_ENCODING_PREFIXED_RE.test(s))
-    );
-    if (SAFE_CUSTOM_ENCODING_BARE_RE.test(name) && allowedSet.has(name)) {
-      return name;
-    }
-    throw new Error(
-      `不支持的写回编码：${value}（技能自定义编码须使用 custom:<名称> 前缀，或在 engine.json 的 custom_encodings 中预先声明）`
-    );
-  }
-
-  throw new Error(`不支持的写回编码：${value}`);
-}
-
-export function encodeText(text: string, encoding: string): Buffer {
-  const norm = encoding.trim().toLowerCase();
-  if (norm === 'utf-8-bom' || norm === 'utf-8-sig') {
-    return Buffer.concat([UTF8_BOM, Buffer.from(text, 'utf8')]);
-  }
-  if (norm === 'utf-8' || norm === 'utf8') {
-    return Buffer.from(text, 'utf8');
-  }
-  if (norm === 'utf-16le-bom' || norm === 'utf-16' || norm === 'utf16') {
-    return Buffer.concat([UTF16LE_BOM, Buffer.from(text, 'utf16le')]);
-  }
-  if (norm === 'utf-16le' || norm === 'utf16le') {
-    return Buffer.from(text, 'utf16le');
-  }
-  if (norm === 'cp932' || norm === 'shift_jis' || norm === 'shift-jis' || norm === 'sjis') {
-    return encodeDoubleByteText(text, encoding, getCp932EncodeMap());
-  }
-  if (norm === 'gbk' || norm === 'cp936' || norm === 'gb2312') {
-    return encodeDoubleByteText(text, encoding, getGbkEncodeMap(), GBK_COMPAT_FALLBACK);
-  }
-  throw new EncodeError(encoding);
-}
-
-export function decodeCp932Bytes(buf: Buffer): string {
-  try {
-    return new TextDecoder('shift_jis', { fatal: true }).decode(buf);
-  } catch {
-    return buf.toString('latin1');
-  }
-}
-
-export function encodeCp932Bytes(text: string): Buffer {
-  return encodeText(text, 'cp932');
 }

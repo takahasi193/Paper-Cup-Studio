@@ -82,6 +82,15 @@ export function createWebAndToolboxToolDefinitions(
   options: WebAndToolboxToolOptions = {}
 ): ToolDefinition<any, any>[] {
   const sanitize = (text: string) => redactSecrets(text, options.getKnownSecrets?.());
+  const okResult = <T extends { exitCode: number }>(text: string, details: Omit<T, 'exitCode'> = {} as Omit<T, 'exitCode'>) => ({
+    content: [{ type: 'text' as const, text: sanitize(text) }],
+    details: { exitCode: 0, ...details } as T,
+  });
+  const errResult = <T extends { exitCode: number }>(text: string) => ({
+    content: [{ type: 'text' as const, text: sanitize(text) }],
+    details: { exitCode: 1 } as T,
+    isError: true,
+  });
 
   const webSearch = defineTool({
     name: 'web_search',
@@ -132,24 +141,16 @@ export function createWebAndToolboxToolDefinitions(
             lines.push(`- [${item.title}](${item.url})${snippetPart} [${item.source}]`);
           }
         }
-        return {
-          content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-          details: {
-            exitCode: 0,
-            query: res.query,
-            provider: res.provider,
-            fallbackChain: res.fallbackChain,
-            resultCount: res.results.length,
-            results: res.results,
-            ...(res.warning ? { warning: res.warning } : {}),
-          } as WebSearchDetails,
-        };
+        return okResult<WebSearchDetails>(lines.join('\n'), {
+          query: res.query,
+          provider: res.provider,
+          fallbackChain: res.fallbackChain,
+          resultCount: res.results.length,
+          results: res.results,
+          ...(res.warning ? { warning: res.warning } : {}),
+        });
       } catch (err: any) {
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`web_search error: ${err?.message || err}`) }],
-          details: { exitCode: 1 } as WebSearchDetails,
-          isError: true,
-        };
+        return errResult<WebSearchDetails>(`web_search error: ${err?.message || err}`);
       }
     },
   });
@@ -175,22 +176,14 @@ export function createWebAndToolboxToolDefinitions(
           signal,
         });
         const header = `[web_fetch] ${res.finalUrl} (status=${res.status}, type=${res.contentType || 'unknown'}, bytes=${res.rawBytes}${res.truncated ? ', truncated=true' : ''})`;
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`${header}\n\n${res.text}`) }],
-          details: {
-            exitCode: 0,
-            status: res.status,
-            finalUrl: res.finalUrl,
-            truncated: res.truncated,
-            rawBytes: res.rawBytes,
-          } as WebFetchDetails,
-        };
+        return okResult<WebFetchDetails>(`${header}\n\n${res.text}`, {
+          status: res.status,
+          finalUrl: res.finalUrl,
+          truncated: res.truncated,
+          rawBytes: res.rawBytes,
+        });
       } catch (err: any) {
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`web_fetch error: ${err?.message || err}`) }],
-          details: { exitCode: 1 } as WebFetchDetails,
-          isError: true,
-        };
+        return errResult<WebFetchDetails>(`web_fetch error: ${err?.message || err}`);
       }
     },
   });
@@ -246,10 +239,7 @@ export function createWebAndToolboxToolDefinitions(
               return `  - ${t.id} (${t.kind}): ${t.description}${extra ? ` [${extra}]` : ''}`;
             }),
           ];
-          return {
-            content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-            details: { exitCode: 0, toolsDir, catalog: CURATED_VN_TOOLS } as ToolCacheDetails,
-          };
+          return okResult<ToolCacheDetails>(lines.join('\n'), { toolsDir, catalog: CURATED_VN_TOOLS });
         }
 
         if (params.action === 'list') {
@@ -265,100 +255,44 @@ export function createWebAndToolboxToolDefinitions(
           const boundTools = Object.entries(customBindings)
             .sort(([a], [b]) => a.localeCompare(b))
             .map(([groupKey, entry]) => {
-              const probeId = boundGroupToolIdMap[groupKey.toLowerCase()] ?? groupKey;
-              const resolved = resolveBoundToolDirectory(probeId, options.homeDir);
-              if (resolved) {
-                return {
-                  groupKey: resolved.groupKey,
-                  dir: resolved.dir,
-                  entryAbs: resolved.entryAbs,
-                  executables: resolved.executables,
-                  valid: true,
-                };
-              }
-              return {
-                groupKey,
-                dir: entry.dir,
-                valid: false,
-              };
+              const resolved = resolveBoundToolDirectory(boundGroupToolIdMap[groupKey.toLowerCase()] ?? groupKey, options.homeDir);
+              return resolved
+                ? { groupKey: resolved.groupKey, dir: resolved.dir, entryAbs: resolved.entryAbs, executables: resolved.executables, valid: true }
+                : { groupKey, dir: entry.dir, valid: false };
             });
           const totalCount = installed.length + unmanaged.length + boundTools.length;
           const lines = [
             `[tool_cache:list] cacheDir=${toolsDir} total=${totalCount} (cached=${installed.length}, unmanaged=${unmanaged.length}, bound_local=${boundTools.length})`,
-          ];
-          if (installed.length > 0) {
-            for (const item of installed) {
-              lines.push(
-                `  - ${item.entry.toolId}: entry=${item.entryAbs} (${item.entry.kind}, ${item.entry.bytes} B, sha256=${item.entry.sha256.slice(0, 12)}...)`
-              );
-            }
-          }
-          if (unmanaged.length > 0) {
-            for (const item of unmanaged) {
+            ...installed.map(
+              (item) => `  - ${item.entry.toolId}: entry=${item.entryAbs} (${item.entry.kind}, ${item.entry.bytes} B, sha256=${item.entry.sha256.slice(0, 12)}...)`
+            ),
+            ...unmanaged.map((item) => {
               const extraExecs = item.executables.length > 1 ? `, executables=${item.executables.length}` : '';
-              lines.push(
-                `  - ${item.toolId} [unmanaged]: entry=${item.entryAbs}${extraExecs} (dir=${item.toolDir})`
-              );
-            }
-          }
-          if (boundTools.length > 0) {
-            for (const item of boundTools) {
+              return `  - ${item.toolId} [unmanaged]: entry=${item.entryAbs}${extraExecs} (dir=${item.toolDir})`;
+            }),
+            ...boundTools.map((item) => {
               if (item.valid && item.entryAbs) {
-                const extraExecs =
-                  item.executables && item.executables.length > 1
-                    ? `, executables=${item.executables.length}`
-                    : '';
-                lines.push(
-                  `  - ${item.groupKey} [bound_local]: entry=${item.entryAbs}${extraExecs} (dir=${item.dir})`
-                );
-              } else {
-                lines.push(
-                  `  - ${item.groupKey} [bound_local:missing_executable]: dir=${item.dir}`
-                );
+                const extraExecs = item.executables && item.executables.length > 1 ? `, executables=${item.executables.length}` : '';
+                return `  - ${item.groupKey} [bound_local]: entry=${item.entryAbs}${extraExecs} (dir=${item.dir})`;
               }
-            }
-          }
-          if (totalCount === 0) {
-            lines.push('  (no cached, unmanaged, or bound_local tools found)');
-          }
-          return {
-            content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-            details: {
-              exitCode: 0,
-              toolsDir,
-              tools: installed,
-              unmanagedTools: unmanaged,
-              boundTools,
-            } as ToolCacheDetails,
-          };
+              return `  - ${item.groupKey} [bound_local:missing_executable]: dir=${item.dir}`;
+            }),
+            ...(totalCount === 0 ? ['  (no cached, unmanaged, or bound_local tools found)'] : []),
+          ];
+          return okResult<ToolCacheDetails>(lines.join('\n'), { toolsDir, tools: installed, unmanagedTools: unmanaged, boundTools });
         }
 
         if (params.action === 'locate') {
           const toolId = (params.toolId || '').trim();
-          if (!toolId) {
-            return {
-              content: [{ type: 'text' as const, text: 'tool_cache(locate) requires toolId.' }],
-              details: { exitCode: 1 } as ToolCacheDetails,
-              isError: true,
-            };
-          }
+          if (!toolId) return errResult<ToolCacheDetails>('tool_cache(locate) requires toolId.');
           const found = locateTool(toolId, options.homeDir);
           if (!found) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: sanitize(`[tool_cache:locate] tool "${toolId}" is not installed in ${toolsDir} or bound locally`),
-                },
-              ],
-              details: { exitCode: 0, found: false, toolsDir } as ToolCacheDetails,
-            };
+            return okResult<ToolCacheDetails>(
+              `[tool_cache:locate] tool "${toolId}" is not installed in ${toolsDir} or bound locally`,
+              { found: false, toolsDir }
+            );
           }
-          const tag = found.boundLocal
-            ? ' [bound_local]'
-            : found.unmanaged
-              ? ' [unmanaged]'
-              : '';
+          const tag = found.boundLocal ? ' [bound_local]' : found.unmanaged ? ' [unmanaged]' : '';
           const text = [
             `[tool_cache:locate] toolId=${found.entry.toolId}${tag}`,
             `toolDir=${found.toolDir}`,
@@ -366,39 +300,21 @@ export function createWebAndToolboxToolDefinitions(
             `entryRel=${found.entry.entryRel}`,
             `sha256=${found.entry.sha256}`,
           ].join('\n');
-          return {
-            content: [{ type: 'text' as const, text: sanitize(text) }],
-            details: { exitCode: 0, found: true, ...found } as ToolCacheDetails,
-          };
+          return okResult<ToolCacheDetails>(text, { found: true, ...found });
         }
 
         if (params.action === 'install') {
           const toolId = (params.toolId || '').trim();
-          if (!toolId) {
-            return {
-              content: [{ type: 'text' as const, text: 'tool_cache(install) requires toolId.' }],
-              details: { exitCode: 1 } as ToolCacheDetails,
-              isError: true,
-            };
-          }
+          if (!toolId) return errResult<ToolCacheDetails>('tool_cache(install) requires toolId.');
           const curated = CURATED_VN_TOOLS.find((t) => t.id === toolId);
           let resolvedUrl = (params.url || '').trim();
           let resolvedRelease: ResolvedGithubReleaseAsset | undefined;
 
           if (!resolvedUrl) {
             if (curated?.sourceOnly) {
-              return {
-                content: [
-                  {
-                    type: 'text' as const,
-                    text: sanitize(
-                      `tool_cache(install): "${toolId}" (${curated.repo || curated.name}) is a source/script-only repository without binary releases. Use vn_re_lookup or web_fetch to inspect its source, or pass an explicit allowlisted download url.`
-                    ),
-                  },
-                ],
-                details: { exitCode: 1 } as ToolCacheDetails,
-                isError: true,
-              };
+              return errResult<ToolCacheDetails>(
+                `tool_cache(install): "${toolId}" (${curated.repo || curated.name}) is a source/script-only repository without binary releases. Use vn_re_lookup or web_fetch to inspect its source, or pass an explicit allowlisted download url.`
+              );
             }
             if (curated?.defaultUrl) {
               resolvedUrl = curated.defaultUrl;
@@ -410,16 +326,7 @@ export function createWebAndToolboxToolDefinitions(
               });
               resolvedUrl = resolvedRelease.url;
             } else {
-              return {
-                content: [
-                  {
-                    type: 'text' as const,
-                    text: `tool_cache(install) requires url for "${toolId}".`,
-                  },
-                ],
-                details: { exitCode: 1 } as ToolCacheDetails,
-                isError: true,
-              };
+              return errResult<ToolCacheDetails>(`tool_cache(install) requires url for "${toolId}".`);
             }
           }
 
@@ -435,19 +342,16 @@ export function createWebAndToolboxToolDefinitions(
           const lines = [
             `[tool_cache:install] installed toolId=${installed.entry.toolId} (${installed.entry.kind}, ${installed.entry.bytes} B)`,
             ...(resolvedRelease
-              ? [
-                  `release=${resolvedRelease.tagName} asset=${resolvedRelease.assetName}`,
-                  `url=${resolvedRelease.url}`,
-                ]
+              ? [`release=${resolvedRelease.tagName} asset=${resolvedRelease.assetName}`, `url=${resolvedRelease.url}`]
               : []),
             `toolDir=${installed.toolDir}`,
             `entryAbs=${installed.entryAbs}`,
             `sha256=${installed.entry.sha256}`,
           ];
-          return {
-            content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-            details: { exitCode: 0, ...installed, ...(resolvedRelease ? { resolvedRelease } : {}) } as ToolCacheDetails,
-          };
+          return okResult<ToolCacheDetails>(lines.join('\n'), {
+            ...installed,
+            ...(resolvedRelease ? { resolvedRelease } : {}),
+          });
         }
 
         // probe
@@ -459,16 +363,9 @@ export function createWebAndToolboxToolDefinitions(
               `  - ${p.id}: available=${p.available}${p.version ? ` version=${p.version}` : ''}${p.path ? ` path=${p.path}` : ''}${p.detail ? ` (${p.detail})` : ''}`
           ),
         ];
-        return {
-          content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-          details: { exitCode: 0, report } as ToolCacheDetails,
-        };
+        return okResult<ToolCacheDetails>(lines.join('\n'), { report });
       } catch (err: any) {
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`tool_cache error: ${err?.message || err}`) }],
-          details: { exitCode: 1 } as ToolCacheDetails,
-          isError: true,
-        };
+        return errResult<ToolCacheDetails>(`tool_cache error: ${err?.message || err}`);
       }
     },
   });

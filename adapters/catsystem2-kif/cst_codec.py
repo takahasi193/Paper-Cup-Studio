@@ -39,16 +39,6 @@ TYPE_COMMAND = 0x30
 TYPE_FILENAME = 0xF0
 TYPE_LINENUMBER = 0xF1
 
-KNOWN_CST_TYPES = {
-    TYPE_EMPTY_LINE,
-    TYPE_PARAGRAPH,
-    TYPE_MESSAGE,
-    TYPE_CHARACTER,
-    TYPE_COMMAND,
-    TYPE_FILENAME,
-    TYPE_LINENUMBER,
-}
-
 # Choice command pattern: "<num> <label_or_script> <display_text>" (e.g. "1 next_scene 選択肢テキスト")
 _CHOICE_CMD_RE = re.compile(r"^(\d+\s+[A-Za-z0-9_@.-]+\s+)(.+)$")
 _HAS_NON_ASCII_RE = re.compile(r"[^\x00-\x7F]")

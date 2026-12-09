@@ -15,10 +15,19 @@
  *     * Integrates `vn_patch_font` patched fonts & optional `vn-ui-localize` UI assets
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256Hex, staysInside } from './archives.js';
+import {
+  atomicWriteFile,
+  readJsonSafe,
+  renderJsonl,
+  safeIsDir,
+  safeIsFile,
+  sha256Hex,
+  stableJsonPretty,
+  staysInside,
+  toPosixRel as toPosix,
+} from './fs-safe.js';
 import {
   CLASSIFIER_VERSION,
   TRACKS,
@@ -34,7 +43,34 @@ import {
   type BuildPatchBundleResult,
   type PatchArtifactEntry,
   type PatchManifest,
-} from './patch.js';
+} from './patch-utils.js';
+import {
+  RPGMAKER_ARCHIVE_KIND,
+  RPGMAKER_MV_ENGINE,
+  RPGMAKER_MZ_ENGINE,
+  detectRpgMakerProject,
+  joinPosixRel,
+  listMapFilesSorted,
+  type RpgMakerDetectionResult,
+  type RpgMakerVariant,
+} from './project-detect.js';
+export {
+  RPGMAKER_ARCHIVE_KIND,
+  RPGMAKER_ENGINE_IDS,
+  RPGMAKER_MV_ENGINE,
+  RPGMAKER_MZ_ENGINE,
+  RpgMakerAmbiguousRootError,
+  detectPackedRpgMakerHint,
+  detectRpgMakerProject,
+  isRpgMakerEngine,
+  type PackedRpgMakerHint,
+  type RpgMakerCustomJsonSchemaPreview,
+  type RpgMakerDetectionResult,
+  type RpgMakerPluginClueItem,
+  type RpgMakerPluginTextClues,
+  type RpgMakerUncoveredCustomJsonItem,
+  type RpgMakerVariant,
+} from './project-detect.js';
 import {
   displayRel,
   isSymlinkPath,
@@ -53,38 +89,9 @@ import { loadUiLocalizeManifest, resolveLocalizedUiAssetFile } from './ui-locali
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
 export { RPGMAKER_CONTROL_PATTERN };
-export const RPGMAKER_MV_ENGINE = 'rpgmaker-mv';
-export const RPGMAKER_MZ_ENGINE = 'rpgmaker-mz';
-export const RPGMAKER_ARCHIVE_KIND = 'rpgmaker-json';
-
-export const RPGMAKER_ENGINE_IDS = new Set<string>([RPGMAKER_MV_ENGINE, RPGMAKER_MZ_ENGINE]);
 
 const MAX_JSON_FILE_BYTES = 64 * 1024 * 1024;
-const MAX_CUSTOM_JSON_SCAN_FILES = 256;
-const MAX_CUSTOM_JSON_SCAN_DEPTH = 2;
-const MAX_CUSTOM_JSON_READ_BYTES = 8 * 1024 * 1024;
-const CUSTOM_JSON_HEAD_READ_BYTES = 512 * 1024;
-const MAX_PLUGINS_JS_BYTES = 16 * 1024 * 1024;
-const MAP_FILE_RE = /^Map(\d{3,})\.json$/i;
-const STANDARD_DATA_JSON_NAMES = new Set<string>([
-  'system.json',
-  'actors.json',
-  'classes.json',
-  'skills.json',
-  'items.json',
-  'weapons.json',
-  'armors.json',
-  'enemies.json',
-  'states.json',
-  'commonevents.json',
-  'troops.json',
-  'mapinfos.json',
-  'animations.json',
-  'tilesets.json',
-]);
-const FONT_EXT_RE = /\.(?:ttf|otf|ttc|woff|woff2)$/i;
 const MV_INLINE_NAME_TAG_RE = /^(\\(?:n|nc|nr|N|NC|NR)<)([^>\r\n]+)(>)/;
-const NON_ASCII_TEXT_RE = /[\u3040-\u30FF\u3400-\u9FFF\uAC00-\uD7AF]/;
 const CJK_FALLBACK_ALREADY_RE =
   /(?:microsoft\s*yahei|pingfang|noto\s*sans\s*(?:cjk|sc|tc)|source\s*han|simhei|simsun|wenquanyi|heiti|yahei|songti|kaiti)/i;
 
@@ -150,78 +157,6 @@ const DATABASE_SPECS: ReadonlyArray<{
   },
 ];
 
-export type RpgMakerVariant = 'mv' | 'mz';
-
-export interface RpgMakerPluginClueItem {
-  name: string;
-  nonAsciiParamCount: number;
-  samples: string[];
-}
-
-export interface RpgMakerPluginTextClues {
-  enabledPluginCount: number;
-  pluginsWithNonAsciiParams: RpgMakerPluginClueItem[];
-  pluginCommandCount: number;
-  pluginCommandNonAsciiCount: number;
-  inlineScriptNonAsciiCount: number;
-}
-
-export interface RpgMakerCustomJsonSchemaPreview {
-  rootType: 'object' | 'array';
-  entryCount: number;
-  topKeys?: string[];
-  nonAsciiFields?: string[];
-}
-
-export interface RpgMakerUncoveredCustomJsonItem {
-  file: string;
-  bytes: number;
-  schemaPreview?: RpgMakerCustomJsonSchemaPreview;
-}
-
-export interface RpgMakerDetectionResult {
-  engine: typeof RPGMAKER_MV_ENGINE | typeof RPGMAKER_MZ_ENGINE;
-  variant: RpgMakerVariant;
-  displayName: string;
-  gameRootRel: string;
-  contentRootRel: string;
-  dataDirRel: string;
-  jsDirRel: string;
-  fontsDirRel: string;
-  systemJsonRel: string;
-  gameTitle: string;
-  startMapId: number | null;
-  mapFileCount: number;
-  hasEncryptedImages: boolean;
-  hasEncryptedAudio: boolean;
-  hasEncryptionKey: boolean;
-  mainFontFilename: string | null;
-  fallbackFonts: string | null;
-  bundledFontFiles: string[];
-  woffFontFiles: string[];
-  defaultExe: string | null;
-  pluginClues: RpgMakerPluginTextClues;
-  uncoveredCustomJson?: RpgMakerUncoveredCustomJsonItem[];
-}
-
-export interface PackedRpgMakerHint {
-  detected: true;
-  gameRootRel: string;
-  evidence: string[];
-  reason: string;
-}
-
-export class RpgMakerAmbiguousRootError extends Error {
-  readonly candidates: string[];
-  constructor(candidates: string[]) {
-    super(
-      `在工作区同层级检测到多个 RPG Maker 游戏目录候选（${candidates.join('、')}）；请将工作区直接指向单个游戏目录以避免误匹配。`
-    );
-    this.name = 'RpgMakerAmbiguousRootError';
-    this.candidates = candidates;
-  }
-}
-
 export interface UnpackRpgMakerEncryptedImagesResult {
   unpackedDir: string;
   unpackedCount: number;
@@ -280,50 +215,26 @@ interface EventListTarget {
   list: RpgMakerEventCommand[];
 }
 
-export function isRpgMakerEngine(engine: string | null | undefined): boolean {
-  const norm = String(engine ?? '').trim().toLowerCase();
-  return RPGMAKER_ENGINE_IDS.has(norm);
+const SYSTEM_TERM_ARRAY_KEYS = ['basic', 'commands', 'params'] as const;
+const SYSTEM_TYPE_ARRAY_KEYS = ['skillTypes', 'weaponTypes', 'armorTypes', 'equipTypes', 'elements'] as const;
+
+function isPlainObj(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
 }
 
-function toPosix(rel: string): string {
-  return rel.replace(/\\/g, '/').replace(/^\.\//, '');
-}
-
-function safeIsFile(absPath: string): boolean {
-  if (isSymlinkPath(absPath)) return false;
-  try {
-    return fs.existsSync(absPath) && fs.statSync(absPath).isFile();
-  } catch {
-    return false;
+function readConsecutiveEventLines(
+  list: RpgMakerEventCommand[],
+  startIdx: number,
+  code: number
+): { lines: string[]; nextIdx: number } {
+  const lines: string[] = [];
+  let j = startIdx;
+  while (j < list.length && list[j]?.code === code) {
+    const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
+    lines.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
+    j += 1;
   }
-}
-
-function safeIsDir(absPath: string): boolean {
-  if (isSymlinkPath(absPath)) return false;
-  try {
-    return fs.existsSync(absPath) && fs.statSync(absPath).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-function readJsonSafe(absPath: string, maxBytes = MAX_JSON_FILE_BYTES): unknown | null {
-  if (!safeIsFile(absPath)) return null;
-  try {
-    const st = fs.statSync(absPath);
-    if (st.size > maxBytes) return null;
-    const raw = fs.readFileSync(absPath, 'utf8').replace(/^\uFEFF/, '');
-    return JSON.parse(raw);
-  } catch {
-    return null;
-  }
-}
-
-function atomicWriteFile(filePath: string, content: string | Buffer): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, filePath);
+  return { lines, nextIdx: j };
 }
 
 function escapeCorpusText(raw: string): string {
@@ -364,720 +275,9 @@ function parseMvInlineNameTag(line: string): ParsedMvNameTag | null {
   };
 }
 
-function parseGameFontCssFilename(cssPath: string): string | null {
-  if (!safeIsFile(cssPath)) return null;
-  try {
-    const raw = fs.readFileSync(cssPath, 'utf8').slice(0, 64 * 1024);
-    const m = /url\(\s*["']?([^"')]+)["']?\s*\)/i.exec(raw);
-    if (!m) return null;
-    return path.basename(m[1].trim());
-  } catch {
-    return null;
-  }
-}
-
-function resolveDefaultExe(gameDir: string): string | null {
-  const preferred = ['Game.exe', 'nw.exe'];
-  for (const name of preferred) {
-    const abs = path.join(gameDir, name);
-    if (safeIsFile(abs)) return name;
-  }
-  try {
-    const exes = fs
-      .readdirSync(gameDir, { withFileTypes: true })
-      .filter((e) => e.isFile() && /\.exe$/i.test(e.name) && !/^(?:unins|setup|config|crash|notification)/i.test(e.name))
-      .map((e) => e.name)
-      .sort((a, b) => a.localeCompare(b));
-    return exes[0] ?? null;
-  } catch {
-    return null;
-  }
-}
-
-function isStandardRpgMakerDataJson(fileName: string): boolean {
-  const lower = fileName.toLowerCase();
-  return STANDARD_DATA_JSON_NAMES.has(lower) || MAP_FILE_RE.test(fileName);
-}
-
-function customJsonContainsNonAsciiText(absPath: string, size: number): boolean {
-  if (size <= 0 || size > MAX_JSON_FILE_BYTES) return false;
-  let text = '';
-  try {
-    if (size <= MAX_CUSTOM_JSON_READ_BYTES) {
-      text = fs.readFileSync(absPath, 'utf8');
-    } else {
-      const fd = fs.openSync(absPath, 'r');
-      try {
-        const buf = Buffer.allocUnsafe(Math.min(size, CUSTOM_JSON_HEAD_READ_BYTES));
-        const readBytes = fs.readSync(fd, buf, 0, buf.length, 0);
-        text = buf.subarray(0, readBytes).toString('utf8');
-      } finally {
-        fs.closeSync(fd);
-      }
-    }
-  } catch {
-    return false;
-  }
-  const cleaned = text.replace(/^\uFEFF/, '');
-  const trimmedStart = cleaned.trimStart();
-  if (!trimmedStart.startsWith('{') && !trimmedStart.startsWith('[')) {
-    return false;
-  }
-  if (NON_ASCII_TEXT_RE.test(cleaned)) {
-    return true;
-  }
-  if (cleaned.includes('\\u')) {
-    const decoded = cleaned.replace(/\\u([0-9a-fA-F]{4})/g, (_, hex: string) =>
-      String.fromCharCode(Number.parseInt(hex, 16))
-    );
-    if (NON_ASCII_TEXT_RE.test(decoded)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-const MAX_CUSTOM_JSON_PREVIEW_BYTES = 8 * 1024 * 1024;
-const MAX_CUSTOM_JSON_PREVIEW_NODES = 1500;
-
-function inspectCustomJsonSchemaPreview(filePath: string, sizeBytes: number): RpgMakerCustomJsonSchemaPreview | undefined {
-  if (sizeBytes <= 0 || sizeBytes > MAX_CUSTOM_JSON_PREVIEW_BYTES) return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-  } catch {
-    return undefined;
-  }
-  if (!parsed || typeof parsed !== 'object') return undefined;
-
-  const rootType: 'object' | 'array' = Array.isArray(parsed) ? 'array' : 'object';
-  let entryCount = 0;
-  let topKeys: string[] = [];
-
-  if (Array.isArray(parsed)) {
-    entryCount = parsed.length;
-    const firstObj = parsed.find((el): el is Record<string, unknown> => Boolean(el && typeof el === 'object' && !Array.isArray(el)));
-    if (firstObj) {
-      topKeys = Object.keys(firstObj).slice(0, 8);
-    }
-  } else {
-    const keys = Object.keys(parsed as Record<string, unknown>);
-    entryCount = keys.length;
-    topKeys = keys.slice(0, 8);
-  }
-
-  const nonAsciiFieldSet = new Set<string>();
-  let visited = 0;
-  const walk = (node: unknown, depth: number) => {
-    if (visited >= MAX_CUSTOM_JSON_PREVIEW_NODES || nonAsciiFieldSet.size >= 8 || depth > 4) return;
-    if (!node || typeof node !== 'object') return;
-    visited += 1;
-    if (Array.isArray(node)) {
-      const cap = Math.min(node.length, 40);
-      for (let i = 0; i < cap; i++) {
-        walk(node[i], depth + 1);
-        if (visited >= MAX_CUSTOM_JSON_PREVIEW_NODES || nonAsciiFieldSet.size >= 8) break;
-      }
-      return;
-    }
-    for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
-      if (typeof v === 'string') {
-        if (/[^\x00-\x7f]/.test(v)) {
-          nonAsciiFieldSet.add(k);
-          if (nonAsciiFieldSet.size >= 8) break;
-        }
-      } else if (v && typeof v === 'object') {
-        walk(v, depth + 1);
-        if (visited >= MAX_CUSTOM_JSON_PREVIEW_NODES || nonAsciiFieldSet.size >= 8) break;
-      }
-    }
-  };
-  walk(parsed, 0);
-
-  return {
-    rootType,
-    entryCount,
-    ...(topKeys.length > 0 ? { topKeys } : {}),
-    ...(nonAsciiFieldSet.size > 0 ? { nonAsciiFields: Array.from(nonAsciiFieldSet) } : {}),
-  };
-}
-
-function scanUncoveredCustomJsonInDataDir(
-  workspaceRoot: string,
-  wsDataDirRel: string
-): RpgMakerUncoveredCustomJsonItem[] {
-  const dataDirAbs = path.join(workspaceRoot, ...wsDataDirRel.split('/'));
-  if (!safeIsDir(dataDirAbs)) return [];
-  const candidates: Array<RpgMakerUncoveredCustomJsonItem & { _abs: string }> = [];
-  let scannedFiles = 0;
-
-  const walk = (curAbs: string, curRel: string, depth: number) => {
-    if (depth > MAX_CUSTOM_JSON_SCAN_DEPTH || scannedFiles >= MAX_CUSTOM_JSON_SCAN_FILES) return;
-    let ents: fs.Dirent[];
-    try {
-      ents = fs.readdirSync(curAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    } catch {
-      return;
-    }
-    for (const ent of ents) {
-      if (scannedFiles >= MAX_CUSTOM_JSON_SCAN_FILES) break;
-      if (ent.name.startsWith('.')) continue;
-      const full = path.join(curAbs, ent.name);
-      if (isSymlinkPath(full)) continue;
-      const relInData = curRel ? `${curRel}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) {
-        if (depth < MAX_CUSTOM_JSON_SCAN_DEPTH) {
-          walk(full, relInData, depth + 1);
-        }
-        continue;
-      }
-      if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.json')) continue;
-      if (depth === 0 && isStandardRpgMakerDataJson(ent.name)) continue;
-      scannedFiles += 1;
-      try {
-        const st = fs.statSync(full);
-        if (!st.isFile() || st.size <= 0) continue;
-        if (customJsonContainsNonAsciiText(full, st.size)) {
-          candidates.push({
-            file: joinPosixRel(wsDataDirRel, relInData),
-            bytes: st.size,
-            _abs: full,
-          });
-        }
-      } catch {
-        // ignore unreadable custom json
-      }
-    }
-  };
-
-  walk(dataDirAbs, '', 0);
-  candidates.sort((a, b) => b.bytes - a.bytes || a.file.localeCompare(b.file));
-  return candidates.slice(0, 5).map((item, idx) => {
-    const schemaPreview = idx < 3 ? inspectCustomJsonSchemaPreview(item._abs, item.bytes) : undefined;
-    return {
-      file: item.file,
-      bytes: item.bytes,
-      ...(schemaPreview ? { schemaPreview } : {}),
-    };
-  });
-}
-
-function listMapFilesSorted(dataDirAbs: string): string[] {
-  if (!safeIsDir(dataDirAbs)) return [];
-  try {
-    return fs
-      .readdirSync(dataDirAbs, { withFileTypes: true })
-      .filter((ent) => ent.isFile() && MAP_FILE_RE.test(ent.name))
-      .map((ent) => ent.name)
-      .sort((a, b) => {
-        const ma = MAP_FILE_RE.exec(a);
-        const mb = MAP_FILE_RE.exec(b);
-        const na = ma ? Number.parseInt(ma[1], 10) : 0;
-        const nb = mb ? Number.parseInt(mb[1], 10) : 0;
-        if (na !== nb) return na - nb;
-        return a.localeCompare(b);
-      });
-  } catch {
-    return [];
-  }
-}
-
-function scanBundledFontsInDir(gameDir: string, fontsDirRel: string): { all: string[]; woff: string[] } {
-  const fontsDirAbs = path.join(gameDir, fontsDirRel);
-  if (!safeIsDir(fontsDirAbs)) return { all: [], woff: [] };
-  const all: string[] = [];
-  const woff: string[] = [];
-  try {
-    for (const ent of fs.readdirSync(fontsDirAbs, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!ent.isFile() || !FONT_EXT_RE.test(ent.name)) continue;
-      const abs = path.join(fontsDirAbs, ent.name);
-      if (isSymlinkPath(abs)) continue;
-      const rel = toPosix(path.join(fontsDirRel, ent.name));
-      all.push(rel);
-      if (/\.woff2?$/i.test(ent.name)) woff.push(rel);
-    }
-  } catch {
-    // ignore unreadable fonts dir
-  }
-  return { all, woff };
-}
-
-function collectNestedNonAsciiStrings(val: unknown, out: string[], depth = 0): void {
-  if (depth > 6 || out.length >= 64) return;
-  if (typeof val === 'string') {
-    const trimmed = val.trim();
-    if (!trimmed) return;
-    if (
-      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
-      (trimmed.startsWith('[') && trimmed.endsWith(']'))
-    ) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        collectNestedNonAsciiStrings(parsed, out, depth + 1);
-        return;
-      } catch {
-        // treat as plain string
-      }
-    }
-    if (NON_ASCII_TEXT_RE.test(trimmed)) {
-      out.push(trimmed.slice(0, 60));
-    }
-    return;
-  }
-  if (Array.isArray(val)) {
-    for (const item of val) {
-      collectNestedNonAsciiStrings(item, out, depth + 1);
-      if (out.length >= 64) break;
-    }
-    return;
-  }
-  if (val && typeof val === 'object') {
-    for (const v of Object.values(val as Record<string, unknown>)) {
-      collectNestedNonAsciiStrings(v, out, depth + 1);
-      if (out.length >= 64) break;
-    }
-  }
-}
-
-function scanPluginsJsClues(pluginsJsAbs: string): {
-  enabledPluginCount: number;
-  pluginsWithNonAsciiParams: RpgMakerPluginClueItem[];
-} {
-  if (!safeIsFile(pluginsJsAbs)) {
-    return { enabledPluginCount: 0, pluginsWithNonAsciiParams: [] };
-  }
-  try {
-    const st = fs.statSync(pluginsJsAbs);
-    if (st.size > MAX_PLUGINS_JS_BYTES) {
-      return { enabledPluginCount: 0, pluginsWithNonAsciiParams: [] };
-    }
-    const raw = fs.readFileSync(pluginsJsAbs, 'utf8').replace(/^\uFEFF/, '');
-    const startIdx = raw.indexOf('[');
-    const endIdx = raw.lastIndexOf(']');
-    if (startIdx < 0 || endIdx <= startIdx) {
-      return { enabledPluginCount: 0, pluginsWithNonAsciiParams: [] };
-    }
-    const arrText = raw.slice(startIdx, endIdx + 1).replace(/,\s*([\]}])/g, '$1');
-    const parsed = JSON.parse(arrText);
-    if (!Array.isArray(parsed)) {
-      return { enabledPluginCount: 0, pluginsWithNonAsciiParams: [] };
-    }
-    let enabledPluginCount = 0;
-    const pluginsWithNonAsciiParams: RpgMakerPluginClueItem[] = [];
-    for (const entry of parsed) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
-      const rec = entry as Record<string, unknown>;
-      if (rec.status !== true) continue;
-      enabledPluginCount += 1;
-      const name = typeof rec.name === 'string' ? rec.name.trim() : '';
-      if (!name || !rec.parameters || typeof rec.parameters !== 'object') continue;
-      const hits: string[] = [];
-      collectNestedNonAsciiStrings(rec.parameters, hits);
-      if (hits.length > 0) {
-        pluginsWithNonAsciiParams.push({
-          name,
-          nonAsciiParamCount: hits.length,
-          samples: Array.from(new Set(hits)).slice(0, 3),
-        });
-      }
-    }
-    return { enabledPluginCount, pluginsWithNonAsciiParams };
-  } catch {
-    return { enabledPluginCount: 0, pluginsWithNonAsciiParams: [] };
-  }
-}
-
-function scanEventListPluginAndScriptClues(list: unknown): {
-  pluginCommands: number;
-  pluginCommandNonAscii: number;
-  inlineScriptNonAscii: number;
-} {
-  let pluginCommands = 0;
-  let pluginCommandNonAscii = 0;
-  let inlineScriptNonAscii = 0;
-  if (!Array.isArray(list)) {
-    return { pluginCommands, pluginCommandNonAscii, inlineScriptNonAscii };
-  }
-  for (const rawCmd of list) {
-    if (!rawCmd || typeof rawCmd !== 'object') continue;
-    const cmd = rawCmd as Record<string, unknown>;
-    const code = typeof cmd.code === 'number' ? cmd.code : -1;
-    const params = Array.isArray(cmd.parameters) ? cmd.parameters : [];
-    if (code === 356 || code === 357) {
-      pluginCommands += 1;
-      const found: string[] = [];
-      collectNestedNonAsciiStrings(params, found);
-      if (found.length > 0) pluginCommandNonAscii += 1;
-    } else if (code === 355 || code === 655) {
-      const line = typeof params[0] === 'string' ? params[0] : '';
-      if (line && NON_ASCII_TEXT_RE.test(line)) {
-        inlineScriptNonAscii += 1;
-      }
-    }
-  }
-  return { pluginCommands, pluginCommandNonAscii, inlineScriptNonAscii };
-}
-
-function collectPluginCluesFromDataDir(
-  gameDir: string,
-  dataDirRel: string,
-  jsDirRel: string,
-  mapFiles: readonly string[]
-): RpgMakerPluginTextClues {
-  const pluginsScan = scanPluginsJsClues(path.join(gameDir, jsDirRel, 'plugins.js'));
-  let pluginCommandCount = 0;
-  let pluginCommandNonAsciiCount = 0;
-  let inlineScriptNonAsciiCount = 0;
-
-  const tallyList = (list: unknown) => {
-    const r = scanEventListPluginAndScriptClues(list);
-    pluginCommandCount += r.pluginCommands;
-    pluginCommandNonAsciiCount += r.pluginCommandNonAscii;
-    inlineScriptNonAsciiCount += r.inlineScriptNonAscii;
-  };
-
-  const dataDirAbs = path.join(gameDir, dataDirRel);
-  for (const mf of mapFiles) {
-    const mapObj = readJsonSafe(path.join(dataDirAbs, mf));
-    if (!mapObj || typeof mapObj !== 'object' || Array.isArray(mapObj)) continue;
-    const events = (mapObj as Record<string, unknown>).events;
-    if (!Array.isArray(events)) continue;
-    for (const ev of events) {
-      if (!ev || typeof ev !== 'object' || Array.isArray(ev)) continue;
-      const pages = (ev as Record<string, unknown>).pages;
-      if (!Array.isArray(pages)) continue;
-      for (const page of pages) {
-        if (!page || typeof page !== 'object' || Array.isArray(page)) continue;
-        tallyList((page as Record<string, unknown>).list);
-      }
-    }
-  }
-
-  const ceObj = readJsonSafe(path.join(dataDirAbs, 'CommonEvents.json'));
-  if (Array.isArray(ceObj)) {
-    for (const ce of ceObj) {
-      if (!ce || typeof ce !== 'object' || Array.isArray(ce)) continue;
-      tallyList((ce as Record<string, unknown>).list);
-    }
-  }
-
-  const troopsObj = readJsonSafe(path.join(dataDirAbs, 'Troops.json'));
-  if (Array.isArray(troopsObj)) {
-    for (const troop of troopsObj) {
-      if (!troop || typeof troop !== 'object' || Array.isArray(troop)) continue;
-      const pages = (troop as Record<string, unknown>).pages;
-      if (!Array.isArray(pages)) continue;
-      for (const page of pages) {
-        if (!page || typeof page !== 'object' || Array.isArray(page)) continue;
-        tallyList((page as Record<string, unknown>).list);
-      }
-    }
-  }
-
-  return {
-    enabledPluginCount: pluginsScan.enabledPluginCount,
-    pluginsWithNonAsciiParams: pluginsScan.pluginsWithNonAsciiParams,
-    pluginCommandCount,
-    pluginCommandNonAsciiCount,
-    inlineScriptNonAsciiCount,
-  };
-}
-
-const MAX_GAME_ROOT_BFS_DEPTH = 3;
-const MAX_GAME_ROOT_BFS_DIRS = 512;
-const GAME_ROOT_BFS_SKIP_DIRS = new Set([
-  '.papercup',
-  '.git',
-  '.hg',
-  '.svn',
-  'node_modules',
-  '__pycache__',
-  '__macosx',
-  'backup',
-  'backups',
-  '.papercup_backup',
-  'papercup_backup',
-  'patch',
-  'release',
-  'unpacked',
-  'build',
-  'work',
-  'results',
-  'tmp',
-  '_distill',
-]);
-
 const RPGMV_ENC_HEADER = Buffer.from('5250474d560000000003010000000000', 'hex');
 const MAX_ENCRYPTED_IMAGE_FILES = 2000;
 const MAX_ENCRYPTED_IMAGE_BYTES = 32 * 1024 * 1024;
-
-function joinPosixRel(prefix: string, rel: string): string {
-  const cleanPrefix = toPosix(prefix).replace(/^\/+|\/+$/g, '');
-  const cleanRel = toPosix(rel).replace(/^\/+|\/+$/g, '');
-  if (!cleanPrefix || cleanPrefix === '.') {
-    return cleanRel || '.';
-  }
-  if (!cleanRel || cleanRel === '.') {
-    return cleanPrefix;
-  }
-  return `${cleanPrefix}/${cleanRel}`;
-}
-
-function listBfsChildDirs(workspaceRoot: string, relDir: string): string[] {
-  const absDir = relDir === '.' ? workspaceRoot : path.join(workspaceRoot, ...relDir.split('/'));
-  if (!safeIsDir(absDir)) return [];
-  try {
-    const ents = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    const out: string[] = [];
-    for (const ent of ents) {
-      if (!ent.isDirectory()) continue;
-      if (ent.name.startsWith('.')) continue;
-      if (GAME_ROOT_BFS_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
-      const childAbs = path.join(absDir, ent.name);
-      if (isSymlinkPath(childAbs)) continue;
-      out.push(joinPosixRel(relDir, ent.name));
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-function detectRpgMakerProjectAtDir(
-  workspaceRoot: string,
-  gameRootRel: string,
-  options: { scanPluginClues?: boolean } = {}
-): RpgMakerDetectionResult | null {
-  const gameDirAbs = gameRootRel === '.' ? workspaceRoot : path.join(workspaceRoot, ...gameRootRel.split('/'));
-  if (!safeIsDir(gameDirAbs)) return null;
-
-  const candidates: Array<{
-    contentRootRel: string;
-    dataDirRel: string;
-    jsDirRel: string;
-    fontsDirRel: string;
-  }> = [
-    { contentRootRel: 'www', dataDirRel: 'www/data', jsDirRel: 'www/js', fontsDirRel: 'www/fonts' },
-    { contentRootRel: '.', dataDirRel: 'data', jsDirRel: 'js', fontsDirRel: 'fonts' },
-  ];
-
-  for (const cand of candidates) {
-    const localSysRel = toPosix(path.join(cand.dataDirRel, 'System.json'));
-    const sysAbs = path.join(gameDirAbs, localSysRel);
-    const sysRaw = readJsonSafe(sysAbs);
-    if (!sysRaw || typeof sysRaw !== 'object' || Array.isArray(sysRaw)) continue;
-    const sys = sysRaw as Record<string, unknown>;
-
-    // Validate canonical RPG Maker System.json schema markers
-    const hasTerms = Boolean(sys.terms && typeof sys.terms === 'object' && !Array.isArray(sys.terms));
-    const hasStartMap = typeof sys.startMapId === 'number';
-    const hasGameTitle = typeof sys.gameTitle === 'string';
-    if (!hasTerms && !hasStartMap) continue;
-    if (!hasTerms && !hasGameTitle) continue;
-
-    const hasRmmzCore = safeIsFile(path.join(gameDirAbs, cand.jsDirRel, 'rmmz_core.js'));
-    const hasRpgCore = safeIsFile(path.join(gameDirAbs, cand.jsDirRel, 'rpg_core.js'));
-    const hasPluginsJs = safeIsFile(path.join(gameDirAbs, cand.jsDirRel, 'plugins.js'));
-    const hasIndexHtml = safeIsFile(
-      cand.contentRootRel === '.'
-        ? path.join(gameDirAbs, 'index.html')
-        : path.join(gameDirAbs, cand.contentRootRel, 'index.html')
-    );
-    const hasPackageJson = safeIsFile(path.join(gameDirAbs, 'package.json'));
-    const hasMapInfos = safeIsFile(path.join(gameDirAbs, cand.dataDirRel, 'MapInfos.json'));
-
-    // Require at least one structural RPG Maker corroboration alongside System.json
-    if (!hasRmmzCore && !hasRpgCore && !hasPluginsJs && !hasIndexHtml && !hasPackageJson && !hasMapInfos) {
-      continue;
-    }
-
-    const advanced =
-      sys.advanced && typeof sys.advanced === 'object' && !Array.isArray(sys.advanced)
-        ? (sys.advanced as Record<string, unknown>)
-        : null;
-    const variant: RpgMakerVariant = hasRmmzCore || Boolean(advanced) ? 'mz' : 'mv';
-    const engine = variant === 'mz' ? RPGMAKER_MZ_ENGINE : RPGMAKER_MV_ENGINE;
-    const displayName = variant === 'mz' ? 'RPG Maker MZ' : 'RPG Maker MV';
-
-    const wsContentRootRel = joinPosixRel(gameRootRel, cand.contentRootRel);
-    const wsDataDirRel = joinPosixRel(gameRootRel, cand.dataDirRel);
-    const wsJsDirRel = joinPosixRel(gameRootRel, cand.jsDirRel);
-    const wsFontsDirRel = joinPosixRel(gameRootRel, cand.fontsDirRel);
-    const wsSysRel = joinPosixRel(gameRootRel, localSysRel);
-
-    const dataDirAbs = path.join(workspaceRoot, ...wsDataDirRel.split('/'));
-    const mapFiles = listMapFilesSorted(dataDirAbs);
-    const bundledFonts = scanBundledFontsInDir(workspaceRoot, wsFontsDirRel);
-    const uncoveredCustomJson = scanUncoveredCustomJsonInDataDir(workspaceRoot, wsDataDirRel);
-
-    let mainFontFilename: string | null = null;
-    let fallbackFonts: string | null = null;
-    if (variant === 'mz' && advanced) {
-      if (typeof advanced.mainFontFilename === 'string' && advanced.mainFontFilename.trim()) {
-        mainFontFilename = advanced.mainFontFilename.trim();
-      }
-      if (typeof advanced.fallbackFonts === 'string' && advanced.fallbackFonts.trim()) {
-        fallbackFonts = advanced.fallbackFonts.trim();
-      }
-    } else {
-      mainFontFilename = parseGameFontCssFilename(path.join(workspaceRoot, ...wsFontsDirRel.split('/'), 'gamefont.css'));
-    }
-
-    const pluginClues =
-      options.scanPluginClues === false
-        ? {
-            enabledPluginCount: 0,
-            pluginsWithNonAsciiParams: [],
-            pluginCommandCount: 0,
-            pluginCommandNonAsciiCount: 0,
-            inlineScriptNonAsciiCount: 0,
-          }
-        : collectPluginCluesFromDataDir(workspaceRoot, wsDataDirRel, wsJsDirRel, mapFiles);
-
-    const localExe = resolveDefaultExe(gameDirAbs);
-    const wsExe = localExe ? joinPosixRel(gameRootRel, localExe) : null;
-
-    return {
-      engine,
-      variant,
-      displayName,
-      gameRootRel,
-      contentRootRel: wsContentRootRel,
-      dataDirRel: wsDataDirRel,
-      jsDirRel: wsJsDirRel,
-      fontsDirRel: wsFontsDirRel,
-      systemJsonRel: wsSysRel,
-      gameTitle: typeof sys.gameTitle === 'string' ? sys.gameTitle : '',
-      startMapId: typeof sys.startMapId === 'number' && Number.isInteger(sys.startMapId) ? sys.startMapId : null,
-      mapFileCount: mapFiles.length,
-      hasEncryptedImages: Boolean(sys.hasEncryptedImages === true),
-      hasEncryptedAudio: Boolean(sys.hasEncryptedAudio === true),
-      hasEncryptionKey: typeof sys.encryptionKey === 'string' && sys.encryptionKey.trim().length > 0,
-      mainFontFilename,
-      fallbackFonts,
-      bundledFontFiles: bundledFonts.all,
-      woffFontFiles: bundledFonts.woff,
-      defaultExe: wsExe,
-      pluginClues,
-      uncoveredCustomJson,
-    };
-  }
-
-  return null;
-}
-
-/**
- * Structurally detects an RPG Maker MV or MZ project in `gameDir` using bounded
- * shallowest-first BFS (depth 0 -> 3, skipping hidden/internal/symlink directories).
- * Throws `RpgMakerAmbiguousRootError` if multiple game roots exist at the same shallowest depth.
- */
-export function detectRpgMakerProject(
-  gameDir: string,
-  options: { scanPluginClues?: boolean } = {}
-): RpgMakerDetectionResult | null {
-  const root = realpathSafe(gameDir);
-  if (!safeIsDir(root)) return null;
-
-  let currentLevel: string[] = ['.'];
-  let visitedDirs = 0;
-
-  for (let depth = 0; depth <= MAX_GAME_ROOT_BFS_DEPTH && currentLevel.length > 0; depth++) {
-    const matches: RpgMakerDetectionResult[] = [];
-    const nextLevel: string[] = [];
-
-    for (const relDir of currentLevel) {
-      if (visitedDirs >= MAX_GAME_ROOT_BFS_DIRS) break;
-      visitedDirs += 1;
-      const hit = detectRpgMakerProjectAtDir(root, relDir, options);
-      if (hit) {
-        matches.push(hit);
-      } else if (depth < MAX_GAME_ROOT_BFS_DEPTH) {
-        nextLevel.push(...listBfsChildDirs(root, relDir));
-      }
-    }
-
-    if (matches.length === 1) {
-      return matches[0];
-    }
-    if (matches.length > 1) {
-      throw new RpgMakerAmbiguousRootError(matches.map((m) => m.gameRootRel));
-    }
-    currentLevel = nextLevel;
-  }
-
-  return null;
-}
-
-function detectPackedRpgMakerHintAtDir(workspaceRoot: string, gameRootRel: string): PackedRpgMakerHint | null {
-  const gameDirAbs = gameRootRel === '.' ? workspaceRoot : path.join(workspaceRoot, ...gameRootRel.split('/'));
-  if (!safeIsDir(gameDirAbs)) return null;
-
-  const evidence: string[] = [];
-  const nwMarkers = ['nw.dll', 'nw_elf.dll', 'nw_100_percent.pak', 'icudtl.dat', 'nw.exe'];
-  for (const marker of nwMarkers) {
-    if (safeIsFile(path.join(gameDirAbs, marker))) {
-      evidence.push(joinPosixRel(gameRootRel, marker));
-    }
-  }
-  const pkgRaw = readJsonSafe(path.join(gameDirAbs, 'package.json'), 512 * 1024);
-  if (pkgRaw && typeof pkgRaw === 'object' && !Array.isArray(pkgRaw)) {
-    const pkg = pkgRaw as Record<string, unknown>;
-    const mainField = typeof pkg.main === 'string' ? pkg.main.trim().toLowerCase() : '';
-    if (mainField === 'www/index.html' || mainField === 'index.html') {
-      evidence.push(`${joinPosixRel(gameRootRel, 'package.json')}(main=${pkg.main})`);
-    }
-  }
-  if (safeIsFile(path.join(gameDirAbs, 'Game.exe'))) {
-    evidence.push(joinPosixRel(gameRootRel, 'Game.exe'));
-  }
-
-  const hasNw = evidence.some((e) => /(?:^|\/)(?:nw|icudtl\.dat)/i.test(e));
-  const hasRpgmPkg = evidence.some((e) => e.includes('package.json('));
-  if (!hasNw && !hasRpgmPkg) return null;
-  if (evidence.length < 2) return null;
-
-  return {
-    detected: true,
-    gameRootRel,
-    evidence,
-    reason:
-      '检测到 NW.js / RPG Maker 运行时特征，但磁盘上缺少明文 data/System.json 或 www/data/System.json（可能使用 Enigma Virtual Box 单 EXE 封包或自定义资源加密）；请先通过逆向工具解包或动态定位虚拟文件系统后再处理。',
-  };
-}
-
-/**
- * Detects packed / single-EXE NW.js RPG Maker layouts where `data/System.json` is not exposed on disk
- * (e.g. Enigma Virtual Box or custom virtual filesystem wrapper), using bounded BFS (depth 0 -> 3).
- */
-export function detectPackedRpgMakerHint(gameDir: string): PackedRpgMakerHint | null {
-  const root = realpathSafe(gameDir);
-  if (!safeIsDir(root)) return null;
-  try {
-    if (detectRpgMakerProject(root, { scanPluginClues: false })) return null;
-  } catch (err) {
-    if (err instanceof RpgMakerAmbiguousRootError) return null;
-    throw err;
-  }
-
-  let currentLevel: string[] = ['.'];
-  let visitedDirs = 0;
-
-  for (let depth = 0; depth <= MAX_GAME_ROOT_BFS_DEPTH && currentLevel.length > 0; depth++) {
-    const nextLevel: string[] = [];
-    for (const relDir of currentLevel) {
-      if (visitedDirs >= MAX_GAME_ROOT_BFS_DIRS) break;
-      visitedDirs += 1;
-      const hint = detectPackedRpgMakerHintAtDir(root, relDir);
-      if (hint) return hint;
-      if (depth < MAX_GAME_ROOT_BFS_DEPTH) {
-        nextLevel.push(...listBfsChildDirs(root, relDir));
-      }
-    }
-    currentLevel = nextLevel;
-  }
-
-  return null;
-}
 
 function parseRpgMakerEncryptionKey(encryptionKeyHex: string): Buffer {
   const cleaned = String(encryptionKeyHex ?? '').trim();
@@ -1131,7 +331,7 @@ export function encryptRpgMakerAssetBuffer(plainBuf: Buffer, encryptionKeyHex: s
 
 function readRpgMakerEncryptionKeyFromSystemJson(workspaceRoot: string, systemJsonRel: string): string | null {
   const sysAbs = path.join(workspaceRoot, ...systemJsonRel.split('/'));
-  const sysRaw = readJsonSafe(sysAbs);
+  const sysRaw = readJsonSafe(sysAbs, MAX_JSON_FILE_BYTES);
   if (!sysRaw || typeof sysRaw !== 'object' || Array.isArray(sysRaw)) return null;
   const rawKey = (sysRaw as Record<string, unknown>).encryptionKey;
   if (typeof rawKey !== 'string') return null;
@@ -1251,6 +451,18 @@ export function mergeRpgMakerLocalizedUiAssets(
     }
     if (alreadyEmitted) continue;
 
+    const emitUiAsset = (installRel: string, buf: Buffer, action: 'replace' | 'add'): boolean => {
+      const key = installRel.toLowerCase();
+      if (existingKeys.has(key)) return false;
+      const patchRel = `files/${installRel}`;
+      const dstAbs = staysInside(patchDir, patchRel);
+      if (isSymlinkPath(dstAbs)) return false;
+      atomicWriteFile(dstAbs, buf);
+      existingKeys.add(key);
+      added.push({ kind: 'ui_asset', patch_rel: patchRel, install_rel: installRel, action, sha256: sha256Hex(buf), bytes: buf.length });
+      return true;
+    };
+
     if (encKeyHex && cleanInstall.toLowerCase().endsWith('.png')) {
       let matchedEncInstallRel: string | null = null;
       for (const base of candidateBases) {
@@ -1264,52 +476,13 @@ export function mergeRpgMakerLocalizedUiAssets(
         if (matchedEncInstallRel) break;
       }
       if (matchedEncInstallRel) {
-        const encKey = matchedEncInstallRel.toLowerCase();
-        if (existingKeys.has(encKey)) continue;
-        const encPatchRel = `files/${matchedEncInstallRel}`;
-        const encPatchAbs = staysInside(patchDir, encPatchRel);
-        if (isSymlinkPath(encPatchAbs)) continue;
-        const plainBuf = fs.readFileSync(srcFile);
-        const encBuf = encryptRpgMakerAssetBuffer(plainBuf, encKeyHex);
-        atomicWriteFile(encPatchAbs, encBuf);
-        existingKeys.add(encKey);
-        added.push({
-          kind: 'ui_asset',
-          patch_rel: encPatchRel,
-          install_rel: matchedEncInstallRel,
-          action: 'replace',
-          sha256: sha256Hex(encBuf),
-          bytes: encBuf.length,
-        });
+        emitUiAsset(matchedEncInstallRel, encryptRpgMakerAssetBuffer(fs.readFileSync(srcFile), encKeyHex), 'replace');
         continue;
       }
     }
 
-    let resolvedPlainInstallRel: string | null = null;
-    for (const base of candidateBases) {
-      if (safeIsFile(path.join(gameDir, ...base.split('/')))) {
-        resolvedPlainInstallRel = base;
-        break;
-      }
-    }
-    const targetInstallRel = resolvedPlainInstallRel ?? cleanInstall;
-    const targetKey = targetInstallRel.toLowerCase();
-    if (existingKeys.has(targetKey)) continue;
-
-    const patchRel = `files/${targetInstallRel}`;
-    const dstAbs = staysInside(patchDir, patchRel);
-    if (isSymlinkPath(dstAbs)) continue;
-    const buf = fs.readFileSync(srcFile);
-    atomicWriteFile(dstAbs, buf);
-    existingKeys.add(targetKey);
-    added.push({
-      kind: 'ui_asset',
-      patch_rel: patchRel,
-      install_rel: targetInstallRel,
-      action: resolvedPlainInstallRel ? 'replace' : 'add',
-      sha256: sha256Hex(buf),
-      bytes: buf.length,
-    });
+    const resolvedPlainInstallRel = candidateBases.find((base) => safeIsFile(path.join(gameDir, ...base.split('/')))) ?? null;
+    emitUiAsset(resolvedPlainInstallRel ?? cleanInstall, fs.readFileSync(srcFile), resolvedPlainInstallRel ? 'replace' : 'add');
   }
 
   return added;
@@ -1410,85 +583,62 @@ function collectEventTargetsFromGameDir(
   const targets: EventListTarget[] = [];
   const mapObjects = new Map<string, Record<string, unknown>>();
 
-  for (const mf of listMapFilesSorted(dataDirAbs)) {
-    const rel = toPosix(path.join(detection.dataDirRel, mf));
-    const parsed = readJsonSafe(path.join(dataDirAbs, mf));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-    const mapObj = parsed as Record<string, unknown>;
-    mapObjects.set(rel, mapObj);
-    const mapStem = path.basename(mf, '.json');
-    const events = mapObj.events;
-    if (!Array.isArray(events)) continue;
-    for (let evIdx = 0; evIdx < events.length; evIdx++) {
-      const ev = events[evIdx];
-      if (!ev || typeof ev !== 'object' || Array.isArray(ev)) continue;
-      const evRec = ev as Record<string, unknown>;
-      const evId = typeof evRec.id === 'number' && Number.isInteger(evRec.id) ? evRec.id : evIdx;
-      const pages = evRec.pages;
-      if (!Array.isArray(pages)) continue;
-      for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
-        const page = pages[pageIdx];
-        if (!page || typeof page !== 'object' || Array.isArray(page)) continue;
-        const list = (page as Record<string, unknown>).list;
-        if (!Array.isArray(list)) continue;
+  const collectPagedTargets = (
+    items: unknown,
+    containerType: 'map' | 'troop',
+    fileRel: string,
+    idPrefix: string,
+    sceneStem: string
+  ) => {
+    if (!Array.isArray(items)) return;
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx];
+      if (!isPlainObj(item) || !Array.isArray(item.pages)) continue;
+      const itemId = typeof item.id === 'number' && Number.isInteger(item.id) ? item.id : idx;
+      for (let pageIdx = 0; pageIdx < item.pages.length; pageIdx++) {
+        const page = item.pages[pageIdx];
+        if (!isPlainObj(page) || !Array.isArray(page.list)) continue;
         targets.push({
-          containerType: 'map',
-          fileRel: rel,
-          prefix: `e${evId}.p${pageIdx}`,
-          scene: `${mapStem}:e${evId}:p${pageIdx}`,
-          list: list as RpgMakerEventCommand[],
+          containerType,
+          fileRel,
+          prefix: `${idPrefix}${itemId}.p${pageIdx}`,
+          scene: `${sceneStem}:${idPrefix}${itemId}:p${pageIdx}`,
+          list: page.list as RpgMakerEventCommand[],
         });
       }
     }
+  };
+
+  for (const mf of listMapFilesSorted(dataDirAbs)) {
+    const rel = toPosix(path.join(detection.dataDirRel, mf));
+    const parsed = readJsonSafe(path.join(dataDirAbs, mf), MAX_JSON_FILE_BYTES);
+    if (!isPlainObj(parsed)) continue;
+    mapObjects.set(rel, parsed);
+    collectPagedTargets(parsed.events, 'map', rel, 'e', path.basename(mf, '.json'));
   }
 
   const ceRel = toPosix(path.join(detection.dataDirRel, 'CommonEvents.json'));
-  const ceParsed = readJsonSafe(path.join(dataDirAbs, 'CommonEvents.json'));
+  const ceParsed = readJsonSafe(path.join(dataDirAbs, 'CommonEvents.json'), MAX_JSON_FILE_BYTES);
   const commonEventsObj = Array.isArray(ceParsed) ? ceParsed : null;
   if (commonEventsObj) {
     for (let ceIdx = 0; ceIdx < commonEventsObj.length; ceIdx++) {
       const ce = commonEventsObj[ceIdx];
-      if (!ce || typeof ce !== 'object' || Array.isArray(ce)) continue;
-      const ceRec = ce as Record<string, unknown>;
-      const ceId = typeof ceRec.id === 'number' && Number.isInteger(ceRec.id) ? ceRec.id : ceIdx;
-      const list = ceRec.list;
-      if (!Array.isArray(list)) continue;
+      if (!isPlainObj(ce) || !Array.isArray(ce.list)) continue;
+      const ceId = typeof ce.id === 'number' && Number.isInteger(ce.id) ? ce.id : ceIdx;
       targets.push({
         containerType: 'common',
         fileRel: ceRel,
         prefix: `ce${ceId}`,
         scene: `CommonEvents:ce${ceId}`,
-        list: list as RpgMakerEventCommand[],
+        list: ce.list as RpgMakerEventCommand[],
       });
     }
   }
 
   const troopsRel = toPosix(path.join(detection.dataDirRel, 'Troops.json'));
-  const troopsParsed = readJsonSafe(path.join(dataDirAbs, 'Troops.json'));
+  const troopsParsed = readJsonSafe(path.join(dataDirAbs, 'Troops.json'), MAX_JSON_FILE_BYTES);
   const troopsObj = Array.isArray(troopsParsed) ? troopsParsed : null;
-  if (troopsObj) {
-    for (let tIdx = 0; tIdx < troopsObj.length; tIdx++) {
-      const troop = troopsObj[tIdx];
-      if (!troop || typeof troop !== 'object' || Array.isArray(troop)) continue;
-      const troopRec = troop as Record<string, unknown>;
-      const troopId = typeof troopRec.id === 'number' && Number.isInteger(troopRec.id) ? troopRec.id : tIdx;
-      const pages = troopRec.pages;
-      if (!Array.isArray(pages)) continue;
-      for (let pageIdx = 0; pageIdx < pages.length; pageIdx++) {
-        const page = pages[pageIdx];
-        if (!page || typeof page !== 'object' || Array.isArray(page)) continue;
-        const list = (page as Record<string, unknown>).list;
-        if (!Array.isArray(list)) continue;
-        targets.push({
-          containerType: 'troop',
-          fileRel: troopsRel,
-          prefix: `t${troopId}.p${pageIdx}`,
-          scene: `Troops:t${troopId}:p${pageIdx}`,
-          list: list as RpgMakerEventCommand[],
-        });
-      }
-    }
-  }
+  collectPagedTargets(troopsObj, 'troop', troopsRel, 't', 'Troops');
 
   return { targets, mapObjects, commonEventsObj, troopsObj };
 }
@@ -1573,15 +723,10 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
       const code = typeof cmd.code === 'number' ? cmd.code : -1;
       const params = Array.isArray(cmd.parameters) ? cmd.parameters : [];
 
-      if (code === 101) {
-        const mzSpeakerRaw = typeof params[4] === 'string' ? params[4] : '';
-        let j = i + 1;
-        const lines401: string[] = [];
-        while (j < list.length && list[j]?.code === 401) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          lines401.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
+      if (code === 101 || code === 401) {
+        const is101 = code === 101;
+        const mzSpeakerRaw = is101 && typeof params[4] === 'string' ? params[4] : '';
+        const { lines: lines401, nextIdx: j } = readConsecutiveEventLines(list, is101 ? i + 1 : i, 401);
         if (lines401.length > 0) {
           let speaker = '';
           if (mzSpeakerRaw.trim()) {
@@ -1596,7 +741,7 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
           const merged = lines401.map((l) => escapeCorpusText(l)).join('\\n');
           if (merged.trim()) {
             rows.push({
-              id: `${fileRel}#${prefix}.c${i}.msg`,
+              id: `${fileRel}#${prefix}.c${i}.${is101 ? 'msg' : 'msg401'}`,
               file: fileRel,
               line: nextLine(fileRel),
               scene,
@@ -1608,39 +753,6 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
           }
         } else if (mzSpeakerRaw.trim()) {
           registerSpeaker(mzSpeakerRaw, fileRel, scene);
-        }
-        i = j;
-        continue;
-      }
-
-      if (code === 401) {
-        let j = i;
-        const lines401: string[] = [];
-        while (j < list.length && list[j]?.code === 401) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          lines401.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
-        let speaker = '';
-        if (lines401.length > 0) {
-          const mvTag = parseMvInlineNameTag(lines401[0]);
-          if (mvTag) {
-            speaker = registerSpeaker(mvTag.name, fileRel, scene);
-            lines401[0] = mvTag.rest;
-          }
-        }
-        const merged = lines401.map((l) => escapeCorpusText(l)).join('\\n');
-        if (merged.trim()) {
-          rows.push({
-            id: `${fileRel}#${prefix}.c${i}.msg401`,
-            file: fileRel,
-            line: nextLine(fileRel),
-            scene,
-            speaker,
-            kind: 'say',
-            source: merged,
-            track: 'scenario',
-          });
         }
         i = j;
         continue;
@@ -1659,13 +771,7 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
       }
 
       if (code === 105) {
-        let j = i + 1;
-        const lines405: string[] = [];
-        while (j < list.length && list[j]?.code === 405) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          lines405.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
+        const { lines: lines405, nextIdx: j } = readConsecutiveEventLines(list, i + 1, 405);
         const merged = lines405.map((l) => escapeCorpusText(l)).join('\\n');
         if (merged.trim()) {
           rows.push({
@@ -1713,35 +819,26 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
   // 4) System.json (UI — strictly visible fields only)
   const dataDirAbs = path.join(root, detection.dataDirRel);
   const sysRel = detection.systemJsonRel;
-  const sysRaw = readJsonSafe(path.join(root, sysRel));
-  if (sysRaw && typeof sysRaw === 'object' && !Array.isArray(sysRaw)) {
-    const sys = sysRaw as Record<string, unknown>;
-    if (typeof sys.gameTitle === 'string' && sys.gameTitle.trim()) {
-      pushRow('ui', `${sysRel}#gameTitle`, sysRel, 'System', '', 'system', sys.gameTitle);
-    }
-    if (typeof sys.currencyUnit === 'string' && sys.currencyUnit.trim()) {
-      pushRow('ui', `${sysRel}#currencyUnit`, sysRel, 'System', '', 'system', sys.currencyUnit);
-    }
-    const terms =
-      sys.terms && typeof sys.terms === 'object' && !Array.isArray(sys.terms)
-        ? (sys.terms as Record<string, unknown>)
-        : null;
-    if (terms) {
-      for (const arrayKey of ['basic', 'commands', 'params'] as const) {
-        const arr = terms[arrayKey];
-        if (!Array.isArray(arr)) continue;
-        for (let idx = 0; idx < arr.length; idx++) {
-          const v = arr[idx];
-          if (typeof v === 'string' && v.trim()) {
-            pushRow('ui', `${sysRel}#terms.${arrayKey}.${idx}`, sysRel, `System.terms.${arrayKey}`, '', 'menu', v);
-          }
-        }
+  const sysRaw = readJsonSafe(path.join(root, sysRel), MAX_JSON_FILE_BYTES);
+  if (isPlainObj(sysRaw)) {
+    for (const key of ['gameTitle', 'currencyUnit'] as const) {
+      if (typeof sysRaw[key] === 'string' && sysRaw[key].trim()) {
+        pushRow('ui', `${sysRel}#${key}`, sysRel, 'System', '', 'system', sysRaw[key]);
       }
-      const messages =
-        terms.messages && typeof terms.messages === 'object' && !Array.isArray(terms.messages)
-          ? (terms.messages as Record<string, unknown>)
-          : null;
-      if (messages) {
+    }
+    const pushStringArray = (arr: unknown, idPrefix: string, sceneLabel: string, kind: TextLine['kind']) => {
+      if (!Array.isArray(arr)) return;
+      for (let idx = 0; idx < arr.length; idx++) {
+        const v = arr[idx];
+        if (typeof v === 'string' && v.trim()) pushRow('ui', `${idPrefix}.${idx}`, sysRel, sceneLabel, '', kind, v);
+      }
+    };
+    if (isPlainObj(sysRaw.terms)) {
+      for (const arrayKey of SYSTEM_TERM_ARRAY_KEYS) {
+        pushStringArray(sysRaw.terms[arrayKey], `${sysRel}#terms.${arrayKey}`, `System.terms.${arrayKey}`, 'menu');
+      }
+      if (isPlainObj(sysRaw.terms.messages)) {
+        const messages = sysRaw.terms.messages;
         for (const key of Object.keys(messages).sort((a, b) => a.localeCompare(b))) {
           const v = messages[key];
           if (typeof v === 'string' && v.trim()) {
@@ -1750,22 +847,15 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
         }
       }
     }
-    for (const typeKey of ['skillTypes', 'weaponTypes', 'armorTypes', 'equipTypes', 'elements'] as const) {
-      const arr = sys[typeKey];
-      if (!Array.isArray(arr)) continue;
-      for (let idx = 0; idx < arr.length; idx++) {
-        const v = arr[idx];
-        if (typeof v === 'string' && v.trim()) {
-          pushRow('ui', `${sysRel}#${typeKey}.${idx}`, sysRel, `System.${typeKey}`, '', 'system', v);
-        }
-      }
+    for (const typeKey of SYSTEM_TYPE_ARRAY_KEYS) {
+      pushStringArray(sysRaw[typeKey], `${sysRel}#${typeKey}`, `System.${typeKey}`, 'system');
     }
   }
 
   // 5) Database JSON files (UI)
   for (const spec of DATABASE_SPECS) {
     const rel = toPosix(path.join(detection.dataDirRel, spec.file));
-    const parsed = readJsonSafe(path.join(dataDirAbs, spec.file));
+    const parsed = readJsonSafe(path.join(dataDirAbs, spec.file), MAX_JSON_FILE_BYTES);
     if (!Array.isArray(parsed)) continue;
     const stem = path.basename(spec.file, '.json');
     for (let idx = 0; idx < parsed.length; idx++) {
@@ -1810,26 +900,6 @@ export function extractRpgMakerCorpus(gameDir: string): RpgMakerExtractResult {
     files,
     warnings,
   };
-}
-
-function renderJsonl(rows: readonly object[]): string {
-  if (!rows.length) return '';
-  return rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
-}
-
-function stableJsonPretty(value: unknown): string {
-  const sortVal = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(sortVal);
-    if (v && typeof v === 'object') {
-      const out: Record<string, unknown> = {};
-      for (const k of Object.keys(v as Record<string, unknown>).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
-        out[k] = sortVal((v as Record<string, unknown>)[k]);
-      }
-      return out;
-    }
-    return v;
-  };
-  return JSON.stringify(sortVal(value), null, 2) + '\n';
 }
 
 /**
@@ -2219,13 +1289,11 @@ function syncChoice402Branches(
 interface PendingListMutation {
   list: RpgMakerEventCommand[];
   fileRel: string;
-  op: 'splice_401' | 'splice_405' | 'set_102' | 'set_cmd_param1';
+  code: 401 | 405;
   startIdx: number;
   oldCount: number;
   indent: number;
-  lines?: string[];
-  choiceIndex?: number;
-  value?: string;
+  lines: string[];
 }
 
 export interface RpgMakerOverrideRow {
@@ -2337,13 +1405,13 @@ export function buildRpgMakerPatchBundle(
   if (troopsObj) jsonObjects.set(troopsRel, troopsObj);
 
   const sysRel = detection.systemJsonRel;
-  const sysObj = readJsonSafe(path.join(gameDir, sysRel));
+  const sysObj = readJsonSafe(path.join(gameDir, sysRel), MAX_JSON_FILE_BYTES);
   if (sysObj && typeof sysObj === 'object' && !Array.isArray(sysObj)) {
     jsonObjects.set(sysRel, sysObj);
   }
   for (const spec of DATABASE_SPECS) {
     const rel = toPosix(path.join(detection.dataDirRel, spec.file));
-    const parsed = readJsonSafe(path.join(dataDirAbs, spec.file));
+    const parsed = readJsonSafe(path.join(dataDirAbs, spec.file), MAX_JSON_FILE_BYTES);
     if (Array.isArray(parsed)) jsonObjects.set(rel, parsed);
   }
 
@@ -2358,50 +1426,25 @@ export function buildRpgMakerPatchBundle(
     seenSpeakersOrder.push({ speaker: trimmed, firstFile: fileRel });
   };
 
-  for (const target of targets) {
-    const { fileRel, list } = target;
+  for (const { fileRel, list } of targets) {
     let i = 0;
     while (i < list.length) {
       const cmd = list[i];
-      if (!cmd || typeof cmd !== 'object') {
+      if (!cmd || typeof cmd !== 'object' || (cmd.code !== 101 && cmd.code !== 401)) {
         i += 1;
         continue;
       }
+      const is101 = cmd.code === 101;
       const params = Array.isArray(cmd.parameters) ? cmd.parameters : [];
-      if (cmd.code === 101) {
-        const mzSpeakerRaw = typeof params[4] === 'string' ? params[4] : '';
-        let j = i + 1;
-        const lines401: string[] = [];
-        while (j < list.length && list[j]?.code === 401) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          lines401.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
-        if (mzSpeakerRaw.trim()) {
-          registerSeenSpeaker(mzSpeakerRaw, fileRel);
-        } else if (lines401.length > 0) {
-          const mvTag = parseMvInlineNameTag(lines401[0]);
-          if (mvTag) registerSeenSpeaker(mvTag.name, fileRel);
-        }
-        i = j;
-        continue;
+      const mzSpeakerRaw = is101 && typeof params[4] === 'string' ? params[4] : '';
+      const { lines: lines401, nextIdx: j } = readConsecutiveEventLines(list, is101 ? i + 1 : i, 401);
+      if (mzSpeakerRaw.trim()) {
+        registerSeenSpeaker(mzSpeakerRaw, fileRel);
+      } else if (lines401.length > 0) {
+        const mvTag = parseMvInlineNameTag(lines401[0]);
+        if (mvTag) registerSeenSpeaker(mvTag.name, fileRel);
       }
-      if (cmd.code === 401) {
-        let j = i;
-        const lines401: string[] = [];
-        while (j < list.length && list[j]?.code === 401) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          lines401.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
-        if (lines401.length > 0) {
-          const mvTag = parseMvInlineNameTag(lines401[0]);
-          if (mvTag) registerSeenSpeaker(mvTag.name, fileRel);
-        }
-        i = j;
-        continue;
-      }
-      i += 1;
+      i = j;
     }
   }
 
@@ -2433,10 +1476,10 @@ export function buildRpgMakerPatchBundle(
       }
       const params = Array.isArray(cmd.parameters) ? cmd.parameters : [];
 
-      if (cmd.code === 101) {
-        const faceName = typeof params[0] === 'string' ? params[0] : '';
-        const hasFace = faceName.trim().length > 0;
-        const mzSpeakerRaw = typeof params[4] === 'string' ? params[4] : '';
+      if (cmd.code === 101 || cmd.code === 401) {
+        const is101 = cmd.code === 101;
+        const hasFace = is101 && typeof params[0] === 'string' && params[0].trim().length > 0;
+        const mzSpeakerRaw = is101 && typeof params[4] === 'string' ? params[4] : '';
         if (mzSpeakerRaw.trim()) {
           const mappedSpeaker = speakerOrigToTarget.get(mzSpeakerRaw.trim());
           if (mappedSpeaker !== undefined && mappedSpeaker !== mzSpeakerRaw) {
@@ -2445,16 +1488,11 @@ export function buildRpgMakerPatchBundle(
           }
         }
 
-        let j = i + 1;
-        const orig401Lines: string[] = [];
-        while (j < list.length && list[j]?.code === 401) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          orig401Lines.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
-        const count401 = j - (i + 1);
+        const startIdx = is101 ? i + 1 : i;
+        const { lines: orig401Lines, nextIdx: j } = readConsecutiveEventLines(list, startIdx, 401);
+        const count401 = j - startIdx;
         if (count401 > 0) {
-          const rowId = `${fileRel}#${prefix}.c${i}.msg`;
+          const rowId = `${fileRel}#${prefix}.c${i}.${is101 ? 'msg' : 'msg401'}`;
           faceFlagById.set(rowId, hasFace);
           const mvTag = !mzSpeakerRaw.trim() ? parseMvInlineNameTag(orig401Lines[0]) : null;
           const tr = translatedById.get(rowId);
@@ -2467,60 +1505,11 @@ export function buildRpgMakerPatchBundle(
               ? splitEscapedLines(tr.target)
               : orig401Lines.map((l, idx) => (idx === 0 && mvTag ? mvTag.rest : l));
             if (mvTag && outLines.length > 0) {
-              const finalName = mappedMvName ?? mvTag.name;
-              outLines[0] = `${mvTag.prefix}${finalName}${mvTag.suffix}${outLines[0]}`;
+              outLines[0] = `${mvTag.prefix}${mappedMvName ?? mvTag.name}${mvTag.suffix}${outLines[0]}`;
             }
-            const indent = typeof list[i + 1]?.indent === 'number' ? list[i + 1].indent : cmd.indent;
-            queueMutation({
-              list,
-              fileRel,
-              op: 'splice_401',
-              startIdx: i + 1,
-              oldCount: count401,
-              indent,
-              lines: outLines,
-            });
+            const indent = typeof list[startIdx]?.indent === 'number' ? list[startIdx].indent : is101 ? cmd.indent : 0;
+            queueMutation({ list, fileRel, code: 401, startIdx, oldCount: count401, indent, lines: outLines });
           }
-        }
-        i = j;
-        continue;
-      }
-
-      if (cmd.code === 401) {
-        let j = i;
-        const orig401Lines: string[] = [];
-        while (j < list.length && list[j]?.code === 401) {
-          const p0 = Array.isArray(list[j].parameters) ? list[j].parameters[0] : '';
-          orig401Lines.push(typeof p0 === 'string' ? p0 : String(p0 ?? ''));
-          j += 1;
-        }
-        const count401 = j - i;
-        const rowId = `${fileRel}#${prefix}.c${i}.msg401`;
-        faceFlagById.set(rowId, false);
-        const mvTag = parseMvInlineNameTag(orig401Lines[0]);
-        const tr = translatedById.get(rowId);
-        const mappedMvName = mvTag ? speakerOrigToTarget.get(mvTag.name) : undefined;
-        const dialogueChanged = Boolean(tr && tr.target !== tr.source);
-        const speakerChanged = mappedMvName !== undefined && mvTag !== null && mappedMvName !== mvTag.name;
-
-        if (dialogueChanged || speakerChanged) {
-          const outLines = tr
-            ? splitEscapedLines(tr.target)
-            : orig401Lines.map((l, idx) => (idx === 0 && mvTag ? mvTag.rest : l));
-          if (mvTag && outLines.length > 0) {
-            const finalName = mappedMvName ?? mvTag.name;
-            outLines[0] = `${mvTag.prefix}${finalName}${mvTag.suffix}${outLines[0]}`;
-          }
-          const indent = typeof list[i]?.indent === 'number' ? list[i].indent : 0;
-          queueMutation({
-            list,
-            fileRel,
-            op: 'splice_401',
-            startIdx: i,
-            oldCount: count401,
-            indent,
-            lines: outLines,
-          });
         }
         i = j;
         continue;
@@ -2530,8 +1519,7 @@ export function buildRpgMakerPatchBundle(
         const choices = params[0] as unknown[];
         let anyChoiceChanged = false;
         const updatedChoices = choices.map((ch, ci) => {
-          const rowId = `${fileRel}#${prefix}.c${i}.choice.${ci}`;
-          const tr = translatedById.get(rowId);
+          const tr = translatedById.get(`${fileRel}#${prefix}.c${i}.choice.${ci}`);
           if (tr && tr.target !== tr.source) {
             anyChoiceChanged = true;
             return unescapeCorpusToRawNewlines(tr.target);
@@ -2552,19 +1540,10 @@ export function buildRpgMakerPatchBundle(
         while (j < list.length && list[j]?.code === 405) j += 1;
         const count405 = j - (i + 1);
         if (count405 > 0) {
-          const rowId = `${fileRel}#${prefix}.c${i}.scroll`;
-          const tr = translatedById.get(rowId);
+          const tr = translatedById.get(`${fileRel}#${prefix}.c${i}.scroll`);
           if (tr && tr.target !== tr.source) {
             const indent = typeof list[i + 1]?.indent === 'number' ? list[i + 1].indent : cmd.indent;
-            queueMutation({
-              list,
-              fileRel,
-              op: 'splice_405',
-              startIdx: i + 1,
-              oldCount: count405,
-              indent,
-              lines: splitEscapedLines(tr.target),
-            });
+            queueMutation({ list, fileRel, code: 405, startIdx: i + 1, oldCount: count405, indent, lines: splitEscapedLines(tr.target) });
           }
         }
         i = j;
@@ -2572,8 +1551,7 @@ export function buildRpgMakerPatchBundle(
       }
 
       if (cmd.code === 320 || cmd.code === 324 || cmd.code === 325) {
-        const rowId = `${fileRel}#${prefix}.c${i}.cmd${cmd.code}`;
-        const tr = translatedById.get(rowId);
+        const tr = translatedById.get(`${fileRel}#${prefix}.c${i}.cmd${cmd.code}`);
         if (tr && tr.target !== tr.source) {
           params[1] = unescapeCorpusToRawNewlines(tr.target);
           dirtyFiles.add(fileRel);
@@ -2590,97 +1568,75 @@ export function buildRpgMakerPatchBundle(
   for (const [list, mutations] of pendingByList.entries()) {
     mutations.sort((a, b) => b.startIdx - a.startIdx);
     for (const m of mutations) {
-      if (m.op === 'splice_401' || m.op === 'splice_405') {
-        const code = m.op === 'splice_401' ? 401 : 405;
-        const newCmds: RpgMakerEventCommand[] = (m.lines ?? []).map((lineText) => ({
-          code,
-          indent: m.indent,
-          parameters: [lineText],
-        }));
-        list.splice(m.startIdx, m.oldCount, ...newCmds);
-        dirtyFiles.add(m.fileRel);
-      }
+      list.splice(
+        m.startIdx,
+        m.oldCount,
+        ...m.lines.map((lineText): RpgMakerEventCommand => ({ code: m.code, indent: m.indent, parameters: [lineText] }))
+      );
+      dirtyFiles.add(m.fileRel);
     }
   }
 
+  const applyTr = (id: string, fileRel: string, set: (val: string) => void) => {
+    const tr = translatedById.get(id);
+    if (tr && tr.target !== tr.source) {
+      set(unescapeCorpusToRawNewlines(tr.target));
+      dirtyFiles.add(fileRel);
+    }
+  };
+  const applyTrArray = (arr: unknown, idPrefix: string, fileRel: string) => {
+    if (!Array.isArray(arr)) return;
+    for (let idx = 0; idx < arr.length; idx++) {
+      applyTr(`${idPrefix}.${idx}`, fileRel, (v) => {
+        arr[idx] = v;
+      });
+    }
+  };
+
   // 5) Map displayName
   for (const [mapRel, mapObj] of mapObjects.entries()) {
-    const tr = translatedById.get(`${mapRel}#displayName`);
-    if (tr && tr.target !== tr.source) {
-      mapObj.displayName = unescapeCorpusToRawNewlines(tr.target);
-      dirtyFiles.add(mapRel);
-    }
+    applyTr(`${mapRel}#displayName`, mapRel, (v) => {
+      mapObj.displayName = v;
+    });
   }
 
   // Load staged patched fonts manifest early so MZ System.json can prepend subset css_family
   const patchedFontManifest = loadPatchedFontManifest(ws);
   const validSubsetFontEntries: Array<{ entry: PatchedFontEntry; srcAbs: string; cssFamily: string }> = [];
-  if (patchedFontManifest?.entries?.length) {
-    for (const entry of patchedFontManifest.entries) {
-      if (entry.mode !== 'subset') continue;
-      const srcAbs = resolvePatchedFontFile(ws, entry);
-      if (!srcAbs || !safeIsFile(srcAbs)) continue;
-      validSubsetFontEntries.push({
-        entry,
-        srcAbs,
-        cssFamily: sanitizeCssFontFamily(entry.css_family || entry.base_family || 'PaperCupZh'),
-      });
-    }
+  for (const entry of patchedFontManifest?.entries ?? []) {
+    if (entry.mode !== 'subset') continue;
+    const srcAbs = resolvePatchedFontFile(ws, entry);
+    if (!srcAbs || !safeIsFile(srcAbs)) continue;
+    validSubsetFontEntries.push({
+      entry,
+      srcAbs,
+      cssFamily: sanitizeCssFontFamily(entry.css_family || entry.base_family || 'PaperCupZh'),
+    });
   }
 
   // 6) System.json fields + MZ CJK fallbackFonts
   const sysRec = jsonObjects.get(sysRel) as Record<string, unknown> | undefined;
   if (sysRec) {
-    const titleTr = translatedById.get(`${sysRel}#gameTitle`);
-    if (titleTr && titleTr.target !== titleTr.source) {
-      sysRec.gameTitle = unescapeCorpusToRawNewlines(titleTr.target);
-      dirtyFiles.add(sysRel);
+    for (const key of ['gameTitle', 'currencyUnit'] as const) {
+      applyTr(`${sysRel}#${key}`, sysRel, (v) => {
+        sysRec[key] = v;
+      });
     }
-    const curTr = translatedById.get(`${sysRel}#currencyUnit`);
-    if (curTr && curTr.target !== curTr.source) {
-      sysRec.currencyUnit = unescapeCorpusToRawNewlines(curTr.target);
-      dirtyFiles.add(sysRel);
-    }
-    const terms =
-      sysRec.terms && typeof sysRec.terms === 'object' && !Array.isArray(sysRec.terms)
-        ? (sysRec.terms as Record<string, unknown>)
-        : null;
-    if (terms) {
-      for (const arrayKey of ['basic', 'commands', 'params'] as const) {
-        const arr = terms[arrayKey];
-        if (!Array.isArray(arr)) continue;
-        for (let idx = 0; idx < arr.length; idx++) {
-          const tr = translatedById.get(`${sysRel}#terms.${arrayKey}.${idx}`);
-          if (tr && tr.target !== tr.source) {
-            arr[idx] = unescapeCorpusToRawNewlines(tr.target);
-            dirtyFiles.add(sysRel);
-          }
-        }
+    if (isPlainObj(sysRec.terms)) {
+      for (const arrayKey of SYSTEM_TERM_ARRAY_KEYS) {
+        applyTrArray(sysRec.terms[arrayKey], `${sysRel}#terms.${arrayKey}`, sysRel);
       }
-      const messages =
-        terms.messages && typeof terms.messages === 'object' && !Array.isArray(terms.messages)
-          ? (terms.messages as Record<string, unknown>)
-          : null;
-      if (messages) {
+      if (isPlainObj(sysRec.terms.messages)) {
+        const messages = sysRec.terms.messages;
         for (const key of Object.keys(messages)) {
-          const tr = translatedById.get(`${sysRel}#terms.messages.${key}`);
-          if (tr && tr.target !== tr.source) {
-            messages[key] = unescapeCorpusToRawNewlines(tr.target);
-            dirtyFiles.add(sysRel);
-          }
+          applyTr(`${sysRel}#terms.messages.${key}`, sysRel, (v) => {
+            messages[key] = v;
+          });
         }
       }
     }
-    for (const typeKey of ['skillTypes', 'weaponTypes', 'armorTypes', 'equipTypes', 'elements'] as const) {
-      const arr = sysRec[typeKey];
-      if (!Array.isArray(arr)) continue;
-      for (let idx = 0; idx < arr.length; idx++) {
-        const tr = translatedById.get(`${sysRel}#${typeKey}.${idx}`);
-        if (tr && tr.target !== tr.source) {
-          arr[idx] = unescapeCorpusToRawNewlines(tr.target);
-          dirtyFiles.add(sysRel);
-        }
-      }
+    for (const typeKey of SYSTEM_TYPE_ARRAY_KEYS) {
+      applyTrArray(sysRec[typeKey], `${sysRel}#${typeKey}`, sysRel);
     }
     if (detection.variant === 'mz') {
       const ensuredCjk = ensureMzCjkFallbackFonts(sysRec, profile.targetLang);
@@ -2690,9 +1646,7 @@ export function buildRpgMakerPatchBundle(
           sysRec,
           validSubsetFontEntries.map((s) => s.cssFamily)
         );
-      if (ensuredCjk || prependedSubset) {
-        dirtyFiles.add(sysRel);
-      }
+      if (ensuredCjk || prependedSubset) dirtyFiles.add(sysRel);
     }
   }
 
@@ -2703,14 +1657,11 @@ export function buildRpgMakerPatchBundle(
     if (!Array.isArray(arr)) continue;
     for (let idx = 0; idx < arr.length; idx++) {
       const item = arr[idx];
-      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-      const rec = item as Record<string, unknown>;
+      if (!isPlainObj(item)) continue;
       for (const field of spec.fields) {
-        const tr = translatedById.get(`${rel}#${idx}.${field.key}`);
-        if (tr && tr.target !== tr.source) {
-          rec[field.key] = unescapeCorpusToRawNewlines(tr.target);
-          dirtyFiles.add(rel);
-        }
+        applyTr(`${rel}#${idx}.${field.key}`, rel, (v) => {
+          item[field.key] = v;
+        });
       }
     }
   }
@@ -2731,11 +1682,23 @@ export function buildRpgMakerPatchBundle(
 
   const artifacts: PatchArtifactEntry[] = [];
   const changedFiles: string[] = [];
+  const existingInstalls = new Set<string>();
+  const stagePatchArtifact = (
+    rel: string,
+    content: Buffer,
+    kind: PatchArtifactEntry['kind'],
+    action: PatchArtifactEntry['action'],
+    trackChanged = false
+  ) => {
+    atomicWriteFile(staysInside(patchDir, rel), content);
+    if (trackChanged) changedFiles.push(rel);
+    artifacts.push({ kind, patch_rel: rel, install_rel: rel, action, sha256: sha256Hex(content), bytes: content.length });
+    existingInstalls.add(rel.toLowerCase());
+  };
 
   for (const rel of Array.from(dirtyFiles).sort((a, b) => a.localeCompare(b))) {
     const obj = jsonObjects.get(rel);
     if (obj === undefined) continue;
-    const outAbs = staysInside(patchDir, rel);
     let hadBom = false;
     try {
       const origAbs = staysInside(gameDir, rel);
@@ -2750,18 +1713,7 @@ export function buildRpgMakerPatchBundle(
     } catch {
       hadBom = false;
     }
-    const serialized = (hadBom ? '\uFEFF' : '') + JSON.stringify(obj);
-    const content = Buffer.from(serialized, 'utf8');
-    atomicWriteFile(outAbs, content);
-    changedFiles.push(rel);
-    artifacts.push({
-      kind: 'replace_file',
-      patch_rel: rel,
-      install_rel: rel,
-      action: 'replace',
-      sha256: sha256Hex(content),
-      bytes: content.length,
-    });
+    stagePatchArtifact(rel, Buffer.from((hadBom ? '\uFEFF' : '') + JSON.stringify(obj), 'utf8'), 'replace_file', 'replace', true);
   }
 
   // Include staged patched fonts from vn_patch_font if present.
@@ -2770,8 +1722,6 @@ export function buildRpgMakerPatchBundle(
   //   or MZ `System.json.advanced.fallbackFonts` (already prepended above).
   // - `mode !== 'subset'` (`merge_inplace` / `remap_sjis` / legacy): preserve existing in-place behavior.
   if (patchedFontManifest?.entries?.length) {
-    const existingInstalls = new Set(artifacts.map((a) => a.install_rel.toLowerCase()));
-
     // A) Lightweight subset fallback chain entries
     const stagedSubsetFaces: Array<{ cssFamily: string; installRel: string }> = [];
     for (const item of validSubsetFontEntries) {
@@ -2795,18 +1745,7 @@ export function buildRpgMakerPatchBundle(
       }
 
       if (existingInstalls.has(installRel.toLowerCase())) continue;
-      const dstAbs = staysInside(patchDir, installRel);
-      const buf = fs.readFileSync(item.srcAbs);
-      atomicWriteFile(dstAbs, buf);
-      artifacts.push({
-        kind: 'font_patch',
-        patch_rel: installRel,
-        install_rel: installRel,
-        action: 'add',
-        sha256: sha256Hex(buf),
-        bytes: buf.length,
-      });
-      existingInstalls.add(installRel.toLowerCase());
+      stagePatchArtifact(installRel, fs.readFileSync(item.srcAbs), 'font_patch', 'add');
       stagedSubsetFaces.push({ cssFamily: item.cssFamily, installRel });
     }
 
@@ -2814,11 +1753,9 @@ export function buildRpgMakerPatchBundle(
       // Patch gamefont.css (always for MV; when present for MZ)
       const fontsCssRel = joinPosixRel(detection.fontsDirRel, 'gamefont.css');
       const rootCssRel = joinPosixRel(detection.contentRootRel, 'css/gamefont.css');
-      const hasFontsCss = safeIsFile(path.join(ws, ...fontsCssRel.split('/')));
-      const hasRootCss = safeIsFile(path.join(ws, ...rootCssRel.split('/')));
-      const targetCssRel = hasFontsCss
+      const targetCssRel = safeIsFile(path.join(ws, ...fontsCssRel.split('/')))
         ? fontsCssRel
-        : hasRootCss
+        : safeIsFile(path.join(ws, ...rootCssRel.split('/')))
           ? rootCssRel
           : detection.variant === 'mv'
             ? fontsCssRel
@@ -2827,26 +1764,12 @@ export function buildRpgMakerPatchBundle(
       if (targetCssRel && !existingInstalls.has(targetCssRel.toLowerCase())) {
         const cssAbsInWs = path.join(ws, ...targetCssRel.split('/'));
         const cssExists = safeIsFile(cssAbsInWs);
-        const existingCss = cssExists ? fs.readFileSync(cssAbsInWs, 'utf8') : '';
         const cssDirRel = path.posix.dirname(targetCssRel);
-        const facesWithRelUrls = stagedSubsetFaces.map((f) => ({
-          cssFamily: f.cssFamily,
-          relUrl: path.posix.relative(cssDirRel, f.installRel),
-        }));
-        const patchedCss = patchGameFontCssWithSubsetFaces(existingCss, facesWithRelUrls);
-        const cssBuf = Buffer.from(patchedCss, 'utf8');
-        const dstCssAbs = staysInside(patchDir, targetCssRel);
-        atomicWriteFile(dstCssAbs, cssBuf);
-        changedFiles.push(targetCssRel);
-        artifacts.push({
-          kind: 'replace_file',
-          patch_rel: targetCssRel,
-          install_rel: targetCssRel,
-          action: cssExists ? 'replace' : 'add',
-          sha256: sha256Hex(cssBuf),
-          bytes: cssBuf.length,
-        });
-        existingInstalls.add(targetCssRel.toLowerCase());
+        const patchedCss = patchGameFontCssWithSubsetFaces(
+          cssExists ? fs.readFileSync(cssAbsInWs, 'utf8') : '',
+          stagedSubsetFaces.map((f) => ({ cssFamily: f.cssFamily, relUrl: path.posix.relative(cssDirRel, f.installRel) }))
+        );
+        stagePatchArtifact(targetCssRel, Buffer.from(patchedCss, 'utf8'), 'replace_file', cssExists ? 'replace' : 'add', true);
       }
 
       // MV: emit minimal last-loaded bridge plugin + append enabled entry to js/plugins.js
@@ -2854,43 +1777,24 @@ export function buildRpgMakerPatchBundle(
         const bridgeRel = joinPosixRel(detection.jsDirRel, `plugins/${MV_SUBSET_BRIDGE_PLUGIN_NAME}.js`);
         if (!existingInstalls.has(bridgeRel.toLowerCase())) {
           const bridgeExists = safeIsFile(path.join(ws, ...bridgeRel.split('/')));
-          const bridgeContent = Buffer.from(
-            buildMvFontBridgePluginJs(stagedSubsetFaces.map((f) => f.cssFamily)),
-            'utf8'
+          stagePatchArtifact(
+            bridgeRel,
+            Buffer.from(buildMvFontBridgePluginJs(stagedSubsetFaces.map((f) => f.cssFamily)), 'utf8'),
+            'replace_file',
+            bridgeExists ? 'replace' : 'add',
+            true
           );
-          const dstBridgeAbs = staysInside(patchDir, bridgeRel);
-          atomicWriteFile(dstBridgeAbs, bridgeContent);
-          changedFiles.push(bridgeRel);
-          artifacts.push({
-            kind: 'replace_file',
-            patch_rel: bridgeRel,
-            install_rel: bridgeRel,
-            action: bridgeExists ? 'replace' : 'add',
-            sha256: sha256Hex(bridgeContent),
-            bytes: bridgeContent.length,
-          });
-          existingInstalls.add(bridgeRel.toLowerCase());
         }
 
         const pluginsJsRel = joinPosixRel(detection.jsDirRel, 'plugins.js');
         if (!existingInstalls.has(pluginsJsRel.toLowerCase())) {
           const pluginsJsAbs = path.join(ws, ...pluginsJsRel.split('/'));
           const pluginsJsExists = safeIsFile(pluginsJsAbs);
-          const existingPluginsJs = pluginsJsExists ? fs.readFileSync(pluginsJsAbs, 'utf8') : '';
-          const patchedPluginsJs = patchPluginsJsWithBridgePlugin(existingPluginsJs, MV_SUBSET_BRIDGE_PLUGIN_NAME);
-          const pluginsBuf = Buffer.from(patchedPluginsJs, 'utf8');
-          const dstPluginsAbs = staysInside(patchDir, pluginsJsRel);
-          atomicWriteFile(dstPluginsAbs, pluginsBuf);
-          changedFiles.push(pluginsJsRel);
-          artifacts.push({
-            kind: 'replace_file',
-            patch_rel: pluginsJsRel,
-            install_rel: pluginsJsRel,
-            action: pluginsJsExists ? 'replace' : 'add',
-            sha256: sha256Hex(pluginsBuf),
-            bytes: pluginsBuf.length,
-          });
-          existingInstalls.add(pluginsJsRel.toLowerCase());
+          const patchedPluginsJs = patchPluginsJsWithBridgePlugin(
+            pluginsJsExists ? fs.readFileSync(pluginsJsAbs, 'utf8') : '',
+            MV_SUBSET_BRIDGE_PLUGIN_NAME
+          );
+          stagePatchArtifact(pluginsJsRel, Buffer.from(patchedPluginsJs, 'utf8'), 'replace_file', pluginsJsExists ? 'replace' : 'add', true);
         }
       }
     }
@@ -2905,47 +1809,28 @@ export function buildRpgMakerPatchBundle(
         const wantSha = typeof entry.base_sha256 === 'string' ? entry.base_sha256.trim().toLowerCase() : '';
         let resolved: string | null = null;
         if (wantSha) {
-          for (const cand of detection.bundledFontFiles) {
-            const candAbs = path.join(ws, ...cand.split('/'));
-            if (safeIsFile(candAbs) && sha256Hex(fs.readFileSync(candAbs)).toLowerCase() === wantSha) {
-              resolved = cand;
-              break;
-            }
-          }
+          resolved =
+            detection.bundledFontFiles.find((cand) => {
+              const candAbs = path.join(ws, ...cand.split('/'));
+              return safeIsFile(candAbs) && sha256Hex(fs.readFileSync(candAbs)).toLowerCase() === wantSha;
+            }) ?? null;
         }
         if (!resolved) {
-          const sameBase = detection.bundledFontFiles.filter(
-            (cand) => path.posix.basename(cand).toLowerCase() === wantBase
-          );
+          const sameBase = detection.bundledFontFiles.filter((cand) => path.posix.basename(cand).toLowerCase() === wantBase);
           if (sameBase.length === 1) {
             resolved = sameBase[0];
           } else {
             const underFonts = joinPosixRel(detection.fontsDirRel, path.posix.basename(installRel));
-            if (safeIsFile(path.join(ws, ...underFonts.split('/')))) {
-              resolved = underFonts;
-            }
+            if (safeIsFile(path.join(ws, ...underFonts.split('/')))) resolved = underFonts;
           }
         }
-        if (resolved) {
-          installRel = resolved;
-        }
+        if (resolved) installRel = resolved;
       }
       if (existingInstalls.has(installRel.toLowerCase())) continue;
       const srcAbs = resolvePatchedFontFile(ws, entry);
       if (!srcAbs || !safeIsFile(srcAbs)) continue;
-      const dstAbs = staysInside(patchDir, installRel);
-      const buf = fs.readFileSync(srcAbs);
-      atomicWriteFile(dstAbs, buf);
       const existsInWs = safeIsFile(path.join(ws, ...installRel.split('/')));
-      artifacts.push({
-        kind: 'font_patch',
-        patch_rel: installRel,
-        install_rel: installRel,
-        action: existsInWs ? 'replace' : 'add',
-        sha256: sha256Hex(buf),
-        bytes: buf.length,
-      });
-      existingInstalls.add(installRel.toLowerCase());
+      stagePatchArtifact(installRel, fs.readFileSync(srcAbs), 'font_patch', existsInWs ? 'replace' : 'add');
     }
   }
 

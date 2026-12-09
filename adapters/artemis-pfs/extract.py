@@ -110,13 +110,24 @@ def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
             except OSError:
                 pass
 
-    return {
+    archive_font_map: Dict[str, str] = {}
+    for arc in archives:
+        for entry in arc.entries:
+            low = entry.name.lower()
+            if low.endswith((".ttf", ".otf", ".ttc")):
+                archive_font_map[low] = entry.name
+    archive_fonts = [archive_font_map[k] for k in sorted(archive_font_map.keys())][:32]
+
+    result: Dict[str, object] = {
         "archives": len(archives),
         "ast_files": len(assets),
         "total": len(rows),
         "scenario": scenario_count,
         "ui": ui_count,
     }
+    if archive_fonts:
+        result["archive_fonts"] = archive_fonts
+    return result
 
 
 def main(argv: List[str]) -> int:

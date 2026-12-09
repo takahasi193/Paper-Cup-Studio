@@ -9,11 +9,10 @@
  *   3) repo:      <PaperCup>/skills/ (or PAPERCUP_REPO_SKILLS_DIR)
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isSymlinkPath, readJsonObjectSafe, realpathSafe, resolveHomeDir, safeIsDir, safeIsFile, sha256Hex } from './fs-safe.js';
 
 export const SKILL_SCHEMA_VERSION = 1;
 
@@ -37,23 +36,11 @@ export const SKILL_MD_DIGEST_FIELD = 'skill-sha256';
 export const SKILL_POINTER_FIELD = 'skill';
 
 export const FORBIDDEN_EXPORT_ENGINE_KEYS = new Set([
-  'direct_root',
-  'source_sample',
-  'source-sample',
-  'source_sha256',
-  'source-sha256',
-  'workspace',
-  'game_dir',
-  'local_path',
+  'direct_root', 'source_sample', 'source-sample', 'source_sha256', 'source-sha256', 'workspace', 'game_dir', 'local_path',
 ]);
 
 export const FORBIDDEN_EXPORT_FRONTMATTER_KEYS = new Set([
-  'source-sample',
-  'source-sha256',
-  'direct-root',
-  'workspace',
-  'game-dir',
-  'local-path',
+  'source-sample', 'source-sha256', 'direct-root', 'workspace', 'game-dir', 'local-path',
 ]);
 
 const ENGINE_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -76,20 +63,8 @@ const MACHINE_PATH_PATTERNS: Array<{ label: string; re: RegExp }> = [
 ];
 
 const INTERNAL_OR_BACKUP_TOP_DIRS = new Set([
-  '.papercup',
-  '.git',
-  '.hg',
-  '.svn',
-  'work',
-  'build',
-  'results',
-  'release',
-  'patch',
-  'classify-src',
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  'venv',
+  '.papercup', '.git', '.hg', '.svn', 'work', 'build', 'results', 'release',
+  'patch', 'classify-src', 'node_modules', '__pycache__', '.venv', 'venv',
 ]);
 const BACKUP_DIR_SEGMENTS = new Set(['backup', 'backups', '.papercup_backup', 'papercup_backup']);
 
@@ -169,29 +144,6 @@ export interface ExportSanitizedSkillResult {
 
 export class SkillRegistryError extends Error {}
 
-function isSymlinkSafe(targetPath: string): boolean {
-  try {
-    return fs.lstatSync(targetPath).isSymbolicLink();
-  } catch {
-    return false;
-  }
-}
-
-function realpathSafe(targetPath: string): string {
-  try {
-    return fs.realpathSync.native(targetPath);
-  } catch {
-    return path.resolve(targetPath);
-  }
-}
-
-function defaultHomeDir(): string {
-  const override = (process.env.PAPERCUP_HOME || '').trim();
-  if (override) return path.resolve(override);
-  const home = (process.env.USERPROFILE || process.env.HOME || os.homedir()).trim();
-  return path.join(home, '.papercup');
-}
-
 export function isSafeSkillName(name: string): boolean {
   const trimmed = name.trim();
   return Boolean(trimmed && trimmed.length <= 64 && ENGINE_NAME_RE.test(trimmed));
@@ -212,12 +164,11 @@ export function deriveEngineFromSkillName(skillName: string): string {
  */
 export function hashSkillTextContent(content: string | Buffer): string {
   const text = Buffer.isBuffer(content) ? content.toString('utf8') : content;
-  const normalized = text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex');
+  return sha256Hex(text.replace(/\r\n/g, '\n').replace(/\r/g, '\n'));
 }
 
 export function hashSkillFile(filePath: string, maxBytes = MAX_SKILL_SCRIPT_BYTES): string {
-  if (isSymlinkSafe(filePath) || !fs.existsSync(filePath)) {
+  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) {
     throw new SkillRegistryError(`技能文件不存在或是符号链接：${filePath}`);
   }
   const st = fs.statSync(filePath);
@@ -262,15 +213,7 @@ export function resolveRepoSkillsDir(override?: string | null): string | null {
     path.resolve(process.cwd(), '..', 'skills'),
   ];
   for (const cand of candidates) {
-    if (!isSymlinkSafe(cand) && fs.existsSync(cand)) {
-      try {
-        if (fs.statSync(cand).isDirectory()) {
-          return realpathSafe(cand);
-        }
-      } catch {
-        // ignore unreadable candidate
-      }
-    }
+    if (safeIsDir(cand)) return realpathSafe(cand);
   }
   return null;
 }
@@ -293,7 +236,7 @@ export function resolveSkillTierRoots(
     if (typeof options.globalSkillsDir === 'string' && options.globalSkillsDir.trim()) {
       roots.push({ tier: 'global', dir: path.resolve(options.globalSkillsDir.trim()) });
     } else {
-      const homeDir = options.homeDir === undefined ? defaultHomeDir() : options.homeDir;
+      const homeDir = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
       if (homeDir && homeDir.trim()) {
         roots.push({ tier: 'global', dir: path.join(path.resolve(homeDir.trim()), 'skills') });
       }
@@ -308,27 +251,17 @@ export function resolveSkillTierRoots(
   return roots;
 }
 
-export function collectSkillRootPaths(
-  workspace?: string | null,
-  options: SkillDiscoveryOptions = {}
-): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const { dir } of resolveSkillTierRoots(workspace, options)) {
-    if (isSymlinkSafe(dir) || !fs.existsSync(dir)) continue;
-    try {
-      if (!fs.statSync(dir).isDirectory()) continue;
-      const real = realpathSafe(dir);
-      const key = process.platform === 'win32' ? real.toLowerCase() : real;
-      if (!seen.has(key)) {
-        seen.add(key);
-        out.push(real);
-      }
-    } catch {
-      // ignore unreadable dir
-    }
+function listSortedSubdirs(dir: string): string[] {
+  if (!safeIsDir(dir)) return [];
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
   }
-  return out;
 }
 
 /**
@@ -343,26 +276,10 @@ export function collectDeduplicatedSkillDirs(
   const out: string[] = [];
   const seenNames = new Set<string>();
   for (const { dir } of resolveSkillTierRoots(workspace, options)) {
-    if (isSymlinkSafe(dir) || !fs.existsSync(dir)) continue;
-    let entries: fs.Dirent[];
-    try {
-      if (!fs.statSync(dir).isDirectory()) continue;
-      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    } catch {
-      continue;
-    }
-    for (const ent of entries) {
-      if (ent.name.startsWith('.') || !ent.isDirectory()) continue;
-      const full = path.join(dir, ent.name);
-      if (isSymlinkSafe(full)) continue;
-      const mdPath = path.join(full, 'SKILL.md');
-      if (isSymlinkSafe(mdPath) || !fs.existsSync(mdPath)) continue;
-      try {
-        if (!fs.statSync(mdPath).isFile()) continue;
-      } catch {
-        continue;
-      }
-      const key = ent.name.toLowerCase();
+    for (const name of listSortedSubdirs(dir)) {
+      const full = path.join(dir, name);
+      if (isSymlinkPath(full) || !safeIsFile(path.join(full, 'SKILL.md'))) continue;
+      const key = name.toLowerCase();
       if (seenNames.has(key)) continue;
       seenNames.add(key);
       out.push(realpathSafe(full));
@@ -401,12 +318,12 @@ export function assertSkillScriptVerified(
     throw new SkillRegistryError(`技能目录名不合法，拒绝执行：${skillDir}`);
   }
 
-  let engineJson = readSkillEngineJsonFile(path.join(skillDir, 'engine.json'));
+  let engineJson = readJsonObjectSafe<Record<string, unknown>>(path.join(skillDir, 'engine.json'), MAX_SKILL_JSON_BYTES);
   if (!engineJson && matchedRoot.tier === 'global') {
-    const homeDir = options.homeDir === undefined ? defaultHomeDir() : options.homeDir;
+    const homeDir = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
     const engineName = deriveEngineFromSkillName(skillName);
     if (homeDir && isSafeSkillName(engineName)) {
-      engineJson = readSkillEngineJsonFile(path.join(path.resolve(homeDir), 'engines', engineName, 'engine.json'));
+      engineJson = readJsonObjectSafe<Record<string, unknown>>(path.join(path.resolve(homeDir), 'engines', engineName, 'engine.json'), MAX_SKILL_JSON_BYTES);
     }
   }
   if (!engineJson) {
@@ -439,50 +356,21 @@ export function assertSkillScriptVerified(
   }
 }
 
-function readSkillEngineJsonFile(filePath: string): Record<string, unknown> | null {
-  try {
-    if (isSymlinkSafe(filePath) || !fs.existsSync(filePath)) return null;
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_SKILL_JSON_BYTES) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    return parsed as Record<string, unknown>;
-  } catch {
-    return null;
-  }
-}
-
 function readSkillPackageAtDir(dir: string, tier: SkillTier): SkillPackageRecord | null {
-  if (isSymlinkSafe(dir) || !fs.existsSync(dir)) return null;
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(dir);
-  } catch {
-    return null;
-  }
-  if (!st.isDirectory()) return null;
-
+  if (!safeIsDir(dir)) return null;
   const skillName = path.basename(dir);
   if (!isSafeSkillName(skillName)) return null;
 
   const skillMdPath = path.join(dir, 'SKILL.md');
-  if (isSymlinkSafe(skillMdPath) || !fs.existsSync(skillMdPath)) return null;
-  try {
-    if (!fs.statSync(skillMdPath).isFile()) return null;
-  } catch {
-    return null;
-  }
+  if (!safeIsFile(skillMdPath)) return null;
 
   const candidateEngineJsonPath = path.join(dir, 'engine.json');
-  const hasEngineJson = !isSymlinkSafe(candidateEngineJsonPath) && fs.existsSync(candidateEngineJsonPath);
-  const engineJson = hasEngineJson ? readSkillEngineJsonFile(candidateEngineJsonPath) : null;
+  const hasEngineJson = !isSymlinkPath(candidateEngineJsonPath) && fs.existsSync(candidateEngineJsonPath);
+  const engineJson = hasEngineJson ? readJsonObjectSafe<Record<string, unknown>>(candidateEngineJsonPath, MAX_SKILL_JSON_BYTES) : null;
 
   // Global and repo tiers are self-contained packages requiring engine.json.
   // Workspace tier may still have legacy split engine.json in project harness.
-  if (tier !== 'workspace' && !hasEngineJson) {
-    return null;
-  }
+  if (tier !== 'workspace' && !hasEngineJson) return null;
 
   const rawEngine = typeof engineJson?.name === 'string' ? engineJson.name.trim().toLowerCase() : '';
   const engine = rawEngine && isSafeSkillName(rawEngine) ? rawEngine : deriveEngineFromSkillName(skillName);
@@ -490,13 +378,8 @@ function readSkillPackageAtDir(dir: string, tier: SkillTier): SkillPackageRecord
   const scripts: Partial<Record<SkillRuntimeScript, string>> = {};
   for (const script of SKILL_RUNTIME_SCRIPTS) {
     const p = path.join(dir, script);
-    if (fs.existsSync(p)) {
-      scripts[script] = p;
-    }
+    if (fs.existsSync(p)) scripts[script] = p;
   }
-
-  const fixturePath = path.join(dir, 'test_fixture.py');
-  const hasTestFixture = !isSymlinkSafe(fixturePath) && fs.existsSync(fixturePath);
 
   return {
     skillName,
@@ -507,7 +390,7 @@ function readSkillPackageAtDir(dir: string, tier: SkillTier): SkillPackageRecord
     skillMdPath,
     engineJson,
     scripts,
-    hasTestFixture,
+    hasTestFixture: safeIsFile(path.join(dir, 'test_fixture.py')),
   };
 }
 
@@ -520,17 +403,8 @@ export function discoverAllTierSkillPackages(
 ): SkillPackageRecord[] {
   const results: SkillPackageRecord[] = [];
   for (const { tier, dir } of resolveSkillTierRoots(workspace, options)) {
-    if (isSymlinkSafe(dir) || !fs.existsSync(dir)) continue;
-    let entries: fs.Dirent[];
-    try {
-      if (!fs.statSync(dir).isDirectory()) continue;
-      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    } catch {
-      continue;
-    }
-    for (const ent of entries) {
-      if (ent.name.startsWith('.') || !ent.isDirectory()) continue;
-      const pkg = readSkillPackageAtDir(path.join(dir, ent.name), tier);
+    for (const name of listSortedSubdirs(dir)) {
+      const pkg = readSkillPackageAtDir(path.join(dir, name), tier);
       if (pkg) results.push(pkg);
     }
   }
@@ -604,7 +478,7 @@ export function verifySkillPackageIntegrity(
   const verifiedFiles: Record<string, string> = {};
   const requireAllPresent = options.requireAllPresentScriptsHashed ?? true;
 
-  if (isSymlinkSafe(pkg.directory)) {
+  if (isSymlinkPath(pkg.directory)) {
     return { ok: false, errors: [`技能目录是符号链接：${pkg.directory}`], verifiedFiles };
   }
 
@@ -882,20 +756,14 @@ export function resolveDynamicDirectRoot(
       : [];
 
   if (targetFiles.length > 0) {
-    for (const rel of targetFiles) {
-      const candidate = path.join(ws, rel);
-      if (!isSymlinkSafe(candidate) && fs.existsSync(candidate)) {
-        return '.';
-      }
+    if (targetFiles.some((rel) => !isSymlinkPath(path.join(ws, rel)) && fs.existsSync(path.join(ws, rel)))) {
+      return '.';
     }
     try {
       for (const ent of fs.readdirSync(ws, { withFileTypes: true })) {
         if (!ent.isDirectory() || ent.name.startsWith('.') || isInternalOrBackupRel(ent.name)) continue;
-        for (const rel of targetFiles) {
-          const candidate = path.join(ws, ent.name, rel);
-          if (!isSymlinkSafe(candidate) && fs.existsSync(candidate)) {
-            return ent.name;
-          }
+        if (targetFiles.some((rel) => !isSymlinkPath(path.join(ws, ent.name, rel)) && fs.existsSync(path.join(ws, ent.name, rel)))) {
+          return ent.name;
         }
       }
     } catch {
@@ -958,14 +826,22 @@ export function bindSkillToWorkspace(
 
 /* ========================= Sanitization & PR-Ready Export ========================= */
 
-function assertCleanExportContent(label: string, text: string): void {
-  if (containsSecretMaterial(text)) {
-    throw new SkillRegistryError(`${label} 包含疑似凭据或密钥，拒绝导出`);
-  }
+function collectExportContentViolations(label: string, text: string, checkDraft = false): string[] {
+  const issues: string[] = [];
+  if (containsSecretMaterial(text)) issues.push(`${label} 包含疑似凭据或密钥，拒绝导出`);
   const localPath = findForbiddenLocalPath(text);
   if (localPath) {
-    throw new SkillRegistryError(`${label} 包含本机绝对路径（${localPath.label}: ${localPath.match}），请先泛化为相对路径后再导出`);
+    issues.push(`${label} 包含本机绝对路径（${localPath.label}: ${localPath.match}），请先泛化为相对路径后再导出`);
   }
+  if (checkDraft && text.includes('PAPERCUP_DRAFT')) {
+    issues.push(`${label} 包含 PAPERCUP_DRAFT 草稿标记，不能导出`);
+  }
+  return issues;
+}
+
+function assertCleanExportContent(label: string, text: string): void {
+  const [first] = collectExportContentViolations(label, text, false);
+  if (first) throw new SkillRegistryError(first);
 }
 
 const MAX_AUDIT_FILES = 2048;
@@ -978,24 +854,16 @@ const MAX_AUDIT_TEXT_BYTES = 4 * 1024 * 1024;
  */
 export function auditExportDirectorySafety(dirPath: string): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (!dirPath || !dirPath.trim()) {
-    return { ok: false, errors: ['导出目录路径为空'] };
-  }
-  if (isSymlinkSafe(dirPath)) {
-    return { ok: false, errors: [`导出目录不能是符号链接：${dirPath}`] };
-  }
-  if (!fs.existsSync(dirPath)) {
-    return { ok: false, errors: [`导出目录不存在：${dirPath}`] };
-  }
+  if (!dirPath || !dirPath.trim()) return { ok: false, errors: ['导出目录路径为空'] };
+  if (isSymlinkPath(dirPath)) return { ok: false, errors: [`导出目录不能是符号链接：${dirPath}`] };
+  if (!fs.existsSync(dirPath)) return { ok: false, errors: [`导出目录不存在：${dirPath}`] };
   let rootSt: fs.Stats;
   try {
     rootSt = fs.statSync(dirPath);
   } catch (err) {
     return { ok: false, errors: [`无法读取导出目录：${(err as Error).message}`] };
   }
-  if (!rootSt.isDirectory()) {
-    return { ok: false, errors: [`导出路径不是目录：${dirPath}`] };
-  }
+  if (!rootSt.isDirectory()) return { ok: false, errors: [`导出路径不是目录：${dirPath}`] };
 
   const rootReal = realpathSafe(dirPath);
   let fileCount = 0;
@@ -1011,7 +879,7 @@ export function auditExportDirectorySafety(dirPath: string): { ok: boolean; erro
     for (const ent of entries) {
       const full = path.join(curDir, ent.name);
       const rel = path.relative(rootReal, full).replace(/\\/g, '/') || ent.name;
-      if (isSymlinkSafe(full)) {
+      if (isSymlinkPath(full)) {
         errors.push(`发现符号链接，拒绝导出：${rel}`);
         continue;
       }
@@ -1027,45 +895,26 @@ export function auditExportDirectorySafety(dirPath: string): { ok: boolean; erro
         errors.push(`发现非普通文件条目，拒绝导出：${rel}`);
         continue;
       }
-      fileCount += 1;
-      if (fileCount > MAX_AUDIT_FILES) {
+      if (++fileCount > MAX_AUDIT_FILES) {
         errors.push(`导出文件数量超过上限（${MAX_AUDIT_FILES}）`);
         return;
       }
-      let st: fs.Stats;
+      let buf: Buffer;
       try {
-        st = fs.statSync(full);
+        const st = fs.statSync(full);
+        if (st.size <= 0 || st.size > MAX_AUDIT_TEXT_BYTES) continue;
+        buf = fs.readFileSync(full);
       } catch (err) {
         errors.push(`无法读取文件 ${rel}：${(err as Error).message}`);
         continue;
       }
-      if (st.size <= 0 || st.size > MAX_AUDIT_TEXT_BYTES) continue;
-      let buf: Buffer;
-      try {
-        buf = fs.readFileSync(full);
-      } catch (err) {
-        errors.push(`无法读取文件内容 ${rel}：${(err as Error).message}`);
-        continue;
-      }
       if (buf.includes(0x00)) continue;
-      const text = buf.toString('utf8');
-      if (containsSecretMaterial(text)) {
-        errors.push(`${rel} 包含疑似凭据或密钥，拒绝导出`);
-      }
-      const localPath = findForbiddenLocalPath(text);
-      if (localPath) {
-        errors.push(`${rel} 包含本机绝对路径（${localPath.label}: ${localPath.match}），请先泛化为相对路径后再导出`);
-      }
-      if (text.includes('PAPERCUP_DRAFT')) {
-        errors.push(`${rel} 包含 PAPERCUP_DRAFT 草稿标记，不能导出`);
-      }
+      errors.push(...collectExportContentViolations(rel, buf.toString('utf8'), true));
     }
   };
 
   walk(rootReal);
-  if (fileCount === 0 && errors.length === 0) {
-    errors.push(`导出目录为空：${dirPath}`);
-  }
+  if (fileCount === 0 && errors.length === 0) errors.push(`导出目录为空：${dirPath}`);
   return { ok: errors.length === 0, errors };
 }
 
@@ -1200,21 +1049,20 @@ export function exportSanitizedSkillPackage(
   options: ExportSanitizedSkillOptions
 ): ExportSanitizedSkillResult {
   const sourceDir = path.resolve(options.sourceSkillDir);
-  if (isSymlinkSafe(sourceDir) || !fs.existsSync(sourceDir) || !fs.statSync(sourceDir).isDirectory()) {
+  if (!safeIsDir(sourceDir)) {
     throw new SkillRegistryError(`源技能目录不存在或是符号链接：${sourceDir}`);
   }
 
   const sourceMdPath = path.join(sourceDir, 'SKILL.md');
-  if (isSymlinkSafe(sourceMdPath) || !fs.existsSync(sourceMdPath) || !fs.statSync(sourceMdPath).isFile()) {
+  if (!safeIsFile(sourceMdPath)) {
     throw new SkillRegistryError(`源技能缺少 SKILL.md：${sourceMdPath}`);
   }
 
-  const rawMd = fs.readFileSync(sourceMdPath, 'utf8');
-  const { markdown: cleanMd, strippedFields: mdStripped } = sanitizeSkillMarkdownForExport(rawMd);
+  const { markdown: cleanMd, strippedFields: mdStripped } = sanitizeSkillMarkdownForExport(fs.readFileSync(sourceMdPath, 'utf8'));
   const skillSha256 = hashSkillTextContent(cleanMd);
 
   const sourceEngineJson =
-    options.engineJson ?? readSkillEngineJsonFile(path.join(sourceDir, 'engine.json'));
+    options.engineJson ?? readJsonObjectSafe<Record<string, unknown>>(path.join(sourceDir, 'engine.json'), MAX_SKILL_JSON_BYTES);
   if (!sourceEngineJson) {
     throw new SkillRegistryError(`缺少 engine.json 元数据，无法导出自包含技能包：${sourceDir}`);
   }
@@ -1225,17 +1073,11 @@ export function exportSanitizedSkillPackage(
   for (const script of SKILL_RUNTIME_SCRIPTS) {
     const src = path.join(sourceDir, script);
     if (!fs.existsSync(src)) continue;
-    if (isSymlinkSafe(src) || !fs.statSync(src).isFile()) {
-      throw new SkillRegistryError(`脚本是符号链接或非普通文件：${script}`);
-    }
+    if (!safeIsFile(src)) throw new SkillRegistryError(`脚本是符号链接或非普通文件：${script}`);
     const st = fs.statSync(src);
-    if (st.size <= 0 || st.size > MAX_SKILL_SCRIPT_BYTES) {
-      throw new SkillRegistryError(`脚本大小不合法：${script}`);
-    }
+    if (st.size <= 0 || st.size > MAX_SKILL_SCRIPT_BYTES) throw new SkillRegistryError(`脚本大小不合法：${script}`);
     const raw = fs.readFileSync(src, 'utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    if (raw.includes('PAPERCUP_DRAFT')) {
-      throw new SkillRegistryError(`脚本 ${script} 包含 PAPERCUP_DRAFT 标记，不能导出`);
-    }
+    if (raw.includes('PAPERCUP_DRAFT')) throw new SkillRegistryError(`脚本 ${script} 包含 PAPERCUP_DRAFT 标记，不能导出`);
     assertCleanExportContent(script, raw);
     const normalized = raw.endsWith('\n') ? raw : raw + '\n';
     scriptTexts[script] = normalized;
@@ -1245,9 +1087,7 @@ export function exportSanitizedSkillPackage(
   if (options.includeTestFixture !== false) {
     const fixturePath = path.join(sourceDir, 'test_fixture.py');
     if (fs.existsSync(fixturePath)) {
-      if (isSymlinkSafe(fixturePath) || !fs.statSync(fixturePath).isFile()) {
-        throw new SkillRegistryError('test_fixture.py 是符号链接或非普通文件');
-      }
+      if (!safeIsFile(fixturePath)) throw new SkillRegistryError('test_fixture.py 是符号链接或非普通文件');
       const raw = fs.readFileSync(fixturePath, 'utf8').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
       assertCleanExportContent('test_fixture.py', raw);
       scriptTexts['test_fixture.py'] = raw.endsWith('\n') ? raw : raw + '\n';
@@ -1274,31 +1114,16 @@ export function exportSanitizedSkillPackage(
   const strippedFields = [...mdStripped, ...jsonStripped];
 
   if (options.dryRun) {
-    return {
-      status: 'dry-run',
-      skillName,
-      engine,
-      targetDir,
-      files,
-      engineJson: cleanEngineJson,
-      strippedFields,
-      warnings,
-    };
+    return { status: 'dry-run', skillName, engine, targetDir, files, engineJson: cleanEngineJson, strippedFields, warnings };
   }
 
-  if (isSymlinkSafe(targetDir)) {
-    throw new SkillRegistryError(`目标目录不能是符号链接：${targetDir}`);
-  }
-  if (fs.existsSync(targetDir) && !options.overwrite) {
-    const existing = fs.readdirSync(targetDir);
-    if (existing.length > 0) {
-      throw new SkillRegistryError(`目标目录已存在且非空：${targetDir}（设置 overwrite=true 才会覆盖）`);
-    }
+  if (isSymlinkPath(targetDir)) throw new SkillRegistryError(`目标目录不能是符号链接：${targetDir}`);
+  if (fs.existsSync(targetDir) && !options.overwrite && fs.readdirSync(targetDir).length > 0) {
+    throw new SkillRegistryError(`目标目录已存在且非空：${targetDir}（设置 overwrite=true 才会覆盖）`);
   }
 
   fs.mkdirSync(targetDir, { recursive: true });
-  const engineJsonText = JSON.stringify(cleanEngineJson, null, 2) + '\n';
-  fs.writeFileSync(path.join(targetDir, 'engine.json'), engineJsonText, 'utf8');
+  fs.writeFileSync(path.join(targetDir, 'engine.json'), JSON.stringify(cleanEngineJson, null, 2) + '\n', 'utf8');
   fs.writeFileSync(path.join(targetDir, 'SKILL.md'), cleanMd, 'utf8');
 
   // Write present scripts and remove stale optional scripts on overwrite
@@ -1307,19 +1132,10 @@ export function exportSanitizedSkillPackage(
     const content = scriptTexts[script];
     if (content !== undefined) {
       fs.writeFileSync(dest, content, 'utf8');
-    } else if (options.overwrite && fs.existsSync(dest) && !isSymlinkSafe(dest)) {
+    } else if (options.overwrite && fs.existsSync(dest) && !isSymlinkPath(dest)) {
       fs.rmSync(dest, { force: true });
     }
   }
 
-  return {
-    status: 'exported',
-    skillName,
-    engine,
-    targetDir,
-    files,
-    engineJson: cleanEngineJson,
-    strippedFields,
-    warnings,
-  };
+  return { status: 'exported', skillName, engine, targetDir, files, engineJson: cleanEngineJson, strippedFields, warnings };
 }

@@ -40,30 +40,24 @@ export function CopyButton({
   const timerRef = React.useRef<number | null>(null);
   const lastAnnouncementRef = React.useRef('');
 
-  React.useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
-
-  const announce = (ok: boolean) => {
+  const clearTimer = () => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
+      timerRef.current = null;
     }
+  };
+
+  React.useEffect(() => clearTimer, []);
+
+  const announce = (ok: boolean) => {
+    clearTimer();
     let msg = ok ? '已复制' : '复制失败';
-    if (msg === lastAnnouncementRef.current) {
-      msg += '\u00A0';
-    }
+    if (msg === lastAnnouncementRef.current) msg += '\u00A0';
     lastAnnouncementRef.current = msg;
 
     setCopyState(ok ? 'copied' : 'failed');
     setTipText('');
-    requestAnimationFrame(() => {
-      setTipText(msg);
-    });
-
+    requestAnimationFrame(() => setTipText(msg));
     timerRef.current = window.setTimeout(() => {
       setCopyState('idle');
       setTipText('');
@@ -74,20 +68,12 @@ export function CopyButton({
   const handleCopy = async () => {
     const text = getText().trim();
     if (!text) return;
-
     try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-      } else if (!legacyCopyText(text)) {
-        throw new Error('Copy failed');
-      }
+      if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(text);
+      else if (!legacyCopyText(text)) throw new Error('Copy failed');
       announce(true);
     } catch {
-      if (legacyCopyText(text)) {
-        announce(true);
-      } else {
-        announce(false);
-      }
+      announce(legacyCopyText(text));
     }
   };
 

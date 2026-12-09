@@ -48,19 +48,32 @@ export interface CharacterRosterFormCardProps {
   onCancelForm?: (formId: string) => Promise<void>;
 }
 
-const GENDER_OPTIONS: Array<{ value: CharacterGender; label: string }> = [
+const GENDER_OPTIONS: ReadonlyArray<{ value: CharacterGender; label: string }> = [
   { value: 'female', label: '女' },
   { value: 'male', label: '男' },
   { value: 'unknown', label: '未知' },
   { value: 'other', label: '其他' },
 ];
 
-const GENDER_LABEL_MAP: Record<CharacterGender, string> = {
-  female: '女',
-  male: '男',
-  unknown: '未知',
-  other: '其他',
+const GENDER_LABEL_MAP = Object.fromEntries(
+  GENDER_OPTIONS.map((o) => [o.value, o.label])
+) as Record<CharacterGender, string>;
+
+const STATUS_BADGE_MAP: Record<
+  ChatFormRecord['status'],
+  { label: string; className: string; icon?: 'lock' | 'sparkles' }
+> = {
+  submitted: { label: '已锁定', className: 'border-ok/35 bg-ok-soft text-ok', icon: 'lock' },
+  superseded: { label: '已被新表单替代', className: 'border-line-strong bg-well text-ink-3' },
+  cancelled: { label: '已取消', className: 'border-line-strong bg-well text-ink-3' },
+  pending: { label: '待确认', className: 'border-string/35 bg-string-soft text-string-ink', icon: 'sparkles' },
 };
+
+const ROW_INPUT_BASE_CLS =
+  'w-full rounded-xl border bg-sheet px-2.5 py-1.5 text-sm text-ink transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-string';
+const ALIAS_INPUT_CLS =
+  'min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-raised px-2 py-1 text-xs text-ink';
+const JP_FONT_STYLE: React.CSSProperties = { fontFamily: 'var(--font-editorial-jp)' };
 
 function toEditableRows(form: ChatFormRecord): EditableCharacterRow[] {
   return form.items.map((it) => ({
@@ -79,28 +92,33 @@ function toEditableRows(form: ChatFormRecord): EditableCharacterRow[] {
 
 function validateRow(
   row: EditableCharacterRow,
-  allRows: readonly EditableCharacterRow[]
+  sourceCounts: ReadonlyMap<string, number>
 ): { sourceError?: string; targetError?: string } {
   const src = row.sourceName.trim();
   const tgt = row.targetName.trim();
-  let sourceError: string | undefined;
-  let targetError: string | undefined;
-
-  if (!src) {
-    sourceError = '请输入角色原名。';
-  } else if (/[\r\n]/.test(src)) {
-    sourceError = '角色原名不能包含换行符。';
-  } else if (allRows.filter((r) => r.sourceName.trim() === src).length > 1) {
-    sourceError = `角色原名「${src}」重复，请合并或修改。`;
-  }
-
-  if (!tgt) {
-    targetError = '请输入固定中文译名。';
-  } else if (/[\r\n]/.test(tgt)) {
-    targetError = '角色译名不能包含换行符。';
-  }
-
+  const sourceError = !src
+    ? '请输入角色原名。'
+    : /[\r\n]/.test(src)
+      ? '角色原名不能包含换行符。'
+      : (sourceCounts.get(src) ?? 0) > 1
+        ? `角色原名「${src}」重复，请合并或修改。`
+        : undefined;
+  const targetError = !tgt
+    ? '请输入固定中文译名。'
+    : /[\r\n]/.test(tgt)
+      ? '角色译名不能包含换行符。'
+      : undefined;
   return { sourceError, targetError };
+}
+
+function FieldError({ id, message }: { id: string; message?: string }) {
+  if (!message) return null;
+  return (
+    <p id={id} className="mt-1 flex items-center gap-1 text-[11px] text-danger">
+      <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
+      <span>{message}</span>
+    </p>
+  );
 }
 
 export function CharacterRosterFormCard({
@@ -134,30 +152,36 @@ export function CharacterRosterFormCard({
   const customSeqRef = React.useRef(0);
   const lastFormVersionRef = React.useRef(`${form.formId}:${form.updatedAt}:${form.status}`);
 
+  const resetFormState = React.useCallback((nextForm: ChatFormRecord) => {
+    setRows(toEditableRows(nextForm));
+    setExcludedRows([...(nextForm.excludedItems || [])]);
+    setTouchedFields(new Set());
+    setHasAttemptedSubmit(false);
+    setSubmitError(null);
+  }, []);
+
   React.useEffect(() => {
     const ver = `${form.formId}:${form.updatedAt}:${form.status}`;
     if (ver !== lastFormVersionRef.current) {
       lastFormVersionRef.current = ver;
-      setRows(toEditableRows(form));
-      setExcludedRows([...(form.excludedItems || [])]);
-      setTouchedFields(new Set());
-      setHasAttemptedSubmit(false);
-      setSubmitError(null);
-      if (form.status !== 'pending') {
-        setIsReediting(false);
-      }
+      resetFormState(form);
+      if (form.status !== 'pending') setIsReediting(false);
     }
-  }, [form]);
+  }, [form, resetFormState]);
 
   const isEditable = form.status === 'pending' || (form.status === 'submitted' && isReediting);
 
+  const sourceCounts = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of rows) {
+      const s = r.sourceName.trim();
+      if (s) counts.set(s, (counts.get(s) ?? 0) + 1);
+    }
+    return counts;
+  }, [rows]);
+
   const editedCount = React.useMemo(
-    () =>
-      rows.filter(
-        (r) =>
-          r.isCustom ||
-          r.targetName.trim() !== r.defaultTarget.trim()
-      ).length,
+    () => rows.filter((r) => r.isCustom || r.targetName.trim() !== r.defaultTarget.trim()).length,
     [rows]
   );
 
@@ -173,18 +197,22 @@ export function CharacterRosterFormCard({
     );
   }, [rows, normalizedFilter]);
 
+  const registerInputRef = (key: string) => (el: HTMLInputElement | null) => {
+    if (el) inputRefs.current.set(key, el);
+    else inputRefs.current.delete(key);
+  };
+
   const markFieldTouched = (fieldKey: string) => {
-    setTouchedFields((prev) => {
-      if (prev.has(fieldKey)) return prev;
-      const next = new Set(prev);
-      next.add(fieldKey);
-      return next;
-    });
+    setTouchedFields((prev) => (prev.has(fieldKey) ? prev : new Set(prev).add(fieldKey)));
   };
 
   const updateRow = (rowId: string, patch: Partial<EditableCharacterRow>) => {
     setSubmitError(null);
     setRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r)));
+  };
+
+  const updateRowAliases = (rowId: string, updater: (aliases: CharacterAlias[]) => CharacterAlias[]) => {
+    setRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, aliases: updater(r.aliases) } : r)));
   };
 
   const handleAddCustomRow = () => {
@@ -206,33 +234,25 @@ export function CharacterRosterFormCard({
       },
     ]);
     setFilterQuery('');
-    requestAnimationFrame(() => {
-      inputRefs.current.get(`src:${newId}`)?.focus();
-    });
+    requestAnimationFrame(() => inputRefs.current.get(`src:${newId}`)?.focus());
   };
 
   const handleDismissOrRemoveRow = (row: EditableCharacterRow) => {
     setSubmitError(null);
     setRows((prev) => prev.filter((r) => r.id !== row.id));
     setExpandedRowIds((prev) => {
+      if (!prev.has(row.id)) return prev;
       const next = new Set(prev);
       next.delete(row.id);
       return next;
     });
     const src = row.sourceName.trim();
     if (!row.isCustom && src) {
-      setExcludedRows((prev) => {
-        if (prev.some((e) => e.sourceName === src)) return prev;
-        return [
-          ...prev,
-          {
-            sourceName: src,
-            reason: '手动标为非角色项',
-            occurrences: row.occurrences,
-            samples: row.samples,
-          },
-        ];
-      });
+      setExcludedRows((prev) =>
+        prev.some((e) => e.sourceName === src)
+          ? prev
+          : [...prev, { sourceName: src, reason: '手动标为非角色项', occurrences: row.occurrences, samples: row.samples }]
+      );
       setLiveAnnouncement(`已将「${src}」移入非角色排除列表。`);
     }
   };
@@ -261,17 +281,11 @@ export function CharacterRosterFormCard({
       ];
     });
     setLiveAnnouncement(`已将「${item.sourceName}」恢复为出场角色。`);
-    requestAnimationFrame(() => {
-      inputRefs.current.get(`tgt:${restoredId}`)?.focus();
-    });
+    requestAnimationFrame(() => inputRefs.current.get(`tgt:${restoredId}`)?.focus());
   };
 
   const handleResetDefaults = () => {
-    setRows(toEditableRows(form));
-    setExcludedRows([...(form.excludedItems || [])]);
-    setTouchedFields(new Set());
-    setHasAttemptedSubmit(false);
-    setSubmitError(null);
+    resetFormState(form);
     setLiveAnnouncement('已恢复为默认建议译名。');
   };
 
@@ -282,39 +296,6 @@ export function CharacterRosterFormCard({
       else next.add(rowId);
       return next;
     });
-  };
-
-  const handleAddAlias = (rowId: string) => {
-    setRows((prev) =>
-      prev.map((r) =>
-        r.id === rowId ? { ...r, aliases: [...r.aliases, { source: '', target: '' }] } : r
-      )
-    );
-  };
-
-  const handleUpdateAlias = (
-    rowId: string,
-    aliasIndex: number,
-    field: 'source' | 'target',
-    value: string
-  ) => {
-    setRows((prev) =>
-      prev.map((r) => {
-        if (r.id !== rowId) return r;
-        const nextAliases = r.aliases.map((a, idx) =>
-          idx === aliasIndex ? { ...a, [field]: value } : a
-        );
-        return { ...r, aliases: nextAliases };
-      })
-    );
-  };
-
-  const handleRemoveAlias = (rowId: string, aliasIndex: number) => {
-    setRows((prev) =>
-      prev.map((r) =>
-        r.id === rowId ? { ...r, aliases: r.aliases.filter((_, idx) => idx !== aliasIndex) } : r
-      )
-    );
   };
 
   const executeSubmit = async (autoContinue: boolean) => {
@@ -332,13 +313,16 @@ export function CharacterRosterFormCard({
     let firstInvalidKey: string | null = null;
     let firstInvalidMessage = '';
     for (const row of rows) {
-      const v = validateRow(row, rows);
-      if (v.sourceError && !firstInvalidKey) {
+      const v = validateRow(row, sourceCounts);
+      if (v.sourceError) {
         firstInvalidKey = `src:${row.id}`;
         firstInvalidMessage = v.sourceError;
-      } else if (v.targetError && !firstInvalidKey) {
+        break;
+      }
+      if (v.targetError) {
         firstInvalidKey = `tgt:${row.id}`;
         firstInvalidMessage = `${row.sourceName || '角色'}：${v.targetError}`;
+        break;
       }
     }
 
@@ -346,9 +330,7 @@ export function CharacterRosterFormCard({
       setFilterQuery('');
       setSubmitError(firstInvalidMessage);
       setLiveAnnouncement(firstInvalidMessage);
-      requestAnimationFrame(() => {
-        inputRefs.current.get(firstInvalidKey!)?.focus();
-      });
+      requestAnimationFrame(() => inputRefs.current.get(firstInvalidKey!)?.focus());
       return;
     }
 
@@ -391,14 +373,11 @@ export function CharacterRosterFormCard({
 
   const handleFormSubmit = (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    const shouldAutoContinue = defaultAutoContinue && form.status === 'pending' && !isTurnBusy;
-    void executeSubmit(shouldAutoContinue);
+    void executeSubmit(defaultAutoContinue && form.status === 'pending');
   };
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) {
-      e.preventDefault();
-    }
+    if (e.key === 'Enter' && (e.nativeEvent.isComposing || e.keyCode === 229)) e.preventDefault();
   };
 
   const handleCancel = async () => {
@@ -417,28 +396,15 @@ export function CharacterRosterFormCard({
     }
   };
 
-  const statusBadge =
-    form.status === 'submitted' ? (
-      <span className="inline-flex items-center gap-1 rounded-full border border-ok/35 bg-ok-soft px-2 py-0.5 text-[11px] font-medium text-ok">
-        <Lock className="size-3" aria-hidden="true" />
-        <span>已锁定</span>
-      </span>
-    ) : form.status === 'superseded' ? (
-      <span className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-well px-2 py-0.5 text-[11px] font-medium text-ink-3">
-        <span>已被新表单替代</span>
-      </span>
-    ) : form.status === 'cancelled' ? (
-      <span className="inline-flex items-center gap-1 rounded-full border border-line-strong bg-well px-2 py-0.5 text-[11px] font-medium text-ink-3">
-        <span>已取消</span>
-      </span>
-    ) : (
-      <span className="inline-flex items-center gap-1 rounded-full border border-string/35 bg-string-soft px-2 py-0.5 text-[11px] font-medium text-string-ink">
-        <Sparkles className="size-3" aria-hidden="true" />
-        <span>待确认</span>
-      </span>
-    );
+  const badgeCfg = STATUS_BADGE_MAP[form.status] ?? STATUS_BADGE_MAP.pending;
+  const statusBadge = (
+    <span className={cn('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium', badgeCfg.className)}>
+      {badgeCfg.icon === 'lock' && <Lock className="size-3" aria-hidden="true" />}
+      {badgeCfg.icon === 'sparkles' && <Sparkles className="size-3" aria-hidden="true" />}
+      <span>{badgeCfg.label}</span>
+    </span>
+  );
 
-  // Compact read-only view for submitted / superseded / cancelled cards
   if (!isEditable) {
     const lockedItems = form.items;
     const previewLimit = 12;
@@ -483,22 +449,14 @@ export function CharacterRosterFormCard({
                   key={it.id}
                   className="flex items-center justify-between gap-2 rounded-xl border border-line bg-sheet/80 px-2.5 py-1.5 text-xs"
                 >
-                  <span
-                    className="min-w-0 truncate text-ink-2"
-                    style={{ fontFamily: 'var(--font-editorial-jp)' }}
-                    title={it.sourceName}
-                  >
+                  <span className="min-w-0 truncate text-ink-2" style={JP_FONT_STYLE} title={it.sourceName}>
                     {it.sourceName}
                   </span>
-                  <span className="shrink-0 text-ink-3" aria-hidden="true">
-                    →
-                  </span>
+                  <span className="shrink-0 text-ink-3" aria-hidden="true">→</span>
                   <span className="min-w-0 truncate font-medium text-ink" title={it.targetName}>
                     {it.targetName}
                     {it.gender !== 'unknown' && (
-                      <span className="ml-1 text-[10px] font-normal text-ink-3">
-                        ({GENDER_LABEL_MAP[it.gender]})
-                      </span>
+                      <span className="ml-1 text-[10px] font-normal text-ink-3">({GENDER_LABEL_MAP[it.gender]})</span>
                     )}
                   </span>
                 </div>
@@ -510,9 +468,7 @@ export function CharacterRosterFormCard({
                 onClick={() => setShowAllLocked((v) => !v)}
                 className="mt-2.5 text-xs font-medium text-string-ink hover:underline cursor-pointer"
               >
-                {showAllLocked
-                  ? '收起部分角色'
-                  : `展开全部 ${lockedItems.length} 位已锁定角色`}
+                {showAllLocked ? '收起部分角色' : `展开全部 ${lockedItems.length} 位已锁定角色`}
               </button>
             )}
           </div>
@@ -530,7 +486,6 @@ export function CharacterRosterFormCard({
         {liveAnnouncement}
       </div>
 
-      {/* Card Header */}
       <div className="border-b border-line bg-sheet/70 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
@@ -543,37 +498,31 @@ export function CharacterRosterFormCard({
           <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
             <span>共 {rows.length} 位角色</span>
             {editedCount > 0 && (
-              <span className="rounded-full bg-string-soft px-2 py-0.5 font-medium text-string-ink">
-                已修改 {editedCount} 项
-              </span>
-            )}
-            {editedCount > 0 && (
-              <button
-                type="button"
-                onClick={handleResetDefaults}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:bg-well hover:text-ink cursor-pointer"
-              >
-                <RotateCcw className="size-3" aria-hidden="true" />
-                <span>恢复默认</span>
-              </button>
+              <>
+                <span className="rounded-full bg-string-soft px-2 py-0.5 font-medium text-string-ink">
+                  已修改 {editedCount} 项
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetDefaults}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium text-ink-2 transition-colors hover:bg-well hover:text-ink cursor-pointer"
+                >
+                  <RotateCcw className="size-3" aria-hidden="true" />
+                  <span>恢复默认</span>
+                </button>
+              </>
             )}
           </div>
         </div>
-        {form.description && (
-          <p className="mt-1.5 text-xs leading-5 text-ink-2">{form.description}</p>
-        )}
+        {form.description && <p className="mt-1.5 text-xs leading-5 text-ink-2">{form.description}</p>}
 
-        {/* Filter toolbar in semantic <search> landmark (outside <form> so Enter never submits) */}
         {rows.length >= 6 && (
           <search className="mt-2.5">
             <label htmlFor={searchInputId} className="visually-hidden">
               按角色原名、译名或备注筛选
             </label>
             <div className="relative flex items-center">
-              <Search
-                className="pointer-events-none absolute left-2.5 size-3.5 text-ink-3"
-                aria-hidden="true"
-              />
+              <Search className="pointer-events-none absolute left-2.5 size-3.5 text-ink-3" aria-hidden="true" />
               <input
                 id={searchInputId}
                 type="search"
@@ -590,7 +539,6 @@ export function CharacterRosterFormCard({
         )}
       </div>
 
-      {/* Main Editable Form */}
       <form
         method="POST"
         action={`/api/vn/forms/${encodeURIComponent(form.formId)}/submit`}
@@ -600,20 +548,14 @@ export function CharacterRosterFormCard({
       >
         <div className="pc-scroller relative max-h-[26rem] divide-y divide-line overflow-y-auto px-4 py-1">
           {visibleRows.length === 0 ? (
-            <div className="py-6 text-center text-xs text-ink-3">
-              没有匹配「{filterQuery}」的角色。
-            </div>
+            <div className="py-6 text-center text-xs text-ink-3">没有匹配「{filterQuery}」的角色。</div>
           ) : (
             visibleRows.map((row) => {
-              const validation = validateRow(row, rows);
+              const validation = validateRow(row, sourceCounts);
               const srcKey = `src:${row.id}`;
               const tgtKey = `tgt:${row.id}`;
-              const showSrcError = Boolean(
-                validation.sourceError && (hasAttemptedSubmit || touchedFields.has(srcKey))
-              );
-              const showTgtError = Boolean(
-                validation.targetError && (hasAttemptedSubmit || touchedFields.has(tgtKey))
-              );
+              const showSrcError = Boolean(validation.sourceError && (hasAttemptedSubmit || touchedFields.has(srcKey)));
+              const showTgtError = Boolean(validation.targetError && (hasAttemptedSubmit || touchedFields.has(tgtKey)));
               const srcErrorId = `${baseId}-err-src-${row.id}`;
               const tgtErrorId = `${baseId}-err-tgt-${row.id}`;
               const srcInputId = `${baseId}-in-src-${row.id}`;
@@ -622,27 +564,19 @@ export function CharacterRosterFormCard({
               const noteInputId = `${baseId}-note-${row.id}`;
               const isExpanded = expandedRowIds.has(row.id);
               const isEdited = !row.isCustom && row.targetName.trim() !== row.defaultTarget.trim();
-              const hasExtraDetails =
-                row.samples.length > 0 || row.aliases.length > 0 || Boolean(row.note);
+              const hasExtraDetails = row.samples.length > 0 || row.aliases.length > 0 || Boolean(row.note);
 
               return (
                 <div key={row.id} className="py-2.5">
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_auto] sm:items-start">
-                    {/* Source Name Column */}
                     <div className="min-w-0">
                       {row.isCustom ? (
                         <div>
-                          <label
-                            htmlFor={srcInputId}
-                            className="mb-1 block text-[11px] font-medium text-ink-2"
-                          >
+                          <label htmlFor={srcInputId} className="mb-1 block text-[11px] font-medium text-ink-2">
                             角色原名 <span aria-hidden="true">*</span>
                           </label>
                           <input
-                            ref={(el) => {
-                              if (el) inputRefs.current.set(srcKey, el);
-                              else inputRefs.current.delete(srcKey);
-                            }}
+                            ref={registerInputRef(srcKey)}
                             id={srcInputId}
                             name={`source_${row.id}`}
                             type="text"
@@ -658,29 +592,15 @@ export function CharacterRosterFormCard({
                             aria-invalid={showSrcError ? 'true' : 'false'}
                             aria-describedby={showSrcError ? srcErrorId : undefined}
                             className={cn(
-                              'w-full rounded-xl border bg-sheet px-2.5 py-1.5 text-sm text-ink transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-string',
-                              showSrcError
-                                ? 'border-danger bg-danger-soft/45'
-                                : 'border-line-strong hover:border-field'
+                              ROW_INPUT_BASE_CLS,
+                              showSrcError ? 'border-danger bg-danger-soft/45' : 'border-line-strong hover:border-field'
                             )}
                           />
-                          {showSrcError && (
-                            <p
-                              id={srcErrorId}
-                              className="mt-1 flex items-center gap-1 text-[11px] text-danger"
-                            >
-                              <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
-                              <span>{validation.sourceError}</span>
-                            </p>
-                          )}
+                          {showSrcError && <FieldError id={srcErrorId} message={validation.sourceError} />}
                         </div>
                       ) : (
                         <div className="pt-0.5">
-                          <label
-                            htmlFor={tgtInputId}
-                            className="block text-sm font-medium text-ink"
-                            style={{ fontFamily: 'var(--font-editorial-jp)' }}
-                          >
+                          <label htmlFor={tgtInputId} className="block text-sm font-medium text-ink" style={JP_FONT_STYLE}>
                             {row.sourceName}
                           </label>
                           <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-ink-3">
@@ -689,39 +609,26 @@ export function CharacterRosterFormCard({
                               .filter((id) => id !== row.sourceName)
                               .slice(0, 2)
                               .map((id) => (
-                                <span
-                                  key={id}
-                                  className="rounded bg-well px-1.5 py-0.2 font-mono text-[10px] text-ink-2"
-                                >
+                                <span key={id} className="rounded bg-well px-1.5 py-0.2 font-mono text-[10px] text-ink-2">
                                   {id}
                                 </span>
                               ))}
-                            {row.aliases.length > 0 && (
-                              <span className="text-ink-3">· {row.aliases.length} 个别名</span>
-                            )}
+                            {row.aliases.length > 0 && <span className="text-ink-3">· {row.aliases.length} 个别名</span>}
                           </div>
                         </div>
                       )}
                     </div>
 
-                    {/* Editable Target Name Column */}
                     <div className="min-w-0">
                       <label
                         htmlFor={tgtInputId}
-                        className={cn(
-                          'mb-1 block text-[11px] font-medium text-ink-2',
-                          !row.isCustom && 'sm:sr-only'
-                        )}
+                        className={cn('mb-1 block text-[11px] font-medium text-ink-2', !row.isCustom && 'sm:sr-only')}
                       >
-                        {row.sourceName ? `${row.sourceName} 的中文译名` : '中文译名'}{' '}
-                        <span aria-hidden="true">*</span>
+                        {row.sourceName ? `${row.sourceName} 的中文译名` : '中文译名'} <span aria-hidden="true">*</span>
                       </label>
                       <div className="relative flex items-center">
                         <input
-                          ref={(el) => {
-                            if (el) inputRefs.current.set(tgtKey, el);
-                            else inputRefs.current.delete(tgtKey);
-                          }}
+                          ref={registerInputRef(tgtKey)}
                           id={tgtInputId}
                           name={`target_${row.id}`}
                           type="text"
@@ -738,7 +645,7 @@ export function CharacterRosterFormCard({
                           aria-invalid={showTgtError ? 'true' : 'false'}
                           aria-describedby={showTgtError ? tgtErrorId : undefined}
                           className={cn(
-                            'w-full rounded-xl border bg-sheet px-2.5 py-1.5 text-sm text-ink transition-colors focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-string',
+                            ROW_INPUT_BASE_CLS,
                             isEdited && 'pr-11',
                             showTgtError
                               ? 'border-danger bg-danger-soft/45'
@@ -753,18 +660,9 @@ export function CharacterRosterFormCard({
                           </span>
                         )}
                       </div>
-                      {showTgtError && (
-                        <p
-                          id={tgtErrorId}
-                          className="mt-1 flex items-center gap-1 text-[11px] text-danger"
-                        >
-                          <CircleAlert className="size-3 shrink-0" aria-hidden="true" />
-                          <span>{validation.targetError}</span>
-                        </p>
-                      )}
+                      {showTgtError && <FieldError id={tgtErrorId} message={validation.targetError} />}
                     </div>
 
-                    {/* Gender + Details Toggle */}
                     <div className="flex items-center gap-1.5 sm:pt-0.5">
                       <label htmlFor={genderSelectId} className="visually-hidden">
                         {row.sourceName || '角色'} 性别
@@ -773,9 +671,7 @@ export function CharacterRosterFormCard({
                         id={genderSelectId}
                         name={`gender_${row.id}`}
                         value={row.gender}
-                        onChange={(e) =>
-                          updateRow(row.id, { gender: e.target.value as CharacterGender })
-                        }
+                        onChange={(e) => updateRow(row.id, { gender: e.target.value as CharacterGender })}
                         className="rounded-xl border border-line-strong bg-sheet px-2 py-1.5 text-xs text-ink-2 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-string cursor-pointer"
                       >
                         {GENDER_OPTIONS.map((opt) => (
@@ -797,11 +693,7 @@ export function CharacterRosterFormCard({
                             : 'border-transparent text-ink-3 hover:bg-well hover:text-ink-2'
                         )}
                       >
-                        {isExpanded ? (
-                          <ChevronDown className="size-3.5" aria-hidden="true" />
-                        ) : (
-                          <ChevronRight className="size-3.5" aria-hidden="true" />
-                        )}
+                        {isExpanded ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
                         <span className="hidden sm:inline">详情</span>
                       </button>
 
@@ -809,11 +701,7 @@ export function CharacterRosterFormCard({
                         type="button"
                         onClick={() => handleDismissOrRemoveRow(row)}
                         title={row.isCustom ? '移除新增角色' : '标为非角色并排除（不写入术语表）'}
-                        aria-label={
-                          row.isCustom
-                            ? `移除新增角色 ${row.sourceName || ''}`
-                            : `排除非角色项 ${row.sourceName || ''}`
-                        }
+                        aria-label={row.isCustom ? `移除新增角色 ${row.sourceName || ''}` : `排除非角色项 ${row.sourceName || ''}`}
                         className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-danger-soft hover:text-danger cursor-pointer"
                       >
                         <Trash2 className="size-3.5" aria-hidden="true" />
@@ -821,14 +709,10 @@ export function CharacterRosterFormCard({
                     </div>
                   </div>
 
-                  {/* Expanded Row Details: Note, Aliases, Sample Dialogue */}
                   {isExpanded && (
                     <div className="mt-2.5 space-y-2.5 rounded-xl border border-line bg-sheet/75 p-3 text-xs">
                       <div>
-                        <label
-                          htmlFor={noteInputId}
-                          className="mb-1 block text-[11px] font-medium text-ink-2"
-                        >
+                        <label htmlFor={noteInputId} className="mb-1 block text-[11px] font-medium text-ink-2">
                           人设 / 称呼备注（可选）
                         </label>
                         <input
@@ -845,12 +729,10 @@ export function CharacterRosterFormCard({
 
                       <div>
                         <div className="mb-1 flex items-center justify-between">
-                          <span className="text-[11px] font-medium text-ink-2">
-                            姓 / 名 / 昵称固定映射（自动同步术语表）
-                          </span>
+                          <span className="text-[11px] font-medium text-ink-2">姓 / 名 / 昵称固定映射（自动同步术语表）</span>
                           <button
                             type="button"
-                            onClick={() => handleAddAlias(row.id)}
+                            onClick={() => updateRowAliases(row.id, (list) => [...list, { source: '', target: '' }])}
                             className="inline-flex items-center gap-0.5 text-[11px] font-medium text-string-ink hover:underline cursor-pointer"
                           >
                             <Plus className="size-3" aria-hidden="true" />
@@ -858,9 +740,7 @@ export function CharacterRosterFormCard({
                           </button>
                         </div>
                         {row.aliases.length === 0 ? (
-                          <p className="text-[11px] text-ink-3">
-                            暂无别名；如需同时锁定单姓、单名或外号，可点击「添加别名」。
-                          </p>
+                          <p className="text-[11px] text-ink-3">暂无别名；如需同时锁定单姓、单名或外号，可点击「添加别名」。</p>
                         ) : (
                           <div className="space-y-1.5">
                             {row.aliases.map((alias, aIdx) => (
@@ -870,31 +750,33 @@ export function CharacterRosterFormCard({
                                   aria-label="别名原文"
                                   value={alias.source}
                                   onChange={(e) =>
-                                    handleUpdateAlias(row.id, aIdx, 'source', e.target.value)
+                                    updateRowAliases(row.id, (list) =>
+                                      list.map((a, i) => (i === aIdx ? { ...a, source: e.target.value } : a))
+                                    )
                                   }
                                   onKeyDown={handleInputKeyDown}
                                   placeholder="原文简称"
                                   spellCheck={false}
-                                  className="min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-raised px-2 py-1 text-xs text-ink"
+                                  className={ALIAS_INPUT_CLS}
                                 />
-                                <span className="text-ink-3" aria-hidden="true">
-                                  →
-                                </span>
+                                <span className="text-ink-3" aria-hidden="true">→</span>
                                 <input
                                   type="text"
                                   aria-label="别名译文"
                                   value={alias.target}
                                   onChange={(e) =>
-                                    handleUpdateAlias(row.id, aIdx, 'target', e.target.value)
+                                    updateRowAliases(row.id, (list) =>
+                                      list.map((a, i) => (i === aIdx ? { ...a, target: e.target.value } : a))
+                                    )
                                   }
                                   onKeyDown={handleInputKeyDown}
                                   placeholder="固定译文"
                                   spellCheck={false}
-                                  className="min-w-0 flex-1 rounded-lg border border-line-strong bg-surface-raised px-2 py-1 text-xs text-ink"
+                                  className={ALIAS_INPUT_CLS}
                                 />
                                 <button
                                   type="button"
-                                  onClick={() => handleRemoveAlias(row.id, aIdx)}
+                                  onClick={() => updateRowAliases(row.id, (list) => list.filter((_, i) => i !== aIdx))}
                                   aria-label="删除别名"
                                   className="rounded p-1 text-ink-3 hover:bg-danger-soft hover:text-danger cursor-pointer"
                                 >
@@ -911,11 +793,7 @@ export function CharacterRosterFormCard({
                           <div className="mb-1 text-[11px] font-medium text-ink-2">原文台词样本</div>
                           <ul className="space-y-1 text-[11px] text-ink-3">
                             {row.samples.map((s, sIdx) => (
-                              <li
-                                key={sIdx}
-                                className="rounded-lg bg-well/70 px-2 py-1 text-ink-2"
-                                style={{ fontFamily: 'var(--font-editorial-jp)' }}
-                              >
+                              <li key={sIdx} className="rounded-lg bg-well/70 px-2 py-1 text-ink-2" style={JP_FONT_STYLE}>
                                 {s}
                               </li>
                             ))}
@@ -930,7 +808,6 @@ export function CharacterRosterFormCard({
           )}
         </div>
 
-        {/* Excluded Non-Character Candidates */}
         {excludedRows.length > 0 && (
           <div className="border-t border-line bg-sheet/45 px-4 py-2.5 text-xs">
             <button
@@ -940,11 +817,7 @@ export function CharacterRosterFormCard({
               className="flex w-full items-center justify-between text-left text-ink-2 hover:text-ink cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 font-medium">
-                {showExcluded ? (
-                  <ChevronDown className="size-3.5 text-ink-3" aria-hidden="true" />
-                ) : (
-                  <ChevronRight className="size-3.5 text-ink-3" aria-hidden="true" />
-                )}
+                {showExcluded ? <ChevronDown className="size-3.5 text-ink-3" aria-hidden="true" /> : <ChevronRight className="size-3.5 text-ink-3" aria-hidden="true" />}
                 <span>已排除的非角色候选（{excludedRows.length} 项，不写入角色名册与术语表）</span>
               </span>
               <span className="text-[11px] text-ink-3">{showExcluded ? '收起' : '查看/恢复'}</span>
@@ -957,15 +830,10 @@ export function CharacterRosterFormCard({
                     className="flex items-center justify-between gap-2 rounded-xl border border-line bg-surface-raised/80 px-2.5 py-1.5"
                   >
                     <div className="min-w-0 flex-1">
-                      <span
-                        className="font-medium text-ink"
-                        style={{ fontFamily: 'var(--font-editorial-jp)' }}
-                      >
+                      <span className="font-medium text-ink" style={JP_FONT_STYLE}>
                         {ex.sourceName}
                       </span>
-                      {ex.reason && (
-                        <span className="ml-2 text-[11px] text-ink-3">（{ex.reason}）</span>
-                      )}
+                      {ex.reason && <span className="ml-2 text-[11px] text-ink-3">（{ex.reason}）</span>}
                     </div>
                     <button
                       type="button"
@@ -981,7 +849,6 @@ export function CharacterRosterFormCard({
           </div>
         )}
 
-        {/* Footer Actions */}
         <div className="border-t border-line bg-sheet/70 px-4 py-3">
           {submitError && (
             <div
@@ -1056,10 +923,10 @@ export function CharacterRosterFormCard({
                         ? '确认并锁定角色译名'
                         : rows.length === 0
                           ? isTurnBusy
-                            ? '确认无出场角色并保存'
+                            ? '确认无出场角色（回复完后自动翻译）'
                             : '确认无出场角色并开始翻译'
                           : isTurnBusy
-                            ? '保存并锁定译名'
+                            ? '确认译名（回复完后自动翻译）'
                             : '确认译名并开始翻译'}
                 </span>
               </button>

@@ -10,17 +10,77 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { config } from '../config.js';
-import { redactSecrets } from '../security/secrets.js';
 import { scanWorkspace, type ArchiveHit } from './archives.js';
-import { isSymlinkPath, parseTomlSections, pickTomlString, realpathSafe, resolveHomeDir } from './profile.js';
+import {
+  atomicWriteFile,
+  isSymlinkPath,
+  readJsonObjectSafe,
+  realpathSafe,
+  resolveHomeDir,
+  safeIsDir,
+  safeIsFile,
+  sha256Hex,
+} from './fs-safe.js';
+import { parseTomlSections, pickTomlString } from './profile.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
+
+const SECRET_ENV_KEY_RE = /(?:API_KEY|SECRET|ACCESS_TOKEN|AUTH_TOKEN|PASSWORD|BEARER)$/i;
+const SECRET_TOKEN_PATTERNS: readonly RegExp[] = [
+  /\bAIza[0-9A-Za-z_-]{16,}/g,
+  /\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{16,}/g,
+  /\bxai-[A-Za-z0-9_-]{16,}/g,
+  /\bgsk_[A-Za-z0-9_-]{16,}/g,
+  /\bms-[A-Za-z0-9_-]{12,}/g,
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{16,}/g,
+  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+];
+
+function collectKnownSecretValues(extraSecrets?: Iterable<string>): string[] {
+  const values = new Set<string>();
+  if (extraSecrets) {
+    for (const s of extraSecrets) {
+      if (typeof s === 'string' && s.trim().length >= 6) values.add(s.trim());
+    }
+  }
+  for (const [key, val] of Object.entries(process.env)) {
+    if (val && val.trim().length >= 6 && SECRET_ENV_KEY_RE.test(key)) values.add(val.trim());
+  }
+  return Array.from(values).sort((a, b) => b.length - a.length);
+}
+
+function redactSecrets(text: string, knownSecrets?: Iterable<string>): string {
+  if (!text) return text;
+  let out = text;
+  for (const secret of collectKnownSecretValues(knownSecrets)) {
+    if (secret && out.includes(secret)) out = out.split(secret).join('[REDACTED]');
+  }
+  for (const pattern of SECRET_TOKEN_PATTERNS) out = out.replace(pattern, '[REDACTED]');
+  return out
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi, 'Bearer [REDACTED]')
+    .replace(
+      /\b((?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*["']?)([^\s"'\r\n,;}{]{6,})(["']?)/gi,
+      (full, prefix, val, suffix) => (val.startsWith('$') || val === '[REDACTED]' ? full : `${prefix}[REDACTED]${suffix}`)
+    );
+}
+
+function isStrictlyInside(rootDir: string, candidatePath: string): boolean {
+  const rel = path.relative(rootDir, candidatePath);
+  return Boolean(rel && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function sortPathsByDepthThenName(rootDir: string, paths: readonly string[]): string[] {
+  const depthOf = (absPath: string): number => {
+    const rel = path.relative(rootDir, absPath);
+    return rel ? rel.split(path.sep).length : 0;
+  };
+  return [...paths].sort((a, b) => depthOf(a) - depthOf(b) || a.localeCompare(b));
+}
 
 export interface CuratedVnTool {
   id: string;
@@ -131,200 +191,96 @@ export interface HostToolingProbeReport {
   optionalProbes?: HostToolProbe[];
 }
 
+const ghTool = (
+  id: string,
+  name: string,
+  repo: string,
+  description: string,
+  tags: string[],
+  extra: Partial<Pick<CuratedVnTool, 'defaultUrl' | 'defaultEntryRel' | 'releaseAssetPattern' | 'sourceOnly'>> = {}
+): CuratedVnTool => ({ id, name, kind: 'downloadable', description, repo, homepage: `https://github.com/${repo}`, ...extra, tags });
+
+const hostProbeTool = (id: string, name: string, description: string, tags: string[]): CuratedVnTool => ({
+  id, name, kind: 'host_probe', description, tags,
+});
+
 export const CURATED_VN_TOOLS: readonly CuratedVnTool[] = Object.freeze([
-  {
-    id: 'garbro-cli',
-    name: 'GARbro CLI / Source',
-    kind: 'downloadable',
-    description: 'Open-source Visual Novel archive/image/audio extraction suite (Siglus, BGI, Artemis, YU-RIS, Majiro, QLIE, etc.).',
-    repo: 'morkt/GARbro',
-    homepage: 'https://github.com/morkt/GARbro',
-    releaseAssetPattern: '(?:GARbro|Console).*\\.zip$',
-    tags: ['archive', 'unpack', 'siglus', 'bgi', 'artemis', 'majiro', 'yuris', 'qlie'],
-  },
-  {
-    id: 'garbro-mod',
-    name: 'GARbro Mod Portable',
-    kind: 'downloadable',
-    description: 'Maintained portable GARbro Mod fork with GARbro.Console.exe & GARbro.GUI.exe for 200+ commercial VN engines (Artemis .pfs, CatSystem2 .int, Siglus, BGI, etc.).',
-    repo: 'crskycode/GARbro',
-    homepage: 'https://github.com/crskycode/GARbro',
-    releaseAssetPattern: 'GARbro.*\\.zip$',
-    tags: ['archive', 'unpack', 'garbro', 'artemis', 'catsystem2', 'siglus', 'bgi', 'majiro', 'yuris', 'qlie'],
-  },
-  {
-    id: 'vntextpatch',
-    name: 'VNTextPatch / VNTranslationTools',
-    kind: 'downloadable',
-    description: 'Visual Novel script extraction and insertion CLI supporting CatSystem2 (.cst), Artemis (.ast/.asb), Siglus, RealLive, BGI/Ethornell, Majiro, YU-RIS, QLIE, AdvHD, and Softpal.',
-    repo: 'arcusmaximus/VNTranslationTools',
-    homepage: 'https://github.com/arcusmaximus/VNTranslationTools',
-    releaseAssetPattern: '(?:VNTranslationTools|VNTextPatch).*\\.zip$',
-    tags: ['script', 'extract', 'insert', 'catsystem2', 'cst', 'artemis', 'ast', 'siglus', 'reallive', 'bgi', 'majiro', 'yuris', 'qlie', 'softpal', 'escude'],
-  },
-  {
-    id: 'dir-a-revn',
-    name: 'Dir-A ReVN',
-    kind: 'downloadable',
-    description: 'C++ Visual Novel unpackers, repackers, script text editors, and VFS hooks (GSD, ISM, PJADV, Valkyria).',
-    repo: 'Dir-A/ReVN',
-    homepage: 'https://github.com/Dir-A/ReVN',
-    releaseAssetPattern: '\\.zip$',
-    tags: ['revn', 'repack', 'vfs', 'hook', 'gsd', 'ism', 'pjadv', 'valkyria'],
-  },
-  {
-    id: 'galgame-reverse',
-    name: 'GalgameReverse',
-    kind: 'downloadable',
-    description: 'Galgame localization & reverse-engineering scripts, hooks, font builders, and engine analyzers (MAJIROv3, AZsystem, krkrz/hxv4).',
-    repo: 'YuriSizuku/GalgameReverse',
-    homepage: 'https://github.com/YuriSizuku/GalgameReverse',
-    sourceOnly: true,
-    tags: ['galgame', 'majiro', 'azsystem', 'krkr', 'krkrz', 'font', 'hook'],
-  },
-  {
-    id: 'chinesize',
-    name: 'regomne/chinesize (VN & CatSystem2 Reference)',
-    kind: 'downloadable',
-    description: 'Open-source Galgame localization patches, Win32 hooks, and archive/script reference implementations (CatSystem2, Siglus, BGI, Majiro, CMVS).',
-    repo: 'regomne/chinesize',
-    homepage: 'https://github.com/regomne/chinesize',
-    sourceOnly: true,
-    tags: ['catsystem2', 'cs2', 'kif', 'cst', 'siglus', 'bgi', 'majiro', 'hook', 'gbk'],
-  },
-  {
-    id: 'rpatool',
-    name: 'rpatool',
-    kind: 'downloadable',
-    description: "Standalone Python CLI to inspect, extract, and rebuild Ren'Py RPA archives (.rpa).",
-    repo: 'Shizmob/rpatool',
-    homepage: 'https://github.com/Shizmob/rpatool',
-    defaultUrl: 'https://raw.githubusercontent.com/Shizmob/rpatool/master/rpatool',
-    defaultEntryRel: 'rpatool',
-    tags: ['renpy', 'rpa', 'unpack', 'repack', 'python'],
-  },
-  {
-    id: 'freemote',
-    name: 'FreeMote (PSB / E-mote)',
-    kind: 'downloadable',
-    description: 'Open-source PSB/MDF/SCN decompiler & compiler (PsbDecompile) for E-mote / KiriKiri PSB scripts.',
-    repo: 'UlyssesWu/FreeMote',
-    homepage: 'https://github.com/UlyssesWu/FreeMote',
-    releaseAssetPattern: '(?:FreeMote|PsbDecompile).*\\.zip$',
-    tags: ['psb', 'scn', 'emote', 'kirikiri', 'script', 'decode'],
-  },
-  {
-    id: 'unrpyc',
-    name: 'unrpyc (Ren\'Py Decompiler)',
-    kind: 'downloadable',
-    description: "Open-source Ren'Py compiled script (.rpyc) decompiler.",
-    repo: 'CensoredUsername/unrpyc',
-    homepage: 'https://github.com/CensoredUsername/unrpyc',
-    releaseAssetPattern: '\\.zip$',
-    sourceOnly: true,
-    tags: ['renpy', 'rpyc', 'decompile', 'script', 'python'],
-  },
-  {
-    id: 'rvpacker-txt-rs',
-    name: 'rvpacker-txt-rs (RPG Maker XP/VX/VX Ace CLI)',
-    kind: 'downloadable',
-    description:
-      'Headless Rust CLI to extract & write back RPG Maker XP (.rxdata), VX (.rvdata), VX Ace (.rvdata2), and RM2k/2k3 Ruby Marshal / binary data into structured `.txt` files.',
-    repo: 'RPG-Maker-Translation-Tools/rvpacker-txt-rs',
-    homepage: 'https://github.com/RPG-Maker-Translation-Tools/rvpacker-txt-rs',
-    releaseAssetPattern: '(?:windows|win64|x86_64.*windows).*\\.(?:zip|exe)$',
-    tags: ['rpgmaker', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 'rxdata', 'rvdata', 'rvdata2', 'extract', 'insert'],
-  },
-  {
-    id: 'alice-tools',
-    name: 'alice-tools (AliceSoft System 4 / AIN / AFA CLI)',
-    kind: 'downloadable',
-    description:
-      'Headless CLI (alice) to inspect, unpack, edit, and rebuild AliceSoft System 3/4 archives (.afa/.ald), compiled scripts (.ain), and data containers (.ex).',
-    repo: 'nunuhara/alice-tools',
-    homepage: 'https://github.com/nunuhara/alice-tools',
-    releaseAssetPattern: 'alice-tools-.*\\.zip$',
-    tags: ['alicesoft', 'system4', 'ain', 'afa', 'ald', 'ex', 'unpack', 'repack', 'script'],
-  },
-  {
-    id: 'sc3tools',
-    name: 'sc3tools (MAGES. / 5pb. SCX / MSB CLI)',
-    kind: 'downloadable',
-    description:
-      'Headless Rust CLI (sc3tools) by Committee of Zero to extract and replace text in MAGES./5pb. visual novel scripts (.scx, .msb).',
-    repo: 'CommitteeOfZero/sc3tools',
-    homepage: 'https://github.com/CommitteeOfZero/sc3tools',
-    releaseAssetPattern: 'sc3tools.*\\.(?:exe|zip)$',
-    tags: ['mages', '5pb', 'sc3', 'scx', 'msb', 'steinsgate', 'extract', 'insert', 'script'],
-  },
-  {
-    id: 'assetripper',
-    name: 'AssetRipper (Unity Read-Only Asset Export Reference)',
-    kind: 'downloadable',
-    description:
-      'Open-source Unity asset extractor for inspecting serialized assets, AssetBundles, TextAssets, and MonoBehaviour layouts (read-only export reference; pair with UnityPy for writeback).',
-    repo: 'AssetRipper/AssetRipper',
-    homepage: 'https://github.com/AssetRipper/AssetRipper',
-    releaseAssetPattern: 'AssetRipper_win_x64\\.zip$',
-    tags: ['unity', 'assetbundle', 'unityfs', 'textasset', 'monobehaviour', 'utage', 'naninovel', 'unpack'],
-  },
-  {
-    id: 'il2cppdumper',
-    name: 'Il2CppDumper (Unity IL2CPP Metadata Recovery)',
-    kind: 'downloadable',
-    description:
-      'Headless Unity IL2CPP dumper (GameAssembly.dll + global-metadata.dat -> dump.cs / DummyDll) for recovering script/MonoBehaviour class schemas without raw full-binary disassembly.',
-    repo: 'Perfare/Il2CppDumper',
-    homepage: 'https://github.com/Perfare/Il2CppDumper',
-    releaseAssetPattern: 'Il2CppDumper-win-v.*\\.zip$',
-    tags: ['unity', 'il2cpp', 'metadata', 'monobehaviour', 'dummydll', 'reverse'],
-  },
-  {
-    id: 'python',
-    name: 'Host Python 3',
-    kind: 'host_probe',
-    description: 'Host Python interpreter used for deterministic VN reverse-engineering, unpack/build_patch adapters, and font patching.',
-    tags: ['runtime', 'python'],
-  },
-  {
-    id: 'fonttools',
-    name: 'Python fontTools',
-    kind: 'host_probe',
-    description: 'Python fontTools library for SFNT/TTF/TTC cmap inspection, glyph transplantation, and private font building.',
-    tags: ['font', 'ttf', 'ttc', 'python'],
-  },
-  {
-    id: 'unitypy',
-    name: 'Python UnityPy',
-    kind: 'host_probe',
-    description: 'Optional Python UnityPy library for headless Unity AssetBundle / resources.assets TextAsset and Font inspection and repacking (pip install UnityPy).',
-    tags: ['unity', 'assetbundle', 'unityfs', 'textasset', 'python'],
-  },
-  {
-    id: 'mingw-x86',
-    name: 'MinGW-w64 x86 (32-bit)',
-    kind: 'host_probe',
-    description: '32-bit MinGW-w64 C toolchain (i686-w64-mingw32-gcc) for compiling x86 Win32 proxy/hook DLLs.',
-    tags: ['compiler', 'mingw', 'x86', 'win32', 'dll'],
-  },
-  {
-    id: 'mingw-x64',
-    name: 'MinGW-w64 x64 (64-bit)',
-    kind: 'host_probe',
-    description: '64-bit MinGW-w64 C toolchain (x86_64-w64-mingw32-gcc) for compiling x64 Win32 proxy/hook DLLs.',
-    tags: ['compiler', 'mingw', 'x64', 'win64', 'dll'],
-  },
+  ghTool('garbro-cli', 'GARbro CLI / Source', 'morkt/GARbro',
+    'Open-source Visual Novel archive/image/audio extraction suite (Siglus, BGI, Artemis, YU-RIS, Majiro, QLIE, etc.).',
+    ['archive', 'unpack', 'siglus', 'bgi', 'artemis', 'majiro', 'yuris', 'qlie'],
+    { releaseAssetPattern: '(?:GARbro|Console).*\\.zip$' }),
+  ghTool('garbro-mod', 'GARbro Mod Portable', 'crskycode/GARbro',
+    'Maintained portable GARbro Mod fork with GARbro.Console.exe & GARbro.GUI.exe for 200+ commercial VN engines (Artemis .pfs, CatSystem2 .int, Siglus, BGI, etc.).',
+    ['archive', 'unpack', 'garbro', 'artemis', 'catsystem2', 'siglus', 'bgi', 'majiro', 'yuris', 'qlie'],
+    { releaseAssetPattern: 'GARbro.*\\.zip$' }),
+  ghTool('vntextpatch', 'VNTextPatch / VNTranslationTools', 'arcusmaximus/VNTranslationTools',
+    'Visual Novel script extraction and insertion CLI supporting CatSystem2 (.cst), Artemis (.ast/.asb), Siglus, RealLive, BGI/Ethornell, Majiro, YU-RIS, QLIE, AdvHD, and Softpal.',
+    ['script', 'extract', 'insert', 'catsystem2', 'cst', 'artemis', 'ast', 'siglus', 'reallive', 'bgi', 'majiro', 'yuris', 'qlie', 'softpal', 'escude'],
+    { releaseAssetPattern: '(?:VNTranslationTools|VNTextPatch).*\\.zip$' }),
+  ghTool('dir-a-revn', 'Dir-A ReVN', 'Dir-A/ReVN',
+    'C++ Visual Novel unpackers, repackers, script text editors, and VFS hooks (GSD, ISM, PJADV, Valkyria).',
+    ['revn', 'repack', 'vfs', 'hook', 'gsd', 'ism', 'pjadv', 'valkyria'],
+    { releaseAssetPattern: '\\.zip$' }),
+  ghTool('galgame-reverse', 'GalgameReverse', 'YuriSizuku/GalgameReverse',
+    'Galgame localization & reverse-engineering scripts, hooks, font builders, and engine analyzers (MAJIROv3, AZsystem, krkrz/hxv4).',
+    ['galgame', 'majiro', 'azsystem', 'krkr', 'krkrz', 'font', 'hook'],
+    { sourceOnly: true }),
+  ghTool('chinesize', 'regomne/chinesize (VN & CatSystem2 Reference)', 'regomne/chinesize',
+    'Open-source Galgame localization patches, Win32 hooks, and archive/script reference implementations (CatSystem2, Siglus, BGI, Majiro, CMVS).',
+    ['catsystem2', 'cs2', 'kif', 'cst', 'siglus', 'bgi', 'majiro', 'hook', 'gbk'],
+    { sourceOnly: true }),
+  ghTool('rpatool', 'rpatool', 'Shizmob/rpatool',
+    "Standalone Python CLI to inspect, extract, and rebuild Ren'Py RPA archives (.rpa).",
+    ['renpy', 'rpa', 'unpack', 'repack', 'python'],
+    { defaultUrl: 'https://raw.githubusercontent.com/Shizmob/rpatool/master/rpatool', defaultEntryRel: 'rpatool' }),
+  ghTool('freemote', 'FreeMote (PSB / E-mote)', 'UlyssesWu/FreeMote',
+    'Open-source PSB/MDF/SCN decompiler & compiler (PsbDecompile) for E-mote / KiriKiri PSB scripts.',
+    ['psb', 'scn', 'emote', 'kirikiri', 'script', 'decode'],
+    { releaseAssetPattern: '(?:FreeMote|PsbDecompile).*\\.zip$' }),
+  ghTool('unrpyc', "unrpyc (Ren'Py Decompiler)", 'CensoredUsername/unrpyc',
+    "Open-source Ren'Py compiled script (.rpyc) decompiler.",
+    ['renpy', 'rpyc', 'decompile', 'script', 'python'],
+    { releaseAssetPattern: '\\.zip$', sourceOnly: true }),
+  ghTool('rvpacker-txt-rs', 'rvpacker-txt-rs (RPG Maker XP/VX/VX Ace CLI)', 'RPG-Maker-Translation-Tools/rvpacker-txt-rs',
+    'Headless Rust CLI to extract & write back RPG Maker XP (.rxdata), VX (.rvdata), VX Ace (.rvdata2), and RM2k/2k3 Ruby Marshal / binary data into structured `.txt` files.',
+    ['rpgmaker', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 'rxdata', 'rvdata', 'rvdata2', 'extract', 'insert'],
+    { releaseAssetPattern: '(?:windows|win64|x86_64.*windows).*\\.(?:zip|exe)$' }),
+  ghTool('alice-tools', 'alice-tools (AliceSoft System 4 / AIN / AFA CLI)', 'nunuhara/alice-tools',
+    'Headless CLI (alice) to inspect, unpack, edit, and rebuild AliceSoft System 3/4 archives (.afa/.ald), compiled scripts (.ain), and data containers (.ex).',
+    ['alicesoft', 'system4', 'ain', 'afa', 'ald', 'ex', 'unpack', 'repack', 'script'],
+    { releaseAssetPattern: 'alice-tools-.*\\.zip$' }),
+  ghTool('sc3tools', 'sc3tools (MAGES. / 5pb. SCX / MSB CLI)', 'CommitteeOfZero/sc3tools',
+    'Headless Rust CLI (sc3tools) by Committee of Zero to extract and replace text in MAGES./5pb. visual novel scripts (.scx, .msb).',
+    ['mages', '5pb', 'sc3', 'scx', 'msb', 'steinsgate', 'extract', 'insert', 'script'],
+    { releaseAssetPattern: 'sc3tools.*\\.(?:exe|zip)$' }),
+  ghTool('assetripper', 'AssetRipper (Unity Read-Only Asset Export Reference)', 'AssetRipper/AssetRipper',
+    'Open-source Unity asset extractor for inspecting serialized assets, AssetBundles, TextAssets, and MonoBehaviour layouts (read-only export reference; pair with UnityPy for writeback).',
+    ['unity', 'assetbundle', 'unityfs', 'textasset', 'monobehaviour', 'utage', 'naninovel', 'unpack'],
+    { releaseAssetPattern: 'AssetRipper_win_x64\\.zip$' }),
+  ghTool('il2cppdumper', 'Il2CppDumper (Unity IL2CPP Metadata Recovery)', 'Perfare/Il2CppDumper',
+    'Headless Unity IL2CPP dumper (GameAssembly.dll + global-metadata.dat -> dump.cs / DummyDll) for recovering script/MonoBehaviour class schemas without raw full-binary disassembly.',
+    ['unity', 'il2cpp', 'metadata', 'monobehaviour', 'dummydll', 'reverse'],
+    { releaseAssetPattern: 'Il2CppDumper-win-v.*\\.zip$' }),
+  hostProbeTool('python', 'Host Python 3',
+    'Host Python interpreter used for deterministic VN reverse-engineering, unpack/build_patch adapters, and font patching.',
+    ['runtime', 'python']),
+  hostProbeTool('fonttools', 'Python fontTools',
+    'Python fontTools library for SFNT/TTF/TTC cmap inspection, glyph transplantation, and private font building.',
+    ['font', 'ttf', 'ttc', 'python']),
+  hostProbeTool('unitypy', 'Python UnityPy',
+    'Optional Python UnityPy library for headless Unity AssetBundle / resources.assets TextAsset and Font inspection and repacking (pip install UnityPy).',
+    ['unity', 'assetbundle', 'unityfs', 'textasset', 'python']),
+  hostProbeTool('mingw-x86', 'MinGW-w64 x86 (32-bit)',
+    '32-bit MinGW-w64 C toolchain (i686-w64-mingw32-gcc) for compiling x86 Win32 proxy/hook DLLs.',
+    ['compiler', 'mingw', 'x86', 'win32', 'dll']),
+  hostProbeTool('mingw-x64', 'MinGW-w64 x64 (64-bit)',
+    '64-bit MinGW-w64 C toolchain (x86_64-w64-mingw32-gcc) for compiling x64 Win32 proxy/hook DLLs.',
+    ['compiler', 'mingw', 'x64', 'win64', 'dll']),
 ]);
 
 export const TOOL_DOWNLOAD_ALLOWED_HOSTS: ReadonlySet<string> = new Set([
-  'github.com',
-  'api.github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  'raw.githubusercontent.com',
-  'codeload.github.com',
-  'pypi.org',
-  'files.pythonhosted.org',
+  'github.com', 'api.github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com',
+  'raw.githubusercontent.com', 'codeload.github.com', 'pypi.org', 'files.pythonhosted.org',
 ]);
 
 const SAFE_TOOL_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -730,13 +686,7 @@ export async function fetchWebDocument(
 }
 
 const VALID_WEB_SEARCH_PROVIDERS: ReadonlySet<WebSearchProvider> = new Set([
-  'auto',
-  'duckduckgo',
-  'bing',
-  'github',
-  'tavily',
-  'brave',
-  'serper',
+  'auto', 'duckduckgo', 'bing', 'github', 'tavily', 'brave', 'serper',
 ]);
 
 type ConcreteSearchProvider = Exclude<WebSearchProvider, 'auto'>;
@@ -756,28 +706,18 @@ function normalizeSearchProvider(raw: unknown): WebSearchProvider | undefined {
 
 function resolveSearchConfigPaths(homeDir?: string | null): string[] {
   if (homeDir === null) return [];
-  if (typeof homeDir === 'string' && homeDir.trim()) {
-    const resolved = path.resolve(homeDir.trim());
-    if (path.basename(resolved).toLowerCase() === '.papercup') {
-      return [path.join(resolved, 'config.toml')];
-    }
-    return [path.join(resolved, '.papercup', 'config.toml'), path.join(resolved, 'config.toml')];
-  }
-  const effectiveHome = resolveHomeDir();
-  if (path.basename(effectiveHome).toLowerCase() === '.papercup') {
-    return [path.join(effectiveHome, 'config.toml')];
-  }
-  return [path.join(effectiveHome, '.papercup', 'config.toml'), path.join(effectiveHome, 'config.toml')];
+  const base = typeof homeDir === 'string' && homeDir.trim() ? path.resolve(homeDir.trim()) : resolveHomeDir();
+  return path.basename(base).toLowerCase() === '.papercup'
+    ? [path.join(base, 'config.toml')]
+    : [path.join(base, '.papercup', 'config.toml'), path.join(base, 'config.toml')];
 }
 
 function readSearchConfig(homeDir?: string | null, explicitProvider?: WebSearchProvider): ResolvedSearchConfig {
   let tomlSearch: Record<string, unknown> | undefined;
   for (const cand of resolveSearchConfigPaths(homeDir)) {
-    if (isSymlinkPath(cand) || !fs.existsSync(cand)) continue;
+    if (!safeIsFile(cand)) continue;
     try {
-      if (!fs.statSync(cand).isFile()) continue;
-      const raw = fs.readFileSync(cand, 'utf8');
-      const section = parseTomlSections(raw).search;
+      const section = parseTomlSections(fs.readFileSync(cand, 'utf8')).search;
       if (section && Object.keys(section).length > 0) {
         tomlSearch = section;
         break;
@@ -1027,6 +967,12 @@ async function fetchSearchHttpText(
   return buffer.toString('utf8');
 }
 
+const HTML_SEARCH_HEADERS: Record<string, string> = {
+  Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PaperCup-WebSearch/1.0',
+};
+const JSON_SEARCH_UA = 'PaperCup-WebSearch/1.0';
+
 async function runSearchProvider(
   provider: ConcreteSearchProvider,
   query: string,
@@ -1037,154 +983,67 @@ async function runSearchProvider(
   secrets: string[],
   signal?: AbortSignal
 ): Promise<WebSearchResultItem[]> {
+  const fetchText = (
+    url: string,
+    headers: Record<string, string>,
+    reqOpts?: { method?: 'GET' | 'POST'; body?: string }
+  ) => fetchSearchHttpText(url, fetchFn, timeoutMs, headers, secrets, signal, reqOpts);
+
   if (provider === 'tavily') {
-    if (!cfg.tavilyApiKey) {
-      throw new Error('Tavily search requires TAVILY_API_KEY or [search].tavily_api_key');
-    }
-    const raw = await fetchSearchHttpText(
+    if (!cfg.tavilyApiKey) throw new Error('Tavily search requires TAVILY_API_KEY or [search].tavily_api_key');
+    const json = JSON.parse(await fetchText(
       'https://api.tavily.com/search',
-      fetchFn,
-      timeoutMs,
-      {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        Authorization: `Bearer ${cfg.tavilyApiKey}`,
-        'User-Agent': 'PaperCup-WebSearch/1.0',
-      },
-      secrets,
-      signal,
-      {
-        method: 'POST',
-        body: JSON.stringify({
-          api_key: cfg.tavilyApiKey,
-          query,
-          max_results: maxResults,
-        }),
-      }
-    );
-    const json = JSON.parse(raw);
-    const rawResults = Array.isArray(json?.results) ? json.results : [];
-    return rawResults.map((r: any) => ({
-      title: String(r?.title || ''),
-      url: String(r?.url || ''),
-      snippet: String(r?.content || r?.snippet || ''),
-      source: 'tavily',
+      { 'Content-Type': 'application/json', Accept: 'application/json', Authorization: `Bearer ${cfg.tavilyApiKey}`, 'User-Agent': JSON_SEARCH_UA },
+      { method: 'POST', body: JSON.stringify({ api_key: cfg.tavilyApiKey, query, max_results: maxResults }) }
+    ));
+    return (Array.isArray(json?.results) ? json.results : []).map((r: any) => ({
+      title: String(r?.title || ''), url: String(r?.url || ''), snippet: String(r?.content || r?.snippet || ''), source: 'tavily',
     }));
   }
-
   if (provider === 'brave') {
-    if (!cfg.braveApiKey) {
-      throw new Error('Brave search requires BRAVE_API_KEY or [search].brave_api_key');
-    }
-    const url = `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
-    const raw = await fetchSearchHttpText(
-      url,
-      fetchFn,
-      timeoutMs,
-      {
-        Accept: 'application/json',
-        'X-Subscription-Token': cfg.braveApiKey,
-        'User-Agent': 'PaperCup-WebSearch/1.0',
-      },
-      secrets,
-      signal
-    );
-    const json = JSON.parse(raw);
-    const rawResults = Array.isArray(json?.web?.results) ? json.web.results : [];
-    return rawResults.map((r: any) => ({
-      title: String(r?.title || ''),
-      url: String(r?.url || ''),
-      snippet: String(r?.description || r?.snippet || ''),
-      source: 'brave',
+    if (!cfg.braveApiKey) throw new Error('Brave search requires BRAVE_API_KEY or [search].brave_api_key');
+    const json = JSON.parse(await fetchText(
+      `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${maxResults}`,
+      { Accept: 'application/json', 'X-Subscription-Token': cfg.braveApiKey, 'User-Agent': JSON_SEARCH_UA }
+    ));
+    return (Array.isArray(json?.web?.results) ? json.web.results : []).map((r: any) => ({
+      title: String(r?.title || ''), url: String(r?.url || ''), snippet: String(r?.description || r?.snippet || ''), source: 'brave',
     }));
   }
-
   if (provider === 'serper') {
-    if (!cfg.serperApiKey) {
-      throw new Error('Serper search requires SERPER_API_KEY or [search].serper_api_key');
-    }
-    const raw = await fetchSearchHttpText(
+    if (!cfg.serperApiKey) throw new Error('Serper search requires SERPER_API_KEY or [search].serper_api_key');
+    const json = JSON.parse(await fetchText(
       'https://google.serper.dev/search',
-      fetchFn,
-      timeoutMs,
-      {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-        'X-API-KEY': cfg.serperApiKey,
-        'User-Agent': 'PaperCup-WebSearch/1.0',
-      },
-      secrets,
-      signal,
-      {
-        method: 'POST',
-        body: JSON.stringify({ q: query, num: maxResults }),
-      }
-    );
-    const json = JSON.parse(raw);
-    const rawResults = Array.isArray(json?.organic) ? json.organic : [];
-    return rawResults.map((r: any) => ({
-      title: String(r?.title || ''),
-      url: String(r?.link || r?.url || ''),
-      snippet: String(r?.snippet || ''),
-      source: 'serper',
+      { 'Content-Type': 'application/json', Accept: 'application/json', 'X-API-KEY': cfg.serperApiKey, 'User-Agent': JSON_SEARCH_UA },
+      { method: 'POST', body: JSON.stringify({ q: query, num: maxResults }) }
+    ));
+    return (Array.isArray(json?.organic) ? json.organic : []).map((r: any) => ({
+      title: String(r?.title || ''), url: String(r?.link || r?.url || ''), snippet: String(r?.snippet || ''), source: 'serper',
     }));
   }
-
   if (provider === 'duckduckgo') {
-    const url = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
-    const html = await fetchSearchHttpText(
-      url,
-      fetchFn,
-      timeoutMs,
-      {
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PaperCup-WebSearch/1.0',
-      },
-      secrets,
-      signal
-    );
-    return parseDuckDuckGoHtmlResults(html);
+    return parseDuckDuckGoHtmlResults(await fetchText(`https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`, HTML_SEARCH_HEADERS));
   }
-
   if (provider === 'bing') {
-    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${maxResults}`;
-    const html = await fetchSearchHttpText(
-      url,
-      fetchFn,
-      timeoutMs,
-      {
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) PaperCup-WebSearch/1.0',
-      },
-      secrets,
-      signal
-    );
-    return parseBingHtmlResults(html);
+    return parseBingHtmlResults(await fetchText(`https://www.bing.com/search?q=${encodeURIComponent(query)}&count=${maxResults}`, HTML_SEARCH_HEADERS));
   }
 
   // github
-  const url = `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&per_page=${Math.min(maxResults, 20)}`;
+  const ghToken = process.env.GITHUB_TOKEN?.trim();
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'PaperCup-WebSearch/1.0',
+    'User-Agent': JSON_SEARCH_UA,
+    ...(ghToken ? { Authorization: `Bearer ${ghToken}` } : {}),
   };
-  const ghToken = process.env.GITHUB_TOKEN?.trim();
-  if (ghToken) {
-    headers.Authorization = `Bearer ${ghToken}`;
-  }
-  const raw = await fetchSearchHttpText(url, fetchFn, timeoutMs, headers, secrets, signal);
-  const json = JSON.parse(raw);
-  const rawItems = Array.isArray(json?.items) ? json.items : [];
-  return rawItems.map((item: any) => {
+  const json = JSON.parse(await fetchText(
+    `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&per_page=${Math.min(maxResults, 20)}`,
+    headers
+  ));
+  return (Array.isArray(json?.items) ? json.items : []).map((item: any) => {
     const stars = typeof item?.stargazers_count === 'number' ? item.stargazers_count : 0;
     const lang = typeof item?.language === 'string' && item.language.trim() ? `, ${item.language.trim()}` : '';
     const desc = typeof item?.description === 'string' && item.description.trim() ? item.description.trim() : 'GitHub repository';
-    return {
-      title: String(item?.full_name || item?.name || ''),
-      url: String(item?.html_url || ''),
-      snippet: `[stars=${stars}${lang}] ${desc}`,
-      source: 'github',
-    };
+    return { title: String(item?.full_name || item?.name || ''), url: String(item?.html_url || ''), snippet: `[stars=${stars}${lang}] ${desc}`, source: 'github' };
   });
 }
 
@@ -1517,62 +1376,47 @@ function registryPathForToolsDir(toolsDir: string): string {
 }
 
 function readToolRegistry(toolsDir: string): ToolRegistry {
-  const regPath = registryPathForToolsDir(toolsDir);
   const empty: ToolRegistry = { schema: 1, updatedAt: new Date(0).toISOString(), tools: {} };
-  if (isSymlinkPath(toolsDir) || isSymlinkPath(regPath) || !fs.existsSync(regPath)) {
+  if (isSymlinkPath(toolsDir)) return empty;
+  const parsed = readJsonObjectSafe<Record<string, unknown>>(registryPathForToolsDir(toolsDir), 4 * 1024 * 1024);
+  if (!parsed || parsed.schema !== 1 || !parsed.tools || typeof parsed.tools !== 'object') {
     return empty;
   }
-  try {
-    const st = fs.statSync(regPath);
-    if (!st.isFile() || st.size > 4 * 1024 * 1024) return empty;
-    const raw = fs.readFileSync(regPath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || parsed.schema !== 1 || !parsed.tools || typeof parsed.tools !== 'object') {
-      return empty;
+  const tools: Record<string, InstalledToolEntry> = {};
+  for (const [id, val] of Object.entries(parsed.tools as Record<string, unknown>)) {
+    if (!SAFE_TOOL_ID_RE.test(id) || id.includes('..')) continue;
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    if (
+      typeof rec.url === 'string' &&
+      typeof rec.sha256 === 'string' &&
+      typeof rec.entryRel === 'string' &&
+      typeof rec.installedAt === 'string' &&
+      typeof rec.bytes === 'number' &&
+      (rec.kind === 'zip' || rec.kind === 'single_file')
+    ) {
+      tools[id] = {
+        toolId: id,
+        url: rec.url,
+        sha256: rec.sha256,
+        bytes: rec.bytes,
+        entryRel: rec.entryRel,
+        installedAt: rec.installedAt,
+        kind: rec.kind,
+      };
     }
-    const tools: Record<string, InstalledToolEntry> = {};
-    for (const [id, val] of Object.entries(parsed.tools as Record<string, unknown>)) {
-      if (!SAFE_TOOL_ID_RE.test(id) || id.includes('..')) continue;
-      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
-      const rec = val as Record<string, unknown>;
-      if (
-        typeof rec.url === 'string' &&
-        typeof rec.sha256 === 'string' &&
-        typeof rec.entryRel === 'string' &&
-        typeof rec.installedAt === 'string' &&
-        typeof rec.bytes === 'number' &&
-        (rec.kind === 'zip' || rec.kind === 'single_file')
-      ) {
-        tools[id] = {
-          toolId: id,
-          url: rec.url,
-          sha256: rec.sha256,
-          bytes: rec.bytes,
-          entryRel: rec.entryRel,
-          installedAt: rec.installedAt,
-          kind: rec.kind,
-        };
-      }
-    }
-    return {
-      schema: 1,
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : empty.updatedAt,
-      tools,
-    };
-  } catch {
-    return empty;
   }
+  return {
+    schema: 1,
+    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : empty.updatedAt,
+    tools,
+  };
 }
 
 function writeToolRegistryAtomic(toolsDir: string, registry: ToolRegistry): void {
-  fs.mkdirSync(toolsDir, { recursive: true });
-  const regPath = registryPathForToolsDir(toolsDir);
-  if (isSymlinkPath(regPath)) {
-    throw new Error(`Refusing to write symlinked tool registry: ${regPath}`);
-  }
-  const tmpPath = path.join(toolsDir, `.registry.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(registry, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, regPath);
+  atomicWriteFile(registryPathForToolsDir(toolsDir), JSON.stringify(registry, null, 2) + '\n', {
+    onSymlink: (p) => new Error(`Refusing to write symlinked tool registry: ${p}`),
+  });
 }
 
 function pickExtractedEntry(files: string[], toolId: string, requestedEntryRel?: string): string {
@@ -1754,7 +1598,7 @@ export async function installToolFromUrl(params: {
     failOnExceed: true,
   });
 
-  const actualSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+  const actualSha256 = sha256Hex(buffer);
   if (params.sha256 && params.sha256.trim()) {
     const expected = params.sha256.trim().toLowerCase();
     if (actualSha256 !== expected) {
@@ -1794,8 +1638,7 @@ export async function installToolFromUrl(params: {
         entryRel = safeBase === '.' || safeBase === '..' ? toolId : safeBase;
       }
       const targetStageFile = path.resolve(stageDir, ...entryRel.split('/'));
-      const stageRel = path.relative(stageDir, targetStageFile);
-      if (!stageRel || stageRel.startsWith('..') || path.isAbsolute(stageRel)) {
+      if (!isStrictlyInside(stageDir, targetStageFile)) {
         throw new Error(`Invalid entryRel outside tool stage directory: ${entryRel}`);
       }
       fs.mkdirSync(path.dirname(targetStageFile), { recursive: true });
@@ -1803,7 +1646,7 @@ export async function installToolFromUrl(params: {
     }
 
     const stagedEntryAbs = path.resolve(stageDir, ...entryRel.split('/'));
-    if (isSymlinkPath(stagedEntryAbs) || !fs.existsSync(stagedEntryAbs) || !fs.statSync(stagedEntryAbs).isFile()) {
+    if (!safeIsFile(stagedEntryAbs)) {
       throw new Error(`Resolved tool entry is not a regular file: ${entryRel}`);
     }
 
@@ -1869,23 +1712,10 @@ export async function installToolFromUrl(params: {
 function resolveValidatedLocation(toolsDir: string, entry: InstalledToolEntry): InstalledToolLocation | null {
   if (!SAFE_TOOL_ID_RE.test(entry.toolId) || entry.toolId.includes('..')) return null;
   const toolDir = path.join(toolsDir, entry.toolId);
-  if (isSymlinkPath(toolsDir) || isSymlinkPath(toolDir) || !fs.existsSync(toolDir)) {
-    return null;
-  }
+  if (isSymlinkPath(toolsDir) || isSymlinkPath(toolDir) || !fs.existsSync(toolDir)) return null;
   const rel = sanitizeRelativeEntryPath(entry.entryRel);
   const entryAbs = path.resolve(toolDir, ...rel.split('/'));
-  const relCheck = path.relative(toolDir, entryAbs);
-  if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-    return null;
-  }
-  if (isSymlinkPath(entryAbs) || !fs.existsSync(entryAbs)) {
-    return null;
-  }
-  try {
-    if (!fs.statSync(entryAbs).isFile()) return null;
-  } catch {
-    return null;
-  }
+  if (!isStrictlyInside(toolDir, entryAbs) || !safeIsFile(entryAbs)) return null;
   return { entry, toolDir, entryAbs };
 }
 
@@ -1899,39 +1729,44 @@ function pickPrimaryUnmanagedExecutable(
   executables: string[],
   regularFiles: string[]
 ): string | null {
-  const pool = executables.length > 0 ? executables : regularFiles;
-  if (pool.length === 0) return null;
-
-  const normDir = dirName.toLowerCase().replace(/[^a-z0-9]/g, '');
-  const depthOf = (absPath: string): number => {
-    const rel = path.relative(subDirReal, absPath);
-    return rel ? rel.split(path.sep).length : 0;
-  };
-  const sortedPool = [...pool].sort((a, b) => {
-    const da = depthOf(a);
-    const db = depthOf(b);
-    return da !== db ? da - db : a.localeCompare(b);
-  });
-
   if (executables.length > 0) {
-    const sortedExecs = [...executables].sort((a, b) => {
-      const da = depthOf(a);
-      const db = depthOf(b);
-      return da !== db ? da - db : a.localeCompare(b);
-    });
+    const sortedExecs = sortPathsByDepthThenName(subDirReal, executables);
+    const normDir = dirName.toLowerCase().replace(/[^a-z0-9]/g, '');
     const exactStem = sortedExecs.find((f) => {
       const stem = path.basename(f, path.extname(f)).toLowerCase();
       return stem === dirName.toLowerCase() || (normDir && stem.replace(/[^a-z0-9]/g, '') === normDir);
     });
-    if (exactStem) return exactStem;
-
-    const firstExe = sortedExecs.find((f) => f.toLowerCase().endsWith('.exe'));
-    if (firstExe) return firstExe;
-
-    return sortedExecs[0];
+    return exactStem ?? sortedExecs.find((f) => f.toLowerCase().endsWith('.exe')) ?? sortedExecs[0];
   }
+  return regularFiles.length > 0 ? sortPathsByDepthThenName(subDirReal, regularFiles)[0] : null;
+}
 
-  return sortedPool[0];
+function buildUnmanagedToolLocation(
+  toolId: string,
+  toolDir: string,
+  entryAbs: string,
+  boundLocal?: boolean
+): InstalledToolLocation | null {
+  try {
+    const st = fs.statSync(entryAbs);
+    return {
+      entry: {
+        toolId,
+        url: '',
+        sha256: 'unmanaged',
+        bytes: st.size,
+        entryRel: path.relative(toolDir, entryAbs).replace(/\\/g, '/'),
+        installedAt: st.mtime.toISOString(),
+        kind: 'single_file',
+      },
+      toolDir,
+      entryAbs,
+      unmanaged: true,
+      ...(boundLocal ? { boundLocal: true } : {}),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export function listUnmanagedToolDirs(homeDir?: string | null): UnmanagedToolLocation[] {
@@ -1961,62 +1796,19 @@ export function listUnmanagedToolDirs(homeDir?: string | null): UnmanagedToolLoc
     const subDir = path.join(toolsReal, ent.name);
     if (isSymlinkPath(subDir)) continue;
     const subDirReal = realpathSafe(subDir);
-    const subRel = path.relative(toolsReal, subDirReal);
-    if (!subRel || subRel.startsWith('..') || path.isAbsolute(subRel)) {
-      continue;
-    }
+    if (!isStrictlyInside(toolsReal, subDirReal)) continue;
 
-    const executables: string[] = [];
-    const regularFiles: string[] = [];
-    let scannedCount = 0;
-
-    const walk = (curDir: string, depth: number): void => {
-      if (scannedCount >= UNMANAGED_SCAN_MAX_FILES || depth > UNMANAGED_SCAN_MAX_DEPTH) {
-        return;
-      }
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(curDir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      entries.sort((a, b) => a.name.localeCompare(b.name));
-      for (const item of entries) {
-        if (scannedCount >= UNMANAGED_SCAN_MAX_FILES) break;
-        if (item.isSymbolicLink()) continue;
-        const full = path.join(curDir, item.name);
-        if (isSymlinkPath(full)) continue;
-        const relCheck = path.relative(subDirReal, full);
-        if (!relCheck || relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-          continue;
-        }
-        if (item.isDirectory()) {
-          if (depth < UNMANAGED_SCAN_MAX_DEPTH) {
-            walk(full, depth + 1);
-          }
-          continue;
-        }
-        if (item.isFile()) {
-          scannedCount += 1;
-          regularFiles.push(full);
-          if (UNMANAGED_EXEC_EXT_RE.test(item.name)) {
-            executables.push(full);
-          }
-        }
-      }
-    };
-
-    walk(subDirReal, 0);
+    const files = walkBoundedFiles(subDirReal, {
+      maxFiles: UNMANAGED_SCAN_MAX_FILES,
+      maxDepth: UNMANAGED_SCAN_MAX_DEPTH,
+      skipNames: new Set(),
+    });
+    const regularFiles = files.map((f) => f.abs);
+    const executables = regularFiles.filter((f) => UNMANAGED_EXEC_EXT_RE.test(path.basename(f)));
     const entryAbs = pickPrimaryUnmanagedExecutable(ent.name, subDirReal, executables, regularFiles);
     if (!entryAbs) continue;
 
-    out.push({
-      toolId: ent.name,
-      toolDir: subDirReal,
-      entryAbs,
-      executables,
-      unmanaged: true,
-    });
+    out.push({ toolId: ent.name, toolDir: subDirReal, entryAbs, executables, unmanaged: true });
   }
 
   return out.sort((a, b) => a.toolId.localeCompare(b.toolId));
@@ -2063,52 +1855,12 @@ export function locateTool(toolId: string, homeDir?: string | null): InstalledTo
 
   const unmanaged = listUnmanagedToolDirs(homeDir).find((u) => u.toolId.toLowerCase() === lowerWanted);
   if (unmanaged) {
-    try {
-      const st = fs.statSync(unmanaged.entryAbs);
-      const entryRel = path.relative(unmanaged.toolDir, unmanaged.entryAbs).replace(/\\/g, '/');
-      return {
-        entry: {
-          toolId: unmanaged.toolId,
-          url: '',
-          sha256: 'unmanaged',
-          bytes: st.size,
-          entryRel,
-          installedAt: st.mtime.toISOString(),
-          kind: 'single_file',
-        },
-        toolDir: unmanaged.toolDir,
-        entryAbs: unmanaged.entryAbs,
-        unmanaged: true,
-      };
-    } catch {
-      return null;
-    }
+    return buildUnmanagedToolLocation(unmanaged.toolId, unmanaged.toolDir, unmanaged.entryAbs);
   }
 
   const bound = resolveBoundToolDirectory(raw, homeDir);
   if (!bound) return null;
-
-  try {
-    const st = fs.statSync(bound.entryAbs);
-    const entryRel = path.relative(bound.dir, bound.entryAbs).replace(/\\/g, '/');
-    return {
-      entry: {
-        toolId: lowerWanted,
-        url: '',
-        sha256: 'unmanaged',
-        bytes: st.size,
-        entryRel,
-        installedAt: st.mtime.toISOString(),
-        kind: 'single_file',
-      },
-      toolDir: bound.dir,
-      entryAbs: bound.entryAbs,
-      unmanaged: true,
-      boundLocal: true,
-    };
-  } catch {
-    return null;
-  }
+  return buildUnmanagedToolLocation(lowerWanted, bound.dir, bound.entryAbs, true);
 }
 
 function tryExecProbe(cmd: string, args: string[], env?: NodeJS.ProcessEnv): { ok: boolean; stdout: string } {
@@ -2234,108 +1986,61 @@ function probeMingwArch(arch: 'x86' | 'x64'): HostToolProbe {
   };
 }
 
-export function probeUnityPyHost(pythonPath?: string): HostToolProbe {
-  const pythonProbe = probePythonHost(pythonPath);
+function probePythonPackage(
+  pythonProbe: HostToolProbe,
+  id: 'fonttools' | 'unitypy',
+  importName: string,
+  pipName: string
+): HostToolProbe {
   if (!pythonProbe.available || !pythonProbe.path) {
-    return {
-      id: 'unitypy',
-      available: false,
-      detail: 'Python unavailable',
-    };
+    return { id, available: false, detail: 'Python unavailable' };
   }
-  const res = tryExecProbe(pythonProbe.path, ['-c', 'import UnityPy; print(getattr(UnityPy, "__version__", "installed"))']);
+  const res = tryExecProbe(pythonProbe.path, [
+    '-c',
+    `import ${importName}; print(getattr(${importName}, "__version__", "installed"))`,
+  ]);
   return res.ok
-    ? {
-        id: 'unitypy',
-        available: true,
-        path: pythonProbe.path,
-        version: res.stdout || 'installed',
-      }
-    : {
-        id: 'unitypy',
-        available: false,
-        path: pythonProbe.path,
-        detail: 'UnityPy package not importable (pip install UnityPy)',
-      };
+    ? { id, available: true, path: pythonProbe.path, version: res.stdout || 'installed' }
+    : { id, available: false, path: pythonProbe.path, detail: `${importName} package not importable (pip install ${pipName})` };
+}
+
+export function probeUnityPyHost(pythonPath?: string): HostToolProbe {
+  return probePythonPackage(probePythonHost(pythonPath), 'unitypy', 'UnityPy', 'UnityPy');
 }
 
 const HOST_TOOLING_CACHE_TTL_MS = 60_000;
 const hostToolingCache = new Map<string, { report: HostToolingProbeReport; cachedAt: number }>();
+
+function cloneHostToolingReport(report: HostToolingProbeReport): HostToolingProbeReport {
+  return {
+    checkedAt: report.checkedAt,
+    probes: report.probes.map((p) => ({ ...p })),
+    ...(report.optionalProbes ? { optionalProbes: report.optionalProbes.map((p) => ({ ...p })) } : {}),
+  };
+}
 
 export function probeHostTooling(options: { pythonPath?: string; forceRefresh?: boolean } = {}): HostToolingProbeReport {
   const cacheKey = (options.pythonPath ?? '').trim();
   if (!options.forceRefresh) {
     const cached = hostToolingCache.get(cacheKey);
     if (cached && Date.now() - cached.cachedAt < HOST_TOOLING_CACHE_TTL_MS) {
-      return {
-        checkedAt: cached.report.checkedAt,
-        probes: cached.report.probes.map((p) => ({ ...p })),
-        ...(cached.report.optionalProbes
-          ? { optionalProbes: cached.report.optionalProbes.map((p) => ({ ...p })) }
-          : {}),
-      };
+      return cloneHostToolingReport(cached.report);
     }
   }
 
   const pythonProbe = probePythonHost(options.pythonPath);
-  let fonttoolsProbe: HostToolProbe;
-  let unitypyProbe: HostToolProbe;
-  if (pythonProbe.available && pythonProbe.path) {
-    const ftRes = tryExecProbe(pythonProbe.path, ['-c', 'import fontTools; print(getattr(fontTools, "__version__", "installed"))']);
-    fonttoolsProbe = ftRes.ok
-      ? {
-          id: 'fonttools',
-          available: true,
-          path: pythonProbe.path,
-          version: ftRes.stdout || 'installed',
-        }
-      : {
-          id: 'fonttools',
-          available: false,
-          path: pythonProbe.path,
-          detail: 'fontTools package not importable (pip install fonttools)',
-        };
-    const upRes = tryExecProbe(pythonProbe.path, ['-c', 'import UnityPy; print(getattr(UnityPy, "__version__", "installed"))']);
-    unitypyProbe = upRes.ok
-      ? {
-          id: 'unitypy',
-          available: true,
-          path: pythonProbe.path,
-          version: upRes.stdout || 'installed',
-        }
-      : {
-          id: 'unitypy',
-          available: false,
-          path: pythonProbe.path,
-          detail: 'UnityPy package not importable (pip install UnityPy)',
-        };
-  } else {
-    fonttoolsProbe = {
-      id: 'fonttools',
-      available: false,
-      detail: 'Python unavailable',
-    };
-    unitypyProbe = {
-      id: 'unitypy',
-      available: false,
-      detail: 'Python unavailable',
-    };
-  }
-
-  const mingwX86 = probeMingwArch('x86');
-  const mingwX64 = probeMingwArch('x64');
-
   const report: HostToolingProbeReport = {
     checkedAt: new Date().toISOString(),
-    probes: [pythonProbe, fonttoolsProbe, mingwX86, mingwX64],
-    optionalProbes: [unitypyProbe],
+    probes: [
+      pythonProbe,
+      probePythonPackage(pythonProbe, 'fonttools', 'fontTools', 'fonttools'),
+      probeMingwArch('x86'),
+      probeMingwArch('x64'),
+    ],
+    optionalProbes: [probePythonPackage(pythonProbe, 'unitypy', 'UnityPy', 'UnityPy')],
   };
   hostToolingCache.set(cacheKey, { report, cachedAt: Date.now() });
-  return {
-    checkedAt: report.checkedAt,
-    probes: report.probes.map((p) => ({ ...p })),
-    optionalProbes: report.optionalProbes ? report.optionalProbes.map((p) => ({ ...p })) : undefined,
-  };
+  return cloneHostToolingReport(report);
 }
 
 /* ========================= Custom Bindings & Shared Stage-2 / Archive Helpers ========================= */
@@ -2532,41 +2237,29 @@ export function readCustomToolBindingDirs(
 ): Record<string, { dir: string; updatedAt?: string }> {
   const toolsDir = resolveToolsCacheDir(homeDir);
   if (isSymlinkPath(toolsDir)) return {};
-  const filePath = path.join(toolsDir, CUSTOM_BINDINGS_FILENAME);
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return {};
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > 4 * 1024 * 1024) return {};
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      Array.isArray(parsed) ||
-      parsed.schema !== 1 ||
-      !parsed.bindings ||
-      typeof parsed.bindings !== 'object' ||
-      Array.isArray(parsed.bindings)
-    ) {
-      return {};
-    }
-    const out: Record<string, { dir: string; updatedAt?: string }> = {};
-    for (const [k, val] of Object.entries(parsed.bindings as Record<string, unknown>)) {
-      if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
-      const rec = val as Record<string, unknown>;
-      if (typeof rec.dir === 'string' && rec.dir.trim()) {
-        out[k] = {
-          dir: rec.dir.trim(),
-          ...(typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
-            ? { updatedAt: rec.updatedAt.trim() }
-            : {}),
-        };
-      }
-    }
-    return out;
-  } catch {
+  const parsed = readJsonObjectSafe<Record<string, unknown>>(path.join(toolsDir, CUSTOM_BINDINGS_FILENAME), 4 * 1024 * 1024);
+  if (
+    !parsed ||
+    Array.isArray(parsed) ||
+    parsed.schema !== 1 ||
+    !parsed.bindings ||
+    typeof parsed.bindings !== 'object' ||
+    Array.isArray(parsed.bindings)
+  ) {
     return {};
   }
+  const out: Record<string, { dir: string; updatedAt?: string }> = {};
+  for (const [k, val] of Object.entries(parsed.bindings as Record<string, unknown>)) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    if (typeof rec.dir === 'string' && rec.dir.trim()) {
+      out[k] = {
+        dir: rec.dir.trim(),
+        ...(typeof rec.updatedAt === 'string' && rec.updatedAt.trim() ? { updatedAt: rec.updatedAt.trim() } : {}),
+      };
+    }
+  }
+  return out;
 }
 
 /**
@@ -2585,32 +2278,19 @@ export function resolveBoundToolDirectory(
   if (!rawDir) return null;
 
   const absDir = path.resolve(rawDir);
-  if (isSymlinkPath(absDir) || !fs.existsSync(absDir)) return null;
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(absDir);
-  } catch {
-    return null;
-  }
-  if (!st.isDirectory()) return null;
+  if (!safeIsDir(absDir)) return null;
 
   const dirReal = realpathSafe(absDir);
   const files = walkBoundedFiles(dirReal, { maxFiles: 512, maxDepth: 6 });
-  const depthOf = (absPath: string): number => {
-    const rel = path.relative(dirReal, absPath);
-    return rel ? rel.split(path.sep).length : 0;
-  };
-  const executables = files
-    .filter((f) => {
-      const base = path.posix.basename(f.rel);
-      return UNMANAGED_EXEC_EXT_RE.test(base) && !isInstallerFileName(base);
-    })
-    .map((f) => f.abs)
-    .sort((a, b) => {
-      const da = depthOf(a);
-      const db = depthOf(b);
-      return da !== db ? da - db : a.localeCompare(b);
-    });
+  const executables = sortPathsByDepthThenName(
+    dirReal,
+    files
+      .filter((f) => {
+        const base = path.posix.basename(f.rel);
+        return UNMANAGED_EXEC_EXT_RE.test(base) && !isInstallerFileName(base);
+      })
+      .map((f) => f.abs)
+  );
 
   if (executables.length === 0) return null;
 
@@ -2733,48 +2413,22 @@ export interface HeadlessOssToolReadiness {
 export function listHeadlessOssToolReadiness(homeDir?: string | null): HeadlessOssToolReadiness[] {
   const effectiveHome = homeDir === undefined ? resolveHomeDir() : homeDir;
   const customBindings = readCustomToolBindingDirs(effectiveHome);
-
-  const specs: Array<{
-    id: HeadlessOssToolReadiness['id'];
-    groupKey: string;
-    cacheLocs: Array<InstalledToolLocation | null>;
-  }> = [
-    {
-      id: 'garbro-cli',
-      groupKey: 'garbro',
-      cacheLocs: [locateTool('garbro-mod', effectiveHome), locateTool('garbro-cli', effectiveHome)],
-    },
-    {
-      id: 'freemote-psb',
-      groupKey: 'freemote',
-      cacheLocs: [locateTool('freemote', effectiveHome)],
-    },
-    {
-      id: 'vntextpatch',
-      groupKey: 'vntextpatch',
-      cacheLocs: [locateTool('vntextpatch', effectiveHome)],
-    },
-    {
-      id: 'unrpyc',
-      groupKey: 'unrpyc',
-      cacheLocs: [locateTool('unrpyc', effectiveHome)],
-    },
-    {
-      id: 'rvpacker-txt-rs',
-      groupKey: 'rvpacker-txt-rs',
-      cacheLocs: [locateTool('rvpacker-txt-rs', effectiveHome)],
-    },
+  const specs: Array<[HeadlessOssToolReadiness['id'], string, string[]]> = [
+    ['garbro-cli', 'garbro', ['garbro-mod', 'garbro-cli']],
+    ['freemote-psb', 'freemote', ['freemote']],
+    ['vntextpatch', 'vntextpatch', ['vntextpatch']],
+    ['unrpyc', 'unrpyc', ['unrpyc']],
+    ['rvpacker-txt-rs', 'rvpacker-txt-rs', ['rvpacker-txt-rs']],
   ];
-
-  return specs.map((spec) => {
+  return specs.map(([id, groupKey, cacheIds]) => {
     const res = resolveOssToolExecutableWithBinding(
-      spec.groupKey,
-      spec.cacheLocs,
-      TOOL_PROVIDER_EXECUTABLES[spec.id],
+      groupKey,
+      cacheIds.map((cid) => locateTool(cid, effectiveHome)),
+      TOOL_PROVIDER_EXECUTABLES[id],
       customBindings
     );
     return {
-      id: spec.id,
+      id,
       installed: Boolean(res.exe),
       ...(res.source ? { source: res.source } : {}),
       ...(res.exe ? { executablePath: res.exe } : {}),
@@ -2785,19 +2439,7 @@ export function listHeadlessOssToolReadiness(homeDir?: string | null): HeadlessO
 }
 
 export const VNTEXTPATCH_SCRIPT_EXTS = new Set([
-  '.cst',
-  '.asb',
-  '.ss',
-  '.mjo',
-  '.ybn',
-  '.ws2',
-  '.seen',
-  '.org',
-  '.mes',
-  '.bs5',
-  '.s',
-  '.msc',
-  '.src',
+  '.cst', '.asb', '.ss', '.mjo', '.ybn', '.ws2', '.seen', '.org', '.mes', '.bs5', '.s', '.msc', '.src',
 ]);
 
 export const RGSS_MARSHAL_EXTS = new Set(['.rxdata', '.rvdata', '.rvdata2']);
@@ -2826,33 +2468,28 @@ export interface PayloadDetectionReport {
   sampleScriptPaths: string[];
 }
 
+const DIRECT_PAYLOAD_EXT_MAP: Readonly<Record<string, keyof PayloadFormatCounts>> = {
+  '.ks': 'kag_ks',
+  '.rpy': 'renpy_rpy',
+  '.rpyc': 'renpy_rpyc',
+  '.ast': 'artemis_ast',
+  '.json': 'json_scripts',
+  '.scn': 'psb_scn',
+  '.psb': 'psb_scn',
+  '.mdf': 'psb_scn',
+};
+
 export function detectStage2Payload(workspace: string): PayloadDetectionReport {
   const wsPaths = resolveWorkspacePaths(workspace);
   const counts: PayloadFormatCounts = {
-    kag_ks: 0,
-    renpy_rpy: 0,
-    renpy_rpyc: 0,
-    psb_scn: 0,
-    artemis_ast: 0,
-    vntextpatch_scripts: 0,
-    rgss_marshal: 0,
-    rvpacker_txt: 0,
-    json_scripts: 0,
-    plain_txt: 0,
-    unknown_binary: 0,
+    kag_ks: 0, renpy_rpy: 0, renpy_rpyc: 0, psb_scn: 0, artemis_ast: 0,
+    vntextpatch_scripts: 0, rgss_marshal: 0, rvpacker_txt: 0, json_scripts: 0, plain_txt: 0, unknown_binary: 0,
   };
-  const emptyResult: PayloadDetectionReport = {
-    hasUnpackedFiles: false,
-    totalFiles: 0,
-    counts,
-    dominantFormat: 'none',
-    needsSecondaryDecode: null,
-    readyForBuiltinClassify: false,
-    sampleScriptPaths: [],
-  };
-
   if (isSymlinkPath(wsPaths.unpackedDir) || !fs.existsSync(wsPaths.unpackedDir)) {
-    return emptyResult;
+    return {
+      hasUnpackedFiles: false, totalFiles: 0, counts, dominantFormat: 'none',
+      needsSecondaryDecode: null, readyForBuiltinClassify: false, sampleScriptPaths: [],
+    };
   }
 
   const files = walkBoundedFiles(wsPaths.unpackedDir, {
@@ -2865,83 +2502,33 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
 
   for (const f of files) {
     const base = path.posix.basename(f.rel);
-    if (base.startsWith('.papercup-') || base === '.skill-manifest.json' || base === '_papercup_import.json') {
-      continue;
-    }
+    if (base.startsWith('.papercup-') || base === '.skill-manifest.json' || base === '_papercup_import.json') continue;
     totalFiles++;
     const ext = path.posix.extname(f.rel).toLowerCase();
-    const recordSample = () => {
+    let bucket: keyof PayloadFormatCounts | null = DIRECT_PAYLOAD_EXT_MAP[ext] ?? null;
+    if (!bucket) {
+      if (ext === '.txt') bucket = f.rel.toLowerCase().startsWith('rvpacker_txt/') ? 'rvpacker_txt' : 'plain_txt';
+      else if (RGSS_MARSHAL_EXTS.has(ext)) bucket = 'rgss_marshal';
+      else if (VNTEXTPATCH_SCRIPT_EXTS.has(ext)) bucket = 'vntextpatch_scripts';
+      else if (ext === '.bin' || ext === '.dat' || ext === '.m') {
+        const head = readHeadHex(f.abs, 4);
+        bucket = head === '50534200' || head === '6d646600' ? 'psb_scn' : 'unknown_binary';
+      }
+    }
+    if (bucket) {
+      counts[bucket]++;
       if (sampleScriptPaths.length < 12) sampleScriptPaths.push(f.rel);
-    };
-
-    if (ext === '.ks') {
-      counts.kag_ks++;
-      recordSample();
-    } else if (ext === '.rpy') {
-      counts.renpy_rpy++;
-      recordSample();
-    } else if (ext === '.rpyc') {
-      counts.renpy_rpyc++;
-      recordSample();
-    } else if (ext === '.ast') {
-      counts.artemis_ast++;
-      recordSample();
-    } else if (ext === '.json') {
-      counts.json_scripts++;
-      recordSample();
-    } else if (ext === '.txt') {
-      if (f.rel.toLowerCase().startsWith('rvpacker_txt/')) {
-        counts.rvpacker_txt++;
-      } else {
-        counts.plain_txt++;
-      }
-      recordSample();
-    } else if (RGSS_MARSHAL_EXTS.has(ext)) {
-      counts.rgss_marshal++;
-      recordSample();
-    } else if (ext === '.scn' || ext === '.psb' || ext === '.mdf') {
-      counts.psb_scn++;
-      recordSample();
-    } else if (VNTEXTPATCH_SCRIPT_EXTS.has(ext)) {
-      counts.vntextpatch_scripts++;
-      recordSample();
-    } else if (['.bin', '.dat', '.m'].includes(ext)) {
-      const head = readHeadHex(f.abs, 4);
-      if (head === '50534200' || head === '6d646600') {
-        counts.psb_scn++;
-      } else {
-        counts.unknown_binary++;
-      }
-      recordSample();
     }
   }
 
-  const ranked: Array<[string, number]> = [
-    ['kag_ks', counts.kag_ks],
-    ['renpy_rpy', counts.renpy_rpy],
-    ['renpy_rpyc', counts.renpy_rpyc],
-    ['psb_scn', counts.psb_scn],
-    ['artemis_ast', counts.artemis_ast],
-    ['vntextpatch_scripts', counts.vntextpatch_scripts],
-    ['rgss_marshal', counts.rgss_marshal],
-    ['rvpacker_txt', counts.rvpacker_txt],
-    ['json_scripts', counts.json_scripts],
-    ['plain_txt', counts.plain_txt],
-    ['unknown_binary', counts.unknown_binary],
-  ];
-  ranked.sort((a, b) => b[1] - a[1]);
+  const ranked = (Object.entries(counts) as Array<[keyof PayloadFormatCounts, number]>).sort((a, b) => b[1] - a[1]);
   const dominantFormat = ranked[0][1] > 0 ? ranked[0][0] : totalFiles > 0 ? 'assets_only' : 'none';
-
-  let needsSecondaryDecode: PayloadDetectionReport['needsSecondaryDecode'] = null;
-  if (counts.psb_scn > 0 && counts.json_scripts === 0) {
-    needsSecondaryDecode = 'freemote-psb';
-  } else if (counts.renpy_rpyc > 0 && counts.renpy_rpy === 0) {
-    needsSecondaryDecode = 'unrpyc';
-  } else if (counts.rgss_marshal > 0 && counts.rvpacker_txt === 0) {
-    needsSecondaryDecode = 'rvpacker-txt-rs';
-  } else if (counts.vntextpatch_scripts > 0 && counts.json_scripts === 0) {
-    needsSecondaryDecode = 'vntextpatch';
-  }
+  const needsSecondaryDecode: PayloadDetectionReport['needsSecondaryDecode'] =
+    counts.psb_scn > 0 && counts.json_scripts === 0 ? 'freemote-psb'
+    : counts.renpy_rpyc > 0 && counts.renpy_rpy === 0 ? 'unrpyc'
+    : counts.rgss_marshal > 0 && counts.rvpacker_txt === 0 ? 'rvpacker-txt-rs'
+    : counts.vntextpatch_scripts > 0 && counts.json_scripts === 0 ? 'vntextpatch'
+    : null;
 
   return {
     hasUnpackedFiles: totalFiles > 0,
@@ -2950,42 +2537,15 @@ export function detectStage2Payload(workspace: string): PayloadDetectionReport {
     dominantFormat,
     needsSecondaryDecode,
     readyForBuiltinClassify:
-      counts.kag_ks > 0 ||
-      counts.renpy_rpy > 0 ||
-      counts.plain_txt > 0 ||
-      counts.rvpacker_txt > 0 ||
-      counts.artemis_ast > 0 ||
-      counts.json_scripts > 0,
+      counts.kag_ks > 0 || counts.renpy_rpy > 0 || counts.plain_txt > 0 ||
+      counts.rvpacker_txt > 0 || counts.artemis_ast > 0 || counts.json_scripts > 0,
     sampleScriptPaths,
   };
 }
 
 const GARBRO_ARCHIVE_EXTENSIONS = new Set([
-  '.pfs',
-  '.int',
-  '.xp3',
-  '.rpa',
-  '.nsa',
-  '.sar',
-  '.arc',
-  '.ypf',
-  '.pck',
-  '.pac',
-  '.pak',
-  '.pack',
-  '.gxp',
-  '.epk',
-  '.fpk',
-  '.vfs',
-  '.cpk',
-  '.mpk',
-  '.ald',
-  '.afa',
-  '.pf8',
-  '.pf2',
-  '.wolf',
-  '.unity3d',
-  '.bundle',
+  '.pfs', '.int', '.xp3', '.rpa', '.nsa', '.sar', '.arc', '.ypf', '.pck', '.pac', '.pak', '.pack',
+  '.gxp', '.epk', '.fpk', '.vfs', '.cpk', '.mpk', '.ald', '.afa', '.pf8', '.pf2', '.wolf', '.unity3d', '.bundle',
 ]);
 
 const MEDIA_ARCHIVE_NAME_RE =
@@ -3065,11 +2625,7 @@ function classifyGarbroArchiveCategory(filePathOrName: string): GarbroArchiveCat
 }
 
 const ARCHIVE_SUFFIX_SEARCH_SKIP_DIRS = new Set([
-  '.papercup',
-  '.git',
-  'node_modules',
-  '.papercup_backup',
-  'papercup_backup',
+  '.papercup', '.git', 'node_modules', '.papercup_backup', 'papercup_backup',
 ]);
 
 function resolveRelativeSegmentsInDir(

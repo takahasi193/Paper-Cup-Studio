@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, type MutableRefObject } from 'react';
 import {
   ActiveTurnSnapshot,
   ChatFormRecord,
@@ -8,6 +8,7 @@ import {
   CompactionSummaryInfo,
   getWorkspaceStreamUrl,
   LiveSmokeState,
+  MessageWindowMeta,
   ModelsState,
   normalizeWorkspaceKey,
   PendingQueueState,
@@ -28,6 +29,7 @@ import {
   WorkbenchTranslateJobState,
   WorkspaceState,
 } from '@/lib/api.js';
+import { EMPTY_PENDING_QUEUE } from './usePendingQueueController.js';
 
 export interface ToolCallItem {
   callId?: string;
@@ -61,12 +63,51 @@ export interface CompactionEndEvent {
   error?: string;
 }
 
-const EMPTY_QUEUE: PendingQueueState = { steering: [], followUp: [] };
+export interface UseAgentStreamOptions {
+  workspace?: string;
+  onReconnect?: () => void;
+  onBatchProgress?: () => void;
+  onSkillsUpdated?: (skills: string[]) => void;
+  onSmokeConfigUpdated?: (config: SmokeConfigState) => void;
+  onWorkspaceChanged?: (workspace: string) => void;
+  onWorkspacesStatus?: (overview: WorkspaceState) => void;
+  onSessionReady?: (sessionId: string | null) => void;
+  onCompactionEnd?: (ev: CompactionEndEvent) => void;
+  onWorkbenchTranslateState?: (job: WorkbenchTranslateJobState) => void;
+}
 
-function normalizeQueueState(raw: any): PendingQueueState {
-  return {
-    steering: Array.isArray(raw?.steering) ? raw.steering : [],
-    followUp: Array.isArray(raw?.followUp) ? raw.followUp : [],
+export const MAX_SUBAGENT_TASKS = 80;
+
+const normalizeQueueState = (raw: any): PendingQueueState => ({
+  steering: Array.isArray(raw?.steering) ? raw.steering : [],
+  followUp: Array.isArray(raw?.followUp) ? raw.followUp : [],
+});
+
+const indexChatForms = (forms: ChatFormRecord[]): Record<string, ChatFormRecord> => {
+  const next: Record<string, ChatFormRecord> = {};
+  for (const f of forms) if (f?.formId) next[f.formId] = f;
+  return next;
+};
+
+const isToolPending = (t: ToolCallItem): boolean => t.result === undefined || t.result === null;
+
+function dispatchListeners<T>(listeners: Set<(ev: T) => void>, ev: T): void {
+  for (const listener of listeners) {
+    try {
+      listener(ev);
+    } catch {
+      // Isolate listener errors
+    }
+  }
+}
+
+function subscribeListener<T>(
+  ref: MutableRefObject<Set<(ev: T) => void>>,
+  listener: (ev: T) => void
+): () => void {
+  ref.current.add(listener);
+  return () => {
+    ref.current.delete(listener);
   };
 }
 
@@ -95,8 +136,7 @@ export function appendCompactionMessageIfMissing(
   prev: ChatMessage[],
   result: CompactionSummaryInfo
 ): ChatMessage[] {
-  if (!result?.id) return prev;
-  if (prev.some((m) => m.id === result.id)) return prev;
+  if (!result?.id || prev.some((m) => m.id === result.id)) return prev;
   return [...prev, toCompactionChatMessage(result)];
 }
 
@@ -116,21 +156,6 @@ export function shouldSkipEmptyTurnFinish(params: {
   );
 }
 
-export interface UseAgentStreamOptions {
-  workspace?: string;
-  onReconnect?: () => void;
-  onBatchProgress?: () => void;
-  onSkillsUpdated?: (skills: string[]) => void;
-  onSmokeConfigUpdated?: (config: SmokeConfigState) => void;
-  onWorkspaceChanged?: (workspace: string) => void;
-  onWorkspacesStatus?: (overview: WorkspaceState) => void;
-  onSessionReady?: (sessionId: string | null) => void;
-  onCompactionEnd?: (ev: CompactionEndEvent) => void;
-  onWorkbenchTranslateState?: (job: WorkbenchTranslateJobState) => void;
-}
-
-export const MAX_SUBAGENT_TASKS = 80;
-
 export function parseSseJson<T = any>(raw: unknown): T | null {
   if (typeof raw !== 'string' || !raw) return null;
   try {
@@ -142,23 +167,24 @@ export function parseSseJson<T = any>(raw: unknown): T | null {
 
 export function computeSessionHistoryFingerprint(state: SessionHistoryState): string {
   const msgs = Array.isArray(state.messages) ? state.messages : [];
-  const first = msgs[0];
-  const last = msgs.length > 0 ? msgs[msgs.length - 1] : undefined;
+  const last = msgs[msgs.length - 1];
   const lastTools = Array.isArray(last?.tools) ? last.tools : [];
-  const lastTool = lastTools.length > 0 ? lastTools[lastTools.length - 1] : undefined;
+  const lastTool = lastTools[lastTools.length - 1];
   return [
     normalizeWorkspaceKey(state.workspace),
     state.sessionId ?? '',
     msgs.length,
-    first?.id ?? '',
+    msgs[0]?.id ?? '',
     last?.id ?? '',
     last?.content?.length ?? 0,
     last?.thinking?.length ?? 0,
     lastTools.length,
-    lastTool ? (lastTool.result !== undefined && lastTool.result !== null ? 1 : 0) : 0,
+    lastTool && !isToolPending(lastTool) ? 1 : 0,
     state.isRunning ? 1 : 0,
     state.isCompacting ? 1 : 0,
     state.tokenUsage?.total?.totalTokens ?? -1,
+    state.messageWindow?.startIndex ?? -1,
+    state.messageWindow?.totalCount ?? -1,
     Array.isArray(state.subagentTasks) ? state.subagentTasks.length : 0,
     Array.isArray(state.chatForms) ? state.chatForms.length : 0,
   ].join('|');
@@ -176,6 +202,12 @@ export function upsertSubagentTaskList(
 
 export function useAgentStream(options?: UseAgentStreamOptions) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [messageWindow, setMessageWindow] = useState<MessageWindowMeta>({
+    totalCount: 0,
+    startIndex: 0,
+    endIndex: 0,
+    hasMore: false,
+  });
   const [isStreaming, setIsStreaming] = useState(false);
   const [isThinking, setIsThinking] = useState(false);
   const [isCompacting, setIsCompacting] = useState(false);
@@ -185,7 +217,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   const [currentThinking, setCurrentThinking] = useState('');
   const [currentResponse, setCurrentResponse] = useState('');
   const [currentTools, setCurrentTools] = useState<ToolCallItem[]>([]);
-  const [pendingQueue, setPendingQueue] = useState<PendingQueueState>(EMPTY_QUEUE);
+  const [pendingQueue, setPendingQueue] = useState<PendingQueueState>(EMPTY_PENDING_QUEUE);
   const [lastRestoredDraft, setLastRestoredDraft] = useState<RestoredDraftPayload | null>(null);
   const [subagentTasks, setSubagentTasks] = useState<SubagentTaskSummary[]>([]);
   const [activeDirectSubagentTaskId, setActiveDirectSubagentTaskId] = useState<string | null>(null);
@@ -225,27 +257,9 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
   const msgSeqRef = useRef(0);
   const subagentStreamListenersRef = useRef<Set<(ev: SubagentStreamDeltaEvent) => void>>(new Set());
   const subagentQueueListenersRef = useRef<Set<(ev: SubagentQueueUpdatedEvent) => void>>(new Set());
-  const subagentQueueRestoredListenersRef = useRef<Set<(ev: SubagentQueueRestoredEvent) => void>>(
-    new Set()
-  );
-  const onReconnectRef = useRef(options?.onReconnect);
-  onReconnectRef.current = options?.onReconnect;
-  const onBatchProgressRef = useRef(options?.onBatchProgress);
-  onBatchProgressRef.current = options?.onBatchProgress;
-  const onSkillsUpdatedRef = useRef(options?.onSkillsUpdated);
-  onSkillsUpdatedRef.current = options?.onSkillsUpdated;
-  const onSmokeConfigUpdatedRef = useRef(options?.onSmokeConfigUpdated);
-  onSmokeConfigUpdatedRef.current = options?.onSmokeConfigUpdated;
-  const onWorkspaceChangedRef = useRef(options?.onWorkspaceChanged);
-  onWorkspaceChangedRef.current = options?.onWorkspaceChanged;
-  const onWorkspacesStatusRef = useRef(options?.onWorkspacesStatus);
-  onWorkspacesStatusRef.current = options?.onWorkspacesStatus;
-  const onSessionReadyRef = useRef(options?.onSessionReady);
-  onSessionReadyRef.current = options?.onSessionReady;
-  const onCompactionEndRef = useRef(options?.onCompactionEnd);
-  onCompactionEndRef.current = options?.onCompactionEnd;
-  const onWorkbenchTranslateStateRef = useRef(options?.onWorkbenchTranslateState);
-  onWorkbenchTranslateStateRef.current = options?.onWorkbenchTranslateState;
+  const subagentQueueRestoredListenersRef = useRef<Set<(ev: SubagentQueueRestoredEvent) => void>>(new Set());
+  const optionsRef = useRef(options);
+  optionsRef.current = options;
   const boundWorkspace = (options?.workspace || '').trim();
 
   const nextId = () => `${Date.now()}-${++msgSeqRef.current}`;
@@ -261,14 +275,41 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     setRetryInfo(null);
   }, []);
 
+  const stopStreamingFlags = useCallback(() => {
+    isStreamingRef.current = false;
+    segmentCommittedInTurnRef.current = false;
+    setIsStreaming(false);
+    setIsThinking(false);
+  }, []);
+
+  const resetLiveSessionState = useCallback(
+    (opts?: { clearMessages?: boolean; clearChatForms?: boolean; clearTokenUsage?: boolean; clearWorkspaceRef?: boolean }) => {
+      lastHydratedFingerprintRef.current = null;
+      if (opts?.clearWorkspaceRef) lastHydratedWorkspaceRef.current = null;
+      turnErroredRef.current = false;
+      stopStreamingFlags();
+      setIsCompacting(false);
+      setQueuedCompaction(null);
+      setPendingQueue(EMPTY_PENDING_QUEUE);
+      setActiveDirectSubagentTaskId(null);
+      setSubagentTasks([]);
+      if (opts?.clearMessages) {
+        setMessages([]);
+        setMessageWindow({ totalCount: 0, startIndex: 0, endIndex: 0, hasMore: false });
+      }
+      if (opts?.clearChatForms) setChatForms({});
+      if (opts?.clearTokenUsage) setTokenUsage(null);
+      resetStreaming();
+    },
+    [resetStreaming, stopStreamingFlags]
+  );
+
   const applyActiveTurnSnapshot = useCallback((snapshot: ActiveTurnSnapshot) => {
     isStreamingRef.current = true;
     turnErroredRef.current = false;
     thinkingRef.current = snapshot.thinking || '';
     responseRef.current = snapshot.response || '';
-    toolsRef.current = Array.isArray(snapshot.tools)
-      ? snapshot.tools.map((t) => ({ ...t }))
-      : [];
+    toolsRef.current = Array.isArray(snapshot.tools) ? snapshot.tools.map((t) => ({ ...t })) : [];
     const resolvedPhase: TurnPhase =
       snapshot.phase ??
       (snapshot.isThinking ? 'thinking' : snapshot.response ? 'generating' : 'connecting');
@@ -279,25 +320,75 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       resolvedPhase === 'retrying' && typeof snapshot.retryAttempt === 'number'
         ? {
             attempt: snapshot.retryAttempt,
-            ...(typeof snapshot.retryMaxAttempts === 'number'
-              ? { maxAttempts: snapshot.retryMaxAttempts }
-              : {}),
+            ...(typeof snapshot.retryMaxAttempts === 'number' ? { maxAttempts: snapshot.retryMaxAttempts } : {}),
           }
         : null
     );
     setCurrentThinking(thinkingRef.current);
     setCurrentResponse(responseRef.current);
     setCurrentTools([...toolsRef.current]);
-    if (snapshot.model) {
-      setActiveModel(snapshot.model);
-    }
+    if (snapshot.model) setActiveModel(snapshot.model);
   }, []);
 
+  const applyHydratedSession = useCallback(
+    (data: SessionHistoryState, fromSse: boolean) => {
+      activeSessionIdRef.current = data.sessionId ?? null;
+      if (data.workspace) lastHydratedWorkspaceRef.current = normalizeWorkspaceKey(data.workspace);
+      const fp = computeSessionHistoryFingerprint(data);
+      const isDuplicate = fp === lastHydratedFingerprintRef.current;
+      if (fromSse) {
+        turnErroredRef.current = false;
+        segmentCommittedInTurnRef.current = false;
+        isStreamingRef.current = Boolean(data.isRunning);
+      }
+      if (!isDuplicate) {
+        lastHydratedFingerprintRef.current = fp;
+        if (fromSse) {
+          setIsStreaming(Boolean(data.isRunning));
+          setIsThinking(Boolean(data.activeTurn?.isThinking));
+        }
+        setIsCompacting(Boolean(data.isCompacting));
+        setQueuedCompaction(data.queuedCompaction ?? null);
+        setActiveDirectSubagentTaskId(data.activeDirectSubagentTaskId ?? null);
+        if (Array.isArray(data.subagentTasks)) {
+          setSubagentTasks(data.subagentTasks.slice(0, MAX_SUBAGENT_TASKS));
+        }
+        if (data.tokenUsage) setTokenUsage(data.tokenUsage);
+        if (Array.isArray(data.chatForms)) setChatForms(indexChatForms(data.chatForms));
+        else if (!fromSse) setChatForms({});
+        setPendingQueue(
+          (fromSse || data.isRunning) && data.pendingQueue
+            ? normalizeQueueState(data.pendingQueue)
+            : EMPTY_PENDING_QUEUE
+        );
+        if (data.isRunning && data.activeTurn) {
+          applyActiveTurnSnapshot(data.activeTurn);
+        } else {
+          if (!fromSse) stopStreamingFlags();
+          resetStreaming();
+        }
+        if (Array.isArray(data.messages)) {
+          setMessages(data.messages);
+          setMessageWindow(
+            data.messageWindow ?? {
+              totalCount: data.messages.length,
+              startIndex: 0,
+              endIndex: data.messages.length,
+              hasMore: false,
+            }
+          );
+        } else if (!fromSse) {
+          setMessages([]);
+          setMessageWindow({ totalCount: 0, startIndex: 0, endIndex: 0, hasMore: false });
+        }
+      }
+      if (fromSse && Array.isArray(data.sessions)) setLatestSessionState(data);
+    },
+    [applyActiveTurnSnapshot, resetStreaming, stopStreamingFlags]
+  );
+
   useEffect(() => {
-    // Wait until a workspace is resolved before opening a workspace-scoped SSE stream
-    if (!boundWorkspace) {
-      return undefined;
-    }
+    if (!boundWorkspace) return undefined;
 
     let disposed = false;
     const boundWsKey = normalizeWorkspaceKey(boundWorkspace);
@@ -305,50 +396,65 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       Boolean(boundWsKey) && lastHydratedWorkspaceRef.current === boundWsKey;
 
     hasOpenedSseRef.current = false;
-    // Always clear previous workspace's cached SSE session snapshots so they can never overwrite the new workspace
     setLatestSessionState(null);
     setLatestSessionsList(null);
 
     if (!alreadyHydratedForWorkspace) {
-      isStreamingRef.current = false;
-      turnErroredRef.current = false;
-      segmentCommittedInTurnRef.current = false;
       activeSessionIdRef.current = null;
-      lastHydratedFingerprintRef.current = null;
-      setIsStreaming(false);
-      setIsThinking(false);
-      setIsCompacting(false);
-      setQueuedCompaction(null);
-      setPendingQueue(EMPTY_QUEUE);
-      setActiveDirectSubagentTaskId(null);
-      setSubagentTasks([]);
-      setChatForms({});
-      resetStreaming();
+      resetLiveSessionState({ clearChatForms: true });
     }
 
     const es = new EventSource(getWorkspaceStreamUrl(boundWorkspace));
+    let receivedInitialSync = false;
+
+    const onJson = <T = any>(
+      eventName: string,
+      handler: (data: T) => void,
+      opts?: { checkDisposed?: boolean; allowEmpty?: boolean }
+    ) => {
+      es.addEventListener(eventName, (e) => {
+        if (opts?.checkDisposed && disposed) return;
+        const data = parseSseJson<T>(e.data);
+        if (!data && !opts?.allowEmpty) return;
+        handler(data as T);
+      });
+    };
+
+    const appendUniqueMessage = (msg: ChatMessage) => {
+      lastHydratedFingerprintRef.current = null;
+      setMessages((prev) => (prev.some((m) => m.id === msg.id) ? prev : [...prev, msg]));
+    };
+
+    const commitTurnMessage = (content: string, isError = false) => {
+      const finalThinking = thinkingRef.current;
+      const finalTools = toolsRef.current;
+      lastHydratedFingerprintRef.current = null;
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: nextId(),
+          role: 'assistant',
+          content,
+          thinking: finalThinking || undefined,
+          tools: finalTools.length > 0 ? [...finalTools] : undefined,
+          timestamp: new Date().toLocaleTimeString(),
+          ...(isError ? { error: true } : {}),
+        },
+      ]);
+      resetStreaming();
+    };
 
     es.onopen = () => {
       if (disposed) return;
-      if (hasOpenedSseRef.current) {
-        onReconnectRef.current?.();
-      } else {
-        hasOpenedSseRef.current = true;
-      }
+      if (hasOpenedSseRef.current) optionsRef.current?.onReconnect?.();
+      else hasOpenedSseRef.current = true;
     };
 
-    es.addEventListener('workspaces_status', (e) => {
-      if (disposed) return;
-      const data = parseSseJson<WorkspaceState>(e.data);
-      if (data && typeof data.active === 'string') {
-        onWorkspacesStatusRef.current?.(data);
-      }
-    });
+    onJson<WorkspaceState>('workspaces_status', (data) => {
+      if (typeof data.active === 'string') optionsRef.current?.onWorkspacesStatus?.(data);
+    }, { checkDisposed: true });
 
-    es.addEventListener('sync_state', (e) => {
-      if (disposed) return;
-      const data = parseSseJson(e.data);
-      if (!data) return;
+    onJson('sync_state', (data) => {
       if ('sessionId' in data) {
         activeSessionIdRef.current = typeof data.sessionId === 'string' ? data.sessionId : null;
       }
@@ -358,192 +464,83 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       if ('activeDirectSubagentTaskId' in data) {
         setActiveDirectSubagentTaskId(data.activeDirectSubagentTaskId ?? null);
       }
-      if (data.tokenUsage) {
-        setTokenUsage(data.tokenUsage as SessionTokenUsageSnapshot);
-      }
-      if (Array.isArray(data.chatForms)) {
-        const nextForms: Record<string, ChatFormRecord> = {};
-        for (const f of data.chatForms as ChatFormRecord[]) {
-          if (f?.formId) nextForms[f.formId] = f;
-        }
-        setChatForms(nextForms);
-      }
-      if (data.pendingQueue) {
-        setPendingQueue(normalizeQueueState(data.pendingQueue));
-      } else if (data.isRunning === false) {
-        setPendingQueue(EMPTY_QUEUE);
-      }
-      if (typeof data.isCompacting === 'boolean') {
-        setIsCompacting(data.isCompacting);
-      }
-      if ('queuedCompaction' in data) {
-        setQueuedCompaction(data.queuedCompaction ?? null);
-      } else if (data.isRunning === false) {
-        setQueuedCompaction(null);
-      }
+      if (data.tokenUsage) setTokenUsage(data.tokenUsage as SessionTokenUsageSnapshot);
+      if (Array.isArray(data.chatForms)) setChatForms(indexChatForms(data.chatForms as ChatFormRecord[]));
+      if (data.pendingQueue) setPendingQueue(normalizeQueueState(data.pendingQueue));
+      else if (data.isRunning === false) setPendingQueue(EMPTY_PENDING_QUEUE);
+      if (typeof data.isCompacting === 'boolean') setIsCompacting(data.isCompacting);
+      if ('queuedCompaction' in data) setQueuedCompaction(data.queuedCompaction ?? null);
+      else if (data.isRunning === false) setQueuedCompaction(null);
+
+      const isInitialSyncForConnection = !receivedInitialSync;
+      receivedInitialSync = true;
       if (data.isRunning && data.activeTurn) {
         applyActiveTurnSnapshot(data.activeTurn as ActiveTurnSnapshot);
       } else if (data.isRunning === false && isStreamingRef.current) {
-        isStreamingRef.current = false;
-        segmentCommittedInTurnRef.current = false;
-        setIsStreaming(false);
-        setIsThinking(false);
+        stopStreamingFlags();
         resetStreaming();
-        onReconnectRef.current?.();
+        if (!isInitialSyncForConnection) optionsRef.current?.onReconnect?.();
       }
-    });
+    }, { checkDisposed: true });
 
-    es.addEventListener('compaction_start', (e) => {
-      const data = parseSseJson<{
-        reason?: CompactionReason;
-        phase?: string;
-        focus?: string;
-      }>(e.data);
+    onJson<{ reason?: CompactionReason } | null>('compaction_start', (data) => {
       setIsCompacting(true);
-      if (data?.reason === 'manual') {
-        setQueuedCompaction(null);
-      }
-    });
+      if (data?.reason === 'manual') setQueuedCompaction(null);
+    }, { allowEmpty: true });
 
-    es.addEventListener('compaction_end', (e) => {
-      const data = parseSseJson<CompactionEndEvent>(e.data);
+    onJson<CompactionEndEvent | null>('compaction_end', (data) => {
       setIsCompacting(false);
       if (data?.status === 'compacted' && data.result) {
-        const result = data.result;
-        if (
-          isStreamingRef.current &&
-          !thinkingRef.current &&
-          !responseRef.current &&
-          toolsRef.current.length === 0
-        ) {
+        if (isStreamingRef.current && !thinkingRef.current && !responseRef.current && toolsRef.current.length === 0) {
           segmentCommittedInTurnRef.current = true;
         }
         lastHydratedFingerprintRef.current = null;
-        setMessages((prev) => appendCompactionMessageIfMissing(prev, result));
+        setMessages((prev) => appendCompactionMessageIfMissing(prev, data.result!));
       }
-      if (data) {
-        onCompactionEndRef.current?.(data);
-      }
+      if (data) optionsRef.current?.onCompactionEnd?.(data);
+    }, { allowEmpty: true });
+
+    onJson<{ queued?: boolean; focus?: string }>('compaction_queued', (data) => {
+      setQueuedCompaction(data.queued ? (data.focus ? { focus: data.focus } : {}) : null);
     });
 
-    es.addEventListener('compaction_queued', (e) => {
-      const data = parseSseJson<{ queued?: boolean; focus?: string }>(e.data);
-      if (!data) return;
-      if (data.queued) {
-        setQueuedCompaction(data.focus ? { focus: data.focus } : {});
-      } else {
-        setQueuedCompaction(null);
+    onJson<ChatFormRecord>('chat_form_updated', (form) => {
+      if (form.formId) setChatForms((prev) => ({ ...prev, [form.formId]: form }));
+    });
+
+    onJson('turn_queue_updated', (data) => setPendingQueue(normalizeQueueState(data)));
+
+    onJson('turn_segment_commit', (data) => {
+      const committed = data.message as ChatMessage | undefined;
+      if (committed?.role === 'assistant') {
+        segmentCommittedInTurnRef.current = true;
+        appendUniqueMessage(committed);
       }
+      setIsThinking(false);
+      resetStreaming();
     });
 
-    es.addEventListener('chat_form_updated', (e) => {
-      const form = parseSseJson<ChatFormRecord>(e.data);
-      if (!form?.formId) return;
-      setChatForms((prev) => ({
-        ...prev,
-        [form.formId]: form,
-      }));
-    });
-
-    es.addEventListener('turn_queue_updated', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        setPendingQueue(normalizeQueueState(data));
-      } catch {
-        // Ignore malformed turn_queue_updated payload
+    onJson('turn_user_injected', (data) => {
+      const injected = data.message as ChatMessage | undefined;
+      if (injected?.role === 'user' && (injected.content || injected.images?.length)) {
+        segmentCommittedInTurnRef.current = false;
+        appendUniqueMessage(injected);
       }
     });
 
-    es.addEventListener('turn_segment_commit', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        const committed = data?.message as ChatMessage | undefined;
-        if (committed && committed.role === 'assistant') {
-          segmentCommittedInTurnRef.current = true;
-          lastHydratedFingerprintRef.current = null;
-          setMessages((prev) =>
-            prev.some((m) => m.id === committed.id) ? prev : [...prev, committed]
-          );
-        }
-        setIsThinking(false);
-        resetStreaming();
-      } catch {
-        // Ignore malformed turn_segment_commit payload
-      }
+    onJson<SubagentQueueUpdatedEvent>('subagent_queue_updated', (ev) => {
+      if (ev.taskId && ev.queue) dispatchListeners(subagentQueueListenersRef.current, ev);
+    });
+    onJson<SubagentQueueRestoredEvent>('subagent_queue_restored', (ev) => {
+      if (ev.taskId && ev.restoredDraft) dispatchListeners(subagentQueueRestoredListenersRef.current, ev);
+    });
+    onJson<SubagentStreamDeltaEvent>('subagent_stream_delta', (ev) => {
+      if (ev.taskId && ev.messageId) dispatchListeners(subagentStreamListenersRef.current, ev);
     });
 
-    es.addEventListener('turn_user_injected', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        const injected = data?.message as ChatMessage | undefined;
-        if (injected && injected.role === 'user' && (injected.content || injected.images?.length)) {
-          segmentCommittedInTurnRef.current = false;
-          lastHydratedFingerprintRef.current = null;
-          setMessages((prev) =>
-            prev.some((m) => m.id === injected.id) ? prev : [...prev, injected]
-          );
-        }
-      } catch {
-        // Ignore malformed turn_user_injected payload
-      }
-    });
-
-    es.addEventListener('subagent_queue_updated', (e) => {
-      try {
-        const queueEvent = JSON.parse(e.data) as SubagentQueueUpdatedEvent;
-        if (!queueEvent?.taskId || !queueEvent?.queue) return;
-        for (const listener of subagentQueueListenersRef.current) {
-          try {
-            listener(queueEvent);
-          } catch {
-            // Isolate listener errors
-          }
-        }
-      } catch {
-        // Ignore malformed subagent_queue_updated payload
-      }
-    });
-
-    es.addEventListener('subagent_queue_restored', (e) => {
-      try {
-        const restoredEvent = JSON.parse(e.data) as SubagentQueueRestoredEvent;
-        if (!restoredEvent?.taskId || !restoredEvent?.restoredDraft) return;
-        for (const listener of subagentQueueRestoredListenersRef.current) {
-          try {
-            listener(restoredEvent);
-          } catch {
-            // Isolate listener errors
-          }
-        }
-      } catch {
-        // Ignore malformed subagent_queue_restored payload
-      }
-    });
-
-    es.addEventListener('subagent_stream_delta', (e) => {
-      try {
-        const deltaEvent = JSON.parse(e.data) as SubagentStreamDeltaEvent;
-        if (!deltaEvent?.taskId || !deltaEvent?.messageId) return;
-        for (const listener of subagentStreamListenersRef.current) {
-          try {
-            listener(deltaEvent);
-          } catch {
-            // Isolate listener errors
-          }
-        }
-      } catch {
-        // Ignore malformed subagent_stream_delta payload
-      }
-    });
-
-    es.addEventListener('subagent_task_updated', (e) => {
-      const summary = parseSseJson<SubagentTaskSummary>(e.data);
-      if (!summary?.taskId) return;
-      if (
-        summary.sessionId &&
-        activeSessionIdRef.current &&
-        summary.sessionId !== activeSessionIdRef.current
-      ) {
+    onJson<SubagentTaskSummary>('subagent_task_updated', (summary) => {
+      if (!summary.taskId) return;
+      if (summary.sessionId && activeSessionIdRef.current && summary.sessionId !== activeSessionIdRef.current) {
         return;
       }
       setSubagentTasks((prev) => upsertSubagentTaskList(prev, summary));
@@ -553,9 +550,7 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
           toolsRef.current = toolsRef.current.map((t, i) => {
             if (i !== idx) return t;
             const nextIds = t.subagentTaskIds ? [...t.subagentTaskIds] : [];
-            if (!nextIds.includes(summary.taskId)) {
-              nextIds.push(summary.taskId);
-            }
+            if (!nextIds.includes(summary.taskId)) nextIds.push(summary.taskId);
             return {
               ...t,
               subagentRole: summary.role,
@@ -568,266 +563,119 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       }
     });
 
-    es.addEventListener('model_changed', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        if (typeof data?.model === 'string' && data.model) {
-          setActiveModel(data.model);
-        } else if (data?.model === null) {
-          setActiveModel(null);
-        }
-      } catch {
-        // Ignore malformed event payload
+    onJson('model_changed', (data) => {
+      if (typeof data.model === 'string' && data.model) setActiveModel(data.model);
+      else if (data.model === null) setActiveModel(null);
+    });
+
+    onJson('thinking_changed', (data) => {
+      if (typeof data.thinkingLevel === 'string' && data.thinkingLevel) {
+        setLatestThinkingLevel(data.thinkingLevel as ThinkingLevel);
       }
     });
 
-    es.addEventListener('thinking_changed', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        if (typeof data?.thinkingLevel === 'string' && data.thinkingLevel) {
-          setLatestThinkingLevel(data.thinkingLevel as ThinkingLevel);
-        }
-      } catch {
-        // Ignore malformed event payload
-      }
+    onJson('models_updated', (data) => {
+      if (Array.isArray(data.models)) setLatestModelsState(data as ModelsState);
     });
 
-    es.addEventListener('models_updated', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        if (data && Array.isArray(data.models)) {
-          setLatestModelsState(data as ModelsState);
-        }
-      } catch {
-        // Ignore malformed event payload
-      }
+    onJson('translator_config_updated', (data) => {
+      if (data.global && data.effective) setLatestTranslatorConfig(data as TranslatorConfigState);
     });
 
-    es.addEventListener('translator_config_updated', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        if (data && data.global && data.effective) {
-          setLatestTranslatorConfig(data as TranslatorConfigState);
-        }
-      } catch {
-        // Ignore malformed event payload
-      }
-    });
-
-    es.addEventListener('translator_sync_status', (e) => {
-      try {
-        const data = JSON.parse(e.data);
-        if (
-          data &&
-          (data.phase === 'starting' ||
-            data.phase === 'restarting' ||
-            data.phase === 'ready' ||
-            data.phase === 'error') &&
-          typeof data.message === 'string'
-        ) {
-          setTranslatorSyncStatus({
-            ...(typeof data.seq === 'number' ? { seq: data.seq } : {}),
-            phase: data.phase,
-            ...(typeof data.status === 'string' ? { status: data.status } : {}),
-            message: data.message,
-            ...(typeof data.concurrency === 'number' ? { concurrency: data.concurrency } : {}),
-            ...(typeof data.version === 'string' && data.version ? { version: data.version } : {}),
-            ...(typeof data.managedByPaperCup === 'boolean'
-              ? { managedByPaperCup: data.managedByPaperCup }
-              : {}),
-          });
-        }
-      } catch {
-        // Ignore malformed translator_sync_status payload
-      }
-    });
-
-    es.addEventListener('batch_progress', () => {
-      onBatchProgressRef.current?.();
-    });
-
-    es.addEventListener('workbench_translate_state', (e) => {
-      const data = parseSseJson<WorkbenchTranslateJobState>(e.data);
-      if (data) {
-        onWorkbenchTranslateStateRef.current?.(data);
-      }
-    });
-
-    es.addEventListener('skills_updated', (e) => {
-      const data = parseSseJson<{ skills?: unknown }>(e.data);
-      const skills = Array.isArray(data?.skills) ? data.skills.map(String) : [];
-      onSkillsUpdatedRef.current?.(skills);
-    });
-
-    es.addEventListener('smoke_config_updated', (e) => {
-      const data = parseSseJson<SmokeConfigState>(e.data);
-      if (data && data.global && data.effective) {
-        setLatestSmokeConfig(data);
-        onSmokeConfigUpdatedRef.current?.(data);
-      }
-    });
-
-    es.addEventListener('workspace_changed', (e) => {
-      // Workspace-bound tabs manage their own active workspace independently
-      if (boundWorkspace) return;
-      const data = parseSseJson<{ workspace?: unknown }>(e.data);
-      if (typeof data?.workspace === 'string' && data.workspace) {
-        onWorkspaceChangedRef.current?.(data.workspace);
-      }
-    });
-
-    es.addEventListener('session_ready', (e) => {
-      const data = parseSseJson<{ sessionId?: unknown }>(e.data);
-      const sid = typeof data?.sessionId === 'string' ? data.sessionId : null;
-      if (sid !== null) {
-        activeSessionIdRef.current = sid;
-      }
-      onSessionReadyRef.current?.(sid);
-    });
-
-    es.addEventListener('token_usage', (e) => {
-      const data = parseSseJson<SessionTokenUsageSnapshot>(e.data);
-      if (data && typeof data === 'object' && data.total) {
-        setTokenUsage(data);
-      }
-    });
-
-    es.addEventListener('smoke_live_state', (e) => {
-      const data = parseSseJson<LiveSmokeState>(e.data);
-      if (data && typeof data === 'object' && typeof data.status === 'string') {
-        setLiveSmokeState(data);
-      }
-    });
-
-    es.addEventListener('session_changed', (e) => {
-      if (disposed) return;
-      const data = parseSseJson<SessionHistoryState>(e.data);
-      if (!data) return;
-      if (data.workspace && boundWsKey && normalizeWorkspaceKey(data.workspace) !== boundWsKey) {
-        return;
-      }
-      const fp = computeSessionHistoryFingerprint(data);
-      const isDuplicate = fp === lastHydratedFingerprintRef.current;
-      turnErroredRef.current = false;
-      segmentCommittedInTurnRef.current = false;
-      isStreamingRef.current = Boolean(data.isRunning);
-      activeSessionIdRef.current = data.sessionId ?? null;
-      if (data.workspace) {
-        lastHydratedWorkspaceRef.current = normalizeWorkspaceKey(data.workspace);
-      }
-      if (!isDuplicate) {
-        lastHydratedFingerprintRef.current = fp;
-        setIsStreaming(Boolean(data.isRunning));
-        setIsThinking(Boolean(data.activeTurn?.isThinking));
-        setIsCompacting(Boolean(data.isCompacting));
-        setQueuedCompaction(data.queuedCompaction ?? null);
-        setActiveDirectSubagentTaskId(data.activeDirectSubagentTaskId ?? null);
-        if (Array.isArray(data.subagentTasks)) {
-          setSubagentTasks(data.subagentTasks.slice(0, MAX_SUBAGENT_TASKS));
-        }
-        if (data.tokenUsage) {
-          setTokenUsage(data.tokenUsage);
-        }
-        if (Array.isArray(data.chatForms)) {
-          const nextForms: Record<string, ChatFormRecord> = {};
-          for (const f of data.chatForms) {
-            if (f?.formId) nextForms[f.formId] = f;
-          }
-          setChatForms(nextForms);
-        }
-        if (data.pendingQueue) {
-          setPendingQueue(normalizeQueueState(data.pendingQueue));
-        } else {
-          setPendingQueue(EMPTY_QUEUE);
-        }
-        if (data.isRunning && data.activeTurn) {
-          applyActiveTurnSnapshot(data.activeTurn);
-        } else {
-          resetStreaming();
-        }
-        if (Array.isArray(data.messages)) {
-          setMessages(data.messages);
-        }
-      }
-      if (Array.isArray(data.sessions)) {
-        setLatestSessionState(data);
-      }
-    });
-
-    es.addEventListener('sessions_updated', (e) => {
-      if (disposed) return;
-      const data = parseSseJson<{ sessionId?: unknown; sessions?: SessionSummary[] }>(e.data);
-      if (data && Array.isArray(data.sessions)) {
-        const sid = typeof data.sessionId === 'string' ? data.sessionId : null;
-        if (sid !== null) {
-          activeSessionIdRef.current = sid;
-        }
-        setLatestSessionsList({
-          sessionId: sid,
-          sessions: data.sessions,
+    onJson('translator_sync_status', (data) => {
+      if (
+        (data.phase === 'starting' || data.phase === 'restarting' || data.phase === 'ready' || data.phase === 'error') &&
+        typeof data.message === 'string'
+      ) {
+        setTranslatorSyncStatus({
+          ...(typeof data.seq === 'number' ? { seq: data.seq } : {}),
+          phase: data.phase,
+          ...(typeof data.status === 'string' ? { status: data.status } : {}),
+          message: data.message,
+          ...(typeof data.concurrency === 'number' ? { concurrency: data.concurrency } : {}),
+          ...(typeof data.version === 'string' && data.version ? { version: data.version } : {}),
+          ...(typeof data.managedByPaperCup === 'boolean' ? { managedByPaperCup: data.managedByPaperCup } : {}),
         });
       }
     });
 
-    es.addEventListener('session_reset', (e) => {
-      if (disposed) return;
-      lastHydratedFingerprintRef.current = null;
-      turnErroredRef.current = false;
-      segmentCommittedInTurnRef.current = false;
-      isStreamingRef.current = false;
-      setIsStreaming(false);
-      setIsThinking(false);
-      setIsCompacting(false);
-      setQueuedCompaction(null);
-      setMessages([]);
-      setPendingQueue(EMPTY_QUEUE);
-      setActiveDirectSubagentTaskId(null);
-      setSubagentTasks([]);
-      resetStreaming();
-      const data = parseSseJson<{ sessionId?: unknown }>(e.data);
-      const resetSid = typeof data?.sessionId === 'string' ? data.sessionId : null;
-      activeSessionIdRef.current = resetSid;
-      if (resetSid) {
-        setTokenUsage((prev) => (prev && prev.sessionId === resetSid ? prev : null));
-      } else {
-        setTokenUsage(null);
+    es.addEventListener('batch_progress', () => optionsRef.current?.onBatchProgress?.());
+
+    onJson<WorkbenchTranslateJobState>('workbench_translate_state', (data) => {
+      optionsRef.current?.onWorkbenchTranslateState?.(data);
+    });
+
+    onJson<{ skills?: unknown } | null>('skills_updated', (data) => {
+      optionsRef.current?.onSkillsUpdated?.(Array.isArray(data?.skills) ? data.skills.map(String) : []);
+    }, { allowEmpty: true });
+
+    onJson<SmokeConfigState>('smoke_config_updated', (data) => {
+      if (data.global && data.effective) {
+        setLatestSmokeConfig(data);
+        optionsRef.current?.onSmokeConfigUpdated?.(data);
       }
     });
 
-    es.addEventListener('turn_started', (e) => {
+    onJson<{ workspace?: unknown }>('workspace_changed', (data) => {
+      if (!boundWorkspace && typeof data.workspace === 'string' && data.workspace) {
+        optionsRef.current?.onWorkspaceChanged?.(data.workspace);
+      }
+    });
+
+    onJson<{ sessionId?: unknown } | null>('session_ready', (data) => {
+      const sid = typeof data?.sessionId === 'string' ? data.sessionId : null;
+      if (sid !== null) activeSessionIdRef.current = sid;
+      optionsRef.current?.onSessionReady?.(sid);
+    }, { allowEmpty: true });
+
+    onJson<SessionTokenUsageSnapshot>('token_usage', (data) => {
+      if (typeof data === 'object' && data.total) setTokenUsage(data);
+    });
+
+    onJson<LiveSmokeState>('smoke_live_state', (data) => {
+      if (typeof data === 'object' && typeof data.status === 'string') setLiveSmokeState(data);
+    });
+
+    onJson<SessionHistoryState>('session_changed', (data) => {
+      if (data.workspace && boundWsKey && normalizeWorkspaceKey(data.workspace) !== boundWsKey) return;
+      applyHydratedSession(data, true);
+    }, { checkDisposed: true });
+
+    onJson<{ sessionId?: unknown; sessions?: SessionSummary[] }>('sessions_updated', (data) => {
+      if (!Array.isArray(data.sessions)) return;
+      const sid = typeof data.sessionId === 'string' ? data.sessionId : null;
+      if (sid !== null) activeSessionIdRef.current = sid;
+      setLatestSessionsList({ sessionId: sid, sessions: data.sessions });
+    }, { checkDisposed: true });
+
+    onJson<{ sessionId?: unknown } | null>('session_reset', (data) => {
+      resetLiveSessionState({ clearMessages: true });
+      const resetSid = typeof data?.sessionId === 'string' ? data.sessionId : null;
+      activeSessionIdRef.current = resetSid;
+      setTokenUsage((prev) => (resetSid && prev?.sessionId === resetSid ? prev : null));
+    }, { checkDisposed: true, allowEmpty: true });
+
+    onJson<any>('turn_started', (data) => {
       turnErroredRef.current = false;
       segmentCommittedInTurnRef.current = false;
       isStreamingRef.current = true;
       setIsStreaming(true);
       setIsThinking(false);
-      setPendingQueue(EMPTY_QUEUE);
-      try {
-        const data = JSON.parse(e.data);
-        if (typeof data?.model === 'string' && data.model) {
-          setActiveModel(data.model);
-        }
-      } catch {
-        // Ignore optional metadata parse error
-      }
+      setPendingQueue(EMPTY_PENDING_QUEUE);
+      if (typeof data?.model === 'string' && data.model) setActiveModel(data.model);
       resetStreaming();
-    });
+    }, { allowEmpty: true });
 
-    es.addEventListener('turn_retry', (e) => {
+    onJson<any>('turn_retry', (data) => {
       setIsThinking(false);
       setTurnPhase('retrying');
-      try {
-        const data = JSON.parse(e.data);
-        const attempt = typeof data?.attempt === 'number' ? data.attempt : 1;
-        const maxAttempts = typeof data?.maxAttempts === 'number' ? data.maxAttempts : undefined;
-        setRetryInfo({ attempt, ...(maxAttempts !== undefined ? { maxAttempts } : {}) });
-      } catch {
-        setRetryInfo({ attempt: 1 });
-      }
-    });
+      const attempt = typeof data?.attempt === 'number' ? data.attempt : 1;
+      const maxAttempts = typeof data?.maxAttempts === 'number' ? data.maxAttempts : undefined;
+      setRetryInfo({ attempt, ...(maxAttempts !== undefined ? { maxAttempts } : {}) });
+    }, { allowEmpty: true });
 
-    es.addEventListener('thinking_delta', (e) => {
-      const data = parseSseJson<{ delta?: unknown }>(e.data);
-      if (!data || typeof data.delta !== 'string') return;
+    onJson<{ delta?: unknown }>('thinking_delta', (data) => {
+      if (typeof data.delta !== 'string') return;
       setIsThinking(true);
       setTurnPhase('thinking');
       setRetryInfo(null);
@@ -835,27 +683,22 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       setCurrentThinking(thinkingRef.current);
     });
 
-    es.addEventListener('text_delta', (e) => {
-      const data = parseSseJson<{ delta?: unknown }>(e.data);
-      if (!data || typeof data.delta !== 'string') return;
-      setIsThinking(false); // テキスト到着時点で思考フェーズは完了
+    onJson<{ delta?: unknown }>('text_delta', (data) => {
+      if (typeof data.delta !== 'string') return;
+      setIsThinking(false);
       setTurnPhase('generating');
       setRetryInfo(null);
       responseRef.current += data.delta;
       setCurrentResponse(responseRef.current);
     });
 
-    es.addEventListener('subagent_delta', (e) => {
-      const data = parseSseJson(e.data);
-      if (!data) return;
+    onJson('subagent_delta', (data) => {
       const deltaLen = typeof data.delta === 'string' ? data.delta.length : 0;
       if (!deltaLen) return;
       const callId = typeof data.callId === 'string' && data.callId ? data.callId : undefined;
       const idx = callId
         ? toolsRef.current.findIndex((t) => t.callId === callId)
-        : toolsRef.current.findIndex(
-            (t) => t.tool === 'delegate_task' && (t.result === undefined || t.result === null)
-          );
+        : toolsRef.current.findIndex((t) => t.tool === 'delegate_task' && isToolPending(t));
       if (idx !== -1) {
         toolsRef.current = toolsRef.current.map((t, i) =>
           i === idx ? { ...t, liveDeltaChars: (t.liveDeltaChars ?? 0) + deltaLen } : t
@@ -864,9 +707,8 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       }
     });
 
-    es.addEventListener('tool_start', (e) => {
-      const data = parseSseJson(e.data);
-      if (!data || typeof data.tool !== 'string') return;
+    onJson('tool_start', (data) => {
+      if (typeof data.tool !== 'string') return;
       setIsThinking(false);
       setTurnPhase('tool');
       setRetryInfo(null);
@@ -882,19 +724,13 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       setCurrentTools([...toolsRef.current]);
     });
 
-    es.addEventListener('tool_end', (e) => {
-      const data = parseSseJson(e.data);
-      if (!data) return;
+    onJson('tool_end', (data) => {
       const callId = typeof data.callId === 'string' && data.callId ? data.callId : undefined;
       let pendingIdx = callId
-        ? toolsRef.current.findIndex(
-            (t) => t.callId === callId && (t.result === undefined || t.result === null)
-          )
+        ? toolsRef.current.findIndex((t) => t.callId === callId && isToolPending(t))
         : -1;
       if (pendingIdx === -1) {
-        pendingIdx = toolsRef.current.findIndex(
-          (t) => t.tool === data.tool && (t.result === undefined || t.result === null)
-        );
+        pendingIdx = toolsRef.current.findIndex((t) => t.tool === data.tool && isToolPending(t));
       }
       if (pendingIdx !== -1) {
         toolsRef.current = toolsRef.current.map((t, idx) =>
@@ -903,147 +739,80 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
                 ...t,
                 result: data.result,
                 isError: Boolean(data.isError),
-                ...(typeof data.subagentTaskId === 'string'
-                  ? { subagentTaskId: data.subagentTaskId }
-                  : {}),
-                ...(Array.isArray(data.subagentTaskIds)
-                  ? { subagentTaskIds: data.subagentTaskIds }
-                  : {}),
-                ...(typeof data.subagentRole === 'string'
-                  ? { subagentRole: data.subagentRole }
-                  : {}),
+                ...(typeof data.subagentTaskId === 'string' ? { subagentTaskId: data.subagentTaskId } : {}),
+                ...(Array.isArray(data.subagentTaskIds) ? { subagentTaskIds: data.subagentTaskIds } : {}),
+                ...(typeof data.subagentRole === 'string' ? { subagentRole: data.subagentRole } : {}),
               }
             : t
         );
       }
       setCurrentTools([...toolsRef.current]);
-      const stillHasRunningTool = toolsRef.current.some(
-        (t) => t.result === undefined || t.result === null
-      );
-      if (!stillHasRunningTool && isStreamingRef.current) {
-        setTurnPhase('thinking');
-      }
+      if (!toolsRef.current.some(isToolPending) && isStreamingRef.current) setTurnPhase('thinking');
     });
 
-    es.addEventListener('turn_finished', (e) => {
-      isStreamingRef.current = false;
+    onJson<any>('turn_finished', (parsed) => {
       const hadCommittedSegment = segmentCommittedInTurnRef.current;
-      segmentCommittedInTurnRef.current = false;
-      setIsStreaming(false);
-      setIsThinking(false);
-      setPendingQueue(EMPTY_QUEUE);
-
-      const parsed = parseSseJson(e.data);
-      if (parsed?.restoredDraft?.text) {
-        setLastRestoredDraft(parsed.restoredDraft as RestoredDraftPayload);
-      }
-
-      // turn_error 直後の finally による重複「已完成任务。」を抑制
+      stopStreamingFlags();
+      setPendingQueue(EMPTY_PENDING_QUEUE);
+      if (parsed?.restoredDraft?.text) setLastRestoredDraft(parsed.restoredDraft as RestoredDraftPayload);
       if (turnErroredRef.current) {
         turnErroredRef.current = false;
         resetStreaming();
         return;
       }
-
       const aborted = parsed?.status === 'aborted';
-
-      const finalThinking = thinkingRef.current;
       const finalResponse = responseRef.current;
-      const finalTools = toolsRef.current;
-
       if (
         shouldSkipEmptyTurnFinish({
           aborted,
           hadCommittedSegment,
-          thinking: finalThinking,
+          thinking: thinkingRef.current,
           response: finalResponse,
-          toolsCount: finalTools.length,
+          toolsCount: toolsRef.current.length,
         })
       ) {
         resetStreaming();
         return;
       }
+      commitTurnMessage(
+        aborted
+          ? finalResponse
+            ? `${finalResponse}\n\n*(已手动中止)*`
+            : '已中止任务。'
+          : finalResponse || '已完成任务。'
+      );
+    }, { allowEmpty: true });
 
-      const resolvedContent = aborted
-        ? finalResponse
-          ? `${finalResponse}\n\n*(已手动中止)*`
-          : '已中止任务。'
-        : finalResponse || '已完成任务。';
-
-      lastHydratedFingerprintRef.current = null;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: nextId(),
-          role: 'assistant',
-          content: resolvedContent,
-          thinking: finalThinking || undefined,
-          tools: finalTools.length > 0 ? [...finalTools] : undefined,
-          timestamp: new Date().toLocaleTimeString(),
-        },
-      ]);
-
-      resetStreaming();
-    });
-
-    es.addEventListener('turn_error', (e) => {
+    onJson<any>('turn_error', (data) => {
       turnErroredRef.current = true;
-      segmentCommittedInTurnRef.current = false;
-      isStreamingRef.current = false;
-      setIsStreaming(false);
-      setIsThinking(false);
-      setPendingQueue(EMPTY_QUEUE);
-      const data = parseSseJson(e.data);
-      if (data?.restoredDraft?.text) {
-        setLastRestoredDraft(data.restoredDraft as RestoredDraftPayload);
-      }
-      const finalThinking = thinkingRef.current;
-      const finalResponse = responseRef.current;
-      const finalTools = toolsRef.current;
+      stopStreamingFlags();
+      setPendingQueue(EMPTY_PENDING_QUEUE);
+      if (data?.restoredDraft?.text) setLastRestoredDraft(data.restoredDraft as RestoredDraftPayload);
       const errNotice = `执行出错: ${data?.message || '未知错误'}`;
-      const content = finalResponse ? `${finalResponse}\n\n${errNotice}` : errNotice;
-
-      lastHydratedFingerprintRef.current = null;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: nextId(),
-          role: 'assistant',
-          content,
-          thinking: finalThinking || undefined,
-          tools: finalTools.length > 0 ? [...finalTools] : undefined,
-          timestamp: new Date().toLocaleTimeString(),
-          error: true,
-        },
-      ]);
-
-      resetStreaming();
-    });
+      commitTurnMessage(responseRef.current ? `${responseRef.current}\n\n${errNotice}` : errNotice, true);
+    }, { allowEmpty: true });
 
     return () => {
       disposed = true;
       es.close();
     };
-  }, [boundWorkspace, applyActiveTurnSnapshot, resetStreaming]);
+  }, [boundWorkspace, applyActiveTurnSnapshot, applyHydratedSession, resetLiveSessionState, resetStreaming, stopStreamingFlags]);
 
-  const addUserMessage = useCallback(
-    (prompt: string, images?: ChatImageAttachment[]): string => {
-      const id = nextId();
-      lastHydratedFingerprintRef.current = null;
-      setMessages((prev) => [
-        ...prev,
-        {
-          id,
-          role: 'user',
-          content: prompt,
-          ...(images && images.length > 0 ? { images } : {}),
-          timestamp: new Date().toLocaleTimeString(),
-        },
-      ]);
-      return id;
-    },
-    []
-  );
+  const addUserMessage = useCallback((prompt: string, images?: ChatImageAttachment[]): string => {
+    const id = nextId();
+    lastHydratedFingerprintRef.current = null;
+    setMessages((prev) => [
+      ...prev,
+      {
+        id,
+        role: 'user',
+        content: prompt,
+        ...(images && images.length > 0 ? { images } : {}),
+        timestamp: new Date().toLocaleTimeString(),
+      },
+    ]);
+    return id;
+  }, []);
 
   const removeMessage = useCallback((id: string) => {
     lastHydratedFingerprintRef.current = null;
@@ -1064,121 +833,67 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     ]);
   }, []);
 
-  const hydrateMessages = useCallback((history: ChatMessage[]) => {
-    lastHydratedFingerprintRef.current = null;
-    setMessages(history);
-  }, []);
-
   const clearSessionForSwitch = useCallback(() => {
-    lastHydratedFingerprintRef.current = null;
-    lastHydratedWorkspaceRef.current = null;
     activeSessionIdRef.current = null;
-    isStreamingRef.current = false;
-    turnErroredRef.current = false;
-    segmentCommittedInTurnRef.current = false;
-    setMessages([]);
-    setIsStreaming(false);
-    setIsThinking(false);
-    setIsCompacting(false);
-    setQueuedCompaction(null);
-    setPendingQueue(EMPTY_QUEUE);
-    setActiveDirectSubagentTaskId(null);
-    setSubagentTasks([]);
-    setChatForms({});
-    setTokenUsage(null);
-    resetStreaming();
-  }, [resetStreaming]);
+    resetLiveSessionState({
+      clearMessages: true,
+      clearChatForms: true,
+      clearTokenUsage: true,
+      clearWorkspaceRef: true,
+    });
+  }, [resetLiveSessionState]);
 
-  const hydrateSessionState = useCallback(
-    (state: SessionHistoryState) => {
-      activeSessionIdRef.current = state.sessionId ?? null;
-      if (state.workspace) {
-        lastHydratedWorkspaceRef.current = normalizeWorkspaceKey(state.workspace);
+  const prependEarlierMessages = useCallback(
+    (older: ChatMessage[], nextWindow?: MessageWindowMeta) => {
+      if (older.length > 0) {
+        setMessages((prev) => {
+          const existingIds = new Set(prev.map((m) => m.id));
+          const freshOlder = older.filter((m) => !existingIds.has(m.id));
+          return freshOlder.length > 0 ? [...freshOlder, ...prev] : prev;
+        });
       }
-      const fp = computeSessionHistoryFingerprint(state);
-      if (fp === lastHydratedFingerprintRef.current) {
-        return;
+      if (nextWindow) {
+        setMessageWindow((prev) => ({
+          totalCount: Math.max(prev.totalCount, nextWindow.totalCount),
+          startIndex: Math.min(prev.startIndex, nextWindow.startIndex),
+          endIndex: Math.max(prev.endIndex, nextWindow.endIndex),
+          hasMore: nextWindow.hasMore,
+        }));
       }
-      lastHydratedFingerprintRef.current = fp;
-      setMessages(state.messages || []);
-      if (Array.isArray(state.subagentTasks)) {
-        setSubagentTasks(state.subagentTasks.slice(0, MAX_SUBAGENT_TASKS));
-      }
-      setActiveDirectSubagentTaskId(state.activeDirectSubagentTaskId ?? null);
-      if (state.tokenUsage) {
-        setTokenUsage(state.tokenUsage);
-      }
-      if (Array.isArray(state.chatForms)) {
-        const nextForms: Record<string, ChatFormRecord> = {};
-        for (const f of state.chatForms) {
-          if (f?.formId) nextForms[f.formId] = f;
-        }
-        setChatForms(nextForms);
-      } else {
-        setChatForms({});
-      }
-      if (state.isRunning && state.pendingQueue) {
-        setPendingQueue(normalizeQueueState(state.pendingQueue));
-      } else {
-        setPendingQueue(EMPTY_QUEUE);
-      }
-      setIsCompacting(Boolean(state.isCompacting));
-      setQueuedCompaction(state.queuedCompaction ?? null);
-      if (state.isRunning && state.activeTurn) {
-        applyActiveTurnSnapshot(state.activeTurn);
-      } else {
-        isStreamingRef.current = false;
-        segmentCommittedInTurnRef.current = false;
-        setIsStreaming(false);
-        setIsThinking(false);
-        resetStreaming();
-      }
-    },
-    [applyActiveTurnSnapshot, resetStreaming]
-  );
-
-  const subscribeSubagentStream = useCallback((listener: (ev: SubagentStreamDeltaEvent) => void) => {
-    subagentStreamListenersRef.current.add(listener);
-    return () => {
-      subagentStreamListenersRef.current.delete(listener);
-    };
-  }, []);
-
-  const subscribeSubagentQueue = useCallback((listener: (ev: SubagentQueueUpdatedEvent) => void) => {
-    subagentQueueListenersRef.current.add(listener);
-    return () => {
-      subagentQueueListenersRef.current.delete(listener);
-    };
-  }, []);
-
-  const subscribeSubagentQueueRestored = useCallback(
-    (listener: (ev: SubagentQueueRestoredEvent) => void) => {
-      subagentQueueRestoredListenersRef.current.add(listener);
-      return () => {
-        subagentQueueRestoredListenersRef.current.delete(listener);
-      };
     },
     []
   );
 
-  const upsertChatForm = useCallback((form: ChatFormRecord) => {
-    if (!form?.formId) return;
-    setChatForms((prev) => ({
-      ...prev,
-      [form.formId]: form,
-    }));
-  }, []);
+  const hydrateSessionState = useCallback(
+    (state: SessionHistoryState) => applyHydratedSession(state, false),
+    [applyHydratedSession]
+  );
 
+  const subscribeSubagentStream = useCallback(
+    (listener: (ev: SubagentStreamDeltaEvent) => void) => subscribeListener(subagentStreamListenersRef, listener),
+    []
+  );
+  const subscribeSubagentQueue = useCallback(
+    (listener: (ev: SubagentQueueUpdatedEvent) => void) => subscribeListener(subagentQueueListenersRef, listener),
+    []
+  );
+  const subscribeSubagentQueueRestored = useCallback(
+    (listener: (ev: SubagentQueueRestoredEvent) => void) =>
+      subscribeListener(subagentQueueRestoredListenersRef, listener),
+    []
+  );
+  const upsertChatForm = useCallback((form: ChatFormRecord) => {
+    if (form?.formId) setChatForms((prev) => ({ ...prev, [form.formId]: form }));
+  }, []);
   const appendCompactionResult = useCallback((result: CompactionSummaryInfo) => {
     setMessages((prev) => appendCompactionMessageIfMissing(prev, result));
   }, []);
-
-  const applyTokenUsage = useCallback((nextUsage: SessionTokenUsageSnapshot) => {
-    setTokenUsage(nextUsage);
-  }, []);
+  const applyTokenUsage = useCallback((nextUsage: SessionTokenUsageSnapshot) => setTokenUsage(nextUsage), []);
 
   return {
     messages,
+    messageWindow,
+    prependEarlierMessages,
     isStreaming,
     isThinking,
     isCompacting,
@@ -1209,7 +924,6 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
     chatForms,
     upsertChatForm,
     appendCompactionResult,
-    hydrateMessages,
     hydrateSessionState,
     clearSessionForSwitch,
     subscribeSubagentStream,

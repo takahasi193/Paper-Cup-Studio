@@ -144,113 +144,44 @@ export function createSmokeVisionBridge(options: {
     };
   };
 
+  const invokeVision = async (
+    context: Context,
+    signal: AbortSignal | undefined,
+    messages: {
+      noRuntime: string;
+      refusal: string;
+      apiErrorPrefix: string;
+      throwPrefix: string;
+    }
+  ): Promise<{ ok: true; text: string } | { ok: false; skippedReason: string }> => {
+    const runtime = options.getModelRuntime();
+    if (!runtime) return { ok: false, skippedReason: messages.noRuntime };
+    const resolved = resolveVisionModel();
+    if (!resolved.model) return { ok: false, skippedReason: resolved.skipReason || messages.noRuntime };
+    const model = resolved.model;
+    try {
+      const res = await runtime.completeSimple(model, context, { signal });
+      if (res.usage) options.onUsage?.(model.provider, model.id, res.usage);
+      if (res.stopReason === 'error') {
+        const errMsg = res.errorMessage || '视觉模型调用失败';
+        return { ok: false, skippedReason: REFUSAL_RE.test(errMsg) ? messages.refusal : `${messages.apiErrorPrefix}${errMsg}` };
+      }
+      return { ok: true, text: extractAssistantText(res) };
+    } catch (err: any) {
+      const msg = String(err?.message || err);
+      return { ok: false, skippedReason: REFUSAL_RE.test(msg) ? messages.refusal : `${messages.throwPrefix}${msg}` };
+    }
+  };
+
   return {
-    async locateStartButton(framePath, signal) {
-      const runtime = options.getModelRuntime();
-      if (!runtime) {
-        return {
-          found: false,
-          skippedReason: '当前会话无可用模型运行时，跳过标题按钮识别（可在 smoke.json 或 [vn.smoke] 配置 visionModel）。',
-        };
-      }
-      const resolved = resolveVisionModel();
-      if (!resolved.model) {
-        return { found: false, skippedReason: resolved.skipReason };
-      }
-      const model = resolved.model;
-      const img = loadPngImageContent(framePath);
-      if (!img) {
-        return { found: false, skippedReason: '标题截图不可读，跳过按钮识别。' };
-      }
-
-      const context: Context = {
-        systemPrompt:
-          'You inspect a visual novel screenshot to classify the screen and locate the main menu "Start / New Game / はじめから / START / 开始游戏" button. Distinguish carefully between: (1) "splash": brand/engine logos, copyright, disclaimer, age-rating, or trial notices (not yet at title menu) -> {"found": false, "screenType": "splash"}; (2) "title": title menu screens with Start/New Game menu buttons -> {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} where xNorm and yNorm are normalized [0.05..0.95] coordinates of the Start/New Game button center; (3) "dialogue": active in-game dialogue, choices, or gameplay screens -> {"found": false, "screenType": "dialogue"}. Reply ONLY with a single JSON object.',
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: 'Classify this screenshot as "splash" (brand/engine logo, disclaimer, age-rating, or trial notice), "title" (title menu with a Start / New Game / はじめから / NEW GAME / START / 开始游戏 button), or "dialogue" (active in-game dialogue, choice prompt, or gameplay). If "title", return {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string}. Otherwise return {"found": false, "screenType": "splash"|"dialogue"}.',
-              },
-              img,
-            ],
-            timestamp: Date.now(),
-          },
-        ],
-      };
-
-      try {
-        const res = await runtime.completeSimple(model, context, { signal });
-        if (res.usage) options.onUsage?.(model.provider, model.id, res.usage);
-        if (res.stopReason === 'error') {
-          const errMsg = res.errorMessage || '视觉模型调用失败';
-          return {
-            found: false,
-            skippedReason: REFUSAL_RE.test(errMsg)
-              ? '标题按钮识别触发内容审查/拒答，已降级跳过。'
-              : `标题按钮识别失败已降级：${errMsg}`,
-          };
-        }
-        const text = extractAssistantText(res);
-        // Always parse structured JSON BEFORE testing REFUSAL_RE so legitimate JSON containing words
-        // like "explicit", "safety", or "inappropriate" in button labels is never misclassified as refusal.
-        const obj = parseLooseJsonObject(text);
-        if (obj && typeof obj.found === 'boolean') {
-          const rawScreenType = typeof obj.screenType === 'string' ? obj.screenType.trim().toLowerCase() : '';
-          const screenType: 'splash' | 'title' | 'dialogue' | undefined =
-            rawScreenType === 'splash' || rawScreenType === 'title' || rawScreenType === 'dialogue'
-              ? rawScreenType
-              : undefined;
-          if (obj.found !== true) {
-            return { found: false, ...(screenType ? { screenType } : {}) };
-          }
-          const x = Number(obj.xNorm);
-          const y = Number(obj.yNorm);
-          if (!Number.isFinite(x) || !Number.isFinite(y)) {
-            return { found: false, ...(screenType ? { screenType } : {}) };
-          }
-          return {
-            found: true,
-            screenType: screenType ?? 'title',
-            xNorm: Math.max(0.05, Math.min(0.95, x)),
-            yNorm: Math.max(0.05, Math.min(0.95, y)),
-            label: typeof obj.label === 'string' ? obj.label : undefined,
-          };
-        }
-        if (REFUSAL_RE.test(text)) {
-          return { found: false, skippedReason: '标题按钮识别触发模型拒答，已降级跳过。' };
-        }
-        return { found: false };
-      } catch (err: any) {
-        const msg = String(err?.message || err);
-        return {
-          found: false,
-          skippedReason: REFUSAL_RE.test(msg)
-            ? '标题按钮识别触发内容审查/拒答，已降级跳过。'
-            : `标题按钮识别异常已降级：${msg}`,
-        };
-      }
-    },
-
     async locateConfigButton(framePath, signal) {
-      const runtime = options.getModelRuntime();
-      if (!runtime) {
-        return {
-          found: false,
-          skippedReason: '当前会话无可用模型运行时，跳过设置（Config）按钮识别。',
-        };
+      if (!options.getModelRuntime()) {
+        return { found: false, skippedReason: '当前会话无可用模型运行时，跳过设置（Config）按钮识别。' };
       }
       const resolved = resolveVisionModel();
-      if (!resolved.model) {
-        return { found: false, skippedReason: resolved.skipReason };
-      }
-      const model = resolved.model;
+      if (!resolved.model) return { found: false, skippedReason: resolved.skipReason };
       const img = loadPngImageContent(framePath);
-      if (!img) {
-        return { found: false, skippedReason: '标题截图不可读，跳过设置（Config）按钮识别。' };
-      }
+      if (!img) return { found: false, skippedReason: '标题截图不可读，跳过设置（Config）按钮识别。' };
 
       const context: Context = {
         systemPrompt:
@@ -270,75 +201,51 @@ export function createSmokeVisionBridge(options: {
         ],
       };
 
-      try {
-        const res = await runtime.completeSimple(model, context, { signal });
-        if (res.usage) options.onUsage?.(model.provider, model.id, res.usage);
-        if (res.stopReason === 'error') {
-          const errMsg = res.errorMessage || '视觉模型调用失败';
-          return {
-            found: false,
-            skippedReason: REFUSAL_RE.test(errMsg)
-              ? '设置按钮识别触发内容审查/拒答，已降级跳过。'
-              : `设置按钮识别失败已降级：${errMsg}`,
-          };
+      const call = await invokeVision(context, signal, {
+        noRuntime: '当前会话无可用模型运行时，跳过设置（Config）按钮识别。',
+        refusal: '设置按钮识别触发内容审查/拒答，已降级跳过。',
+        apiErrorPrefix: '设置按钮识别失败已降级：',
+        throwPrefix: '设置按钮识别异常已降级：',
+      });
+      if (!call.ok) return { found: false, skippedReason: call.skippedReason };
+
+      const obj = parseLooseJsonObject(call.text);
+      if (obj && typeof obj.found === 'boolean') {
+        const rawScreenType = typeof obj.screenType === 'string' ? obj.screenType.trim().toLowerCase() : '';
+        const screenType: 'splash' | 'title' | 'dialogue' | undefined =
+          rawScreenType === 'splash' || rawScreenType === 'title' || rawScreenType === 'dialogue'
+            ? rawScreenType
+            : undefined;
+        if (obj.found !== true) return { found: false, ...(screenType ? { screenType } : {}) };
+        const x = Number(obj.xNorm);
+        const y = Number(obj.yNorm);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          return { found: false, ...(screenType ? { screenType } : {}) };
         }
-        const text = extractAssistantText(res);
-        const obj = parseLooseJsonObject(text);
-        if (obj && typeof obj.found === 'boolean') {
-          const rawScreenType = typeof obj.screenType === 'string' ? obj.screenType.trim().toLowerCase() : '';
-          const screenType: 'splash' | 'title' | 'dialogue' | undefined =
-            rawScreenType === 'splash' || rawScreenType === 'title' || rawScreenType === 'dialogue'
-              ? rawScreenType
-              : undefined;
-          if (obj.found !== true) {
-            return { found: false, ...(screenType ? { screenType } : {}) };
-          }
-          const x = Number(obj.xNorm);
-          const y = Number(obj.yNorm);
-          if (!Number.isFinite(x) || !Number.isFinite(y)) {
-            return { found: false, ...(screenType ? { screenType } : {}) };
-          }
-          return {
-            found: true,
-            screenType: screenType ?? 'title',
-            xNorm: Math.max(0.05, Math.min(0.95, x)),
-            yNorm: Math.max(0.05, Math.min(0.95, y)),
-            label: typeof obj.label === 'string' ? obj.label : undefined,
-          };
-        }
-        if (REFUSAL_RE.test(text)) {
-          return { found: false, skippedReason: '设置按钮识别触发模型拒答，已降级跳过。' };
-        }
-        return { found: false };
-      } catch (err: any) {
-        const msg = String(err?.message || err);
         return {
-          found: false,
-          skippedReason: REFUSAL_RE.test(msg)
-            ? '设置按钮识别触发内容审查/拒答，已降级跳过。'
-            : `设置按钮识别异常已降级：${msg}`,
+          found: true,
+          screenType: screenType ?? 'title',
+          xNorm: Math.max(0.05, Math.min(0.95, x)),
+          yNorm: Math.max(0.05, Math.min(0.95, y)),
+          label: typeof obj.label === 'string' ? obj.label : undefined,
         };
       }
+      if (REFUSAL_RE.test(call.text)) {
+        return { found: false, skippedReason: '设置按钮识别触发模型拒答，已降级跳过。' };
+      }
+      return { found: false };
     },
 
     async inspectFrames(frames, ctx, signal) {
-      const runtime = options.getModelRuntime();
-      if (!runtime) {
-        return {
-          status: 'skipped',
-          reason: '当前会话无可用模型运行时，已跳过视觉检查（可在 smoke.json 或 [vn.smoke] 配置 visionModel）。',
-          defects: [],
-        };
+      const noRuntimeReason =
+        '当前会话无可用模型运行时，已跳过视觉检查（可在 smoke.json 或 [vn.smoke] 配置 visionModel）。';
+      if (!options.getModelRuntime()) {
+        return { status: 'skipped', reason: noRuntimeReason, defects: [] };
       }
       const resolved = resolveVisionModel();
       if (!resolved.model) {
-        return {
-          status: 'skipped',
-          reason: resolved.skipReason,
-          defects: [],
-        };
+        return { status: 'skipped', reason: resolved.skipReason, defects: [] };
       }
-      const model = resolved.model;
 
       const sampledFrames = selectVisionSampleFrames(frames, MAX_VISION_SAMPLE_FRAMES);
       const isPreTranslateProbe = ctx.probeMode === 'pre_translate';
@@ -358,18 +265,20 @@ export function createSmokeVisionBridge(options: {
               : []),
             ...(isPreTranslateProbe
               ? [
-                  'NOTE: This is a pre-translation 1-line smoke probe (only a single line was modified to verify engine loading/repacking/encoding). Remaining original Japanese dialogue is EXPECTED and NOT a defect.',
+                  'NOTE: This is a pre-translation smoke probe (only a small sample of target lines was modified to verify engine loading/repacking/encoding/fonts). Remaining original Japanese dialogue is EXPECTED and NOT a defect.',
                 ]
               : []),
             ...(isBootMode
               ? [
                   verifyUiLocalization
-                    ? 'BOOT + UI LOCALIZATION CHECK: Verify boot health (no crash popup, not stuck on black screen) AND verify that BOTH Title menu buttons ("title" frame) AND Config/Settings screen UI labels/tabs/buttons ("config" frame, if present) have been localized into the target language without mojibake, tofu_boxes, clipped text, overlapping/broken layout, or broken transparent cutouts. Grade untranslated UI severity proportionally: use "error" ONLY for primary/structural UI omissions (untranslated main Title menu buttons, >15-20% of primary Config option labels/controls still Japanese, or visual corruption/garbled text/tofu/broken borders/clipped text); use "warning" when the main UI controls/options are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes (e.g. text-speed / auto-mode / font preview sample sentences) remain untranslated. Do NOT flag stylized/hand-drawn game title logos, pure numbers (0%/100%), standard English decorative headers accompanied by localized Chinese text (e.g. START + 开始游戏, CONFIG, BGM, MUTE, ON/OFF, Space/Ctrl/Esc/F1-F12), or text embedded inside complex character portrait cards.'
+                    ? 'BOOT + UI LOCALIZATION CHECK: Verify boot health (no crash popup, not stuck on black screen) AND verify that BOTH Title menu buttons ("title" frame) AND Config/Settings screen UI labels/tabs/buttons ("config" frame, if present) have been localized into the target language without mojibake, tofu_boxes, clipped text, overlapping/broken layout, broken transparent cutouts, or un-erased residual border/stroke fragments around localized button text. Grade untranslated UI severity proportionally: use "error" ONLY for primary/structural UI omissions (untranslated main Title menu buttons, >15-20% of primary Config option labels/controls still Japanese, or visual corruption/garbled text/tofu/broken cutout border debris/clipped text); use "warning" when the main UI controls/options are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes (e.g. text-speed / auto-mode / font preview sample sentences) remain untranslated. Do NOT flag stylized/hand-drawn game title logos, pure numbers (0%/100%), standard English decorative headers accompanied by localized Chinese text (e.g. START + 开始游戏, CONFIG, BGM, MUTE, ON/OFF, Space/Ctrl/Esc/F1-F12), or text embedded inside complex character portrait cards.'
                     : 'BOOT MODE CHECK: Focus on boot health & Main Title screen rendering — verify a real title/boot screen rendered (no crash popup, not stuck on black screen) and inspect visible Title/UI text for mojibake, tofu_boxes, or text_overflow. Do NOT flag the absence of in-game dialogue or baked image title/menu buttons.',
                 ]
               : isDirectSceneMode
                 ? [
-                    'DIRECT SCENE MODE CHECK: Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog, and untranslated_dialogue only in post-translate mode).',
+                    isPreTranslateProbe
+                      ? 'DIRECT SCENE MODE CHECK (PRE-TRANSLATE PROBE): Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog). Also verify that AT LEAST ONE submitted dialogue frame clearly renders target-language translated text (if EVERY dialogue frame still shows 100% untranslated original source Japanese with zero translated probe text visible, report kind "visual_issue" with severity "error").'
+                      : 'DIRECT SCENE MODE CHECK: Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog, and untranslated_dialogue).',
                   ]
                 : verifyUiLocalization
                   ? [
@@ -387,12 +296,12 @@ export function createSmokeVisionBridge(options: {
               : []),
             ...(verifyUiLocalization
               ? [
-                  '- "untranslated_ui_title" (severity: "error" | "warning"): on the Title screen ("title" frame), use severity "error" ONLY for primary/structural UI omissions where main interactive menu buttons (Start/Continue/Load/Config/Extra/Exit etc.) still display untranslated Japanese text (kanji/kana) instead of the target language, or when buttons/text suffer visual corruption, broken borders, or severe clipping. Use severity "warning" when the main Title menu buttons are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or secondary notices remain untranslated. IGNORE stylized title logos and purely English decorative headers when accompanied by localized Chinese text.',
-                  '- "untranslated_ui_config" (severity: "error" | "warning"): on the Config/Settings screen ("config" frame), use severity "error" ONLY for primary/structural UI omissions where >15-20% of primary option labels, tabs, switches, or buttons still display untranslated Japanese text, or when text has visual corruption/broken borders/severe clipping. Use severity "warning" when primary Config controls/options/tabs are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes (e.g. text-speed / auto-mode / font preview sample sentences) remain untranslated. IGNORE pure numbers (0%/100%), English/key labels (CONFIG/BGM/MUTE/ON/OFF/Space/Ctrl/Esc/F1-F12), and text overlaid on complex illustrated character portrait cards.',
+                  '- "untranslated_ui_title" (severity: "error" | "warning"): on the Title screen ("title" frame), use severity "error" ONLY for primary/structural UI omissions where main interactive menu buttons (Start/Continue/Load/Config/Extra/Exit etc.) still display untranslated Japanese text (kanji/kana) instead of the target language, or when buttons/text suffer visual corruption, broken cutout border debris (un-erased residual black/white stroke fragments around localized text), or severe clipping. Use severity "warning" when the main Title menu buttons are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or secondary notices remain untranslated. IGNORE stylized title logos and purely English decorative headers when accompanied by localized Chinese text.',
+                  '- "untranslated_ui_config" (severity: "error" | "warning"): on the Config/Settings screen ("config" frame), use severity "error" ONLY for primary/structural UI omissions where >15-20% of primary option labels, tabs, switches, or buttons still display untranslated Japanese text, or when text has visual corruption, broken cutout border debris, or severe clipping. Use severity "warning" when primary Config controls/options/tabs are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes (e.g. text-speed / auto-mode / font preview sample sentences) remain untranslated. IGNORE pure numbers (0%/100%), English/key labels (CONFIG/BGM/MUTE/ON/OFF/Space/Ctrl/Esc/F1-F12), and text overlaid on complex illustrated character portrait cards.',
                 ]
               : []),
             `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "error"): missing font glyphs shown as empty boxes/squares/question marks/missing-glyph middots ("·"), OR horizontally overlapping/colliding glyphs caused by GDI font fallback metrics mismatch (check carefully in both pre_translate and post_translate modes). IMPORTANT: IGNORE valid CJK fullwidth punctuation and corner brackets (「」「」『』【】[]（）) — never misflag closing brackets like 』 as missing-glyph boxes.`,
-            `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (severity: "error" for severe clipping/broken layout/unreadable overlap; "warning" for minor edge tightness): text clipping, broken borders, or overflowing outside the textbox/button.`,
+            `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (severity: "error" for severe clipping/broken layout/broken cutout border debris/unreadable overlap; "warning" for minor edge tightness): text clipping, broken borders, un-erased original glyph/outline fragments around localized UI buttons, or overflowing outside the textbox/button.`,
             `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error"): ONLY when all or nearly all captured frames are solid black, solid white, or completely blank/unrendered (game stuck on black screen or failed to render title/dialogue). Do NOT flag a dark/black intro frame OR a gameplay/dialogue scene with a bright/white CG background or fade-in transition as "blank_or_black_screen" when visible UI chrome, textboxes, buttons, or logos are rendered around it.`,
             ctx.sampleTranslations.length
               ? `Sample expected translated lines: ${ctx.sampleTranslations.slice(0, 4).join(' | ')}`
@@ -428,60 +337,38 @@ export function createSmokeVisionBridge(options: {
         ],
       };
 
-      try {
-        const res = await runtime.completeSimple(model, context, { signal });
-        if (res.usage) options.onUsage?.(model.provider, model.id, res.usage);
-        if (res.stopReason === 'error') {
-          const errMsg = res.errorMessage || '视觉模型调用失败';
-          return {
-            status: 'skipped',
-            reason: REFUSAL_RE.test(errMsg)
-              ? '视觉审核触发内容审查或模型拒答，已自动降级为 warning（不阻断验收）。'
-              : `视觉模型返回错误，已降级跳过：${errMsg}`,
-            defects: [],
-          };
+      const refusalReason = '视觉审核触发内容审查或模型拒答，已自动降级为 warning（不阻断验收）。';
+      const call = await invokeVision(context, signal, {
+        noRuntime: noRuntimeReason,
+        refusal: refusalReason,
+        apiErrorPrefix: '视觉模型返回错误，已降级跳过：',
+        throwPrefix: '视觉模型调用异常已降级跳过：',
+      });
+      if (!call.ok) return { status: 'skipped', reason: call.skippedReason, defects: [] };
+
+      // Always parse structured JSON BEFORE testing REFUSAL_RE so defect descriptions containing
+      // words like "Explicit mojibake" or "Inappropriate encoding" are never misclassified as refusals.
+      const obj = parseLooseJsonObject(call.text);
+      if (obj && Array.isArray(obj.defects)) {
+        const defects: SmokeVisionDefect[] = [];
+        for (const item of obj.defects) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const desc = typeof rec.description === 'string' ? rec.description.trim() : '';
+          if (!desc) continue;
+          const kind = typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind.trim() : 'visual_issue';
+          const rawSev = typeof rec.severity === 'string' ? rec.severity.trim().toLowerCase() : '';
+          const sev: 'error' | 'warning' = rawSev === 'error' ? 'error' : 'warning';
+          const frame = typeof rec.frame === 'string' && rec.frame.trim() ? rec.frame.trim() : undefined;
+          defects.push({ severity: sev, kind, description: desc, ...(frame ? { frame } : {}) });
         }
-        const text = extractAssistantText(res);
-        // Always parse structured JSON BEFORE testing REFUSAL_RE so defect descriptions containing
-        // words like "Explicit mojibake" or "Inappropriate encoding" are never misclassified as refusals.
-        const obj = parseLooseJsonObject(text);
-        if (obj && Array.isArray(obj.defects)) {
-          const defects: SmokeVisionDefect[] = [];
-          for (const item of obj.defects) {
-            if (!item || typeof item !== 'object') continue;
-            const rec = item as Record<string, unknown>;
-            const desc = typeof rec.description === 'string' ? rec.description.trim() : '';
-            if (!desc) continue;
-            const kind = typeof rec.kind === 'string' && rec.kind.trim() ? rec.kind.trim() : 'visual_issue';
-            const rawSev = typeof rec.severity === 'string' ? rec.severity.trim().toLowerCase() : '';
-            const sev: 'error' | 'warning' = rawSev === 'error' ? 'error' : 'warning';
-            const frame = typeof rec.frame === 'string' && rec.frame.trim() ? rec.frame.trim() : undefined;
-            defects.push({ severity: sev, kind, description: desc, ...(frame ? { frame } : {}) });
-          }
-          return { status: 'checked', defects };
-        }
-        if (REFUSAL_RE.test(text)) {
-          return {
-            status: 'skipped',
-            reason: '视觉审核触发内容审查或模型拒答，已自动降级为 warning（不阻断验收）。',
-            defects: [],
-          };
-        }
-        return {
-          status: 'skipped',
-          reason: '视觉模型未返回合法 JSON 报告，已降级跳过。',
-          defects: [],
-        };
-      } catch (err: any) {
-        const msg = String(err?.message || err);
-        return {
-          status: 'skipped',
-          reason: REFUSAL_RE.test(msg)
-            ? '视觉审核触发内容审查或模型拒答，已自动降级为 warning（不阻断验收）。'
-            : `视觉模型调用异常已降级跳过：${msg}`,
-          defects: [],
-        };
+        return { status: 'checked', defects };
       }
+      return {
+        status: 'skipped',
+        reason: REFUSAL_RE.test(call.text) ? refusalReason : '视觉模型未返回合法 JSON 报告，已降级跳过。',
+        defects: [],
+      };
     },
   };
 }

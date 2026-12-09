@@ -5,9 +5,7 @@
  * Pure TypeScript using only Node standard modules (zero external npm dependencies).
  */
 
-import crypto from 'node:crypto';
-import fs from 'node:fs';
-import path from 'node:path';
+import { atomicWriteFile, readJsonObjectSafe, sha256Hex } from './fs-safe.js';
 import {
   insideWorkspace,
   isSymlinkPath,
@@ -32,6 +30,10 @@ const DEFAULT_BUCKET_MAX_ITEMS = 12;
 
 export function compareNaturalStrings(a: string, b: string): number {
   return NATURAL_COLLATOR.compare(a, b);
+}
+
+function posIntOpt(v: number | undefined, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 1 ? Math.floor(v) : fallback;
 }
 
 function compareNaturalStable(a: string, b: string): number {
@@ -162,19 +164,11 @@ function projectSourceRow(row: ScenarioRowInput, origIdx: number): {
 }
 
 function cloneSourceRows(rows: readonly StoryMapSourceRow[]): StoryMapSourceRow[] {
-  return rows.map((r) => ({
-    id: r.id,
-    file: r.file,
-    line: r.line,
-    scene: r.scene,
-    speaker: r.speaker,
-    source: r.source,
-  }));
+  return rows.map((r) => ({ ...r }));
 }
 
 function computeChunkHash(file: string, rows: readonly StoryMapSourceRow[]): string {
-  const payload = JSON.stringify({ file, rows });
-  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+  return sha256Hex(JSON.stringify({ file, rows }));
 }
 
 export function partitionScenarioForStoryMap(
@@ -183,16 +177,8 @@ export function partitionScenarioForStoryMap(
 ): StoryMapChunk[] {
   if (!rows || rows.length === 0) return [];
 
-  const maxLines =
-    typeof options?.maxLines === 'number' && Number.isFinite(options.maxLines) && options.maxLines >= 1
-      ? Math.floor(options.maxLines)
-      : DEFAULT_MAP_MAX_LINES;
-  const maxSourceTokens =
-    typeof options?.maxSourceTokens === 'number' &&
-    Number.isFinite(options.maxSourceTokens) &&
-    options.maxSourceTokens >= 1
-      ? Math.floor(options.maxSourceTokens)
-      : DEFAULT_MAP_MAX_SOURCE_TOKENS;
+  const maxLines = posIntOpt(options?.maxLines, DEFAULT_MAP_MAX_LINES);
+  const maxSourceTokens = posIntOpt(options?.maxSourceTokens, DEFAULT_MAP_MAX_SOURCE_TOKENS);
   const overlapLines =
     typeof options?.overlapLines === 'number' && Number.isFinite(options.overlapLines)
       ? Math.max(0, Math.min(20, Math.floor(options.overlapLines)))
@@ -394,19 +380,8 @@ export interface StoryTreeFile {
  * and parses to at least 1 valid PersonaCard (rejecting empty `{}` files).
  */
 export function hasPopulatedWorkspacePersonaFile(workspace: string): boolean {
-  const wsPaths = resolveWorkspacePaths(workspace);
-  const filePath = wsPaths.personaFile;
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return false;
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size === 0 || st.size > MAX_STORY_TREE_BYTES) return false;
-    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, ''));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
-    const { cards } = parsePersonaMap(raw as Record<string, unknown>);
-    return Object.keys(cards).length > 0;
-  } catch {
-    return false;
-  }
+  const raw = readJsonObjectSafe<Record<string, unknown>>(resolveWorkspacePaths(workspace).personaFile, MAX_STORY_TREE_BYTES);
+  return Boolean(raw && Object.keys(parsePersonaMap(raw).cards).length > 0);
 }
 
 /**
@@ -543,29 +518,11 @@ export function rescueTruncatedTopLevelJsonObject(rawText: string): Record<strin
 }
 
 export function readStoryTreeFile(workspace: string): StoryTreeFile | null {
-  const wsPaths = resolveWorkspacePaths(workspace);
-  const filePath = wsPaths.storyTreeFile;
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return null;
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > MAX_STORY_TREE_BYTES) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      Array.isArray(parsed) ||
-      parsed.schema !== 1 ||
-      !parsed.chunks ||
-      typeof parsed.chunks !== 'object' ||
-      Array.isArray(parsed.chunks)
-    ) {
-      return null;
-    }
-    return parsed as unknown as StoryTreeFile;
-  } catch {
+  const parsed = readJsonObjectSafe<Record<string, unknown>>(resolveWorkspacePaths(workspace).storyTreeFile, MAX_STORY_TREE_BYTES);
+  if (!parsed || parsed.schema !== 1 || !parsed.chunks || typeof parsed.chunks !== 'object' || Array.isArray(parsed.chunks)) {
     return null;
   }
+  return parsed as unknown as StoryTreeFile;
 }
 
 export function writeStoryTreeFile(workspace: string, doc: StoryTreeFile): string {
@@ -578,15 +535,12 @@ export function writeStoryTreeFile(workspace: string, doc: StoryTreeFile): strin
   if (isSymlinkPath(filePath) || isSymlinkPath(wsPaths.vnDir)) {
     throw new Error(`Refusing to write symlink story_tree.json: ${filePath}`);
   }
-  fs.mkdirSync(path.dirname(safePath), { recursive: true });
   const payload: StoryTreeFile = {
     ...doc,
     schema: 1,
     updatedAt: doc.updatedAt || new Date().toISOString(),
   };
-  const tmpPath = `${safePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, safePath);
+  atomicWriteFile(safePath, JSON.stringify(payload, null, 2) + '\n');
   return safePath;
 }
 
@@ -639,18 +593,8 @@ export function needsHierarchicalFold(
   options?: { maxDirectChunks?: number; maxSkeletonTokens?: number }
 ): boolean {
   const list = normalizeSummaryList(summaries);
-  const maxDirectChunks =
-    typeof options?.maxDirectChunks === 'number' &&
-    Number.isFinite(options.maxDirectChunks) &&
-    options.maxDirectChunks >= 1
-      ? Math.floor(options.maxDirectChunks)
-      : DEFAULT_FOLD_MAX_DIRECT_CHUNKS;
-  const maxSkeletonTokens =
-    typeof options?.maxSkeletonTokens === 'number' &&
-    Number.isFinite(options.maxSkeletonTokens) &&
-    options.maxSkeletonTokens >= 1
-      ? Math.floor(options.maxSkeletonTokens)
-      : DEFAULT_FOLD_MAX_SKELETON_TOKENS;
+  const maxDirectChunks = posIntOpt(options?.maxDirectChunks, DEFAULT_FOLD_MAX_DIRECT_CHUNKS);
+  const maxSkeletonTokens = posIntOpt(options?.maxSkeletonTokens, DEFAULT_FOLD_MAX_SKELETON_TOKENS);
 
   if (list.length > maxDirectChunks) return true;
   let totalTokens = 0;
@@ -696,18 +640,8 @@ export function bucketSummariesForFold(
   const list = normalizeSummaryList(summaries);
   if (list.length === 0) return [];
 
-  const maxBucketTokens =
-    typeof options?.maxBucketTokens === 'number' &&
-    Number.isFinite(options.maxBucketTokens) &&
-    options.maxBucketTokens >= 1
-      ? Math.floor(options.maxBucketTokens)
-      : DEFAULT_BUCKET_MAX_TOKENS;
-  const maxBucketItems =
-    typeof options?.maxBucketItems === 'number' &&
-    Number.isFinite(options.maxBucketItems) &&
-    options.maxBucketItems >= 1
-      ? Math.floor(options.maxBucketItems)
-      : DEFAULT_BUCKET_MAX_ITEMS;
+  const maxBucketTokens = posIntOpt(options?.maxBucketTokens, DEFAULT_BUCKET_MAX_TOKENS);
+  const maxBucketItems = posIntOpt(options?.maxBucketItems, DEFAULT_BUCKET_MAX_ITEMS);
 
   list.sort(
     (a, b) => compareNaturalStable(a.file, b.file) || compareNaturalStable(a.chunkId, b.chunkId)

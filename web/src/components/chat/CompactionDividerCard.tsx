@@ -22,34 +22,21 @@ export function formatCompactionTokens(value: number): string {
   return `${m.toFixed(2).replace(/\.?0+$/, '')}M`;
 }
 
+const COMPACTION_REASON_META: Record<CompactionReason, { label: string; badgeClassName: string }> = {
+  manual: { label: '手动', badgeClassName: 'border-voice/30 bg-voice-soft text-voice' },
+  overflow: { label: '溢出恢复', badgeClassName: 'border-warn/35 bg-warn-soft text-warn' },
+  threshold: { label: '自动阈值', badgeClassName: 'border-line bg-surface-raised text-ink-2' },
+};
+
 export function getCompactionReasonMeta(reason?: CompactionReason): {
   label: string;
   badgeClassName: string;
 } {
-  switch (reason) {
-    case 'manual':
-      return {
-        label: '手动',
-        badgeClassName: 'border-voice/30 bg-voice-soft text-voice',
-      };
-    case 'overflow':
-      return {
-        label: '溢出恢复',
-        badgeClassName: 'border-warn/35 bg-warn-soft text-warn',
-      };
-    case 'threshold':
-    default:
-      return {
-        label: '自动阈值',
-        badgeClassName: 'border-line bg-surface-raised text-ink-2',
-      };
-  }
+  return (reason && COMPACTION_REASON_META[reason]) || COMPACTION_REASON_META.threshold;
 }
 
 function summarizeFocus(focus?: string): string {
-  if (!focus) return '';
-  const compact = focus.replace(/\s+/g, ' ').trim();
-  if (!compact) return '';
+  const compact = focus?.replace(/\s+/g, ' ').trim() ?? '';
   return compact.length <= 36 ? compact : `${compact.slice(0, 36)}…`;
 }
 

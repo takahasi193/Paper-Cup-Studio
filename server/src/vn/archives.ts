@@ -5,22 +5,28 @@
  */
 
 import { execFile } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { config } from '../config.js';
+import { decodeCp932Bytes, encodeCp932Bytes } from './encoding.js';
 import {
-  decodeCp932Bytes,
-  encodeCp932Bytes,
+  ArchiveError,
+  buildSanitizedChildEnv,
+  hashFileSha256,
   isSymlinkPath,
-  projectHarnessDir,
+  readJsonObjectSafe,
+  readJsonlRecords,
   realpathSafe,
-  resolvePathWithAncestors,
-} from './profile.js';
-export { projectHarnessDir };
+  safeIsDir,
+  safeIsFile,
+  sha256Hex,
+  staysInside,
+} from './fs-safe.js';
+import { projectHarnessDir } from './profile.js';
+export { ArchiveError, hashFileSha256, projectHarnessDir, sha256Hex, staysInside };
 import {
   RGSS_MANIFEST,
   detectRgssArchiveHeader,
@@ -72,31 +78,13 @@ export const APPLY_DIGEST = 'apply-sha256';
 
 const ENGINE_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
-const DRIVE_RE = /^[A-Za-z]:/;
 const RPA_LINE_RE = /^RPA-(2\.0|3\.0|3\.2) ([0-9A-Fa-f]{8,16})(?: ([0-9A-Fa-f]{8}))?(?:\r?\n|$)/;
 const XP3_MAGIC = Buffer.from([0x58, 0x50, 0x33, 0x0d, 0x0a, 0x20, 0x0a, 0x1a, 0x8b, 0x67, 0x01]);
 const DATA_DIR_RE = /^.+_data$/;
 const ALWAYS_SKIP_DIRS = new Set([
-  '.git',
-  '.hg',
-  '.svn',
-  '.papercup',
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'backup',
-  'backups',
+  '.git', '.hg', '.svn', '.papercup', 'node_modules', '__pycache__', '.venv', 'venv', 'backup', 'backups',
 ]);
-const TOP_ONLY_SKIP_DIRS = new Set([
-  'patch',
-  'unpacked',
-  'work',
-  'build',
-  'results',
-  'release',
-  'classify-src',
-]);
+const TOP_ONLY_SKIP_DIRS = new Set(['patch', 'unpacked', 'work', 'build', 'results', 'release', 'classify-src']);
 const PRIORITY_SUFFIX = new Set(['.rpa', '.xp3', '.int', '.unity3d', '.bundle', '.assets', '.exe', '.wolf', '.nsa', '.rgssad', '.rgss2a', '.rgss3a']);
 const CANDIDATE_SUFFIX = new Set([
   '.rpa', '.xp3', '.int', '.unity3d', '.bundle', '.assets', '.exe', '.wolf',
@@ -108,13 +96,7 @@ const CANDIDATE_SUFFIX = new Set([
 const RESERVED_CUSTOM_ENGINES = new Set(['renpy', 'kirikiri', 'nscripter']);
 
 export const HARNESS_COMPONENTS = [
-  'prompt.md',
-  'guardrails.md',
-  'tools.md',
-  'structure.md',
-  'engine.json',
-  'scripts/unpack.py',
-  'scripts/repack.py',
+  'prompt.md', 'guardrails.md', 'tools.md', 'structure.md', 'engine.json', 'scripts/unpack.py', 'scripts/repack.py',
 ] as const;
 
 const BUILTIN_ENGINE_JSON: Record<string, Record<string, unknown>> = {
@@ -133,32 +115,6 @@ const BUILTIN_ENGINE_JSON: Record<string, Record<string, unknown>> = {
     encodings: ['utf-8', 'utf-8-bom', 'cp932'],
   },
 };
-
-export class ArchiveError extends Error {}
-
-export function sha256Hex(data: Buffer | string): string {
-  return crypto.createHash('sha256').update(data).digest('hex');
-}
-
-const STREAM_HASH_CHUNK_BYTES = 64 * 1024;
-
-export function hashFileSha256(filePath: string): string {
-  const hash = crypto.createHash('sha256');
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(STREAM_HASH_CHUNK_BYTES);
-    let offset = 0;
-    while (true) {
-      const n = fs.readSync(fd, buf, 0, buf.length, offset);
-      if (n <= 0) break;
-      hash.update(n === buf.length ? buf : buf.subarray(0, n));
-      offset += n;
-    }
-    return hash.digest('hex');
-  } finally {
-    fs.closeSync(fd);
-  }
-}
 
 export function adler32Update(prev: number, data: Buffer): number {
   const MOD = 65521;
@@ -181,35 +137,6 @@ export function adler32Update(prev: number, data: Buffer): number {
 
 export function adler32(data: Buffer): number {
   return adler32Update(1, data);
-}
-
-export function staysInside(root: string, name: string): string {
-  const normalized = name.replace(/\\/g, '/').trim();
-  if (!normalized || normalized.includes('\x00') || DRIVE_RE.test(normalized) || normalized.startsWith('/')) {
-    throw new ArchiveError(`路径不合法：${name}`);
-  }
-  const parts = normalized.split('/').filter((p) => p && p !== '.');
-  if (!parts.length || parts.some((p) => p === '..')) {
-    throw new ArchiveError(`路径不合法：${name}`);
-  }
-  const base = realpathSafe(root);
-  const dest = path.resolve(base, ...parts);
-  const rel = path.relative(base, dest);
-  if (rel.startsWith('..') || path.isAbsolute(rel)) {
-    throw new ArchiveError(`路径不合法：${name}`);
-  }
-  if (root !== '.') {
-    const resolved = resolvePathWithAncestors(dest);
-    if (!resolved) {
-      throw new ArchiveError(`路径不合法：${name}`);
-    }
-    const realRel = path.relative(base, resolved);
-    if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
-      throw new ArchiveError(`路径不合法：${name}`);
-    }
-    return resolved;
-  }
-  return dest;
 }
 
 interface FlatFileEntry {
@@ -241,58 +168,70 @@ function collectFileEntriesFlat(root: string, ignoreManifest: string): FlatFileE
 }
 
 function collectFilesFlat(root: string, ignoreManifest: string): Array<[string, Buffer]> {
-  const found: Array<[string, Buffer]> = [];
-  function walk(dir: string) {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      const full = path.join(dir, entry.name);
-      if (isSymlinkPath(full)) continue;
-      if (entry.isDirectory()) {
-        if (entry.name.startsWith('.')) continue;
-        walk(full);
-      } else if (entry.isFile()) {
-        if (entry.name === ignoreManifest) continue;
-        const rel = path.relative(root, full).replace(/\\/g, '/');
-        found.push([rel, fs.readFileSync(full)]);
-      }
+  return collectFileEntriesFlat(root, ignoreManifest).map((e) => [e.name, fs.readFileSync(e.abs)]);
+}
+
+function atomicStageWithBackup(dest: string, writeTmp: (tmp: string) => void): void {
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  const tmp = path.join(path.dirname(dest), `${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeTmp(tmp);
+    if (fs.existsSync(dest)) {
+      const bak = dest + '.bak';
+      if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
+      fs.renameSync(dest, bak);
     }
+    fs.renameSync(tmp, dest);
+  } catch (err) {
+    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
+    throw err;
   }
-  walk(root);
-  found.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  return found;
 }
 
 export function atomicWriteWithBackup(dest: string, data: Buffer): void {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = path.join(path.dirname(dest), `${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`);
-  try {
-    fs.writeFileSync(tmp, data);
-    if (fs.existsSync(dest)) {
-      const bak = dest + '.bak';
-      if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
-      fs.renameSync(dest, bak);
-    }
-    fs.renameSync(tmp, dest);
-  } catch (err) {
-    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-    throw err;
-  }
+  atomicStageWithBackup(dest, (tmp) => fs.writeFileSync(tmp, data));
 }
 
 export function atomicCopyWithBackup(srcPath: string, dest: string): void {
-  fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = path.join(path.dirname(dest), `${path.basename(dest)}.${process.pid}.${Date.now()}.tmp`);
-  try {
-    fs.copyFileSync(srcPath, tmp);
-    if (fs.existsSync(dest)) {
-      const bak = dest + '.bak';
-      if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
-      fs.renameSync(dest, bak);
-    }
-    fs.renameSync(tmp, dest);
-  } catch (err) {
-    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-    throw err;
+  atomicStageWithBackup(dest, (tmp) => fs.copyFileSync(srcPath, tmp));
+}
+
+function verifyRepackManifestFiles(
+  sourceDir: string,
+  manifest: Record<string, unknown>,
+  files: Array<[string, Buffer]>,
+  missingSep = '：'
+): { expectedFiles: Array<Record<string, unknown>>; actualMap: Map<string, Buffer>; unchanged: boolean } {
+  const expectedFiles = Array.isArray(manifest.files) ? (manifest.files as Array<Record<string, unknown>>) : [];
+  for (const item of expectedFiles) {
+    const p = staysInside(sourceDir, String(item.name));
+    if (!safeIsFile(p)) throw new ArchiveError(`清单中的文件已缺失${missingSep}${item.name}`);
   }
+  const actualMap = new Map(files);
+  const unchanged =
+    expectedFiles.length === files.length &&
+    expectedFiles.every((item) => {
+      const d = actualMap.get(String(item.name));
+      return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
+    });
+  return { expectedFiles, actualMap, unchanged };
+}
+
+function writeUnpackedEntry(destDir: string, entryName: string, data: Buffer): void {
+  const out = staysInside(destDir, entryName);
+  if (isSymlinkPath(out)) throw new ArchiveError(`路径不合法：${entryName}`);
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  fs.writeFileSync(out, data);
+}
+
+function tryFastCopyUnchangedArchive(manifest: Record<string, unknown>, destArchive: string): boolean {
+  const original = String(manifest.source || '');
+  if (!original || !safeIsFile(original)) return false;
+  if (fs.statSync(original).size === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
+    atomicCopyWithBackup(original, destArchive);
+    return true;
+  }
+  return false;
 }
 
 /* ========================= Python Pickle Subset VM & Encoder (for RPA) ========================= */
@@ -340,33 +279,46 @@ function decodePickle(buf: Buffer): Record<string, Array<[number, number, Buffer
     return val;
   };
 
+  const readSizedSlice = (lenWidth: 1 | 4 | 8, signed4 = false): Buffer => {
+    ensure(lenWidth);
+    let n: number;
+    if (lenWidth === 1) {
+      n = buf[pos++];
+    } else if (lenWidth === 4) {
+      n = signed4 ? buf.readInt32LE(pos) : buf.readUInt32LE(pos);
+      pos += 4;
+    } else {
+      const nBig = buf.readBigUInt64LE(pos);
+      pos += 8;
+      if (nBig > BigInt(MAX_INDEX_BYTES)) throw new ArchiveError('无法解析 RPA 索引 (truncated)');
+      n = Number(nBig);
+    }
+    ensure(n);
+    const slice = buf.subarray(pos, pos + n);
+    pos += n;
+    return slice;
+  };
+  const pushGlobal = (mod: string, name: string): void => {
+    if (mod === '_codecs' && name === 'encode') stack.push({ __fn: 'codecs_encode' });
+    else if ((mod === '__builtin__' || mod === 'builtins') && name === 'bytes') stack.push({ __fn: 'bytes' });
+    else throw new ArchiveError(`无法解析 RPA 索引：refused ${mod}.${name}`);
+  };
+  const encodeCodecString = (str: string, rawEnc: unknown, fallback: string): Buffer => {
+    const enc = String(rawEnc ?? fallback).toLowerCase().replace('_', '-');
+    if (enc === 'utf-8' || enc === 'utf8') return Buffer.from(str, 'utf8');
+    if (enc === 'latin-1' || enc === 'latin1') return Buffer.from(str, 'latin1');
+    throw new ArchiveError('refused codec');
+  };
+
   while (pos < buf.length) {
     const op = buf[pos++];
-    if (op === 0x2e) {
-      // '.' STOP
-      break;
-    }
+    if (op === 0x2e) break; // '.' STOP
     switch (op) {
-      case 0x80: // PROTO
-        ensure(1);
-        pos += 1;
-        break;
-      case 0x95: // FRAME (8 bytes uint64 len)
-        ensure(8);
-        pos += 8;
-        break;
-      case 0x28: // '(' MARK
-        marks.push(stack.length);
-        break;
-      case 0x7d: // '}' EMPTY_DICT
-        stack.push({});
-        break;
-      case 0x5d: // ']' EMPTY_LIST
-        stack.push([]);
-        break;
-      case 0x29: // ')' EMPTY_TUPLE
-        stack.push([]);
-        break;
+      case 0x80: ensure(1); pos += 1; break; // PROTO
+      case 0x95: ensure(8); pos += 8; break; // FRAME
+      case 0x28: marks.push(stack.length); break; // '(' MARK
+      case 0x7d: stack.push({}); break; // '}' EMPTY_DICT
+      case 0x5d: case 0x29: stack.push([]); break; // ']' EMPTY_LIST, ')' EMPTY_TUPLE
       case 0x61: { // 'a' APPEND
         const item = popStack();
         const list = peekStack() as unknown[];
@@ -381,36 +333,14 @@ function decodePickle(buf: Buffer): Record<string, Array<[number, number, Buffer
         list.push(...items);
         break;
       }
-      case 0x6c: // 'l' LIST
-        stack.push(popMark());
-        break;
-      case 0x74: // 't' TUPLE
-        stack.push(popMark());
-        break;
-      case 0x85: { // TUPLE1
-        const a = popStack();
-        stack.push([a]);
-        break;
-      }
-      case 0x86: { // TUPLE2
-        const b = popStack();
-        const a = popStack();
-        stack.push([a, b]);
-        break;
-      }
-      case 0x87: { // TUPLE3
-        const c = popStack();
-        const b = popStack();
-        const a = popStack();
-        stack.push([a, b, c]);
-        break;
-      }
+      case 0x6c: case 0x74: stack.push(popMark()); break; // 'l' LIST, 't' TUPLE
+      case 0x85: stack.push([popStack()]); break; // TUPLE1
+      case 0x86: { const b = popStack(); stack.push([popStack(), b]); break; } // TUPLE2
+      case 0x87: { const c = popStack(); const b = popStack(); stack.push([popStack(), b, c]); break; } // TUPLE3
       case 0x64: { // 'd' DICT
         const items = popMark();
         const obj: Record<string, unknown> = {};
-        for (let i = 0; i + 1 < items.length; i += 2) {
-          obj[String(items[i])] = items[i + 1];
-        }
+        for (let i = 0; i + 1 < items.length; i += 2) obj[String(items[i])] = items[i + 1];
         stack.push(obj);
         break;
       }
@@ -432,203 +362,40 @@ function decodePickle(buf: Buffer): Record<string, Array<[number, number, Buffer
         }
         break;
       }
-      case 0x4b: // 'K' BININT1
-        ensure(1);
-        stack.push(buf[pos++]);
-        break;
-      case 0x4d: // 'M' BININT2
-        ensure(2);
-        stack.push(buf.readUInt16LE(pos));
-        pos += 2;
-        break;
-      case 0x4a: // 'J' BININT
-        ensure(4);
-        stack.push(buf.readInt32LE(pos));
-        pos += 4;
-        break;
-      case 0x49: { // 'I' INT
-        const line = readLine();
-        try {
-          stack.push(BigInt(line));
-        } catch {
-          throw new ArchiveError('无法解析 RPA 索引 (invalid INT)');
-        }
+      case 0x4b: ensure(1); stack.push(buf[pos++]); break; // 'K' BININT1
+      case 0x4d: ensure(2); stack.push(buf.readUInt16LE(pos)); pos += 2; break; // 'M' BININT2
+      case 0x4a: ensure(4); stack.push(buf.readInt32LE(pos)); pos += 4; break; // 'J' BININT
+      case 0x49: case 0x4c: { // 'I' INT, 'L' LONG
+        const line = op === 0x4c ? readLine().replace(/L$/, '') : readLine();
+        try { stack.push(BigInt(line)); } catch { throw new ArchiveError(`无法解析 RPA 索引 (invalid ${op === 0x4c ? 'LONG' : 'INT'})`); }
         break;
       }
-      case 0x4c: { // 'L' LONG
-        const line = readLine().replace(/L$/, '');
-        try {
-          stack.push(BigInt(line));
-        } catch {
-          throw new ArchiveError('无法解析 RPA 索引 (invalid LONG)');
-        }
-        break;
-      }
-      case 0x8a: { // LONG1
-        ensure(1);
-        const n = buf[pos++];
-        ensure(n);
-        const val = toSignedBigInt(buf.subarray(pos, pos + n));
-        pos += n;
-        stack.push(val);
-        break;
-      }
-      case 0x8b: { // LONG4
-        ensure(4);
-        const n = buf.readInt32LE(pos);
-        pos += 4;
-        ensure(n);
-        const val = toSignedBigInt(buf.subarray(pos, pos + n));
-        pos += n;
-        stack.push(val);
-        break;
-      }
-      case 0x8c: { // SHORT_BINUNICODE
-        ensure(1);
-        const n = buf[pos++];
-        ensure(n);
-        stack.push(buf.subarray(pos, pos + n).toString('utf8'));
-        pos += n;
-        break;
-      }
-      case 0x58: { // 'X' BINUNICODE
-        ensure(4);
-        const n = buf.readUInt32LE(pos);
-        pos += 4;
-        ensure(n);
-        stack.push(buf.subarray(pos, pos + n).toString('utf8'));
-        pos += n;
-        break;
-      }
-      case 0x8d: { // BINUNICODE8
-        ensure(8);
-        const nBig = buf.readBigUInt64LE(pos);
-        pos += 8;
-        if (nBig > BigInt(MAX_INDEX_BYTES)) throw new ArchiveError('无法解析 RPA 索引 (truncated)');
-        const n = Number(nBig);
-        ensure(n);
-        stack.push(buf.subarray(pos, pos + n).toString('utf8'));
-        pos += n;
-        break;
-      }
-      case 0x56: // 'V' UNICODE
-        stack.push(readLine());
-        break;
-      case 0x43: { // 'C' SHORT_BINBYTES
-        ensure(1);
-        const n = buf[pos++];
-        ensure(n);
-        stack.push(Buffer.from(buf.subarray(pos, pos + n)));
-        pos += n;
-        break;
-      }
-      case 0x42: { // 'B' BINBYTES
-        ensure(4);
-        const n = buf.readUInt32LE(pos);
-        pos += 4;
-        ensure(n);
-        stack.push(Buffer.from(buf.subarray(pos, pos + n)));
-        pos += n;
-        break;
-      }
-      case 0x55: { // 'U' SHORT_BINSTRING
-        ensure(1);
-        const n = buf[pos++];
-        ensure(n);
-        stack.push(buf.subarray(pos, pos + n).toString('latin1'));
-        pos += n;
-        break;
-      }
-      case 0x54: { // 'T' BINSTRING
-        ensure(4);
-        const n = buf.readUInt32LE(pos);
-        pos += 4;
-        ensure(n);
-        stack.push(buf.subarray(pos, pos + n).toString('latin1'));
-        pos += n;
-        break;
-      }
-      case 0x71: { // 'q' BINPUT
-        ensure(1);
-        const idx = String(buf[pos++]);
-        memo.set(idx, peekStack());
-        break;
-      }
-      case 0x72: { // 'r' LONG_BINPUT
-        ensure(4);
-        const idx = String(buf.readUInt32LE(pos));
-        pos += 4;
-        memo.set(idx, peekStack());
-        break;
-      }
-      case 0x70: { // 'p' PUT
-        const idx = readLine();
-        memo.set(idx, peekStack());
-        break;
-      }
-      case 0x94: { // MEMOIZE
-        memo.set(String(memo.size), peekStack());
-        break;
-      }
-      case 0x68: { // 'h' BINGET
-        ensure(1);
-        const idx = String(buf[pos++]);
-        stack.push(memo.get(idx));
-        break;
-      }
-      case 0x6a: { // 'j' LONG_BINGET
-        ensure(4);
-        const idx = String(buf.readUInt32LE(pos));
-        pos += 4;
-        stack.push(memo.get(idx));
-        break;
-      }
-      case 0x67: { // 'g' GET
-        const idx = readLine();
-        stack.push(memo.get(idx));
-        break;
-      }
-      case 0x63: { // 'c' GLOBAL
-        const mod = readLine();
-        const name = readLine();
-        if (mod === '_codecs' && name === 'encode') {
-          stack.push({ __fn: 'codecs_encode' });
-        } else if ((mod === '__builtin__' || mod === 'builtins') && name === 'bytes') {
-          stack.push({ __fn: 'bytes' });
-        } else {
-          throw new ArchiveError(`无法解析 RPA 索引：refused ${mod}.${name}`);
-        }
-        break;
-      }
-      case 0x93: { // STACK_GLOBAL
-        const name = String(popStack());
-        const mod = String(popStack());
-        if (mod === '_codecs' && name === 'encode') {
-          stack.push({ __fn: 'codecs_encode' });
-        } else if ((mod === '__builtin__' || mod === 'builtins') && name === 'bytes') {
-          stack.push({ __fn: 'bytes' });
-        } else {
-          throw new ArchiveError(`无法解析 RPA 索引：refused ${mod}.${name}`);
-        }
-        break;
-      }
+      case 0x8a: stack.push(toSignedBigInt(readSizedSlice(1))); break; // LONG1
+      case 0x8b: stack.push(toSignedBigInt(readSizedSlice(4, true))); break; // LONG4
+      case 0x8c: stack.push(readSizedSlice(1).toString('utf8')); break; // SHORT_BINUNICODE
+      case 0x58: stack.push(readSizedSlice(4).toString('utf8')); break; // 'X' BINUNICODE
+      case 0x8d: stack.push(readSizedSlice(8).toString('utf8')); break; // BINUNICODE8
+      case 0x56: stack.push(readLine()); break; // 'V' UNICODE
+      case 0x43: stack.push(Buffer.from(readSizedSlice(1))); break; // 'C' SHORT_BINBYTES
+      case 0x42: stack.push(Buffer.from(readSizedSlice(4))); break; // 'B' BINBYTES
+      case 0x55: stack.push(readSizedSlice(1).toString('latin1')); break; // 'U' SHORT_BINSTRING
+      case 0x54: stack.push(readSizedSlice(4).toString('latin1')); break; // 'T' BINSTRING
+      case 0x71: ensure(1); memo.set(String(buf[pos++]), peekStack()); break; // 'q' BINPUT
+      case 0x72: ensure(4); memo.set(String(buf.readUInt32LE(pos)), peekStack()); pos += 4; break; // 'r' LONG_BINPUT
+      case 0x70: memo.set(readLine(), peekStack()); break; // 'p' PUT
+      case 0x94: memo.set(String(memo.size), peekStack()); break; // MEMOIZE
+      case 0x68: ensure(1); stack.push(memo.get(String(buf[pos++]))); break; // 'h' BINGET
+      case 0x6a: ensure(4); stack.push(memo.get(String(buf.readUInt32LE(pos)))); pos += 4; break; // 'j' LONG_BINGET
+      case 0x67: stack.push(memo.get(readLine())); break; // 'g' GET
+      case 0x63: { const mod = readLine(); pushGlobal(mod, readLine()); break; } // 'c' GLOBAL
+      case 0x93: { const name = String(popStack()); pushGlobal(String(popStack()), name); break; } // STACK_GLOBAL
       case 0x52: { // 'R' REDUCE
         const args = popStack() as unknown[];
         const fn = popStack() as { __fn?: string };
         if (fn?.__fn === 'codecs_encode' && Array.isArray(args) && typeof args[0] === 'string') {
-          const enc = String(args[1] ?? 'latin-1').toLowerCase().replace('_', '-');
-          if (enc === 'utf-8' || enc === 'utf8') stack.push(Buffer.from(args[0], 'utf8'));
-          else if (enc === 'latin-1' || enc === 'latin1') stack.push(Buffer.from(args[0], 'latin1'));
-          else throw new ArchiveError('refused codec');
+          stack.push(encodeCodecString(args[0], args[1], 'latin-1'));
         } else if (fn?.__fn === 'bytes' && Array.isArray(args)) {
-          if (typeof args[0] === 'string') {
-            const enc = String(args[1] ?? 'utf-8').toLowerCase().replace('_', '-');
-            if (enc === 'utf-8' || enc === 'utf8') stack.push(Buffer.from(args[0], 'utf8'));
-            else if (enc === 'latin-1' || enc === 'latin1') stack.push(Buffer.from(args[0], 'latin1'));
-            else throw new ArchiveError('refused codec');
-          } else {
-            stack.push(Buffer.alloc(0));
-          }
+          stack.push(typeof args[0] === 'string' ? encodeCodecString(args[0], args[1], 'utf-8') : Buffer.alloc(0));
         } else {
           throw new ArchiveError('无法解析 RPA 索引 (refused REDUCE)');
         }
@@ -786,10 +553,7 @@ export function unpackRpa(archivePath: string, destDir: string): string[] {
       if (data.length > MAX_FILE_BYTES || total + data.length > MAX_TOTAL_BYTES) {
         throw new ArchiveError('解压体积超出上限');
       }
-      const out = staysInside(destDir, name);
-      if (isSymlinkPath(out)) throw new ArchiveError(`路径不合法：${name}`);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
-      fs.writeFileSync(out, data);
+      writeUnpackedEntry(destDir, name, data);
       written.push(name);
       total += data.length;
       filesMeta.push({ name, size: data.length, sha256: sha256Hex(data) });
@@ -817,30 +581,8 @@ export function repackRpa(sourceDir: string, destArchive: string): void {
   if (!fs.existsSync(manifestPath)) throw new ArchiveError('缺少有效的 RPA 清单');
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as Record<string, unknown>;
   const files = collectFilesFlat(sourceDir, RPA_MANIFEST);
-  const expectedFiles = Array.isArray(manifest.files) ? (manifest.files as Array<Record<string, unknown>>) : [];
-  for (const item of expectedFiles) {
-    const p = staysInside(sourceDir, String(item.name));
-    if (isSymlinkPath(p) || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
-      throw new ArchiveError(`清单中的文件已缺失: ${item.name}`);
-    }
-  }
-  const actualMap = new Map(files);
-  const unchanged =
-    expectedFiles.length === files.length &&
-    expectedFiles.every((item) => {
-      const d = actualMap.get(String(item.name));
-      return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
-    });
-  if (unchanged) {
-    const original = String(manifest.source || '');
-    if (original && !isSymlinkPath(original) && fs.existsSync(original)) {
-      const origSize = fs.statSync(original).size;
-      if (origSize === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
-        atomicCopyWithBackup(original, destArchive);
-        return;
-      }
-    }
-  }
+  const { unchanged } = verifyRepackManifestFiles(sourceDir, manifest, files, ': ');
+  if (unchanged && tryFastCopyUnchangedArchive(manifest, destArchive)) return;
 
   const version = String(manifest.version || '3.0');
   const key = Number(manifest.key || 0) >>> 0;
@@ -1134,10 +876,7 @@ export function unpackXp3(archivePath: string, destDir: string): string[] {
         throw new ArchiveError('XP3 校验和不匹配');
       }
       if (data.length > MAX_FILE_BYTES || total + data.length > MAX_TOTAL_BYTES) throw new ArchiveError('解压体积超出上限');
-      const out = staysInside(destDir, entry.name);
-      if (isSymlinkPath(out)) throw new ArchiveError(`路径不合法：${entry.name}`);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
-      fs.writeFileSync(out, data);
+      writeUnpackedEntry(destDir, entry.name, data);
       written.push(entry.name);
       total += data.length;
       filesMeta.push({ name: entry.name, size: data.length, sha256: sha256Hex(data), verified: entry.adler !== null });
@@ -1227,74 +966,53 @@ function buildXp3Header(indexOffset: bigint, extra: boolean): Buffer {
 }
 
 function writeXp3ArchiveStreaming(entries: FlatFileEntry[], destArchive: string, extra: boolean): void {
-  fs.mkdirSync(path.dirname(destArchive), { recursive: true });
-  const tmp = path.join(path.dirname(destArchive), `${path.basename(destArchive)}.${process.pid}.${Date.now()}.tmp`);
-  let outFd: number | null = null;
-  try {
-    outFd = fs.openSync(tmp, 'w');
-    const headerLen = extra ? 40 : 19;
-    writeAllSync(outFd, Buffer.alloc(headerLen));
+  atomicStageWithBackup(destArchive, (tmp) => {
+    const outFd = fs.openSync(tmp, 'w');
+    try {
+      const headerLen = extra ? 40 : 19;
+      writeAllSync(outFd, Buffer.alloc(headerLen));
 
-    let cursor = BigInt(headerLen);
-    const fileChunks: Buffer[] = [];
-    const copyBuf = Buffer.allocUnsafe(XP3_STREAM_CHUNK_BYTES);
+      let cursor = BigInt(headerLen);
+      const fileChunks: Buffer[] = [];
+      const copyBuf = Buffer.allocUnsafe(XP3_STREAM_CHUNK_BYTES);
 
-    for (const entry of entries) {
-      staysInside('.', entry.name);
-      const entryOffset = cursor;
-      let runningAdler = 1;
-      let actualLen = 0n;
-      const inFd = fs.openSync(entry.abs, 'r');
-      try {
-        while (true) {
-          const n = fs.readSync(inFd, copyBuf, 0, copyBuf.length, null);
-          if (n <= 0) break;
-          const slice = n === copyBuf.length ? copyBuf : copyBuf.subarray(0, n);
-          runningAdler = adler32Update(runningAdler, slice);
-          writeAllSync(outFd, slice, n);
-          actualLen += BigInt(n);
+      for (const entry of entries) {
+        staysInside('.', entry.name);
+        const entryOffset = cursor;
+        let runningAdler = 1;
+        let actualLen = 0n;
+        const inFd = fs.openSync(entry.abs, 'r');
+        try {
+          while (true) {
+            const n = fs.readSync(inFd, copyBuf, 0, copyBuf.length, null);
+            if (n <= 0) break;
+            const slice = n === copyBuf.length ? copyBuf : copyBuf.subarray(0, n);
+            runningAdler = adler32Update(runningAdler, slice);
+            writeAllSync(outFd, slice, n);
+            actualLen += BigInt(n);
+          }
+        } finally {
+          fs.closeSync(inFd);
         }
-      } finally {
-        fs.closeSync(inFd);
+        fileChunks.push(buildXp3FileChunk(entry.name, entryOffset, actualLen, actualLen, runningAdler));
+        cursor += actualLen;
       }
 
-      fileChunks.push(buildXp3FileChunk(entry.name, entryOffset, actualLen, actualLen, runningAdler));
-      cursor += actualLen;
+      const indexBody = Buffer.concat(fileChunks);
+      const indexPacked = zlib.deflateSync(indexBody);
+      const indexMeta = Buffer.alloc(17);
+      indexMeta[0] = 1;
+      indexMeta.writeBigUInt64LE(BigInt(indexPacked.length), 1);
+      indexMeta.writeBigUInt64LE(BigInt(indexBody.length), 9);
+
+      writeAllSync(outFd, indexMeta);
+      writeAllSync(outFd, indexPacked);
+      const headerBuf = buildXp3Header(cursor, extra);
+      writeAllSync(outFd, headerBuf, headerBuf.length, 0);
+    } finally {
+      fs.closeSync(outFd);
     }
-
-    const indexBody = Buffer.concat(fileChunks);
-    const indexPacked = zlib.deflateSync(indexBody);
-    const indexMeta = Buffer.alloc(17);
-    indexMeta[0] = 1;
-    indexMeta.writeBigUInt64LE(BigInt(indexPacked.length), 1);
-    indexMeta.writeBigUInt64LE(BigInt(indexBody.length), 9);
-
-    writeAllSync(outFd, indexMeta);
-    writeAllSync(outFd, indexPacked);
-
-    const headerBuf = buildXp3Header(cursor, extra);
-    writeAllSync(outFd, headerBuf, headerBuf.length, 0);
-
-    fs.closeSync(outFd);
-    outFd = null;
-
-    if (fs.existsSync(destArchive)) {
-      const bak = destArchive + '.bak';
-      if (fs.existsSync(bak)) fs.rmSync(bak, { force: true });
-      fs.renameSync(destArchive, bak);
-    }
-    fs.renameSync(tmp, destArchive);
-  } catch (err) {
-    if (outFd !== null) {
-      try {
-        fs.closeSync(outFd);
-      } catch {
-        // ignore close error
-      }
-    }
-    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-    throw err;
-  }
+  });
 }
 
 export function repackXp3(sourceDir: string, destArchive: string): void {
@@ -1304,8 +1022,7 @@ export function repackXp3(sourceDir: string, destArchive: string): void {
   const entries = collectFileEntriesFlat(sourceDir, XP3_MANIFEST);
   const expectedFiles = Array.isArray(manifest.files) ? (manifest.files as Array<Record<string, unknown>>) : [];
   for (const item of expectedFiles) {
-    const p = staysInside(sourceDir, String(item.name));
-    if (isSymlinkPath(p) || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
+    if (!safeIsFile(staysInside(sourceDir, String(item.name)))) {
       throw new ArchiveError(`清单中的文件已缺失: ${item.name}`);
     }
   }
@@ -1316,19 +1033,9 @@ export function repackXp3(sourceDir: string, destArchive: string): void {
       const entry = actualMap.get(String(item.name));
       return entry && entry.size === Number(item.size) && hashFileSha256(entry.abs) === item.sha256;
     });
-  if (unchanged) {
-    const original = String(manifest.source || '');
-    if (original && !isSymlinkPath(original) && fs.existsSync(original)) {
-      const origSize = fs.statSync(original).size;
-      if (origSize === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
-        atomicCopyWithBackup(original, destArchive);
-        return;
-      }
-    }
-  }
+  if (unchanged && tryFastCopyUnchangedArchive(manifest, destArchive)) return;
 
-  const extra = String(manifest.version) === 'extra';
-  writeXp3ArchiveStreaming(entries, destArchive, extra);
+  writeXp3ArchiveStreaming(entries, destArchive, String(manifest.version) === 'extra');
 }
 
 function buildXp3ArchiveBuffer(files: Array<[string, Buffer]>, extra: boolean): Buffer {
@@ -1574,10 +1281,7 @@ export function unpackPeZip(archivePath: string, destDir: string): string[] {
       if (entry.uncompressedSize > room) throw new ArchiveError('解压体积超出上限');
       const data = readZipEntryData(fd, idx.zipOffset, entry);
       if (data.length > room) throw new ArchiveError('解压体积超出上限');
-      const out = staysInside(destDir, entry.name);
-      if (isSymlinkPath(out)) throw new ArchiveError(`路径不合法：${entry.name}`);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
-      fs.writeFileSync(out, data);
+      writeUnpackedEntry(destDir, entry.name, data);
       written.push(entry.name);
       total += data.length;
       filesMeta.push({
@@ -1628,20 +1332,7 @@ export function repackPeZip(sourceDir: string, destArchive: string): void {
     throw new ArchiveError('原 PE+ZIP 封包已变化，拒绝使用它的 PE 前缀');
   }
   const files = collectFilesFlat(sourceDir, PEZIP_MANIFEST);
-  const expectedFiles = Array.isArray(manifest.files) ? (manifest.files as Array<Record<string, unknown>>) : [];
-  for (const item of expectedFiles) {
-    const p = staysInside(sourceDir, String(item.name));
-    if (isSymlinkPath(p) || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
-      throw new ArchiveError(`清单中的文件已缺失：${item.name}`);
-    }
-  }
-  const actualMap = new Map(files);
-  const unchanged =
-    expectedFiles.length === files.length &&
-    expectedFiles.every((item) => {
-      const d = actualMap.get(String(item.name));
-      return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
-    });
+  const { expectedFiles, actualMap, unchanged } = verifyRepackManifestFiles(sourceDir, manifest, files);
   if (unchanged) {
     atomicCopyWithBackup(original, destArchive);
     return;
@@ -1963,10 +1654,7 @@ export function unpackNsa(archivePath: string, destDir: string): string[] {
       if (data.length > MAX_FILE_BYTES || total + data.length > MAX_TOTAL_BYTES) {
         throw new ArchiveError('解压体积超出上限');
       }
-      const out = staysInside(destDir, entry.name);
-      if (isSymlinkPath(out)) throw new ArchiveError(`路径不合法：${entry.name}`);
-      fs.mkdirSync(path.dirname(out), { recursive: true });
-      fs.writeFileSync(out, data);
+      writeUnpackedEntry(destDir, entry.name, data);
       written.push(entry.name);
       total += data.length;
       filesMeta.push({
@@ -2000,27 +1688,8 @@ export function repackNsa(sourceDir: string, destArchive: string): void {
   const original = String(manifest.source || '');
   if (realpathSafe(original) === realpathSafe(destArchive)) throw new ArchiveError('拒绝覆盖原 NSA 封包');
   const files = collectFilesFlat(sourceDir, NSA_MANIFEST);
-  const expectedFiles = Array.isArray(manifest.files) ? (manifest.files as Array<Record<string, unknown>>) : [];
-  for (const item of expectedFiles) {
-    const p = staysInside(sourceDir, String(item.name));
-    if (isSymlinkPath(p) || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
-      throw new ArchiveError(`清单中的文件已缺失：${item.name}`);
-    }
-  }
-  const actualMap = new Map(files);
-  const unchanged =
-    expectedFiles.length === files.length &&
-    expectedFiles.every((item) => {
-      const d = actualMap.get(String(item.name));
-      return d && d.length === Number(item.size) && sha256Hex(d) === item.sha256;
-    });
-  if (unchanged && original && !isSymlinkPath(original) && fs.existsSync(original)) {
-    const origSize = fs.statSync(original).size;
-    if (origSize === Number(manifest.archive_size) && hashFileSha256(original) === manifest.archive_sha256) {
-      atomicCopyWithBackup(original, destArchive);
-      return;
-    }
-  }
+  const { expectedFiles, actualMap, unchanged } = verifyRepackManifestFiles(sourceDir, manifest, files);
+  if (unchanged && tryFastCopyUnchangedArchive(manifest, destArchive)) return;
 
   const listed = expectedFiles.map((f) => String(f.name));
   const listedSet = new Set(listed);
@@ -2308,11 +1977,9 @@ export function listGlobalEngines(homeDir: string | null): string[] {
   const names = new Set<string>();
   if (homeDir) {
     const root = globalEnginesDir(homeDir);
-    if (!isSymlinkPath(root) && fs.existsSync(root) && fs.statSync(root).isDirectory()) {
+    if (safeIsDir(root)) {
       for (const d of fs.readdirSync(root, { withFileTypes: true })) {
-        if (d.isDirectory() && !isSymlinkPath(path.join(root, d.name)) && isEngineName(d.name)) {
-          names.add(d.name);
-        }
+        if (d.isDirectory() && !isSymlinkPath(path.join(root, d.name)) && isEngineName(d.name)) names.add(d.name);
       }
     }
   }
@@ -2338,20 +2005,11 @@ export function loadEngineProfile(homeDir: string | null, name: string): Record<
     }
 
     // 2) Legacy global engine profile (~/.papercup/engines/<name>/engine.json)
-    const p = path.join(globalEnginesDir(homeDir), norm, 'engine.json');
-    try {
-      if (!isSymlinkPath(p) && fs.existsSync(p)) {
-        const st = fs.statSync(p);
-        if (st.isFile() && st.size <= 32 * 1024) {
-          const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            return { name: norm, ...(parsed as Record<string, unknown>) };
-          }
-        }
-      }
-    } catch {
-      // ignore invalid legacy profile
-    }
+    const legacy = readJsonObjectSafe<Record<string, unknown>>(
+      path.join(globalEnginesDir(homeDir), norm, 'engine.json'),
+      32 * 1024
+    );
+    if (legacy && !Array.isArray(legacy)) return { name: norm, ...legacy };
   }
 
   // 3) Self-contained repo built-in skill (<PaperCup>/skills/<skill>/engine.json)
@@ -2432,18 +2090,8 @@ export function parseEngineMatcher(profile: Record<string, unknown> | null): Eng
 }
 
 export function loadProjectHarnessEngineJson(workspace: string, homeDir: string | null): Record<string, unknown> | null {
-  const projPath = path.join(projectHarnessDir(workspace, homeDir), 'engine.json');
-  try {
-    if (isSymlinkPath(projPath) || !fs.existsSync(projPath)) return null;
-    const st = fs.statSync(projPath);
-    if (!st.isFile() || st.size > 32 * 1024) return null;
-    const parsed = JSON.parse(fs.readFileSync(projPath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : null;
-  } catch {
-    return null;
-  }
+  const parsed = readJsonObjectSafe<Record<string, unknown>>(path.join(projectHarnessDir(workspace, homeDir), 'engine.json'), 32 * 1024);
+  return parsed && !Array.isArray(parsed) ? parsed : null;
 }
 
 export function loadCustomMatchers(homeDir: string | null, workspace?: string | null): EngineMatcher[] {
@@ -2459,19 +2107,13 @@ export function loadCustomMatchers(homeDir: string | null, workspace?: string | 
   // 2) Legacy global engines (~/.papercup/engines/)
   if (homeDir) {
     const legacyRoot = globalEnginesDir(homeDir);
-    if (!isSymlinkPath(legacyRoot) && fs.existsSync(legacyRoot) && fs.statSync(legacyRoot).isDirectory()) {
+    if (safeIsDir(legacyRoot)) {
       for (const d of fs.readdirSync(legacyRoot, { withFileTypes: true })) {
         if (!d.isDirectory() || isSymlinkPath(path.join(legacyRoot, d.name)) || !isEngineName(d.name)) continue;
-        const p = path.join(legacyRoot, d.name, 'engine.json');
-        try {
-          if (isSymlinkPath(p) || !fs.existsSync(p)) continue;
-          const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            const matcher = parseEngineMatcher({ name: d.name, ...(parsed as Record<string, unknown>) });
-            if (matcher && !matcher.overrideBuiltin) byEngine.set(matcher.engine, matcher);
-          }
-        } catch {
-          // ignore invalid legacy profile
+        const parsed = readJsonObjectSafe<Record<string, unknown>>(path.join(legacyRoot, d.name, 'engine.json'));
+        if (parsed && !Array.isArray(parsed)) {
+          const matcher = parseEngineMatcher({ name: d.name, ...parsed });
+          if (matcher && !matcher.overrideBuiltin) byEngine.set(matcher.engine, matcher);
         }
       }
     }
@@ -2573,6 +2215,54 @@ function siblingFileExists(filePath: string, targetLower: string): boolean {
   return false;
 }
 
+function probeBuiltinArchiveHeader(
+  filePath: string,
+  relPath: string,
+  head: Buffer,
+  size: number,
+  suffix: string
+): { hit?: ArchiveHit; malformed?: { kind: string; reason: string } } {
+  const rpa = parseRpaHeaderText(head, size);
+  if (rpa && rpa.offset < size) {
+    return { hit: { engine: 'renpy', path: relPath, kind: 'rpa', version: rpa.version, extra: rpa } };
+  }
+  if (head.subarray(0, 4).toString('ascii') === 'RPA-') {
+    return { malformed: { kind: 'rpa', reason: 'malformed rpa header' } };
+  }
+  const xp3 = parseXp3Header(head, size);
+  if (xp3 && xp3.indexOffset >= 19 && xp3.indexOffset < size) {
+    return { hit: { engine: 'kirikiri', path: relPath, kind: 'xp3', version: xp3.version, extra: { index_offset: xp3.indexOffset } } };
+  }
+  if (head.subarray(0, 3).toString('ascii') === 'XP3') {
+    return { malformed: { kind: 'xp3', reason: 'malformed xp3 header' } };
+  }
+  if (suffix === '.exe' && head.subarray(0, 2).toString('ascii') === 'MZ') {
+    try {
+      const idx = inspectPeZip(filePath);
+      return { hit: { engine: idx.engine, path: relPath, kind: 'pe-zip', version: '', extra: { zip_offset: idx.zipOffset } } };
+    } catch {
+      // Regular PE executable without appended ZIP archive
+    }
+  }
+  if (suffix === '.rgssad' || suffix === '.rgss2a' || suffix === '.rgss3a') {
+    const rgss = detectRgssArchiveHeader(filePath);
+    if (rgss) {
+      return { hit: { engine: rgss.engine, path: relPath, kind: 'rgss', version: `v${rgss.version}`, extra: { rgss_version: rgss.version } } };
+    }
+    return { malformed: { kind: 'rgss', reason: 'malformed rgss header' } };
+  }
+  if (suffix === '.nsa') {
+    try {
+      const idx = loadNsaIndex(filePath);
+      if (idx.hasNbz) return { malformed: { kind: 'nsa', reason: 'unsupported nsa compression (nbz/bzip2)' } };
+      return { hit: { engine: 'nscripter', path: relPath, kind: 'nsa', version: 'nsa', extra: { base_offset: idx.baseOffset } } };
+    } catch (err) {
+      return { malformed: { kind: 'nsa', reason: (err as Error).message || 'malformed nsa header' } };
+    }
+  }
+  return {};
+}
+
 function classifyFile(root: string, filePath: string, matchers: EngineMatcher[]): ArchiveHit | UnknownFile | null {
   const suffix = path.extname(filePath).toLowerCase();
   if (suffix === '.bak') return null;
@@ -2592,22 +2282,16 @@ function classifyFile(root: string, filePath: string, matchers: EngineMatcher[])
     }
   }
 
-  const rpa = parseRpaHeaderText(head, size);
-  if (rpa && rpa.offset < size) {
-    return { engine: 'renpy', path: rel, kind: 'rpa', version: rpa.version, extra: rpa };
+  const builtinProbe = probeBuiltinArchiveHeader(filePath, rel, head, size, suffix);
+  if (builtinProbe.hit) return builtinProbe.hit;
+  if (builtinProbe.malformed && (builtinProbe.malformed.kind === 'rgss' || builtinProbe.malformed.kind === 'nsa')) {
+    const reason =
+      builtinProbe.malformed.kind === 'nsa' && !builtinProbe.malformed.reason.includes('nbz')
+        ? 'malformed nsa header'
+        : builtinProbe.malformed.reason;
+    return { path: rel, size, suffix, head: unknownHead(head), reason };
   }
-  const xp3 = parseXp3Header(head, size);
-  if (xp3 && xp3.indexOffset >= 19 && xp3.indexOffset < size) {
-    return { engine: 'kirikiri', path: rel, kind: 'xp3', version: xp3.version, extra: { index_offset: xp3.indexOffset } };
-  }
-  if (suffix === '.exe' && head.subarray(0, 2).toString('ascii') === 'MZ') {
-    try {
-      const idx = inspectPeZip(filePath);
-      return { engine: idx.engine, path: rel, kind: 'pe-zip', version: '', extra: { zip_offset: idx.zipOffset } };
-    } catch {
-      // Fall through: regular PE binary
-    }
-  }
+
   if (head.subarray(0, 7).toString('ascii') === 'UnityFS') {
     return { engine: 'unity', path: rel, kind: 'unityfs', version: '', extra: {} };
   }
@@ -2616,24 +2300,6 @@ function classifyFile(root: string, filePath: string, matchers: EngineMatcher[])
   }
   if (path.basename(filePath).toLowerCase() === 'nscript.dat') {
     return { engine: 'nscripter', path: rel, kind: 'nscript', version: '', extra: {} };
-  }
-  if (suffix === '.rgssad' || suffix === '.rgss2a' || suffix === '.rgss3a') {
-    const rgss = detectRgssArchiveHeader(filePath);
-    if (rgss) {
-      return { engine: rgss.engine, path: rel, kind: 'rgss', version: `v${rgss.version}`, extra: { rgss_version: rgss.version } };
-    }
-    return { path: rel, size, suffix, head: unknownHead(head), reason: 'malformed rgss header' };
-  }
-  if (suffix === '.nsa') {
-    try {
-      const idx = loadNsaIndex(filePath);
-      if (idx.hasNbz) {
-        return { path: rel, size, suffix, head: unknownHead(head), reason: 'unsupported nsa compression (nbz/bzip2)' };
-      }
-      return { engine: 'nscripter', path: rel, kind: 'nsa', version: 'nsa', extra: { base_offset: idx.baseOffset } };
-    } catch {
-      return { path: rel, size, suffix, head: unknownHead(head), reason: 'malformed nsa header' };
-    }
   }
   if (suffix === '.wolf') {
     if (path.basename(filePath).toLowerCase() === 'data.wolf' && siblingFileExists(filePath, 'game.exe')) {
@@ -2657,11 +2323,11 @@ function classifyFile(root: string, filePath: string, matchers: EngineMatcher[])
     }
   }
   if (CANDIDATE_SUFFIX.has(suffix) || (suffix === '' && looksBinary(head))) {
-    let reason = 'unrecognized container';
-    if (head.subarray(0, 4).toString('ascii') === 'RPA-') reason = 'malformed rpa header';
-    else if (head.subarray(0, 3).toString('ascii') === 'XP3') reason = 'malformed xp3 header';
-    else if (head.subarray(0, 4).equals(Buffer.from([0x4b, 0x49, 0x46, 0x00]))) reason = 'kif magic outside .int';
-    else if (suffix === '') reason = 'extensionless binary';
+    let reason = builtinProbe.malformed?.reason || 'unrecognized container';
+    if (reason === 'unrecognized container') {
+      if (head.subarray(0, 4).equals(Buffer.from([0x4b, 0x49, 0x46, 0x00]))) reason = 'kif magic outside .int';
+      else if (suffix === '') reason = 'extensionless binary';
+    }
     return { path: rel, size, suffix, head: unknownHead(head), reason };
   }
   return null;
@@ -2837,9 +2503,7 @@ export function selfCheckArchive(
   hit?: ArchiveHit | null,
   profile?: Record<string, unknown> | null
 ): { ok: boolean; reason: string } {
-  if (isSymlinkPath(archivePath) || !fs.existsSync(archivePath) || !fs.statSync(archivePath).isFile()) {
-    return { ok: false, reason: 'missing archive' };
-  }
+  if (!safeIsFile(archivePath)) return { ok: false, reason: 'missing archive' };
   const matcher = profile ? parseEngineMatcher(profile) : null;
   const current =
     hit ||
@@ -2911,9 +2575,7 @@ export function testBuiltinArchiveUnpackable(
   archivePath: string,
   hit?: ArchiveHit | null
 ): { isBuiltinFormat: boolean; builtinKind?: string; canUnpack: boolean; reason: string } {
-  if (isSymlinkPath(archivePath) || !fs.existsSync(archivePath) || !fs.statSync(archivePath).isFile()) {
-    return { isBuiltinFormat: false, canUnpack: false, reason: 'missing archive' };
-  }
+  if (!safeIsFile(archivePath)) return { isBuiltinFormat: false, canUnpack: false, reason: 'missing archive' };
   const st = fs.statSync(archivePath);
   const head = readAt(archivePath, 0, 64) || Buffer.alloc(0);
   const suffix = path.extname(archivePath).toLowerCase();
@@ -2923,85 +2585,13 @@ export function testBuiltinArchiveUnpackable(
     hit && BUILTIN_ARCHIVE_KINDS.has(hit.kind) && hit.extra?.override_builtin !== 1 ? hit : null;
 
   if (!builtinHit) {
-    const rpa = parseRpaHeaderText(head, st.size);
-    if (rpa && rpa.offset < st.size) {
-      builtinKind = 'rpa';
-      builtinHit = { engine: 'renpy', path: path.basename(archivePath), kind: 'rpa', version: rpa.version, extra: rpa };
-    } else if (head.subarray(0, 4).toString('ascii') === 'RPA-') {
-      return { isBuiltinFormat: true, builtinKind: 'rpa', canUnpack: false, reason: 'malformed rpa header' };
-    } else {
-      const xp3 = parseXp3Header(head, st.size);
-      if (xp3 && xp3.indexOffset >= 19 && xp3.indexOffset < st.size) {
-        builtinKind = 'xp3';
-        builtinHit = {
-          engine: 'kirikiri',
-          path: path.basename(archivePath),
-          kind: 'xp3',
-          version: xp3.version,
-          extra: { index_offset: xp3.indexOffset },
-        };
-      } else if (head.subarray(0, 3).toString('ascii') === 'XP3') {
-        return { isBuiltinFormat: true, builtinKind: 'xp3', canUnpack: false, reason: 'malformed xp3 header' };
-      } else if (suffix === '.exe' && head.subarray(0, 2).toString('ascii') === 'MZ') {
-        try {
-          const idx = inspectPeZip(archivePath);
-          builtinKind = 'pe-zip';
-          builtinHit = {
-            engine: idx.engine,
-            path: path.basename(archivePath),
-            kind: 'pe-zip',
-            version: '',
-            extra: { zip_offset: idx.zipOffset },
-          };
-        } catch {
-          // Regular PE executable without appended ZIP archive
-        }
-      } else if (suffix === '.rgssad' || suffix === '.rgss2a' || suffix === '.rgss3a') {
-        builtinKind = 'rgss';
-        const rgss = detectRgssArchiveHeader(archivePath);
-        if (!rgss) {
-          return {
-            isBuiltinFormat: true,
-            builtinKind: 'rgss',
-            canUnpack: false,
-            reason: 'malformed rgss header',
-          };
-        }
-        builtinHit = {
-          engine: rgss.engine,
-          path: path.basename(archivePath),
-          kind: 'rgss',
-          version: `v${rgss.version}`,
-          extra: { rgss_version: rgss.version },
-        };
-      } else if (suffix === '.nsa') {
-        builtinKind = 'nsa';
-        try {
-          const idx = loadNsaIndex(archivePath);
-          if (idx.hasNbz) {
-            return {
-              isBuiltinFormat: true,
-              builtinKind: 'nsa',
-              canUnpack: false,
-              reason: 'unsupported nsa compression (nbz/bzip2)',
-            };
-          }
-          builtinHit = {
-            engine: 'nscripter',
-            path: path.basename(archivePath),
-            kind: 'nsa',
-            version: 'nsa',
-            extra: { base_offset: idx.baseOffset },
-          };
-        } catch (err) {
-          return {
-            isBuiltinFormat: true,
-            builtinKind: 'nsa',
-            canUnpack: false,
-            reason: (err as Error).message || 'malformed nsa header',
-          };
-        }
-      }
+    const probe = probeBuiltinArchiveHeader(archivePath, path.basename(archivePath), head, st.size, suffix);
+    if (probe.malformed) {
+      return { isBuiltinFormat: true, builtinKind: probe.malformed.kind, canUnpack: false, reason: probe.malformed.reason };
+    }
+    if (probe.hit) {
+      builtinKind = probe.hit.kind;
+      builtinHit = probe.hit;
     }
   }
 
@@ -3015,20 +2605,14 @@ export function testBuiltinArchiveUnpackable(
   }
 
   if (st.size <= MAX_INDEX_BYTES) {
+    const unpackers: Record<string, (src: string, dst: string) => unknown> = {
+      rpa: unpackRpa, xp3: unpackXp3, 'pe-zip': unpackPeZip, nsa: unpackNsa, rgss: unpackRgss,
+    };
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-builtin-chk-'));
     try {
-      if (builtinKind === 'rpa') unpackRpa(archivePath, tmpDir);
-      else if (builtinKind === 'xp3') unpackXp3(archivePath, tmpDir);
-      else if (builtinKind === 'pe-zip') unpackPeZip(archivePath, tmpDir);
-      else if (builtinKind === 'nsa') unpackNsa(archivePath, tmpDir);
-      else if (builtinKind === 'rgss') unpackRgss(archivePath, tmpDir);
+      unpackers[builtinKind]?.(archivePath, tmpDir);
     } catch (err) {
-      return {
-        isBuiltinFormat: true,
-        builtinKind,
-        canUnpack: false,
-        reason: (err as Error).message || 'builtin unpack failed',
-      };
+      return { isBuiltinFormat: true, builtinKind, canUnpack: false, reason: (err as Error).message || 'builtin unpack failed' };
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -3084,12 +2668,7 @@ export function findSkillDir(workspace: string, homeDir: string | null, skillNam
   const candidates = [resolveWorkspacePaths(workspace).skillDir(skillName)];
   if (homeDir) candidates.push(path.join(homeDir, 'skills', skillName));
   for (const dir of candidates) {
-    if (!isSymlinkPath(dir) && fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
-      const md = path.join(dir, 'SKILL.md');
-      if (!isSymlinkPath(md) && fs.existsSync(md) && fs.statSync(md).isFile()) {
-        return dir;
-      }
-    }
+    if (safeIsDir(dir) && safeIsFile(path.join(dir, 'SKILL.md'))) return dir;
   }
   return null;
 }
@@ -3180,17 +2759,8 @@ export function resolveEngineJson(workspace: string, engine: string, homeDir: st
   }
   // 2) Legacy global engine profile (~/.papercup/engines/)
   if (norm && homeDir) {
-    const globalPath = path.join(globalEnginesDir(homeDir), norm, 'engine.json');
-    if (!isSymlinkPath(globalPath) && fs.existsSync(globalPath)) {
-      try {
-        const g = JSON.parse(fs.readFileSync(globalPath, 'utf8'));
-        if (g && typeof g === 'object' && !Array.isArray(g)) {
-          merged = g as Record<string, unknown>;
-        }
-      } catch {
-        // ignore invalid global
-      }
-    }
+    const g = readJsonObjectSafe<Record<string, unknown>>(path.join(globalEnginesDir(homeDir), norm, 'engine.json'));
+    if (g && !Array.isArray(g)) merged = g;
     // 3) Global self-contained skill (~/.papercup/skills/)
     const globalPkg = findSkillPackageByEngine(norm, null, {
       homeDir,
@@ -3230,24 +2800,11 @@ export interface HarnessVersionInfo {
 }
 
 export function listHarnessVersions(root: string): HarnessVersionInfo[] {
-  const indexPath = path.join(root, '.versions', 'index.jsonl');
-  if (isSymlinkPath(indexPath) || !fs.existsSync(indexPath)) return [];
-  try {
-    const raw = fs.readFileSync(indexPath, 'utf8');
-    const out: HarnessVersionInfo[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const obj = JSON.parse(line) as Record<string, unknown>;
-      out.push({
-        versionId: String(obj.version || ''),
-        digest: String(obj.digest || ''),
-        note: String(obj.note || ''),
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  }
+  return readJsonlRecords(path.join(root, '.versions', 'index.jsonl')).map((obj) => ({
+    versionId: String(obj.version || ''),
+    digest: String(obj.digest || ''),
+    note: String(obj.note || ''),
+  }));
 }
 
 export function commitHarness(root: string, updates: Record<string, string>, note = ''): HarnessVersionInfo {
@@ -3295,33 +2852,16 @@ export function commitHarness(root: string, updates: Record<string, string>, not
 }
 
 function buildSanitizedEnv(extraEnv?: Record<string, string>): Record<string, string> {
-  const allowKeys = [
-    'PATH',
-    'Path',
-    'SYSTEMROOT',
-    'SystemRoot',
-    'COMSPEC',
-    'ComSpec',
-    'WINDIR',
-    'windir',
-    'TEMP',
-    'TMP',
-    'TMPDIR',
-    'LANG',
-    'LC_ALL',
-  ];
-  const env: Record<string, string> = { PYTHONIOENCODING: 'utf-8' };
-  for (const k of allowKeys) {
-    if (process.env[k]) env[k] = process.env[k]!;
-  }
+  const trimmedExtra: Record<string, string> = {};
   if (extraEnv) {
     for (const [k, v] of Object.entries(extraEnv)) {
-      if (k && typeof v === 'string' && v.trim()) {
-        env[k] = v.trim();
-      }
+      if (k && typeof v === 'string' && v.trim()) trimmedExtra[k] = v.trim();
     }
   }
-  return env;
+  return buildSanitizedChildEnv(trimmedExtra, [
+    'PATH', 'Path', 'SYSTEMROOT', 'SystemRoot', 'COMSPEC', 'ComSpec',
+    'WINDIR', 'windir', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL',
+  ]);
 }
 
 export function formatPythonErrorDetail(raw: string, maxChars = 600): string {
@@ -3350,17 +2890,11 @@ export async function runPythonScript(
   signal?: AbortSignal,
   extraEnv?: Record<string, string>
 ): Promise<void> {
-  if (isSymlinkPath(scriptPath) || !fs.existsSync(scriptPath) || !fs.statSync(scriptPath).isFile()) {
-    throw new ArchiveError('脚本不存在或是符号链接');
-  }
+  if (!safeIsFile(scriptPath)) throw new ArchiveError('脚本不存在或是符号链接');
   const resolved = path.resolve(scriptPath);
   const st = fs.statSync(resolved);
-  if (st.size <= 0 || st.size > MAX_SCRIPT_BYTES) {
-    throw new ArchiveError('脚本大小不合法');
-  }
-  if (isSymlinkPath(cwd) || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
-    throw new ArchiveError('脚本工作目录不存在');
-  }
+  if (st.size <= 0 || st.size > MAX_SCRIPT_BYTES) throw new ArchiveError('脚本大小不合法');
+  if (!safeIsDir(cwd)) throw new ArchiveError('脚本工作目录不存在');
   try {
     assertSkillScriptVerified(resolved);
   } catch (err) {

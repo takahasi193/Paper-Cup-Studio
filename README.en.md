@@ -4,81 +4,47 @@
   <a href="./README.md">简体中文</a> · <strong>English</strong> · <a href="./README.ja.md">日本語</a>
 </p>
 
-**An all-in-one AI localization studio purpose-built for Visual Novels.**
+**An AI-assisted localization workbench for Visual Novels.**
 
 <p align="center">
-  <img src="./assets/paper-cup-showcase.gif" alt="Paper Cup Studio End-to-End Feature Showcase" width="100%" />
+  <img src="./assets/paper-cup-showcase.gif" alt="Paper Cup Studio Interface & Workflow Preview" width="100%" />
 </p>
 <p align="center">
-  <sub>Engine detection, character name locking, cloud/local batch translation &amp; story-aware QA, UI image localization, built-in live game viewport testing, and Paper / Night themes · <a href="./assets/paper-cup-showcase.mp4">Download 1080p Full Demo Video (MP4)</a></sub>
+  <sub>Interface and basic workflow preview · <a href="./assets/paper-cup-showcase.mp4">Download 1080p Demo Video (MP4)</a></sub>
 </p>
 
-Pick a game folder and tell Paper Cup Studio what you want to localize. It guides the entire workflow automatically — **engine detection & unpacking → text extraction & integrity checks → interactive character name locking → batch translation & story-aware QA → optional title/config UI image localization → font & encoding fixes → live sandbox game verification → lightweight incremental patch packaging** — while keeping your original game files untouched.
+Pick a game directory and describe your goal in chat. Paper Cup Studio helps handle unpacking, text extraction, character name confirmation, translation, font/rendering checks, and patch packaging without modifying your original game files.
 
 ---
 
-## Real-World Benchmarks & Advantages
+## Current Status & Engine Support (Read First)
 
-Evaluated end-to-end on real commercial visual novel trial builds using a lightweight, cost-effective model (`DeepSeek v4.1 Flash`) on Windows — from zero-intervention detection/extraction through in-game localized rendering verification and character roster confirmation:
+> [!NOTE]
+> This project is still in **early development**. Running from source is currently recommended; a new release will be published once stability improves.
 
-| Engine & Complexity | Prebuilt Adapter | End-to-End Time | Verified Highlights |
-| --- | --- | ---: | --- |
-| **RPG Maker MV**<br>Custom plugin data + 1,500+ encrypted images | Built-in + auto-extend | **11.7 min** | Auto-decrypted, re-rendered, and re-encrypted title/config UI buttons (preserving rounded cards & borders) plus crisp in-game dialogue |
-| **Artemis Engine**<br>5.6 GB multi-volume encrypted archives + 30+ UI textures | Community (`artemis-pfs`) | **22.4 min** | Extracted 6,858 lines, localized 34 title/config UI textures, built lightweight overlay patch without repacking GB-sized archives, passed direct-scene live smoke with 0 tool errors |
-| **CatSystem2**<br>Encrypted archives + multi-frame proprietary UI + Shift-JIS | Community (`catsystem2-kif`) | **24.1 min**<br>*(100% cold start)* | Extracted 7,027 lines, auto-merged multi-frame localized menu images (478 MB archive delta-repacked in **0.69s**), runtime charset proxy & crisp in-game Chinese rendering |
-| **QLIE (Unseen Engine Blind Test)**<br>Proprietary archive & compression + UTF-16 scripts | **None (reverse-engineered from scratch)** | **56.8 min** | Autonomously analyzed format, built a **22 KB** incremental overlay pack, switched fonts cleanly, extracted 2,768 lines, and passed dual-stage live smoke on the first run |
-
-### Why Paper Cup Studio vs. General Coding Agents
-
-| Dimension | Paper Cup Studio | General Coding Agents |
-| --- | --- | --- |
-| **Out-of-the-Box Reusability** | Built-in engines + pluggable community adapters work immediately across titles on the same engine | Usually requires writing custom unpack/repack/install scripts from scratch per game |
-| **Text + UI Image Localization** | Optional automated localization of title, config, and menu images while preserving button borders & multi-state layouts | Typically text-only, leaving menus and config panels untranslated |
-| **Fonts & Mojibake Prevention** | Automated missing-glyph checks, font patching/subsetting, and runtime charset proxy for legacy Shift-JIS engines | Frequent tofu boxes, garbled legacy encodings, or overlapping glyphs |
-| **Built-In Live Game Verification** | Built-in **Live Smoke Viewport** launches games in an isolated sandbox, interacts visually, and checks rendered screenshots | No integrated game viewport; relies heavily on manual launching and inspection |
-| **Consistency & Cost Control** | Character roster lock + story-tree persona QA + cloud/local hybrid translation + per-subagent model & thinking selection | Long scripts easily suffer name/tone drift; single flagship model runs are expensive |
-| **Original File Safety** | Original game directories stay strictly read-only; delivers lightweight delta patches with backup-verified install/uninstall scripts | Easy to accidentally mutate original game files |
+- **Currently usable engine: Artemis Engine ([`adapters/artemis-pfs`](./adapters/artemis-pfs)) (more being added...)**
+  - The Artemis adapter is now fairly general across standard `.pfs` archives, `.ast` scripts, and lightweight overlay patches;
+  - However, individual titles may still have customized archives, scripts, layouts, or fonts — **success is not guaranteed for every Artemis game**.
+- **Other engines**: The repository also includes adapters, basic parsers, and open-source tool integrations for several other engines, all currently experimental or not yet fully verified. Contributions and testing from experienced developers are welcome.
 
 ---
 
-## Key Features
+## What It Does
 
-### 1. Built-In Engines, Community Plugins & Unknown Engine Reverse Engineering
-- **Ready-to-Use Built-In Support**: Covers **Ren'Py**, **Kirikiri (XP3)**, **NScripter**, **PE+ZIP**, **RPG Maker (MV / MZ / XP / VX / VX Ace)**, and common **Unity** visual novel script formats.
-- **Extensible Community Adapters**: Ships with commercial engine plugins for **Artemis Engine** (`artemis-pfs`) and **CatSystem2** (`catsystem2-kif`), supports adding new engine plugins without modifying core code, and lets you extend built-in engines for heavily modded games.
-- **Integrated Open-Source Toolbox**: Managed setup and safe local binding for GARbro, FreeMote, VNTextPatch, unrpyc, rvpacker-txt-rs, AssetRipper, Il2CppDumper, alice-tools, and sc3tools — plus autonomous static/dynamic analysis when tackling an unseen engine.
-
-### 2. Text & UI Art Together
-- Optionally localize raster UI images (title menus, config screens, save/load panels) alongside script text.
-- Distinguishes floating text, multi-state buttons, and bordered cards, rendering crisp CJK typography while preserving original borders, backgrounds, and inverted tabs — with side-by-side visual review (automatically skipping artistic logos).
-
-### 3. Story-Aware Consistency & Character Locking
-- **Interactive Character Roster Form**: Automatically collects speakers and lets you confirm Chinese names, aliases, and gender in chat before batch translation begins, syncing everything into the glossary automatically.
-- **Story-Tree & Persona QA (Optional)**: Reads the source script first to build route-aware story trees and character profiles (speech style, first-person pronouns, who-calls-whom relationships), then checks translations scene by scene with an integrated bilingual editor for quick manual polish.
-
-### 4. Hybrid Cloud / Local Translation & Per-Subagent Model Control
-- **12+ Cloud Providers & Local LLMs**: Works with Gemini, Claude, OpenAI, DeepSeek, OpenRouter, Grok, Volcengine Ark, SiliconFlow, Moonshot, MiniMax, plus Ollama, LM Studio, llama.cpp, and vLLM.
-- **Cost-Effective Hybrid Flow**: Run bulk first-pass translation on a local model (with automatic control-code protection and deduplication) and escalate only flagged lines or QA to cloud models.
-- **Per-Subagent Model & Thinking Level Selection**: Freely configure the model and thinking effort independently for **Translator**, **Role Checker**, **Scene Summarizer**, **Story Analyst**, and **Custom Subagents** in Settings — defaulting to sensible out-of-the-box settings so zero setup is required.
-
-### 5. Font Patching, Charset Proxy & Built-In Live Game Viewport
-- **Zero-Tofu Rendering**: Detects missing glyphs automatically and patches bundled fonts in place or generates compact CJK subset fonts; legacy Shift-JIS engines automatically receive a runtime charset proxy to eliminate garbled text.
-- **Live Smoke Viewport**: Watch and interact with the patched game running inside an isolated sandbox right inside the studio sidebar. AI inspects real title, config, and dialogue screenshots for garbled text, missing glyphs, or layout clipping before shipping.
-
-### 6. Parallel Multi-Workspace Studio & Non-Destructive Packaging
-- **Run Multiple Games in Parallel**: Switch between games in one window without interrupting background reverse engineering or batch translation; bind separate games to different browser tabs.
-- **Clean Studio UX**: Paper / Night themes, collapsible live thinking summary, image drag-and-drop/paste in chat, mid-run steering, and follow-up queuing.
-- **Safe Delivery**: Original game folders remain untouched; outputs lightweight delta patches, safe install/uninstall scripts with backup verification, and ready-to-share ZIP archives.
+- **Chat-driven unpacking & patch output**: Point the workbench at a game folder and let the agent run extraction, writeback, and patch packaging while keeping original game files strictly read-only.
+- **Interactive character name confirmation**: Collects speakers into an editable in-chat form so you can lock character names and aliases before batch translation; story-aware QA and UI image localization can be enabled optionally.
+- **Flexible cloud & local models**: Works with major cloud LLM APIs as well as local servers such as Ollama and LM Studio, with per-subagent model and thinking-level settings.
+- **Font handling & sandbox preview**: Provides basic font patching/substitution and encoding helpers, plus an isolated sandbox game viewport to inspect rendered text directly.
 
 ---
 
 ## Quick Start
 
 ### Requirements
-- **Zero-Setup Auto-Bootstrap**: On first launch via `Start-PaperCup.bat` or `./start-papercup.sh`, if **Node.js `>= 22.19.0`** or **Python 3 + required packages (`Pillow`, `fontTools`, `numpy`)** are missing, the launcher automatically downloads an isolated runtime into `.runtime/` (zero global system pollution; pass `--skip-python` to skip Python setup).
+- On first launch via `Start-PaperCup.bat` or `./start-papercup.sh`, if **Node.js `>= 22.19.0`** or **Python 3 + required packages (`Pillow`, `fontTools`, `numpy`)** are missing, the launcher automatically downloads an isolated runtime into `.runtime/` (pass `--skip-python` to skip Python setup).
 - If launching directly with `npm start`, **Node.js `>= 22.19.0`** is required.
 
-### Launch in One Command
+### Launch
 
 ```powershell
 # Windows (or double-click Start-PaperCup.bat)
@@ -94,25 +60,25 @@ chmod +x ./start-papercup.sh
 ```bash
 # Or via npm
 npm run setup      # First run: install dependencies
-npm start          # Launch workbench (default http://127.0.0.1:3100)
+npm start          # Start workbench (default http://127.0.0.1:3100)
 ```
 
-### Getting Started in 3 Steps
-1. Open `http://127.0.0.1:3100` and click **API Key** in the bottom-left to add any cloud provider key (auto-detects provider; `.env` template in [.env.example](.env.example)).
-2. Select your game folder in the top-left workspace selector (add multiple games to work in parallel). Optionally enable local translation, persona QA, UI image localization, or custom per-subagent models in **Settings**.
-3. Type your goal in chat (e.g., *"Detect and localize this game"*) and review character names and live preview checkpoints along the way.
+### How to Use
+1. Open `http://127.0.0.1:3100` and click **API Key** in the bottom-left to enter a provider key (or configure via [.env.example](.env.example)).
+2. Select your game folder in the top-left workspace selector; optionally enable local models, story QA, UI image localization, or per-subagent model settings in **Settings**.
+3. Tell the agent what you want in chat (e.g., *"Detect and localize this game"*) and confirm character names and preview checks along the way.
 
 ---
 
-## Community Adapters & Useful Commands
+## Adapters & Common Commands
 
-Contribute new engine adapters under [`adapters/`](./adapters/README.md) (see [Contributing Guide](./adapters/CONTRIBUTING.md)):
+Engine adapters live under [`adapters/`](./adapters/README.md) (see [Contributing Guide](./adapters/CONTRIBUTING.md)):
 
 ```powershell
-npm run adapter:list                  # List built-in community adapters
-npm run adapter:new -- my-engine      # Scaffold a new engine adapter plugin
-npm run adapter:test                  # Validate adapter integrity, safety & fixtures
-npm test                              # Run full offline test suite (zero API tokens)
+npm run adapter:list                  # List built-in adapters
+npm run adapter:new -- my-engine      # Scaffold a new engine adapter
+npm run adapter:test                  # Validate adapter integrity, safety & tests
+npm test                              # Run offline test suite (zero API tokens)
 ```
 
 ---
@@ -120,7 +86,7 @@ npm test                              # Run full offline test suite (zero API to
 ## Safety & Usage Notice
 
 1. **Local Credential Isolation**: API keys are stored locally in `~/.papercup/auth.json`; built-in guards block `.env` / credential access and redact sensitive values from logs.
-2. **Read-Only Original Game Protection**: Original game archives and executables are protected against modification; smoke tests run in isolated sandboxes, and removing a workspace never deletes disk files.
+2. **Read-Only Original Game Protection**: Original game archives and executables are never modified; visual tests run in isolated sandboxes, and removing a workspace never deletes disk files.
 3. **Personal Study Use Only**: This repository contains no copyrighted game files, commercial fonts, or cracking utilities. All localization workflows and patch outputs are strictly for personal study and technical research.
 
 ---

@@ -5,42 +5,21 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { AgentService, AgentEvent, AppError, type WorkspaceAgentRuntime } from '../agent/agent-service.js';
-import { parseSlashCompactCommand } from '../agent/compaction.js';
-import { validateAndNormalizeImageAttachments } from '../agent/image-attachments.js';
-import type { QueuedMessageMode } from '../agent/message-queue.js';
+import { AgentService, AgentEvent, type WorkspaceAgentRuntime } from '../agent/agent-service.js';
+import { DEFAULT_MESSAGE_WINDOW_LIMIT } from '../agent/turn-orchestrator.js';
+import { parseSlashCompactCommand } from '../runtime/compaction.js';
+import { validateAndNormalizeImageAttachments } from '../runtime/image-attachments.js';
+import type { QueuedMessageMode } from '../runtime/message-queue.js';
 import { validateSubagentModelsPatchPayload } from '../vn/subagent-config.js';
+import {
+  readJsonBody,
+  resolveRequestRuntime,
+  resolveRequestWorkspace,
+  sendErrorResponse,
+} from './http-helpers.js';
 import { registerWorkbenchRoutes } from './workbench-routes.js';
 
-export function resolveRequestWorkspace(c: any): string | undefined {
-  const queryWs = c.req.query('workspace');
-  if (typeof queryWs === 'string' && queryWs.trim()) {
-    return queryWs.trim();
-  }
-  const rawHeader = c.req.header('x-papercup-workspace');
-  if (typeof rawHeader === 'string' && rawHeader.trim()) {
-    const trimmed = rawHeader.trim();
-    try {
-      const decoded = decodeURIComponent(trimmed).trim();
-      return decoded || undefined;
-    } catch {
-      return trimmed;
-    }
-  }
-  return undefined;
-}
-
-export function resolveRequestRuntime(
-  c: any,
-  agentService: AgentService,
-  explicitWorkspace?: string
-): WorkspaceAgentRuntime {
-  const target =
-    typeof explicitWorkspace === 'string' && explicitWorkspace.trim()
-      ? explicitWorkspace.trim()
-      : resolveRequestWorkspace(c);
-  return agentService.resolveRuntime(target);
-}
+export { resolveRequestRuntime, resolveRequestWorkspace } from './http-helpers.js';
 
 function resolvePackageVersion(): string {
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -66,65 +45,121 @@ function resolvePackageVersion(): string {
 
 const APP_VERSION = resolvePackageVersion();
 
-async function readJsonBody(c: any): Promise<Record<string, any> | null> {
-  const raw = await c.req.json().catch(() => null);
-  return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? (raw as Record<string, any>)
-    : null;
-}
-
-function sendErrorResponse(
-  c: any,
-  err: unknown,
-  fallbackStatus: 400 | 500 = 400,
-  fallbackMessage = 'Request failed'
-) {
-  if (err instanceof AppError) {
-    const payload: Record<string, unknown> = { error: err.message };
-    if (err.code && err.code !== 'NOT_FOUND' && err.code !== 'CONFLICT') {
-      payload.code = err.code;
-    }
-    return c.json(payload, err.status as any);
-  }
-  const msg = String((err as any)?.message || err || fallbackMessage);
-  if (msg.startsWith('NOT_FOUND:')) {
-    return c.json({ error: msg.slice('NOT_FOUND:'.length).trim() }, 404);
-  }
-  if (msg.startsWith('CONFLICT:')) {
-    return c.json({ error: msg.slice('CONFLICT:'.length).trim() }, 409);
-  }
-  if (msg.startsWith('TASK_NOT_RUNNING:')) {
-    return c.json(
-      { error: msg.slice('TASK_NOT_RUNNING:'.length).trim(), code: 'TASK_NOT_RUNNING' },
-      409
-    );
-  }
-  if (msg.startsWith('TURN_NOT_RUNNING:')) {
-    return c.json(
-      { error: msg.slice('TURN_NOT_RUNNING:'.length).trim(), code: 'TURN_NOT_RUNNING' },
-      409
-    );
-  }
-  if (msg.startsWith('CONFLICT_DIRECT_SUBAGENT:')) {
-    return c.json(
-      {
-        error: msg.slice('CONFLICT_DIRECT_SUBAGENT:'.length).trim(),
-        code: 'CONFLICT_DIRECT_SUBAGENT',
-      },
-      409
-    );
-  }
-  return c.json({ error: msg }, fallbackStatus);
-}
-
 function parseQueueMode(raw: unknown, defaultMode: QueuedMessageMode = 'steer'): QueuedMessageMode | null {
   if (raw === undefined || raw === null || raw === '') return defaultMode;
   if (raw === 'steer' || raw === 'followUp') return raw;
   return null;
 }
 
+function parseOptionalNonNegInt(raw: string | undefined): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function parseMessageWindowQuery(c: any): { limit?: number; before?: number } {
+  const limit = parseOptionalNonNegInt(c.req.query('limit'));
+  const before = parseOptionalNonNegInt(c.req.query('before'));
+  return {
+    ...(limit !== undefined ? { limit } : {}),
+    ...(before !== undefined ? { before } : {}),
+  };
+}
+
 export function createApiRouter(agentService: AgentService): Hono {
   const app = new Hono();
+
+  const withRuntime =
+    (
+      fn: (c: any, runtime: WorkspaceAgentRuntime) => any | Promise<any>,
+      fallbackStatus: 400 | 500 = 400,
+      fallbackMessage?: string
+    ) =>
+    async (c: any) => {
+      try {
+        return await fn(c, resolveRequestRuntime(c, agentService));
+      } catch (err: any) {
+        return sendErrorResponse(c, err, fallbackStatus, fallbackMessage);
+      }
+    };
+
+  const readBodyObj = (c: any): Promise<Record<string, any>> => c.req.json().catch(() => ({}));
+
+  const registerConfigPair = (
+    routePath: string,
+    label: string,
+    getState: (rt: WorkspaceAgentRuntime) => any,
+    updateState: (rt: WorkspaceAgentRuntime, body: Record<string, any>) => any | Promise<any>
+  ) => {
+    app.get(routePath, withRuntime((c, rt) => c.json(getState(rt)), 500));
+    app.post(routePath, async (c) => {
+      const body = await readJsonBody(c);
+      if (!body) return c.json({ error: `Invalid ${label} configuration payload.` }, 400);
+      try {
+        const runtime = resolveRequestRuntime(c, agentService);
+        if (runtime.isBusy()) {
+          return c.json({ error: `Cannot update ${label} configuration while a turn is in progress.` }, 409);
+        }
+        return c.json({ ok: true, ...(await updateState(runtime, body)) });
+      } catch (err: any) {
+        return sendErrorResponse(c, err, 400);
+      }
+    });
+  };
+
+  const sendQueueMutationJson = (c: any, result: any, includeRemoved = false) => {
+    if (!result.found) {
+      return c.json(
+        {
+          ok: false,
+          code: result.alreadyDelivered ? 'ALREADY_DELIVERED' : 'NOT_FOUND',
+          ...(includeRemoved ? { removed: null } : {}),
+          queue: result.queue,
+        },
+        result.alreadyDelivered ? 409 : 404
+      );
+    }
+    return c.json({ ok: true, ...result });
+  };
+
+  const parseImagesOrError = (c: any, rawImages: unknown) => {
+    try {
+      return { ok: true as const, images: validateAndNormalizeImageAttachments(rawImages) };
+    } catch (err: any) {
+      return {
+        ok: false as const,
+        response: c.json({ error: String(err?.message || err || 'Invalid image attachments') }, 400),
+      };
+    }
+  };
+
+  const extractPromptText = (body: Record<string, any>, primaryKey: 'message' | 'prompt'): string => {
+    const secondaryKey = primaryKey === 'message' ? 'prompt' : 'message';
+    return typeof body?.[primaryKey] === 'string'
+      ? body[primaryKey]
+      : typeof body?.[secondaryKey] === 'string'
+        ? body[secondaryKey]
+        : '';
+  };
+
+  const trySlashCompact = async (
+    c: any,
+    rawText: string,
+    imagesCount: number,
+    runCompact: (focus?: string) => Promise<{ status: string }>,
+    fallbackError: string
+  ): Promise<Response | null> => {
+    const parsedCompact = imagesCount === 0 ? parseSlashCompactCommand(rawText) : null;
+    if (!parsedCompact) return null;
+    try {
+      const result = await runCompact(parsedCompact.focus);
+      return c.json(result, result.status === 'queued' ? 202 : 200);
+    } catch (err: any) {
+      return sendErrorResponse(c, err, 400, fallbackError);
+    }
+  };
 
   // フロントエンド開発用の CORS を有効化（例: localhost:5173 上の Vite）
   app.use('*', cors({
@@ -133,13 +168,8 @@ export function createApiRouter(agentService: AgentService): Hono {
     allowHeaders: ['Content-Type', 'Authorization', 'X-PaperCup-Workspace'],
   }));
 
-  app.get('/health', (c) => {
-    return c.json({ status: 'ok', version: APP_VERSION });
-  });
-
-  app.get('/api/workspaces', (c) => {
-    return c.json(agentService.getWorkspacesWithRuntimes());
-  });
+  app.get('/health', (c) => c.json({ status: 'ok', version: APP_VERSION }));
+  app.get('/api/workspaces', (c) => c.json(agentService.getWorkspacesWithRuntimes()));
 
   app.post('/api/workspaces/select', async (c) => {
     const body = await readJsonBody(c);
@@ -150,11 +180,7 @@ export function createApiRouter(agentService: AgentService): Hono {
     try {
       const selected = agentService.setWorkspace(body.workspace, { updateGlobalActive });
       const overview = agentService.getWorkspacesWithRuntimes();
-      return c.json({
-        ok: true,
-        ...overview,
-        ...(updateGlobalActive ? {} : { active: selected }),
-      });
+      return c.json({ ok: true, ...overview, ...(updateGlobalActive ? {} : { active: selected }) });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
@@ -173,699 +199,407 @@ export function createApiRouter(agentService: AgentService): Hono {
     }
   });
 
-  app.post('/api/workspaces/pick', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const initialDir = typeof body?.initialDir === 'string' ? body.initialDir : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const res = await runtime.pickWorkspaceFolder(initialDir);
+  app.post(
+    '/api/workspaces/pick',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const res = await rt.pickWorkspaceFolder(typeof body?.initialDir === 'string' ? body.initialDir : undefined);
       return c.json({ ok: true, canceled: res.canceled, path: res.path });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+    })
+  );
 
   app.get('/api/workspaces/sessions', async (c) => {
     const workspace = (c.req.query('workspace') || '').trim();
-    if (!workspace) {
-      return c.json({ error: 'Missing workspace parameter' }, 400);
-    }
+    if (!workspace) return c.json({ error: 'Missing workspace parameter' }, 400);
     try {
-      const data = await agentService.listRegisteredWorkspaceSessions(workspace);
-      return c.json(data);
+      return c.json(await agentService.listRegisteredWorkspaceSessions(workspace));
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
   });
 
   app.post('/api/workspaces/open-session', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
+    const body = await readBodyObj(c);
     const workspace = typeof body?.workspace === 'string' ? body.workspace.trim() : '';
     const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
-    if (!workspace || !sessionId) {
-      return c.json({ error: 'Missing workspace or sessionId parameter' }, 400);
-    }
+    if (!workspace || !sessionId) return c.json({ error: 'Missing workspace or sessionId parameter' }, 400);
     try {
-      const result = await agentService.openWorkspaceSession(workspace, sessionId);
+      const result = await agentService.openWorkspaceSession(workspace, sessionId, {
+        updateGlobalActive: body?.updateGlobalActive !== false,
+      });
       return c.json({ ok: true, ...result });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
   });
 
-  const handleSessionHistory = async (c: any) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const history = await runtime.getSessionHistory();
-      return c.json(history);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  };
-
-  const handleNewSession = async (c: any) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot start a new session while a turn is in progress.' }, 409);
-      }
-      const history = await runtime.createNewSession();
-      return c.json({ ok: true, ...history });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  };
+  const handleSessionHistory = withRuntime(
+    async (c, rt) => c.json(await rt.getSessionHistory(parseMessageWindowQuery(c))),
+    500
+  );
+  const handleNewSession = withRuntime(async (c, rt) => {
+    if (rt.isBusy()) return c.json({ error: 'Cannot start a new session while a turn is in progress.' }, 409);
+    return c.json({ ok: true, ...(await rt.createNewSession()) });
+  }, 500);
 
   app.get('/api/session/history', handleSessionHistory);
   app.get('/api/sessions', handleSessionHistory);
-
   app.post('/api/session/new', handleNewSession);
   app.post('/api/sessions/new', handleNewSession);
 
-  app.post('/api/session/compact', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const focus = typeof body?.focus === 'string' ? body.focus : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.compactMainSession(focus);
+  app.post(
+    '/api/session/compact',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const result = await rt.compactMainSession(typeof body?.focus === 'string' ? body.focus : undefined);
       return c.json(result, result.status === 'queued' ? 202 : 200);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to compact session');
-    }
-  });
+    }, 400, 'Failed to compact session')
+  );
 
-  app.post('/api/sessions/select', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
-    if (!sessionId) {
-      return c.json({ error: 'Missing sessionId parameter' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot switch session while a turn is in progress.' }, 409);
+  for (const [route, verb, action] of [
+    ['/api/sessions/select', 'switch', (rt: WorkspaceAgentRuntime, id: string) => rt.selectSession(id)],
+    ['/api/sessions/delete', 'delete', (rt: WorkspaceAgentRuntime, id: string) => rt.deleteSession(id)],
+  ] as const) {
+    app.post(route, async (c) => {
+      const body = await readBodyObj(c);
+      const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
+      if (!sessionId) return c.json({ error: 'Missing sessionId parameter' }, 400);
+      try {
+        const runtime = resolveRequestRuntime(c, agentService);
+        if (runtime.isBusy()) {
+          return c.json({ error: `Cannot ${verb} session while a turn is in progress.` }, 409);
+        }
+        return c.json({ ok: true, ...(await action(runtime, sessionId)) });
+      } catch (err: any) {
+        return sendErrorResponse(c, err, 400);
       }
-      const history = await runtime.selectSession(sessionId);
-      return c.json({ ok: true, ...history });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+    });
+  }
 
-  app.post('/api/sessions/delete', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const sessionId = typeof body?.sessionId === 'string' ? body.sessionId.trim() : '';
-    if (!sessionId) {
-      return c.json({ error: 'Missing sessionId parameter' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot delete session while a turn is in progress.' }, 409);
+  app.get('/api/models', withRuntime(async (c, rt) => c.json(await rt.getModelsState()), 500));
+
+  app.post(
+    '/api/models/select',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const model = typeof body?.model === 'string' ? body.model.trim() : '';
+      if (!model) return c.json({ error: 'Missing model parameter' }, 400);
+      if (rt.isBusy()) return c.json({ error: 'Cannot switch model while a turn is in progress.' }, 409);
+      return c.json({ ok: true, ...(await rt.selectModel(model)) });
+    })
+  );
+
+  app.post(
+    '/api/models/key',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const rawProvider = typeof body?.provider === 'string' ? body.provider.trim() : '';
+      const apiKey = typeof body?.apiKey === 'string' ? body.apiKey : '';
+      const customModel = typeof body?.customModel === 'string' ? body.customModel.trim() : undefined;
+      const baseUrl = typeof body?.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
+      const useStored = body?.useStored === true;
+      const clear = body?.clear === true;
+      if ((useStored || clear) && (!rawProvider || rawProvider.toLowerCase() === 'auto')) {
+        return c.json({ error: 'Missing provider parameter' }, 400);
       }
-      const history = await runtime.deleteSession(sessionId);
-      return c.json({ ok: true, ...history });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
-
-  app.get('/api/models', async (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const state = await runtime.getModelsState();
-      return c.json(state);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
-
-  app.post('/api/models/select', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const model = typeof body?.model === 'string' ? body.model.trim() : '';
-    if (!model) {
-      return c.json({ error: 'Missing model parameter' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot switch model while a turn is in progress.' }, 409);
+      const provider = rawProvider || (apiKey.trim() ? 'auto' : '');
+      if (!provider) return c.json({ error: 'Missing provider parameter' }, 400);
+      if (agentService.isAnyWorkspaceBusy()) {
+        return c.json({ error: 'Cannot update API key while a turn is in progress.' }, 409);
       }
-      const state = await runtime.selectModel(model);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
-
-  app.post('/api/models/key', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const rawProvider = typeof body?.provider === 'string' ? body.provider.trim() : '';
-    const apiKey = typeof body?.apiKey === 'string' ? body.apiKey : '';
-    const customModel = typeof body?.customModel === 'string' ? body.customModel.trim() : undefined;
-    const baseUrl = typeof body?.baseUrl === 'string' ? body.baseUrl.trim() : undefined;
-    const useStored = body?.useStored === true;
-    const clear = body?.clear === true;
-    if ((useStored || clear) && (!rawProvider || rawProvider.toLowerCase() === 'auto')) {
-      return c.json({ error: 'Missing provider parameter' }, 400);
-    }
-    const provider = rawProvider || (apiKey.trim() ? 'auto' : '');
-    if (!provider) {
-      return c.json({ error: 'Missing provider parameter' }, 400);
-    }
-    if (agentService.isAnyWorkspaceBusy()) {
-      return c.json({ error: 'Cannot update API key while a turn is in progress.' }, 409);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const state = await runtime.setProviderApiKey(provider, apiKey, customModel, {
+      const state = await rt.setProviderApiKey(provider, apiKey, customModel, {
         useStored,
         ...(baseUrl !== undefined ? { baseUrl } : {}),
         ...(clear ? { clear: true } : {}),
       });
       return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+    })
+  );
 
-  app.post('/api/models/key/detect', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const apiKey = typeof body?.apiKey === 'string' ? body.apiKey : '';
-    if (!apiKey.trim()) {
-      return c.json({ error: 'Missing apiKey parameter' }, 400);
-    }
-    if (agentService.isAnyWorkspaceBusy()) {
-      return c.json({ error: 'Cannot detect provider while a turn is in progress.' }, 409);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.detectApiKeyProvider(apiKey);
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
-
-  app.post('/api/models/thinking', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const thinkingLevel = typeof body?.thinkingLevel === 'string' ? body.thinkingLevel.trim() : '';
-    if (!thinkingLevel) {
-      return c.json({ error: 'Missing thinkingLevel parameter' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot change thinking level while a turn is in progress.' }, 409);
+  app.post(
+    '/api/models/key/detect',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const apiKey = typeof body?.apiKey === 'string' ? body.apiKey : '';
+      if (!apiKey.trim()) return c.json({ error: 'Missing apiKey parameter' }, 400);
+      if (agentService.isAnyWorkspaceBusy()) {
+        return c.json({ error: 'Cannot detect provider while a turn is in progress.' }, 409);
       }
-      const state = await runtime.setThinkingLevel(thinkingLevel);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+      return c.json({ ok: true, ...(await rt.detectApiKeyProvider(apiKey)) });
+    })
+  );
 
-  app.get('/api/translator/config', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getTranslatorConfigState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+  app.post(
+    '/api/models/thinking',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const thinkingLevel = typeof body?.thinkingLevel === 'string' ? body.thinkingLevel.trim() : '';
+      if (!thinkingLevel) return c.json({ error: 'Missing thinkingLevel parameter' }, 400);
+      if (rt.isBusy()) return c.json({ error: 'Cannot change thinking level while a turn is in progress.' }, 409);
+      return c.json({ ok: true, ...(await rt.setThinkingLevel(thinkingLevel)) });
+    })
+  );
 
-  app.post('/api/translator/config', async (c) => {
-    const body = await c.req.json().catch(() => null);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return c.json({ error: 'Invalid translator configuration payload.' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot update translator configuration while a turn is in progress.' }, 409);
-      }
-      const state = await runtime.updateTranslatorConfig(body);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  registerConfigPair(
+    '/api/translator/config',
+    'translator',
+    (rt) => rt.getTranslatorConfigState(),
+    (rt, body) => rt.updateTranslatorConfig(body)
+  );
 
-  app.post('/api/translator/probe', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const baseUrl = typeof body?.baseUrl === 'string' ? body.baseUrl.trim() : '';
-    const apiKey = typeof body?.apiKey === 'string' ? body.apiKey : undefined;
-    const ollamaPath = typeof body?.ollamaPath === 'string' ? body.ollamaPath : undefined;
-    const autoStartOllama = typeof body?.autoStartOllama === 'boolean' ? body.autoStartOllama : undefined;
-    const concurrency = typeof body?.concurrency === 'number' ? body.concurrency : undefined;
-    if (!baseUrl) {
-      return c.json({ error: 'Missing baseUrl parameter' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.probeLocalTranslator(baseUrl, apiKey, {
-        ollamaPath,
-        autoStartOllama,
-        concurrency,
-      });
-      return c.json(result);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.post(
+    '/api/translator/probe',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const baseUrl = typeof body?.baseUrl === 'string' ? body.baseUrl.trim() : '';
+      if (!baseUrl) return c.json({ error: 'Missing baseUrl parameter' }, 400);
+      return c.json(
+        await rt.probeLocalTranslator(baseUrl, typeof body?.apiKey === 'string' ? body.apiKey : undefined, {
+          ollamaPath: typeof body?.ollamaPath === 'string' ? body.ollamaPath : undefined,
+          autoStartOllama: typeof body?.autoStartOllama === 'boolean' ? body.autoStartOllama : undefined,
+          concurrency: typeof body?.concurrency === 'number' ? body.concurrency : undefined,
+        })
+      );
+    })
+  );
 
-  app.post('/api/translator/ollama/pick', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const initialPath = typeof body?.initialPath === 'string' ? body.initialPath : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot pick Ollama executable while a turn is in progress.' }, 409);
-      }
-      const result = await runtime.pickOllamaBinary(initialPath);
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.post(
+    '/api/translator/ollama/pick',
+    withRuntime(async (c, rt) => {
+      if (rt.isBusy()) return c.json({ error: 'Cannot pick Ollama executable while a turn is in progress.' }, 409);
+      const body = await readBodyObj(c);
+      const initialPath = typeof body?.initialPath === 'string' ? body.initialPath : undefined;
+      return c.json({ ok: true, ...(await rt.pickOllamaBinary(initialPath)) });
+    })
+  );
 
-  app.get('/api/translator/ollama/status', async (c) => {
-    const baseUrl = c.req.query('baseUrl') || undefined;
-    const ollamaPath = c.req.query('ollamaPath') ?? undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const status = await runtime.getLocalOllamaStatus({ baseUrl, ollamaPath });
-      return c.json(status);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+  app.get(
+    '/api/translator/ollama/status',
+    withRuntime(
+      async (c, rt) =>
+        c.json(
+          await rt.getLocalOllamaStatus({
+            baseUrl: c.req.query('baseUrl') || undefined,
+            ollamaPath: c.req.query('ollamaPath') ?? undefined,
+          })
+        ),
+      500
+    )
+  );
 
-  app.post('/api/translator/ollama/start', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const baseUrl = typeof body?.baseUrl === 'string' ? body.baseUrl : undefined;
-    const ollamaPath = typeof body?.ollamaPath === 'string' ? body.ollamaPath : undefined;
-    const concurrency = typeof body?.concurrency === 'number' ? body.concurrency : undefined;
-    const forceRestart = typeof body?.forceRestart === 'boolean' ? body.forceRestart : false;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot start or restart Ollama while a turn is in progress.' }, 409);
-      }
-      const result = await runtime.startLocalOllama({
-        baseUrl,
-        ollamaPath,
-        concurrency,
-        forceRestart,
-      });
-      return c.json(result);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.post(
+    '/api/translator/ollama/start',
+    withRuntime(async (c, rt) => {
+      if (rt.isBusy()) return c.json({ error: 'Cannot start or restart Ollama while a turn is in progress.' }, 409);
+      const body = await readBodyObj(c);
+      return c.json(
+        await rt.startLocalOllama({
+          baseUrl: typeof body?.baseUrl === 'string' ? body.baseUrl : undefined,
+          ollamaPath: typeof body?.ollamaPath === 'string' ? body.ollamaPath : undefined,
+          concurrency: typeof body?.concurrency === 'number' ? body.concurrency : undefined,
+          forceRestart: typeof body?.forceRestart === 'boolean' ? body.forceRestart : false,
+        })
+      );
+    })
+  );
 
-  app.get('/api/smoke/config', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getSmokeConfigState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+  registerConfigPair(
+    '/api/smoke/config',
+    'smoke test',
+    (rt) => rt.getSmokeConfigState(),
+    (rt, body) => rt.updateSmokeConfig(body)
+  );
 
-  app.post('/api/smoke/config', async (c) => {
-    const body = await c.req.json().catch(() => null);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return c.json({ error: 'Invalid smoke test configuration payload.' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot update smoke test configuration while a turn is in progress.' }, 409);
-      }
-      const state = runtime.updateSmokeConfig(body);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.post(
+    '/api/smoke/pick',
+    withRuntime(async (c, rt) => {
+      if (rt.isBusy()) return c.json({ error: 'Cannot pick smoke test executable while a turn is in progress.' }, 409);
+      const body = await readBodyObj(c);
+      const tool = body?.tool === 'locale_emulator' ? 'locale_emulator' : 'textractor';
+      const initialPath = typeof body?.initialPath === 'string' ? body.initialPath : undefined;
+      return c.json({ ok: true, ...(await rt.pickSmokeToolBinary(tool, initialPath)) });
+    })
+  );
 
-  app.post('/api/smoke/pick', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const tool = body?.tool === 'locale_emulator' ? 'locale_emulator' : 'textractor';
-    const initialPath = typeof body?.initialPath === 'string' ? body.initialPath : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot pick smoke test executable while a turn is in progress.' }, 409);
-      }
-      const result = await runtime.pickSmokeToolBinary(tool, initialPath);
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.get(
+    '/api/smoke/report',
+    withRuntime((c, rt) => c.json({ config: rt.getSmokeConfigState(), report: rt.getLatestSmokeReport() }), 500)
+  );
 
-  app.get('/api/smoke/report', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json({
-        config: runtime.getSmokeConfigState(),
-        report: runtime.getLatestSmokeReport(),
-      });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+  registerConfigPair(
+    '/api/qa-enhance/config',
+    'QA enhance',
+    (rt) => rt.getQaEnhanceConfigState(),
+    (rt, body) => rt.updateQaEnhanceConfig(body)
+  );
 
-  app.get('/api/qa-enhance/config', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getQaEnhanceConfigState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+  registerConfigPair(
+    '/api/ui-localize/config',
+    'UI localize',
+    (rt) => rt.getUiLocalizeConfigState(),
+    (rt, body) => rt.updateUiLocalizeConfig(body)
+  );
 
-  app.post('/api/qa-enhance/config', async (c) => {
-    const body = await c.req.json().catch(() => null);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return c.json({ error: 'Invalid QA enhance configuration payload.' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot update QA enhance configuration while a turn is in progress.' }, 409);
-      }
-      const state = runtime.updateQaEnhanceConfig(body);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.get('/api/config/subagents', withRuntime((c, rt) => c.json(rt.getSubagentModelsConfigState()), 500));
 
-  app.get('/api/ui-localize/config', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getUiLocalizeConfigState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
-
-  app.post('/api/ui-localize/config', async (c) => {
-    const body = await c.req.json().catch(() => null);
-    if (!body || typeof body !== 'object' || Array.isArray(body)) {
-      return c.json({ error: 'Invalid UI localize configuration payload.' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
-        return c.json({ error: 'Cannot update UI localize configuration while a turn is in progress.' }, 409);
-      }
-      const state = runtime.updateUiLocalizeConfig(body);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
-
-  app.get('/api/config/subagents', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getSubagentModelsConfigState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
-
-  app.post('/api/config/subagents', async (c) => {
-    const body = await c.req.json().catch(() => null);
-    const validated = validateSubagentModelsPatchPayload(body);
-    if (!validated.ok) {
-      return c.json({ error: validated.error }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      if (runtime.isBusy()) {
+  app.post(
+    '/api/config/subagents',
+    withRuntime(async (c, rt) => {
+      const validated = validateSubagentModelsPatchPayload(await c.req.json().catch(() => null));
+      if (!validated.ok) return c.json({ error: validated.error }, 400);
+      if (rt.isBusy()) {
         return c.json({ error: 'Cannot update subagent configuration while a turn is in progress.' }, 409);
       }
-      const state = runtime.updateSubagentModelsConfig(validated.patch);
-      return c.json({ ok: true, ...state });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+      return c.json({ ok: true, ...rt.updateSubagentModelsConfig(validated.patch) });
+    })
+  );
 
-  app.get('/api/turns/status', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getTurnSyncState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
-
-  app.get('/api/subagents/tasks', (c) => {
-    const sessionId = c.req.query('sessionId') || undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json({ tasks: runtime.listSubagentTasks(sessionId) });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
-
-  app.get('/api/subagents/tasks/:taskId', (c) => {
-    const taskId = c.req.param('taskId');
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const task = runtime.getSubagentTask(taskId);
-      if (!task) {
-        return c.json({ error: 'Subagent task not found' }, 404);
-      }
-      return c.json(task);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+  app.get('/api/turns/status', withRuntime((c, rt) => c.json(rt.getTurnSyncState())));
+  app.get(
+    '/api/subagents/tasks',
+    withRuntime((c, rt) => c.json({ tasks: rt.listSubagentTasks(c.req.query('sessionId') || undefined) }))
+  );
+  app.get(
+    '/api/subagents/tasks/:taskId',
+    withRuntime((c, rt) => {
+      const windowQuery = parseMessageWindowQuery(c);
+      const task = rt.getSubagentTask(c.req.param('taskId'), {
+        limit: windowQuery.limit ?? DEFAULT_MESSAGE_WINDOW_LIMIT,
+        ...(windowQuery.before !== undefined ? { before: windowQuery.before } : {}),
+      });
+      return task ? c.json(task) : c.json({ error: 'Subagent task not found' }, 404);
+    })
+  );
 
   app.post('/api/subagents/tasks/:taskId/message', async (c) => {
     const taskId = c.req.param('taskId');
-    const body = await c.req.json().catch(() => ({}));
-    const rawMessage =
-      typeof body?.message === 'string'
-        ? body.message
-        : typeof body?.prompt === 'string'
-          ? body.prompt
-          : '';
-    let images;
+    const body = await readBodyObj(c);
+    const rawMessage = extractPromptText(body, 'message');
+    const parsedImages = parseImagesOrError(c, body?.images);
+    if (!parsedImages.ok) return parsedImages.response;
+    const compactRes = await trySlashCompact(
+      c,
+      rawMessage,
+      parsedImages.images.length,
+      (focus) => resolveRequestRuntime(c, agentService).compactSubagent(taskId, focus),
+      'Failed to compact subagent session'
+    );
+    if (compactRes) return compactRes;
     try {
-      images = validateAndNormalizeImageAttachments(body?.images);
-    } catch (err: any) {
-      return c.json({ error: String(err?.message || err || 'Invalid image attachments') }, 400);
-    }
-    const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawMessage) : null;
-    if (parsedCompact) {
-      try {
-        const runtime = resolveRequestRuntime(c, agentService);
-        const result = await runtime.compactSubagent(taskId, parsedCompact.focus);
-        return c.json(result, result.status === 'queued' ? 202 : 200);
-      } catch (err: any) {
-        return sendErrorResponse(c, err, 400, 'Failed to compact subagent session');
-      }
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.startDirectSubagentMessage(taskId, rawMessage, images);
+      const result = await resolveRequestRuntime(c, agentService).startDirectSubagentMessage(
+        taskId,
+        rawMessage,
+        parsedImages.images
+      );
       return c.json({ ok: true, ...result }, 202);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to message subagent task');
     }
   });
 
-  const handleSubagentCompact = async (c: any) => {
-    const taskId = c.req.param('taskId');
-    const body = await c.req.json().catch(() => ({}));
-    const focus = typeof body?.focus === 'string' ? body.focus : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.compactSubagent(taskId, focus);
-      return c.json(result, result.status === 'queued' ? 202 : 200);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to compact subagent session');
-    }
-  };
+  const handleSubagentCompact = withRuntime(async (c, rt) => {
+    const body = await readBodyObj(c);
+    const result = await rt.compactSubagent(c.req.param('taskId'), typeof body?.focus === 'string' ? body.focus : undefined);
+    return c.json(result, result.status === 'queued' ? 202 : 200);
+  }, 400, 'Failed to compact subagent session');
 
   app.post('/api/subagents/:taskId/compact', handleSubagentCompact);
   app.post('/api/subagents/tasks/:taskId/compact', handleSubagentCompact);
 
   app.post('/api/subagents/tasks/:taskId/queue', async (c) => {
     const taskId = c.req.param('taskId');
-    const body = await c.req.json().catch(() => ({}));
-    const rawMessage =
-      typeof body?.message === 'string'
-        ? body.message
-        : typeof body?.prompt === 'string'
-          ? body.prompt
-          : '';
-    let images;
-    try {
-      images = validateAndNormalizeImageAttachments(body?.images);
-    } catch (err: any) {
-      return c.json({ error: String(err?.message || err || 'Invalid image attachments') }, 400);
-    }
-    const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawMessage) : null;
-    if (parsedCompact) {
-      try {
-        const runtime = resolveRequestRuntime(c, agentService);
-        const result = await runtime.compactSubagent(taskId, parsedCompact.focus);
-        return c.json(result, result.status === 'queued' ? 202 : 200);
-      } catch (err: any) {
-        return sendErrorResponse(c, err, 400, 'Failed to compact subagent session');
-      }
-    }
+    const body = await readBodyObj(c);
+    const rawMessage = extractPromptText(body, 'message');
+    const parsedImages = parseImagesOrError(c, body?.images);
+    if (!parsedImages.ok) return parsedImages.response;
+    const compactRes = await trySlashCompact(
+      c,
+      rawMessage,
+      parsedImages.images.length,
+      (focus) => resolveRequestRuntime(c, agentService).compactSubagent(taskId, focus),
+      'Failed to compact subagent session'
+    );
+    if (compactRes) return compactRes;
     const mode = parseQueueMode(body?.mode, 'steer');
-    if (!mode) {
-      return c.json({ error: 'Invalid queue mode; expected "steer" or "followUp".' }, 400);
-    }
+    if (!mode) return c.json({ error: 'Invalid queue mode; expected "steer" or "followUp".' }, 400);
     try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.enqueueSubagentMessage(taskId, rawMessage, mode, images);
+      const result = await resolveRequestRuntime(c, agentService).enqueueSubagentMessage(
+        taskId,
+        rawMessage,
+        mode,
+        parsedImages.images
+      );
       return c.json({ ok: true, ...result }, 202);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to queue subagent message');
     }
   });
 
-  app.patch('/api/subagents/tasks/:taskId/queue/:itemId', async (c) => {
-    const taskId = c.req.param('taskId');
-    const itemId = c.req.param('itemId');
-    const body = await c.req.json().catch(() => ({}));
-    const mode = parseQueueMode(body?.mode);
-    if (!mode || body?.mode === undefined) {
-      return c.json({ error: 'Missing or invalid mode; expected "steer" or "followUp".' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.switchSubagentQueueItemMode(taskId, itemId, mode);
-      if (!result.found) {
-        return c.json(
-          {
-            ok: false,
-            code: result.alreadyDelivered ? 'ALREADY_DELIVERED' : 'NOT_FOUND',
-            queue: result.queue,
-          },
-          result.alreadyDelivered ? 409 : 404
-        );
+  app.patch(
+    '/api/subagents/tasks/:taskId/queue/:itemId',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const mode = parseQueueMode(body?.mode);
+      if (!mode || body?.mode === undefined) {
+        return c.json({ error: 'Missing or invalid mode; expected "steer" or "followUp".' }, 400);
       }
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to update subagent queue item');
-    }
-  });
+      return sendQueueMutationJson(c, await rt.switchSubagentQueueItemMode(c.req.param('taskId'), c.req.param('itemId'), mode));
+    }, 400, 'Failed to update subagent queue item')
+  );
 
-  app.delete('/api/subagents/tasks/:taskId/queue/:itemId', async (c) => {
-    const taskId = c.req.param('taskId');
-    const itemId = c.req.param('itemId');
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.removeSubagentQueueItem(taskId, itemId);
-      if (!result.found) {
-        return c.json(
-          {
-            ok: false,
-            code: result.alreadyDelivered ? 'ALREADY_DELIVERED' : 'NOT_FOUND',
-            removed: null,
-            queue: result.queue,
-          },
-          result.alreadyDelivered ? 409 : 404
-        );
-      }
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to remove subagent queue item');
-    }
-  });
+  app.delete(
+    '/api/subagents/tasks/:taskId/queue/:itemId',
+    withRuntime(async (c, rt) => {
+      const result = await rt.removeSubagentQueueItem(c.req.param('taskId'), c.req.param('itemId'));
+      return sendQueueMutationJson(c, result, true);
+    }, 400, 'Failed to remove subagent queue item')
+  );
 
-  app.delete('/api/subagents/tasks/:taskId/queue', async (c) => {
-    const taskId = c.req.param('taskId');
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.clearSubagentQueue(taskId);
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to clear subagent queue');
-    }
-  });
+  app.delete(
+    '/api/subagents/tasks/:taskId/queue',
+    withRuntime(async (c, rt) => c.json({ ok: true, ...(await rt.clearSubagentQueue(c.req.param('taskId'))) }), 400, 'Failed to clear subagent queue')
+  );
 
-  app.post('/api/subagents/tasks/:taskId/abort', (c) => {
-    const taskId = c.req.param('taskId');
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = runtime.abortDirectSubagentTaskWithResult(taskId);
+  app.post(
+    '/api/subagents/tasks/:taskId/abort',
+    withRuntime((c, rt) => {
+      const result = rt.abortDirectSubagentTaskWithResult(c.req.param('taskId'));
       return c.json({ ok: true, aborted: result.aborted, restoredDraft: result.restoredDraft });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400);
-    }
-  });
+    })
+  );
 
-  app.get('/api/engineering/status', async (c) => {
-    const refreshParam = c.req.query('refresh') ?? c.req.query('force');
-    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const status = await runtime.getEngineeringStatus({ forceRefresh });
-      return c.json(status);
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+  app.get(
+    '/api/engineering/status',
+    withRuntime(async (c, rt) => {
+      const refreshParam = c.req.query('refresh') ?? c.req.query('force');
+      return c.json(await rt.getEngineeringStatus({ forceRefresh: refreshParam === '1' || refreshParam === 'true' }));
+    }, 500)
+  );
 
-  app.get('/api/vn/forms', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json(runtime.getChatFormsState());
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500, 'Failed to list chat forms');
-    }
-  });
+  app.get('/api/vn/forms', withRuntime((c, rt) => c.json(rt.getChatFormsState()), 500, 'Failed to list chat forms'));
 
-  app.post('/api/vn/forms/:formId/submit', async (c) => {
-    const formId = c.req.param('formId');
-    const body = await readJsonBody(c);
-    if (!body || !Array.isArray(body.items)) {
-      return c.json({ error: 'Missing items array' }, 400);
-    }
-    const autoContinue = body.autoContinue !== false;
-    const requestedModel = typeof body.model === 'string' ? body.model.trim() : undefined;
-    const dismissedNames = Array.isArray(body.dismissedNames)
-      ? body.dismissedNames.map((v: unknown) => String(v ?? '').trim()).filter(Boolean)
-      : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.submitCharacterForm(formId, {
+  app.post(
+    '/api/vn/forms/:formId/submit',
+    withRuntime(async (c, rt) => {
+      const body = await readJsonBody(c);
+      if (!body || !Array.isArray(body.items)) return c.json({ error: 'Missing items array' }, 400);
+      const dismissedNames = Array.isArray(body.dismissedNames)
+        ? body.dismissedNames.map((v: unknown) => String(v ?? '').trim()).filter(Boolean)
+        : undefined;
+      const result = await rt.submitCharacterForm(c.req.param('formId'), {
         items: body.items,
         ...(dismissedNames ? { dismissedNames } : {}),
-        autoContinue,
-        model: requestedModel,
+        autoContinue: body.autoContinue !== false,
+        model: typeof body.model === 'string' ? body.model.trim() : undefined,
       });
       return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to submit character form');
-    }
-  });
+    }, 400, 'Failed to submit character form')
+  );
 
-  app.post('/api/vn/forms/:formId/cancel', (c) => {
-    const formId = c.req.param('formId');
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const form = runtime.cancelWorkspaceChatForm(formId);
-      return c.json({ ok: true, form });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to cancel chat form');
-    }
-  });
+  app.post(
+    '/api/vn/forms/:formId/cancel',
+    withRuntime((c, rt) => c.json({ ok: true, form: rt.cancelWorkspaceChatForm(c.req.param('formId')) }), 400, 'Failed to cancel chat form')
+  );
 
   app.get('/api/turns/stream', (c) => {
     const explicitWs = resolveRequestWorkspace(c);
@@ -898,65 +632,36 @@ export function createApiRouter(agentService: AgentService): Hono {
         return process.platform === 'win32' ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
       };
 
-      const listener = (event: AgentEvent) => {
-        safeWrite(event.type, JSON.stringify(event.data));
+      const listener = (event: AgentEvent) => safeWrite(event.type, JSON.stringify(event.data));
+      const globalConfigForwarders: Record<string, [string, (rt: WorkspaceAgentRuntime) => any]> = {
+        global_translator_config_updated: ['translator_config_updated', (rt) => rt.getTranslatorConfigState()],
+        global_smoke_config_updated: ['smoke_config_updated', (rt) => rt.getSmokeConfigState()],
+        global_qa_enhance_config_updated: ['qa_enhance_config_updated', (rt) => rt.getQaEnhanceConfigState()],
+        global_ui_localize_config_updated: ['ui_localize_config_updated', (rt) => rt.getUiLocalizeConfigState()],
       };
 
       const globalListener = (event: { type: string; data: any }) => {
         if (closed) return;
-        const targetRuntime = boundRuntime ?? agentService.getActiveRuntime();
-        const targetWs = targetRuntime.getWorkspace();
         if (event.type === 'workspaces_status_changed') {
           safeWrite('workspaces_status', JSON.stringify(agentService.getWorkspacesWithRuntimes()));
           return;
         }
+        const targetRuntime = boundRuntime ?? agentService.getActiveRuntime();
+        if (isSameWorkspace(event.data?.sourceWorkspace, targetRuntime.getWorkspace())) return;
         if (event.type === 'global_models_updated') {
-          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
-            void targetRuntime
-              .getModelsState()
-              .then((state) => {
-                safeWrite('models_updated', JSON.stringify(state));
-              })
-              .catch(() => {});
-          }
-          return;
-        }
-        if (event.type === 'global_translator_config_updated') {
-          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
-            safeWrite('translator_config_updated', JSON.stringify(targetRuntime.getTranslatorConfigState()));
-          }
+          void targetRuntime.getModelsState().then((s) => safeWrite('models_updated', JSON.stringify(s))).catch(() => {});
           return;
         }
         if (event.type === 'global_translator_sync_status') {
-          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs) && event.data?.payload) {
-            safeWrite('translator_sync_status', JSON.stringify(event.data.payload));
-          }
+          if (event.data?.payload) safeWrite('translator_sync_status', JSON.stringify(event.data.payload));
           return;
         }
-        if (event.type === 'global_smoke_config_updated') {
-          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
-            safeWrite('smoke_config_updated', JSON.stringify(targetRuntime.getSmokeConfigState()));
-          }
-          return;
-        }
-        if (event.type === 'global_qa_enhance_config_updated') {
-          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
-            safeWrite('qa_enhance_config_updated', JSON.stringify(targetRuntime.getQaEnhanceConfigState()));
-          }
-          return;
-        }
-        if (event.type === 'global_ui_localize_config_updated') {
-          if (!isSameWorkspace(event.data?.sourceWorkspace, targetWs)) {
-            safeWrite('ui_localize_config_updated', JSON.stringify(targetRuntime.getUiLocalizeConfigState()));
-          }
-        }
+        const fwd = globalConfigForwarders[event.type];
+        if (fwd) safeWrite(fwd[0], JSON.stringify(fwd[1](targetRuntime)));
       };
 
-      if (boundRuntime) {
-        boundRuntime.on('agent_event', listener);
-      } else {
-        agentService.on('agent_event', listener);
-      }
+      const eventEmitter = boundRuntime ?? agentService;
+      eventEmitter.on('agent_event', listener);
       agentService.onGlobalEvent(globalListener);
 
       const initialRuntime = boundRuntime ?? agentService.getActiveRuntime();
@@ -964,18 +669,12 @@ export function createApiRouter(agentService: AgentService): Hono {
       safeWrite('workspaces_status', JSON.stringify(agentService.getWorkspacesWithRuntimes()));
 
       // 15秒ごとのキープアライブハートビート
-      const timer = setInterval(() => {
-        safeWrite('ping', 'heartbeat');
-      }, 15000);
+      const timer = setInterval(() => safeWrite('ping', 'heartbeat'), 15000);
 
       await new Promise<void>((resolve) => {
         stream.onAbort(() => {
           closed = true;
-          if (boundRuntime) {
-            boundRuntime.off('agent_event', listener);
-          } else {
-            agentService.off('agent_event', listener);
-          }
+          eventEmitter.off('agent_event', listener);
           agentService.offGlobalEvent(globalListener);
           clearInterval(timer);
           resolve();
@@ -986,158 +685,95 @@ export function createApiRouter(agentService: AgentService): Hono {
 
   app.post('/api/turns/start', async (c) => {
     const body = await readJsonBody(c);
-    if (!body) {
-      return c.json({ error: 'Missing prompt' }, 400);
-    }
+    if (!body) return c.json({ error: 'Missing prompt' }, 400);
     const rawPrompt = typeof body.prompt === 'string' ? body.prompt : '';
-    let images;
-    try {
-      images = validateAndNormalizeImageAttachments(body.images);
-    } catch (err: any) {
-      return c.json({ error: String(err?.message || err || 'Invalid image attachments') }, 400);
-    }
-    if (!rawPrompt.trim() && images.length === 0) {
-      return c.json({ error: 'Missing prompt' }, 400);
-    }
+    const parsedImages = parseImagesOrError(c, body.images);
+    if (!parsedImages.ok) return parsedImages.response;
+    if (!rawPrompt.trim() && parsedImages.images.length === 0) return c.json({ error: 'Missing prompt' }, 400);
     let runtime: WorkspaceAgentRuntime;
     try {
       runtime = resolveRequestRuntime(c, agentService);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
-    const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawPrompt) : null;
-    if (parsedCompact) {
-      try {
-        const result = await runtime.compactMainSession(parsedCompact.focus);
-        return c.json(result, result.status === 'queued' ? 202 : 200);
-      } catch (err: any) {
-        return sendErrorResponse(c, err, 400, 'Failed to compact session');
-      }
-    }
-    if (runtime.isBusy()) {
-      return c.json({ error: 'A turn is already in progress.' }, 409);
-    }
-    const requestedModel = typeof body.model === 'string' ? body.model.trim() : undefined;
+    const compactRes = await trySlashCompact(
+      c,
+      rawPrompt,
+      parsedImages.images.length,
+      (focus) => runtime.compactMainSession(focus),
+      'Failed to compact session'
+    );
+    if (compactRes) return compactRes;
+    if (runtime.isBusy()) return c.json({ error: 'A turn is already in progress.' }, 409);
     try {
       await runtime.startTurn(rawPrompt, {
-        model: requestedModel,
-        ...(images.length > 0 ? { images } : {}),
+        model: typeof body.model === 'string' ? body.model.trim() : undefined,
+        ...(parsedImages.images.length > 0 ? { images: parsedImages.images } : {}),
       });
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
-
     return c.json({ ok: true, status: 'started' });
   });
 
   app.post('/api/turns/queue', async (c) => {
-    const body = await c.req.json().catch(() => ({}));
-    const rawPrompt =
-      typeof body?.prompt === 'string'
-        ? body.prompt
-        : typeof body?.message === 'string'
-          ? body.message
-          : '';
-    let images;
-    try {
-      images = validateAndNormalizeImageAttachments(body?.images);
-    } catch (err: any) {
-      return c.json({ error: String(err?.message || err || 'Invalid image attachments') }, 400);
-    }
+    const body = await readBodyObj(c);
+    const rawPrompt = extractPromptText(body, 'prompt');
+    const parsedImages = parseImagesOrError(c, body?.images);
+    if (!parsedImages.ok) return parsedImages.response;
     let runtime: WorkspaceAgentRuntime;
     try {
       runtime = resolveRequestRuntime(c, agentService);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400);
     }
-    const parsedCompact = images.length === 0 ? parseSlashCompactCommand(rawPrompt) : null;
-    if (parsedCompact) {
-      try {
-        const result = await runtime.compactMainSession(parsedCompact.focus);
-        return c.json(result, result.status === 'queued' ? 202 : 200);
-      } catch (err: any) {
-        return sendErrorResponse(c, err, 400, 'Failed to compact session');
-      }
-    }
+    const compactRes = await trySlashCompact(
+      c,
+      rawPrompt,
+      parsedImages.images.length,
+      (focus) => runtime.compactMainSession(focus),
+      'Failed to compact session'
+    );
+    if (compactRes) return compactRes;
     const mode = parseQueueMode(body?.mode, 'steer');
-    if (!mode) {
-      return c.json({ error: 'Invalid queue mode; expected "steer" or "followUp".' }, 400);
-    }
+    if (!mode) return c.json({ error: 'Invalid queue mode; expected "steer" or "followUp".' }, 400);
     try {
-      const result = await runtime.enqueueMainTurnMessage(rawPrompt, mode, images);
+      const result = await runtime.enqueueMainTurnMessage(rawPrompt, mode, parsedImages.images);
       return c.json({ ok: true, ...result }, 202);
     } catch (err: any) {
       return sendErrorResponse(c, err, 400, 'Failed to queue message');
     }
   });
 
-  app.patch('/api/turns/queue/:itemId', async (c) => {
-    const itemId = c.req.param('itemId');
-    const body = await c.req.json().catch(() => ({}));
-    const mode = parseQueueMode(body?.mode);
-    if (!mode || body?.mode === undefined) {
-      return c.json({ error: 'Missing or invalid mode; expected "steer" or "followUp".' }, 400);
-    }
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.switchMainQueueItemMode(itemId, mode);
-      if (!result.found) {
-        return c.json(
-          {
-            ok: false,
-            code: result.alreadyDelivered ? 'ALREADY_DELIVERED' : 'NOT_FOUND',
-            queue: result.queue,
-          },
-          result.alreadyDelivered ? 409 : 404
-        );
+  app.patch(
+    '/api/turns/queue/:itemId',
+    withRuntime(async (c, rt) => {
+      const body = await readBodyObj(c);
+      const mode = parseQueueMode(body?.mode);
+      if (!mode || body?.mode === undefined) {
+        return c.json({ error: 'Missing or invalid mode; expected "steer" or "followUp".' }, 400);
       }
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to update queue item');
-    }
-  });
+      return sendQueueMutationJson(c, await rt.switchMainQueueItemMode(c.req.param('itemId'), mode));
+    }, 400, 'Failed to update queue item')
+  );
 
-  app.delete('/api/turns/queue/:itemId', async (c) => {
-    const itemId = c.req.param('itemId');
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.removeMainQueueItem(itemId);
-      if (!result.found) {
-        return c.json(
-          {
-            ok: false,
-            code: result.alreadyDelivered ? 'ALREADY_DELIVERED' : 'NOT_FOUND',
-            removed: null,
-            queue: result.queue,
-          },
-          result.alreadyDelivered ? 409 : 404
-        );
-      }
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to remove queue item');
-    }
-  });
+  app.delete(
+    '/api/turns/queue/:itemId',
+    withRuntime(async (c, rt) => sendQueueMutationJson(c, await rt.removeMainQueueItem(c.req.param('itemId')), true), 400, 'Failed to remove queue item')
+  );
 
-  app.delete('/api/turns/queue', async (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.clearMainQueue();
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 400, 'Failed to clear queue');
-    }
-  });
+  app.delete(
+    '/api/turns/queue',
+    withRuntime(async (c, rt) => c.json({ ok: true, ...(await rt.clearMainQueue()) }), 400, 'Failed to clear queue')
+  );
 
-  app.post('/api/turns/abort', async (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.abortTurnWithResult();
+  app.post(
+    '/api/turns/abort',
+    withRuntime(async (c, rt) => {
+      const result = await rt.abortTurnWithResult();
       return c.json({ ok: true, aborted: result.aborted, restoredDraft: result.restoredDraft });
-    } catch (err: any) {
-      return sendErrorResponse(c, err, 500);
-    }
-  });
+    }, 500)
+  );
 
   registerWorkbenchRoutes(app, agentService);
 

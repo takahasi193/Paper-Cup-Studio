@@ -2,6 +2,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -206,6 +208,18 @@ function isRegularFile(filePath) {
   }
 }
 
+function failPythonProbe(error) {
+  return {
+    ok: false,
+    exists: false,
+    versionSupported: false,
+    version: null,
+    executable: null,
+    missing: [...REQUIRED_PYTHON_IMPORTS],
+    error,
+  };
+}
+
 export function checkPythonRuntimeReady(pythonCmd, extraArgsOrOpts = [], maybeDeps = {}) {
   const isOptsObj =
     !Array.isArray(extraArgsOrOpts) &&
@@ -217,15 +231,7 @@ export function checkPythonRuntimeReady(pythonCmd, extraArgsOrOpts = [], maybeDe
   const timeoutMs = typeof deps.timeoutMs === 'number' ? deps.timeoutMs : 15000;
 
   if (!pythonCmd || typeof pythonCmd !== 'string') {
-    return {
-      ok: false,
-      exists: false,
-      versionSupported: false,
-      version: null,
-      executable: null,
-      missing: [...REQUIRED_PYTHON_IMPORTS],
-      error: 'empty python command',
-    };
+    return failPythonProbe('empty python command');
   }
 
   const probeScript = [
@@ -249,30 +255,15 @@ export function checkPythonRuntimeReady(pythonCmd, extraArgsOrOpts = [], maybeDe
       stdio: ['ignore', 'pipe', 'pipe'],
     });
   } catch (err) {
-    return {
-      ok: false,
-      exists: false,
-      versionSupported: false,
-      version: null,
-      executable: null,
-      missing: [...REQUIRED_PYTHON_IMPORTS],
-      error: err instanceof Error ? err.message : String(err),
-    };
+    return failPythonProbe(err instanceof Error ? err.message : String(err));
   }
 
   if (!res || res.error || res.status !== 0) {
-    return {
-      ok: false,
-      exists: false,
-      versionSupported: false,
-      version: null,
-      executable: null,
-      missing: [...REQUIRED_PYTHON_IMPORTS],
-      error:
-        res?.error?.message ||
+    return failPythonProbe(
+      res?.error?.message ||
         String(res?.stderr || '').trim() ||
-        `exit ${res?.status ?? 'unknown'}`,
-    };
+        `exit ${res?.status ?? 'unknown'}`
+    );
   }
 
   const lines = String(res.stdout || '')
@@ -307,15 +298,7 @@ export function checkPythonRuntimeReady(pythonCmd, extraArgsOrOpts = [], maybeDe
       missing,
     };
   } catch (err) {
-    return {
-      ok: false,
-      exists: false,
-      versionSupported: false,
-      version: null,
-      executable: null,
-      missing: [...REQUIRED_PYTHON_IMPORTS],
-      error: `invalid probe output: ${err instanceof Error ? err.message : String(err)}`,
-    };
+    return failPythonProbe(`invalid probe output: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
@@ -482,30 +465,23 @@ export async function ensurePythonRuntime(options = {}) {
   // 3. Check existing isolated .runtime/venv and .runtime/python
   const venvCandidates = getRuntimeVenvCandidates(rootDir, platform);
   const standaloneCandidates = getRuntimeStandaloneCandidates(rootDir, platform);
-  let partialVenvPython = null;
-  let partialStandalonePython = null;
+  const probeCachedCandidates = (candidates, source) => {
+    let partial = null;
+    for (const cand of candidates) {
+      if (!fileExists(cand)) continue;
+      const probe = checkRuntime(cand, []);
+      if (probe.ok) return { ready: { pythonPath: cand, source, skipped: false, ready: true }, partial };
+      if (probe.exists && probe.versionSupported && !partial) partial = cand;
+    }
+    return { ready: null, partial };
+  };
 
-  for (const cand of venvCandidates) {
-    if (!fileExists(cand)) continue;
-    const probe = checkRuntime(cand, []);
-    if (probe.ok) {
-      return { pythonPath: cand, source: 'runtime-venv-cache', skipped: false, ready: true };
-    }
-    if (probe.exists && probe.versionSupported && !partialVenvPython) {
-      partialVenvPython = cand;
-    }
-  }
-
-  for (const cand of standaloneCandidates) {
-    if (!fileExists(cand)) continue;
-    const probe = checkRuntime(cand, []);
-    if (probe.ok) {
-      return { pythonPath: cand, source: 'runtime-standalone-cache', skipped: false, ready: true };
-    }
-    if (probe.exists && probe.versionSupported && !partialStandalonePython) {
-      partialStandalonePython = cand;
-    }
-  }
+  const venvCached = probeCachedCandidates(venvCandidates, 'runtime-venv-cache');
+  if (venvCached.ready) return venvCached.ready;
+  const standaloneCached = probeCachedCandidates(standaloneCandidates, 'runtime-standalone-cache');
+  if (standaloneCached.ready) return standaloneCached.ready;
+  const partialVenvPython = venvCached.partial;
+  const partialStandalonePython = standaloneCached.partial;
 
   // 4. Probe host Python (>= 3.9)
   const hostCandidates =
@@ -723,17 +699,149 @@ function runSyncStep(label, args, cwd) {
   }
 }
 
-async function waitForUrl(url, timeoutMs = 45000, shouldAbort = () => false) {
-  const deadline = Date.now() + timeoutMs;
+const PORT_TOOL_TIMEOUT_MS = 5000;
+const HEALTH_REQUEST_TIMEOUT_MS = 3000;
+const HEALTH_HEARTBEAT_INTERVAL_MS = 4000;
+
+/**
+ * On Windows conhost, default QuickEdit Mode freezes stdout whenever the user
+ * accidentally clicks inside the console window, deadlocking child servers on
+ * console.log(). Disable QuickEdit asynchronously via CONIN$ so startup adds
+ * 0ms latency and never steals stdin bytes.
+ */
+export function disableWindowsQuickEditNonBlocking({
+  platform = process.platform,
+  isTTY = Boolean(process.stdin?.isTTY),
+  env = process.env,
+  spawnImpl = spawn,
+} = {}) {
+  if (platform !== 'win32' || !isTTY) return false;
+  if (isTruthyFlag(env.PAPERCUP_KEEP_QUICK_EDIT)) return false;
+  const psScript = [
+    '$code = @"',
+    'using System; using System.Runtime.InteropServices;',
+    'public static class PcCon {',
+    '  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]',
+    '  public static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);',
+    '  [DllImport("kernel32.dll", SetLastError=true)]',
+    '  public static extern bool GetConsoleMode(IntPtr h, out uint mode);',
+    '  [DllImport("kernel32.dll", SetLastError=true)]',
+    '  public static extern bool SetConsoleMode(IntPtr h, uint mode);',
+    '  [DllImport("kernel32.dll", SetLastError=true)]',
+    '  public static extern bool CloseHandle(IntPtr h);',
+    '  public static void DisableQE() {',
+    '    IntPtr h = CreateFileW("CONIN$", 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);',
+    '    if (h == IntPtr.Zero || h == new IntPtr(-1)) return;',
+    '    try { uint m; if (GetConsoleMode(h, out m)) { m &= ~0x0040u; m |= 0x0080u; SetConsoleMode(h, m); } }',
+    '    finally { CloseHandle(h); }',
+    '  }',
+    '}',
+    '"@',
+    'try { Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue; [PcCon]::DisableQE() } catch {}',
+  ].join('\n');
+  try {
+    const child = spawnImpl(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+      {
+        stdio: 'ignore',
+        windowsHide: true,
+      }
+    );
+    child?.on?.('error', () => {});
+    child?.unref?.();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Direct loopback HTTP/HTTPS health probe using node:http(s), completely
+ * bypassing HTTP_PROXY/ALL_PROXY env vars and always draining/destroying the
+ * response stream so sockets never leak.
+ */
+export function probeHttpUrlOnce(url, timeoutMs = HEALTH_REQUEST_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      resolve(false);
+      return;
+    }
+    const client = parsed.protocol === 'https:' ? https : http;
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = client.request(
+      parsed,
+      {
+        method: 'GET',
+        agent: false,
+        headers: { Connection: 'close' },
+      },
+      (res) => {
+        const ok = typeof res.statusCode === 'number' && res.statusCode >= 200 && res.statusCode < 300;
+        res.resume();
+        res.once('end', () => finish(ok));
+        res.once('close', () => finish(ok));
+        res.once('error', () => finish(false));
+      }
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(new Error('timeout'));
+      finish(false);
+    });
+    req.once('error', () => finish(false));
+    req.end();
+  });
+}
+
+export async function waitForUrl(
+  url,
+  timeoutMs = 45000,
+  shouldAbort = () => false,
+  options = {}
+) {
+  const probeFn = options.probeFn ?? probeHttpUrlOnce;
+  const requestTimeoutMs =
+    typeof options.requestTimeoutMs === 'number' ? options.requestTimeoutMs : HEALTH_REQUEST_TIMEOUT_MS;
+  const pollIntervalMs = typeof options.pollIntervalMs === 'number' ? options.pollIntervalMs : 250;
+  const heartbeatIntervalMs =
+    typeof options.heartbeatIntervalMs === 'number'
+      ? options.heartbeatIntervalMs
+      : HEALTH_HEARTBEAT_INTERVAL_MS;
+  const log = options.log ?? console.log;
+  const label = options.label || url;
+
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let lastHeartbeatAt = startedAt;
+
   while (Date.now() < deadline) {
     if (shouldAbort()) return false;
+    const remaining = Math.max(100, deadline - Date.now());
     try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(1500) });
-      if (res.ok) return true;
+      const ok = await probeFn(url, Math.min(requestTimeoutMs, remaining));
+      if (ok) return true;
     } catch {
       // Wait for service startup
     }
-    await new Promise((r) => setTimeout(r, 350));
+    if (shouldAbort()) return false;
+    const now = Date.now();
+    if (heartbeatIntervalMs > 0 && now - lastHeartbeatAt >= heartbeatIntervalMs) {
+      lastHeartbeatAt = now;
+      const elapsedSec = Math.max(1, Math.round((now - startedAt) / 1000));
+      log(`[Paper Cup] 仍在等待服务就绪 (${label}, 已等待 ${elapsedSec}s)...`);
+    }
+    const sleepMs = Math.min(pollIntervalMs, Math.max(0, deadline - Date.now()));
+    if (sleepMs > 0) {
+      await new Promise((r) => setTimeout(r, sleepMs));
+    }
   }
   return false;
 }
@@ -742,7 +850,11 @@ function killProcessTree(child) {
   if (!child || child.exitCode !== null || !child.pid) return;
   try {
     if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: PORT_TOOL_TIMEOUT_MS,
+      });
     } else {
       child.kill('SIGTERM');
     }
@@ -751,28 +863,38 @@ function killProcessTree(child) {
   }
 }
 
-export function probePortOccupied(host, port) {
+export function probePortStatus(host, port, { exclusive = true } = {}) {
   return new Promise((resolve) => {
     const server = net.createServer();
     let settled = false;
-    const finish = (occupied) => {
+    const finish = (status) => {
       if (settled) return;
       settled = true;
-      resolve(occupied);
+      resolve(status);
     };
     server.once('error', (err) => {
-      const code = err && typeof err === 'object' ? err.code : '';
-      finish(code === 'EADDRINUSE' || code === 'EACCES');
+      const code = err && typeof err === 'object' ? String(err.code || '') : '';
+      if (code === 'EADDRINUSE' || code === 'EACCES') {
+        finish({ occupied: true, code });
+      } else {
+        finish({ occupied: false, code });
+      }
     });
     server.once('listening', () => {
-      server.close(() => finish(false));
+      server.close(() => finish({ occupied: false, code: '' }));
     });
     try {
-      server.listen({ host, port, exclusive: true });
-    } catch {
-      finish(true);
+      server.listen({ host, port, exclusive });
+    } catch (err) {
+      const code = err && typeof err === 'object' ? String(err.code || '') : 'ERR_LISTEN';
+      finish({ occupied: true, code });
     }
   });
+}
+
+export async function probePortOccupied(host, port, options = {}) {
+  const status = await probePortStatus(host, port, options);
+  return status.occupied;
 }
 
 export function isOwnPaperCupServerCommand(commandLine, rootDir = ROOT_DIR) {
@@ -810,6 +932,13 @@ export function isOwnPaperCupServerCommand(commandLine, rootDir = ROOT_DIR) {
   return false;
 }
 
+function addPidsFromWhitespace(text, pids) {
+  for (const tok of String(text || '').split(/\s+/)) {
+    const pid = Number(tok.trim());
+    if (Number.isInteger(pid) && pid > 0) pids.add(pid);
+  }
+}
+
 function findListeningPidsOnPort(port) {
   const pids = new Set();
   const portStr = String(port);
@@ -817,6 +946,7 @@ function findListeningPidsOnPort(port) {
     const netstat = spawnSync('netstat', ['-ano', '-p', 'tcp'], {
       encoding: 'utf8',
       windowsHide: true,
+      timeout: PORT_TOOL_TIMEOUT_MS,
     });
     if (netstat.status === 0 && netstat.stdout) {
       for (const line of netstat.stdout.split(/\r?\n/)) {
@@ -835,25 +965,16 @@ function findListeningPidsOnPort(port) {
           '-Command',
           `Get-NetTCPConnection -LocalPort ${port} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess`,
         ],
-        { encoding: 'utf8', windowsHide: true }
+        { encoding: 'utf8', windowsHide: true, timeout: PORT_TOOL_TIMEOUT_MS }
       );
-      if (ps.status === 0 && ps.stdout) {
-        for (const tok of ps.stdout.split(/\s+/)) {
-          const pid = Number(tok.trim());
-          if (Number.isInteger(pid) && pid > 0) pids.add(pid);
-        }
-      }
+      if (ps.status === 0 && ps.stdout) addPidsFromWhitespace(ps.stdout, pids);
     }
   } else {
     const lsof = spawnSync('lsof', ['-nP', `-iTCP:${portStr}`, '-sTCP:LISTEN', '-t'], {
       encoding: 'utf8',
+      timeout: PORT_TOOL_TIMEOUT_MS,
     });
-    if (lsof.status === 0 && lsof.stdout) {
-      for (const tok of lsof.stdout.split(/\s+/)) {
-        const pid = Number(tok.trim());
-        if (Number.isInteger(pid) && pid > 0) pids.add(pid);
-      }
-    }
+    if (lsof.status === 0 && lsof.stdout) addPidsFromWhitespace(lsof.stdout, pids);
   }
   return Array.from(pids);
 }
@@ -868,18 +989,25 @@ function readProcessCommandLine(pid) {
         '-Command',
         `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}" -ErrorAction SilentlyContinue).CommandLine`,
       ],
-      { encoding: 'utf8', windowsHide: true }
+      { encoding: 'utf8', windowsHide: true, timeout: PORT_TOOL_TIMEOUT_MS }
     );
     return res.status === 0 ? String(res.stdout || '').trim() : '';
   }
-  const res = spawnSync('ps', ['-p', String(pid), '-o', 'args='], { encoding: 'utf8' });
+  const res = spawnSync('ps', ['-p', String(pid), '-o', 'args='], {
+    encoding: 'utf8',
+    timeout: PORT_TOOL_TIMEOUT_MS,
+  });
   return res.status === 0 ? String(res.stdout || '').trim() : '';
 }
 
 function terminatePid(pid) {
   try {
     if (process.platform === 'win32') {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: PORT_TOOL_TIMEOUT_MS,
+      });
     } else {
       process.kill(pid, 'SIGTERM');
     }
@@ -889,16 +1017,31 @@ function terminatePid(pid) {
 }
 
 export async function ensurePortAvailableOrRestartOwnServer(host, port, deps = {}) {
+  const hasCustomProbe = typeof deps.probePortOccupied === 'function';
   const probe = deps.probePortOccupied ?? probePortOccupied;
+  const probeStatus = deps.probePortStatus ?? probePortStatus;
   const findPids = deps.findListeningPidsOnPort ?? findListeningPidsOnPort;
   const readCmd = deps.readProcessCommandLine ?? readProcessCommandLine;
   const stopPid = deps.terminatePid ?? terminatePid;
   const rootDir = deps.rootDir ?? ROOT_DIR;
-  const waitMs = typeof deps.waitMs === 'number' ? deps.waitMs : 5000;
+  const waitMs = typeof deps.waitMs === 'number' ? deps.waitMs : 8000;
 
-  if (!(await probe(host, port))) return { restartedPids: [] };
+  let initialCode = '';
+  if (hasCustomProbe) {
+    if (!(await probe(host, port))) return { restartedPids: [] };
+  } else {
+    const status = await probeStatus(host, port, { exclusive: true });
+    if (!status.occupied) return { restartedPids: [] };
+    initialCode = status.code || '';
+  }
 
+  console.log(`[Paper Cup] 检测到端口 ${port} 暂不可用，正在检查占用进程...`);
   const pids = findPids(port).filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+  if (pids.length === 0 && initialCode === 'EACCES') {
+    throw new Error(
+      `端口 ${port} 绑定被系统拒绝 (EACCES)，且未检测到占用进程。该端口可能位于 Windows Hyper-V/WSL2/WinNAT 动态保留端口范围内，请改用 --port=<端口>（例如 --port=3101）启动。`
+    );
+  }
   const inspected = pids.map((pid) => ({ pid, cmd: readCmd(pid) }));
   const allOwn =
     inspected.length > 0 &&
@@ -920,7 +1063,12 @@ export async function ensurePortAvailableOrRestartOwnServer(host, port, deps = {
 
   const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
-    if (!(await probe(host, port))) {
+    // Use non-exclusive bind when polling post-kill release so residual
+    // Windows SSE TIME_WAIT/FIN_WAIT_2 connections do not cause false EACCES stalls.
+    const stillBusy = hasCustomProbe
+      ? await probe(host, port)
+      : (await probeStatus(host, port, { exclusive: false })).occupied;
+    if (!stillBusy) {
       return { restartedPids: pids };
     }
     await new Promise((r) => setTimeout(r, 200));
@@ -949,6 +1097,7 @@ function openBrowser(url) {
 }
 
 async function main() {
+  disableWindowsQuickEditNonBlocking();
   checkNodeVersion();
   const opts = parseArgs(process.argv.slice(2));
 
@@ -1033,10 +1182,28 @@ async function main() {
     cleanup();
   });
 
+  let childExited = false;
+  const watchChild = (proc, errLabel, { callCleanup, fallbackExitCode }) => {
+    proc.on('error', (err) => {
+      childExited = true;
+      if (!shuttingDown) {
+        console.error(`[Paper Cup] ${errLabel}:`, err instanceof Error ? err.message : String(err));
+        if (callCleanup) cleanup();
+        process.exit(1);
+      }
+    });
+    proc.on('exit', (code) => {
+      childExited = true;
+      if (!shuttingDown) {
+        if (callCleanup) cleanup();
+        process.exit(code ?? fallbackExitCode);
+      }
+    });
+  };
+
   if (opts.dev) {
     await ensurePortAvailableOrRestartOwnServer(sharedEnv.HOST, opts.port);
     console.log('[Paper Cup] 以开发模式启动服务端与前端...');
-    let serverExited = false;
     const serverProc = spawn(npmCmd(), ['run', 'dev'], {
       cwd: SERVER_DIR,
       env: sharedEnv,
@@ -1050,27 +1217,14 @@ async function main() {
       shell: process.platform === 'win32',
     });
     children.push(serverProc, webProc);
-
-    serverProc.on('exit', (code) => {
-      serverExited = true;
-      if (!shuttingDown) {
-        cleanup();
-        process.exit(code ?? 1);
-      }
-    });
-    webProc.on('exit', (code) => {
-      serverExited = true;
-      if (!shuttingDown) {
-        cleanup();
-        process.exit(code ?? 1);
-      }
-    });
+    watchChild(serverProc, '启动服务端进程失败', { callCleanup: true, fallbackExitCode: 1 });
+    watchChild(webProc, '启动前端开发服务器失败', { callCleanup: true, fallbackExitCode: 1 });
 
     const healthUrl = `http://${sharedEnv.HOST}:${opts.port}/health`;
     const devUrl = 'http://localhost:5173/';
     const [okApi, okWeb] = await Promise.all([
-      waitForUrl(healthUrl, 45000, () => shuttingDown || serverExited),
-      waitForUrl(devUrl, 45000, () => shuttingDown || serverExited),
+      waitForUrl(healthUrl, 45000, () => shuttingDown || childExited),
+      waitForUrl(devUrl, 45000, () => shuttingDown || childExited),
     ]);
     if (!okApi || !okWeb) {
       const failed = [
@@ -1097,24 +1251,19 @@ async function main() {
   await ensurePortAvailableOrRestartOwnServer(sharedEnv.HOST, opts.port);
 
   console.log(`[Paper Cup] 启动单端口整合服务 (http://${sharedEnv.HOST}:${opts.port}/)...`);
-  let serverExited = false;
   const serverProc = spawn(process.execPath, [serverEntry], {
     cwd: ROOT_DIR,
     env: sharedEnv,
     stdio: 'inherit',
   });
   children.push(serverProc);
-
-  serverProc.on('exit', (code) => {
-    serverExited = true;
-    if (!shuttingDown) {
-      process.exit(code ?? 0);
-    }
-  });
+  watchChild(serverProc, '启动服务端进程失败', { callCleanup: false, fallbackExitCode: 0 });
 
   const targetUrl = `http://${sharedEnv.HOST}:${opts.port}/`;
   const healthUrl = `http://${sharedEnv.HOST}:${opts.port}/health`;
-  const ready = await waitForUrl(healthUrl, 45000, () => shuttingDown || serverExited);
+  const ready = await waitForUrl(healthUrl, 45000, () => shuttingDown || childExited, {
+    label: `服务端 ${healthUrl}`,
+  });
   if (!ready) {
     cleanup();
     throw new Error(`等待服务端就绪超时 (45s)：${healthUrl} 未响应，已终止子进程。`);

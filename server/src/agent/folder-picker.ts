@@ -21,13 +21,15 @@ export type FilePickerFn = (options?: {
   filter?: string;
 }) => Promise<FolderPickResult>;
 
+type PickKind = 'directory' | 'file';
+
 const DEFAULT_TITLE = '选择游戏工作区目录';
 const DEFAULT_FILE_TITLE = '选择 Ollama 可执行文件';
 const DEFAULT_FILE_FILTER = 'Ollama 可执行文件 (ollama.exe)|ollama.exe|可执行文件 (*.exe)|*.exe|所有文件 (*.*)|*.*';
 const PICKER_TIMEOUT_MS = 5 * 60 * 1000;
+const EXEC_OPTS = { timeout: PICKER_TIMEOUT_MS, maxBuffer: 1024 * 1024 } as const;
 
-export const WINDOWS_FILE_PICKER_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
+const WIN_PS_PREAMBLE = String.raw`$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -36,18 +38,23 @@ Add-Type -AssemblyName System.Drawing | Out-Null
 [System.Windows.Forms.Application]::EnableVisualStyles()
 
 $initDir = $env:PAPERCUP_PICKER_INIT
-$dlgTitle = $env:PAPERCUP_PICKER_TITLE
-$dlgFilter = $env:PAPERCUP_PICKER_FILTER
-if ([string]::IsNullOrWhiteSpace($dlgTitle)) { $dlgTitle = '选择 Ollama 可执行文件' }
-if ([string]::IsNullOrWhiteSpace($dlgFilter)) { $dlgFilter = '所有文件 (*.*)|*.*' }
+$dlgTitle = $env:PAPERCUP_PICKER_TITLE`;
 
-$owner = New-Object System.Windows.Forms.Form
+const WIN_PS_OWNER_FORM = String.raw`$owner = New-Object System.Windows.Forms.Form
 $owner.TopMost = $true
 $owner.ShowInTaskbar = $false
 $owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
 $owner.Size = New-Object System.Drawing.Size(1, 1)
 $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-$owner.Opacity = 0
+$owner.Opacity = 0`;
+
+export const WINDOWS_FILE_PICKER_SCRIPT = `
+${WIN_PS_PREAMBLE}
+$dlgFilter = $env:PAPERCUP_PICKER_FILTER
+if ([string]::IsNullOrWhiteSpace($dlgTitle)) { $dlgTitle = '选择 Ollama 可执行文件' }
+if ([string]::IsNullOrWhiteSpace($dlgFilter)) { $dlgFilter = '所有文件 (*.*)|*.*' }
+
+${WIN_PS_OWNER_FORM}
 
 $dlg = New-Object System.Windows.Forms.OpenFileDialog
 $dlg.Title = $dlgTitle
@@ -73,17 +80,8 @@ try {
 }
 `;
 
-export const WINDOWS_FOLDER_PICKER_SCRIPT = String.raw`
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$OutputEncoding = [System.Text.Encoding]::UTF8
-
-Add-Type -AssemblyName System.Windows.Forms | Out-Null
-Add-Type -AssemblyName System.Drawing | Out-Null
-[System.Windows.Forms.Application]::EnableVisualStyles()
-
-$initDir = $env:PAPERCUP_PICKER_INIT
-$dlgTitle = $env:PAPERCUP_PICKER_TITLE
+export const WINDOWS_FOLDER_PICKER_SCRIPT = `
+${WIN_PS_PREAMBLE}
 if ([string]::IsNullOrWhiteSpace($dlgTitle)) { $dlgTitle = '选择游戏工作区目录' }
 
 $cs = @'
@@ -195,13 +193,7 @@ namespace PaperCupNative {
 }
 '@
 
-$owner = New-Object System.Windows.Forms.Form
-$owner.TopMost = $true
-$owner.ShowInTaskbar = $false
-$owner.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::None
-$owner.Size = New-Object System.Drawing.Size(1, 1)
-$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
-$owner.Opacity = 0
+${WIN_PS_OWNER_FORM}
 
 try {
   $owner.Show()
@@ -240,228 +232,135 @@ try {
 function resolveInitialDir(initialDir?: string): string | undefined {
   if (!initialDir || !initialDir.trim()) return undefined;
   try {
-    const cleaned = initialDir.trim().replace(/^"(.*)"$/, '$1');
-    const resolved = path.resolve(cleaned);
+    const resolved = path.resolve(initialDir.trim().replace(/^"(.*)"$/, '$1'));
     if (fs.existsSync(resolved)) {
       const st = fs.statSync(resolved);
       if (st.isDirectory()) return resolved;
       if (st.isFile()) return path.dirname(resolved);
     }
     const parent = path.dirname(resolved);
-    if (fs.existsSync(parent) && fs.statSync(parent).isDirectory()) {
-      return parent;
-    }
+    if (fs.existsSync(parent) && fs.statSync(parent).isDirectory()) return parent;
   } catch {
     // Ignore invalid initialDir hint
   }
   return undefined;
 }
 
-function validatePickedTarget(rawPath: string, kind: 'directory' | 'file'): FolderPickResult {
+function validatePickedTarget(rawPath: string, kind: PickKind): FolderPickResult {
   const cleaned = rawPath.replace(/[\r\n]+$/g, '').trim();
-  if (!cleaned) {
-    return { canceled: true, path: null };
-  }
+  if (!cleaned) return { canceled: true, path: null };
   const resolved = path.resolve(cleaned);
-  if (kind === 'directory') {
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-      throw new Error(`所选路径不是有效目录：${resolved}`);
-    }
-  } else {
-    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
-      throw new Error(`所选路径不是有效文件：${resolved}`);
-    }
+  const exists = fs.existsSync(resolved);
+  const valid = exists && (kind === 'directory' ? fs.statSync(resolved).isDirectory() : fs.statSync(resolved).isFile());
+  if (!valid) {
+    throw new Error(`所选路径不是有效${kind === 'directory' ? '目录' : '文件'}：${resolved}`);
   }
   return { canceled: false, path: resolved };
 }
 
-async function pickFolderWindows(initialDir: string | undefined, title: string): Promise<FolderPickResult> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (initialDir) {
-    env.PAPERCUP_PICKER_INIT = initialDir;
-  } else {
-    delete env.PAPERCUP_PICKER_INIT;
-  }
-  env.PAPERCUP_PICKER_TITLE = title;
-
-  const encoded = Buffer.from(WINDOWS_FOLDER_PICKER_SCRIPT, 'utf16le').toString('base64');
-  const { stdout } = await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encoded],
-    {
-      env,
-      windowsHide: true,
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    }
-  );
-  return validatePickedTarget(stdout || '', 'directory');
-}
-
-async function pickFileWindows(
+async function pickWindows(
+  kind: PickKind,
   initialDir: string | undefined,
   title: string,
-  filter: string
+  filter?: string
 ): Promise<FolderPickResult> {
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  if (initialDir) {
-    env.PAPERCUP_PICKER_INIT = initialDir;
-  } else {
-    delete env.PAPERCUP_PICKER_INIT;
-  }
-  env.PAPERCUP_PICKER_TITLE = title;
-  env.PAPERCUP_PICKER_FILTER = filter;
+  const env: NodeJS.ProcessEnv = { ...process.env, PAPERCUP_PICKER_TITLE: title };
+  if (initialDir) env.PAPERCUP_PICKER_INIT = initialDir;
+  else delete env.PAPERCUP_PICKER_INIT;
+  if (filter !== undefined) env.PAPERCUP_PICKER_FILTER = filter;
 
-  const encoded = Buffer.from(WINDOWS_FILE_PICKER_SCRIPT, 'utf16le').toString('base64');
+  const script = kind === 'directory' ? WINDOWS_FOLDER_PICKER_SCRIPT : WINDOWS_FILE_PICKER_SCRIPT;
+  const encoded = Buffer.from(script, 'utf16le').toString('base64');
   const { stdout } = await execFileAsync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-STA', '-EncodedCommand', encoded],
-    {
-      env,
-      windowsHide: true,
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    }
+    { ...EXEC_OPTS, env, windowsHide: true }
   );
-  return validatePickedTarget(stdout || '', 'file');
+  return validatePickedTarget(stdout || '', kind);
 }
 
-async function pickFolderMac(initialDir: string | undefined, title: string): Promise<FolderPickResult> {
+async function pickMac(
+  kind: PickKind,
+  initialDir: string | undefined,
+  title: string
+): Promise<FolderPickResult> {
   const safePrompt = title.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const chooseCmd = kind === 'directory' ? 'choose folder' : 'choose file';
   const scriptLines = initialDir
     ? [
         `set defaultAlias to POSIX file ${JSON.stringify(initialDir)}`,
-        `POSIX path of (choose folder with prompt "${safePrompt}" default location defaultAlias)`,
+        `POSIX path of (${chooseCmd} with prompt "${safePrompt}" default location defaultAlias)`,
       ]
-    : [`POSIX path of (choose folder with prompt "${safePrompt}")`];
+    : [`POSIX path of (${chooseCmd} with prompt "${safePrompt}")`];
   try {
-    const { stdout } = await execFileAsync('osascript', scriptLines.flatMap((line) => ['-e', line]), {
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    return validatePickedTarget(stdout || '', 'directory');
+    const { stdout } = await execFileAsync(
+      'osascript',
+      scriptLines.flatMap((line) => ['-e', line]),
+      EXEC_OPTS
+    );
+    return validatePickedTarget(stdout || '', kind);
   } catch (err: any) {
     const msg = String(err?.stderr || err?.message || '');
     if (err?.code === 1 || /-128/.test(msg) || /User canceled/i.test(msg)) {
       return { canceled: true, path: null };
     }
-    throw new Error(`系统目录选择器调用失败：${msg || '未知错误'}`);
+    throw new Error(`系统${kind === 'directory' ? '目录' : '文件'}选择器调用失败：${msg || '未知错误'}`);
   }
 }
 
-async function pickFileMac(initialDir: string | undefined, title: string): Promise<FolderPickResult> {
-  const safePrompt = title.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  const scriptLines = initialDir
-    ? [
-        `set defaultAlias to POSIX file ${JSON.stringify(initialDir)}`,
-        `POSIX path of (choose file with prompt "${safePrompt}" default location defaultAlias)`,
-      ]
-    : [`POSIX path of (choose file with prompt "${safePrompt}")`];
-  try {
-    const { stdout } = await execFileAsync('osascript', scriptLines.flatMap((line) => ['-e', line]), {
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    return validatePickedTarget(stdout || '', 'file');
-  } catch (err: any) {
-    const msg = String(err?.stderr || err?.message || '');
-    if (err?.code === 1 || /-128/.test(msg) || /User canceled/i.test(msg)) {
-      return { canceled: true, path: null };
-    }
-    throw new Error(`系统文件选择器调用失败：${msg || '未知错误'}`);
-  }
-}
-
-async function pickFolderLinux(initialDir: string | undefined, title: string): Promise<FolderPickResult> {
-  const zenityArgs = ['--file-selection', '--directory', `--title=${title}`];
+async function pickLinux(
+  kind: PickKind,
+  initialDir: string | undefined,
+  title: string
+): Promise<FolderPickResult> {
+  const label = kind === 'directory' ? '目录' : '文件';
+  const zenityArgs = ['--file-selection', ...(kind === 'directory' ? ['--directory'] : []), `--title=${title}`];
   if (initialDir) {
     zenityArgs.push(`--filename=${initialDir.endsWith('/') ? initialDir : `${initialDir}/`}`);
   }
-  try {
-    const { stdout } = await execFileAsync('zenity', zenityArgs, {
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    return validatePickedTarget(stdout || '', 'directory');
-  } catch (err: any) {
-    if (err?.code === 1) {
-      return { canceled: true, path: null };
-    }
-    if (err?.code !== 'ENOENT') {
-      throw new Error(`系统目录选择器调用失败：${err?.message || err}`);
-    }
-  }
+  const kdialogArgs =
+    kind === 'directory'
+      ? ['--getexistingdirectory', initialDir || process.cwd(), '--title', title]
+      : ['--getopenfilename', initialDir || process.cwd(), '*', '--title', title];
 
-  const kdialogArgs = ['--getexistingdirectory', initialDir || process.cwd(), '--title', title];
-  try {
-    const { stdout } = await execFileAsync('kdialog', kdialogArgs, {
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    return validatePickedTarget(stdout || '', 'directory');
-  } catch (err: any) {
-    if (err?.code === 1) {
-      return { canceled: true, path: null };
+  const commands: Array<[string, string[]]> = [
+    ['zenity', zenityArgs],
+    ['kdialog', kdialogArgs],
+  ];
+  for (let i = 0; i < commands.length; i++) {
+    const [cmd, args] = commands[i];
+    try {
+      const { stdout } = await execFileAsync(cmd, args, EXEC_OPTS);
+      return validatePickedTarget(stdout || '', kind);
+    } catch (err: any) {
+      if (err?.code === 1) return { canceled: true, path: null };
+      if (err?.code === 'ENOENT' && i === 0) continue;
+      if (err?.code === 'ENOENT') {
+        const hint = kind === 'directory' ? '目录路径' : '可执行文件路径';
+        throw new Error(`当前系统环境未安装原生${label}选择器（zenity / kdialog），请在输入框中直接输入${hint}。`);
+      }
+      throw new Error(`系统${label}选择器调用失败：${err?.message || err}`);
     }
-    if (err?.code === 'ENOENT') {
-      throw new Error('当前系统环境未安装原生目录选择器（zenity / kdialog），请在输入框中直接输入目录路径。');
-    }
-    throw new Error(`系统目录选择器调用失败：${err?.message || err}`);
   }
+  return { canceled: true, path: null };
 }
 
-async function pickFileLinux(initialDir: string | undefined, title: string): Promise<FolderPickResult> {
-  const zenityArgs = ['--file-selection', `--title=${title}`];
-  if (initialDir) {
-    zenityArgs.push(`--filename=${initialDir.endsWith('/') ? initialDir : `${initialDir}/`}`);
-  }
-  try {
-    const { stdout } = await execFileAsync('zenity', zenityArgs, {
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    return validatePickedTarget(stdout || '', 'file');
-  } catch (err: any) {
-    if (err?.code === 1) {
-      return { canceled: true, path: null };
-    }
-    if (err?.code !== 'ENOENT') {
-      throw new Error(`系统文件选择器调用失败：${err?.message || err}`);
-    }
-  }
-
-  const kdialogArgs = ['--getopenfilename', initialDir || process.cwd(), '*', '--title', title];
-  try {
-    const { stdout } = await execFileAsync('kdialog', kdialogArgs, {
-      timeout: PICKER_TIMEOUT_MS,
-      maxBuffer: 1024 * 1024,
-    });
-    return validatePickedTarget(stdout || '', 'file');
-  } catch (err: any) {
-    if (err?.code === 1) {
-      return { canceled: true, path: null };
-    }
-    if (err?.code === 'ENOENT') {
-      throw new Error('当前系统环境未安装原生文件选择器（zenity / kdialog），请在输入框中直接输入可执行文件路径。');
-    }
-    throw new Error(`系统文件选择器调用失败：${err?.message || err}`);
-  }
+function pickNative(
+  kind: PickKind,
+  initialDir: string | undefined,
+  title: string,
+  filter?: string
+): Promise<FolderPickResult> {
+  if (process.platform === 'win32') return pickWindows(kind, initialDir, title, filter);
+  if (process.platform === 'darwin') return pickMac(kind, initialDir, title);
+  return pickLinux(kind, initialDir, title);
 }
 
 export async function pickFolderNative(options?: {
   initialDir?: string;
   title?: string;
 }): Promise<FolderPickResult> {
-  const initialDir = resolveInitialDir(options?.initialDir);
-  const title = options?.title?.trim() || DEFAULT_TITLE;
-
-  if (process.platform === 'win32') {
-    return pickFolderWindows(initialDir, title);
-  }
-  if (process.platform === 'darwin') {
-    return pickFolderMac(initialDir, title);
-  }
-  return pickFolderLinux(initialDir, title);
+  return pickNative('directory', resolveInitialDir(options?.initialDir), options?.title?.trim() || DEFAULT_TITLE);
 }
 
 export async function pickFileNative(options?: {
@@ -469,15 +368,10 @@ export async function pickFileNative(options?: {
   title?: string;
   filter?: string;
 }): Promise<FolderPickResult> {
-  const initialDir = resolveInitialDir(options?.initialPath);
-  const title = options?.title?.trim() || DEFAULT_FILE_TITLE;
-  const filter = options?.filter?.trim() || DEFAULT_FILE_FILTER;
-
-  if (process.platform === 'win32') {
-    return pickFileWindows(initialDir, title, filter);
-  }
-  if (process.platform === 'darwin') {
-    return pickFileMac(initialDir, title);
-  }
-  return pickFileLinux(initialDir, title);
+  return pickNative(
+    'file',
+    resolveInitialDir(options?.initialPath),
+    options?.title?.trim() || DEFAULT_FILE_TITLE,
+    options?.filter?.trim() || DEFAULT_FILE_FILTER
+  );
 }

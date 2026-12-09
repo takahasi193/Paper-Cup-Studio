@@ -3,28 +3,41 @@
  * token-budgeted batch planning, and batch check-in / track merge state machine.
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { findUnpackManifests, resolveEngineJson } from './archives.js';
+import { decodeBytes, DecodeError, encodeText, normalizeEncodingName } from './encoding.js';
 import {
-  decodeBytes,
-  DecodeError,
+  atomicWriteFile as atomicWriteText,
   displayRel,
-  encodeText,
   insideWorkspace,
   isSymlinkPath,
-  lexInline,
-  normalizeEncodingName,
-  parseKsLine,
+  readJsonObjectSafe,
   realpathSafe,
+  renderJsonl,
+  safeIsDir,
+  safeIsFile,
+  sha256Hex,
+  stableJsonPretty,
+} from './fs-safe.js';
+import {
+  lexInline,
+  parseKsLine,
   resolveWorkspaceControlPattern,
   Skeleton,
   splitLines,
+} from './profile.js';
+import {
+  TRACKS,
+  TRACK_LABELS,
+  type Classification,
   type LocalizationProfile,
   type ProjectMemory,
+  type TextLine,
+  type TrackName,
   type TranslatorMode,
-} from './profile.js';
+} from './types.js';
+export { TRACKS, TRACK_LABELS, type Classification, type TextLine, type TrackName };
 import { checkCrossRowNameConsistency, isReflowableRpgMakerRowId, qaReport, type QaFinding } from './qa.js';
 import type { BatchRouteStats } from './translation-packet.js';
 import {
@@ -40,7 +53,6 @@ import {
   WORKSPACE_COUNTS_REL,
   WORKSPACE_MANIFEST_REL,
   WORKSPACE_PLAN_REL,
-  WORKSPACE_PROGRESS_REL,
   WORKSPACE_WORK_OUT_REL,
   resolveWorkspacePaths,
 } from './workspace-paths.js';
@@ -49,15 +61,10 @@ export const CLASSIFIER_VERSION = '1';
 export const MANIFEST_REL = WORKSPACE_MANIFEST_REL;
 export const APPLY_REL = WORKSPACE_APPLY_REL;
 export const PLAN_REL = WORKSPACE_PLAN_REL;
-export const PROGRESS_REL = WORKSPACE_PROGRESS_REL;
 export const BATCHES_MANIFEST_REL = WORKSPACE_BATCHES_MANIFEST_REL;
 export const COUNTS_REL = WORKSPACE_COUNTS_REL;
 export const SCENARIO_NAME = 'scenario.jsonl';
 export const UI_NAME = 'ui.jsonl';
-
-export const TRACKS = ['scenario', 'ui'] as const;
-export type TrackName = (typeof TRACKS)[number];
-export const TRACK_LABELS: Record<string, string> = { scenario: '剧情轨', ui: '界面轨' };
 
 export const DEFAULT_CLOUD_CONCURRENCY = 8;
 export const MAX_CLOUD_CONCURRENCY = 32;
@@ -123,52 +130,45 @@ export class ApplyError extends Error {}
 export class PlanError extends Error {}
 export class BatchCheckinError extends Error {}
 
-function atomicWriteText(targetPath: string, text: string): void {
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
-  const tmp = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    fs.writeFileSync(tmp, text, 'utf8');
-    fs.renameSync(tmp, targetPath);
-  } catch (err) {
-    if (fs.existsSync(tmp)) fs.rmSync(tmp, { force: true });
-    throw err;
-  }
+function isoNowSec(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
 
-function stableJsonPretty(obj: Record<string, unknown>): string {
-  const sortVal = (v: unknown): unknown => {
-    if (v === null || typeof v !== 'object') return v;
-    if (Array.isArray(v)) return v.map(sortVal);
-    const out: Record<string, unknown> = {};
-    for (const k of Object.keys(v as Record<string, unknown>).sort()) {
-      out[k] = sortVal((v as Record<string, unknown>)[k]);
-    }
-    return out;
-  };
-  return JSON.stringify(sortVal(obj), null, 2) + '\n';
+function parseJsonlFileStrict(filePath: string): Array<Record<string, unknown>> {
+  return fs
+    .readFileSync(filePath, 'utf8')
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+function formatQaErrors(findings: readonly QaFinding[]): string[] {
+  return findings.filter((f) => f.severity === 'error').map((f) => `[${f.rule}] ${f.message}`);
+}
+
+function readProgressState(progPath: string): {
+  progress: Record<string, unknown>;
+  bMap: Record<string, unknown>;
+} {
+  const progress = readJsonObjectSafe<Record<string, unknown>>(progPath) ?? { schema: 1, batches: {} };
+  const bMap = (progress.batches && typeof progress.batches === 'object' ? progress.batches : {}) as Record<string, unknown>;
+  return { progress, bMap };
+}
+
+function saveProgressState(
+  progPath: string,
+  progress: Record<string, unknown>,
+  manifest: Record<string, unknown>,
+  bMap: Record<string, unknown>
+): void {
+  progress.batches = bMap;
+  progress.summary = computeProgressSummary(manifest, bMap);
+  progress.updated = isoNowSec();
+  atomicWriteText(progPath, JSON.stringify(progress, null, 2) + '\n');
 }
 
 /* ========================= Script Classification ========================= */
-
-export interface TextLine {
-  id: string;
-  file: string;
-  line: number;
-  scene: string;
-  speaker: string;
-  kind: string;
-  source: string;
-}
-
-export interface Classification {
-  engine: string;
-  profile: string;
-  warnings: string[];
-  files: string[];
-  lines: TextLine[];
-  scenario: TextLine[];
-  ui: TextLine[];
-}
 
 interface ClassifyRules {
   profile: string;
@@ -573,7 +573,7 @@ export function classifyUnpacked(
   unpackedRoot: string,
   options: { engine?: string; engineProfile?: Record<string, unknown> | null } = {}
 ): Classification {
-  if (isSymlinkPath(unpackedRoot) || !fs.existsSync(unpackedRoot) || !fs.statSync(unpackedRoot).isDirectory()) {
+  if (!safeIsDir(unpackedRoot)) {
     throw new ClassifyError(`解包目录不存在：${unpackedRoot}`);
   }
   const base = realpathSafe(unpackedRoot);
@@ -696,13 +696,12 @@ export function classifyUnpacked(
 }
 
 function renderJsonlBuffer(lines: TextLine[]): Buffer {
-  if (!lines.length) return Buffer.alloc(0);
-  return Buffer.from(lines.map((l) => JSON.stringify(l)).join('\n') + '\n', 'utf8');
+  return Buffer.from(renderJsonl(lines), 'utf8');
 }
 
 export function classificationDigest(result: Classification): string {
   const payload = Buffer.concat([renderJsonlBuffer(result.scenario), Buffer.from('\n', 'utf8'), renderJsonlBuffer(result.ui)]);
-  return crypto.createHash('sha256').update(payload).digest('hex');
+  return sha256Hex(payload);
 }
 
 export function writeClassification(
@@ -763,16 +762,7 @@ export function writeClassification(
 }
 
 export function readManifest(workspace: string): Record<string, unknown> | null {
-  const p = path.join(workspace, MANIFEST_REL);
-  try {
-    if (isSymlinkPath(p) || !fs.existsSync(p)) return null;
-    const st = fs.statSync(p);
-    if (!st.isFile() || st.size > MAX_FILE_BYTES) return null;
-    const parsed = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, ''));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
+  return readJsonObjectSafe<Record<string, unknown>>(path.join(workspace, MANIFEST_REL), MAX_FILE_BYTES);
 }
 
 export function manifestTrackCount(workspace: string, track: string): number | null {
@@ -796,17 +786,11 @@ export function resolveClassifyProfileForUnpacked(
       ...findUnpackManifests(unpackedDir),
     ];
     for (const mp of candidates) {
-      if (!isSymlinkPath(mp) && fs.existsSync(mp)) {
-        try {
-          const obj = JSON.parse(fs.readFileSync(mp, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-          const eng = typeof obj.engine === 'string' ? obj.engine.trim().toLowerCase() : '';
-          if (eng && eng !== 'pe-zip') {
-            engine = eng;
-            break;
-          }
-        } catch {
-          // ignore
-        }
+      const obj = readJsonObjectSafe<Record<string, unknown>>(mp);
+      const eng = typeof obj?.engine === 'string' ? obj.engine.trim().toLowerCase() : '';
+      if (eng && eng !== 'pe-zip') {
+        engine = eng;
+        break;
       }
     }
   }
@@ -817,7 +801,7 @@ export function resolveClassifyProfileForUnpacked(
 /* ========================= Apply Results ========================= */
 
 export function readResultsJsonl(filePath: string): Array<Record<string, unknown>> {
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+  if (!safeIsFile(filePath)) {
     throw new ApplyError(`结果文件不存在或不是普通文件：${filePath}`);
   }
   const st = fs.statSync(filePath);
@@ -917,7 +901,7 @@ export function applyResults(
     throw new ApplyError((err as Error).message);
   }
   const base = insideWorkspace(workspace, rootDir);
-  if (!base || isSymlinkPath(base) || !fs.existsSync(base) || !fs.statSync(base).isDirectory()) {
+  if (!base || !safeIsDir(base)) {
     throw new ApplyError(`解包根目录必须在工作区内且是目录：${rootDir}`);
   }
   const controlPattern =
@@ -978,11 +962,7 @@ export function applyResults(
       allowLineReflow: isReflowableRpgMakerRowId(idText, controlPattern),
     });
     if (rep.blocked) {
-      const detail = rep.findings
-        .filter((f) => f.severity === 'error')
-        .map((f) => `[${f.rule}] ${f.message}`)
-        .join('；');
-      blocked.push({ id: idText, reason: detail || '未通过 QA。' });
+      blocked.push({ id: idText, reason: formatQaErrors(rep.findings).join('；') || '未通过 QA。' });
       continue;
     }
     accepted.push(item);
@@ -1033,13 +1013,7 @@ export function applyResults(
 
   for (const [rel, items] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const targetFile = insideWorkspace(base, rel);
-    if (
-      !targetFile ||
-      !insideWorkspace(workspace, targetFile) ||
-      isSymlinkPath(targetFile) ||
-      !fs.existsSync(targetFile) ||
-      !fs.statSync(targetFile).isFile()
-    ) {
+    if (!targetFile || !insideWorkspace(workspace, targetFile) || !safeIsFile(targetFile)) {
       throw new ApplyError(`脚本不存在或不是普通文件：${rel}`);
     }
     const origBytes = fs.readFileSync(targetFile);
@@ -1111,29 +1085,13 @@ export function applyResults(
   // Phase 2: commit all prepared files atomically and preserve initial original .bak backups
   const written: ApplyWrittenFile[] = [];
   for (const plan of prepared) {
-    if (!fs.existsSync(plan.backupPath)) {
-      fs.writeFileSync(plan.backupPath, plan.origBytes);
-    }
-    const tmpPath = `${plan.targetFile}.${process.pid}.${Date.now()}.tmp`;
-    try {
-      fs.writeFileSync(tmpPath, plan.outBuf);
-      fs.renameSync(tmpPath, plan.targetFile);
-    } catch (err) {
-      if (fs.existsSync(tmpPath)) {
-        try {
-          fs.rmSync(tmpPath, { force: true });
-        } catch {
-          // ignore cleanup failure
-        }
-      }
-      throw err;
-    }
-
+    if (!fs.existsSync(plan.backupPath)) fs.writeFileSync(plan.backupPath, plan.origBytes);
+    atomicWriteText(plan.targetFile, plan.outBuf);
     written.push({
       path: displayRel(plan.targetFile, base),
       backup: displayRel(plan.backupPath, base),
-      sha256_before: crypto.createHash('sha256').update(plan.origBytes).digest('hex'),
-      sha256_after: crypto.createHash('sha256').update(plan.outBuf).digest('hex'),
+      sha256_before: sha256Hex(plan.origBytes),
+      sha256_after: sha256Hex(plan.outBuf),
       encoding_before: plan.sourceEnc,
       encoding_after: plan.targetEnc,
       segments: plan.segments,
@@ -1143,10 +1101,7 @@ export function applyResults(
   const manifest = !scene ? readManifest(workspace) : null;
   const manifestDigest = typeof manifest?.digest === 'string' ? manifest.digest : '';
   const resultsFile = resolveWorkspacePaths(workspace).resultsTrackFile(track);
-  let resultsSha256 = '';
-  if (!scene && !isSymlinkPath(resultsFile) && fs.existsSync(resultsFile) && fs.statSync(resultsFile).isFile()) {
-    resultsSha256 = crypto.createHash('sha256').update(fs.readFileSync(resultsFile)).digest('hex');
-  }
+  const resultsSha256 = !scene && safeIsFile(resultsFile) ? sha256Hex(fs.readFileSync(resultsFile)) : '';
 
   const segsBlock: ApplyReport['segments'] = {
     total: candidates.length,
@@ -1160,7 +1115,7 @@ export function applyResults(
 
   const report: ApplyReport = {
     schema: 1,
-    created: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    created: isoNowSec(),
     track,
     scene,
     root: displayRel(base, workspace),
@@ -1175,12 +1130,7 @@ export function applyResults(
 
   atomicWriteText(reportPath, JSON.stringify(report, null, 2) + '\n');
 
-  return {
-    report,
-    reportPath,
-    partial: Boolean(report.partial),
-    applied: appliedCount,
-  };
+  return { report, reportPath, partial: Boolean(report.partial), applied: appliedCount };
 }
 
 export function applyStatus(workspace: string): {
@@ -1192,11 +1142,9 @@ export function applyStatus(workspace: string): {
   stale: boolean;
   staleReason: string;
 } | null {
-  const p = path.join(workspace, APPLY_REL);
+  const report = readJsonObjectSafe<Record<string, unknown>>(path.join(workspace, APPLY_REL), 8 * 1024 * 1024);
+  if (!report || report.schema !== 1) return null;
   try {
-    if (isSymlinkPath(p) || !fs.existsSync(p) || fs.statSync(p).size > 8 * 1024 * 1024) return null;
-    const report = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-    if (!report || report.schema !== 1) return null;
     const track = String(report.track || '');
     const segs = (report.segments && typeof report.segments === 'object' ? report.segments : {}) as Record<string, unknown>;
     const applied = typeof segs.applied === 'number' ? segs.applied : 0;
@@ -1212,23 +1160,17 @@ export function applyStatus(workspace: string): {
     const partial = report.partial === true || incomplete;
     let stale = false;
     let staleReason = '';
-    const scene = String(report.scene || '').trim();
-    if (!scene) {
+    if (!String(report.scene || '').trim()) {
       const manifest = readManifest(workspace);
       if (manifest && typeof report.manifest_digest === 'string' && report.manifest_digest && manifest.digest !== report.manifest_digest) {
         stale = true;
         staleReason = '分轨清单已变更';
       }
-      if (!stale && TRACKS.includes(track as TrackName)) {
+      if (!stale && TRACKS.includes(track as TrackName) && typeof report.results_sha256 === 'string' && report.results_sha256) {
         const resPath = resolveWorkspacePaths(workspace).resultsTrackFile(track);
-        if (!isSymlinkPath(resPath) && fs.existsSync(resPath) && fs.statSync(resPath).isFile()) {
-          if (typeof report.results_sha256 === 'string' && report.results_sha256) {
-            const sha = crypto.createHash('sha256').update(fs.readFileSync(resPath)).digest('hex');
-            if (sha !== report.results_sha256) {
-              stale = true;
-              staleReason = '译文结果已变更';
-            }
-          }
+        if (safeIsFile(resPath) && sha256Hex(fs.readFileSync(resPath)) !== report.results_sha256) {
+          stale = true;
+          staleReason = '译文结果已变更';
         }
       }
     }
@@ -1271,25 +1213,12 @@ export function defaultPlanConfig(): PlanConfig {
 
 function loadBuildTrackRows(workspace: string, track: TrackName): Array<Record<string, unknown>> {
   const file = resolveWorkspacePaths(workspace).buildTrackFile(track);
-  if (isSymlinkPath(file) || !fs.existsSync(file) || !fs.statSync(file).isFile()) return [];
-  const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
-  const out: Array<Record<string, unknown>> = [];
-  for (const line of raw.split(/\r?\n/)) {
-    if (!line.trim()) continue;
-    const obj = JSON.parse(line) as Record<string, unknown>;
-    out.push({ ...obj, track });
-  }
-  return out;
+  if (!safeIsFile(file)) return [];
+  return parseJsonlFileStrict(file).map((obj) => ({ ...obj, track }));
 }
 
 export function readPlan(workspace: string): Record<string, unknown> | null {
-  const p = path.join(workspace, PLAN_REL);
-  if (isSymlinkPath(p) || !fs.existsSync(p)) return null;
-  try {
-    return JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-  } catch {
-    return null;
-  }
+  return readJsonObjectSafe<Record<string, unknown>>(path.join(workspace, PLAN_REL));
 }
 
 export function analyzeWorkspaceText(workspace: string, options: { model?: string; family?: string } = {}): Record<string, unknown> {
@@ -1351,15 +1280,12 @@ export function savePlanConfig(
   const history = Array.isArray(existing.config_history) ? [...existing.config_history] : [];
   const family = resolveFamily(cfg.model, cfg.model_family);
   const savedCfg: PlanConfig = { ...cfg, model_family: family };
-  history.push({
-    timestamp: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-    reason: reason || savedCfg.note || 'update plan',
-    config: savedCfg,
-  });
+  const now = isoNowSec();
+  history.push({ timestamp: now, reason: reason || savedCfg.note || 'update plan', config: savedCfg });
 
   const payload: Record<string, unknown> = {
     schema: 1,
-    updated: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    updated: now,
     config: savedCfg,
     analysis,
     config_history: history.slice(-20),
@@ -1407,7 +1333,7 @@ export function generateBatches(
       if (!chunk.length) return;
       const batchId = `batch_${String(batchIdx++).padStart(3, '0')}`;
       const rel = wsPaths.batchInputRel(batchId);
-      atomicWriteText(wsPaths.batchInputFile(batchId), chunk.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      atomicWriteText(wsPaths.batchInputFile(batchId), renderJsonl(chunk));
       const est = estimateWithMargin(chunkTokens, cfg.margin_ratio);
       manifestBatches.push({
         batch_id: batchId,
@@ -1450,7 +1376,7 @@ export function generateBatches(
 
   const manifest: Record<string, unknown> = {
     schema: 1,
-    created: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    created: isoNowSec(),
     model_family: family,
     total_batches: manifestBatches.length,
     total_rows: totalRows,
@@ -1464,7 +1390,7 @@ export function generateBatches(
 
 export function readBatchManifest(workspace: string): Record<string, unknown> {
   const p = resolveWorkspacePaths(workspace).batchesManifestFile;
-  if (isSymlinkPath(p) || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
+  if (!safeIsFile(p)) {
     throw new BatchCheckinError(`工作区还没有批次清单（${BATCHES_MANIFEST_REL}）；先运行 vn_plan 生成批次。`);
   }
   const data = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
@@ -1507,18 +1433,12 @@ function computeProgressSummary(
     const id = String(b.batch_id || '');
     const entry = bMap[id] && typeof bMap[id] === 'object' ? (bMap[id] as Record<string, unknown>) : null;
     const status = String(entry?.status || '');
-    const isCheckedIn = status === 'saved_pending_qa' || status === 'qa_passed' || status === 'qa_failed';
-    if (status === 'saved_pending_qa') {
-      savedPendingQa++;
-      checkedInRows += Number(entry?.rows ?? 0);
-    } else if (status === 'qa_passed') {
-      qaPassed++;
-      checkedInRows += Number(entry?.rows ?? 0);
-    } else if (status === 'qa_failed') {
-      qaFailed++;
-      checkedInRows += Number(entry?.rows ?? 0);
-    }
-    if (isCheckedIn) {
+    if (status === 'saved_pending_qa' || status === 'qa_passed' || status === 'qa_failed') {
+      if (status === 'saved_pending_qa') savedPendingQa++;
+      else if (status === 'qa_passed') qaPassed++;
+      else qaFailed++;
+      const rowCount = Number(entry?.rows ?? 0);
+      checkedInRows += rowCount;
       const rs =
         entry?.route_stats && typeof entry.route_stats === 'object'
           ? (entry.route_stats as Record<string, unknown>)
@@ -1529,7 +1449,7 @@ function computeProgressSummary(
         routeTotals.cloud_escalated += Number(rs.cloud_escalated || 0);
         routeTotals.cloud_subagent += Number(rs.cloud_subagent || 0);
       } else {
-        routeTotals.cloud_subagent += Number(entry?.rows ?? 0);
+        routeTotals.cloud_subagent += rowCount;
       }
     }
   }
@@ -1572,13 +1492,7 @@ export function checkinBatch(
   const meta = batches.find((b) => String(b.batch_id) === batchId);
   if (!meta) throw new BatchCheckinError(`批次不存在：${batchId}`);
   const track = String(meta.track || 'scenario');
-  const batchFile = path.join(workspace, String(meta.file || meta.path));
-  const inputRows = fs
-    .readFileSync(batchFile, 'utf8')
-    .replace(/^\uFEFF/, '')
-    .split(/\r?\n/)
-    .filter((l) => l.trim())
-    .map((l) => JSON.parse(l) as Record<string, unknown>);
+  const inputRows = parseJsonlFileStrict(path.join(workspace, String(meta.file || meta.path)));
 
   const parsedOut: Array<{ id?: unknown; target?: unknown }> = [];
   if (Array.isArray(options.entries)) {
@@ -1635,31 +1549,14 @@ export function checkinBatch(
   }
 
   const wsPaths = resolveWorkspacePaths(workspace);
-  const outDir = wsPaths.workOutDir;
-  fs.mkdirSync(outDir, { recursive: true });
+  fs.mkdirSync(wsPaths.workOutDir, { recursive: true });
   const outPath = wsPaths.batchOutFile(batchId);
-  const outPayload = outRows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  const outPayload = renderJsonl(outRows);
   atomicWriteText(outPath, outPayload);
-  const outSha = crypto.createHash('sha256').update(outPayload, 'utf8').digest('hex');
+  const outSha = sha256Hex(outPayload);
 
   const progPath = wsPaths.progressFile;
-  let progress: Record<string, unknown> = { schema: 1, batches: {} };
-  if (fs.existsSync(progPath)) {
-    try {
-      progress = JSON.parse(fs.readFileSync(progPath, 'utf8')) as Record<string, unknown>;
-    } catch {
-      progress = { schema: 1, batches: {} };
-    }
-  }
-  const bMap = (progress.batches && typeof progress.batches === 'object' ? progress.batches : {}) as Record<string, unknown>;
-  const resolvedMode: TranslatorMode = options.mode ?? 'cloud_subagent';
-  const resolvedRouteStats: BatchRouteStats = options.routeStats ?? {
-    tm_cache: 0,
-    local_mt: 0,
-    cloud_escalated: 0,
-    cloud_subagent: outRows.length,
-    qa_failed: 0,
-  };
+  const { progress, bMap } = readProgressState(progPath);
   bMap[batchId] = {
     batch_id: batchId,
     track,
@@ -1669,24 +1566,19 @@ export function checkinBatch(
     out_sha256: outSha,
     model: options.model || '',
     session_seq: options.sessionSeq || 0,
-    mode: resolvedMode,
-    route_stats: resolvedRouteStats,
-    updated: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+    mode: (options.mode ?? 'cloud_subagent') as TranslatorMode,
+    route_stats: options.routeStats ?? {
+      tm_cache: 0,
+      local_mt: 0,
+      cloud_escalated: 0,
+      cloud_subagent: outRows.length,
+      qa_failed: 0,
+    },
+    updated: isoNowSec(),
   };
-  progress.batches = bMap;
-  progress.summary = computeProgressSummary(manifest, bMap);
-  progress.updated = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-  atomicWriteText(progPath, JSON.stringify(progress, null, 2) + '\n');
+  saveProgressState(progPath, progress, manifest, bMap);
 
-  return {
-    batch_id: batchId,
-    track,
-    rows: outRows.length,
-    status: 'saved_pending_qa',
-    out_path: outPath,
-    out_sha256: outSha,
-    progress_path: progPath,
-  };
+  return { batch_id: batchId, track, rows: outRows.length, status: 'saved_pending_qa', out_path: outPath, out_sha256: outSha, progress_path: progPath };
 }
 
 export function mergeTrackResults(
@@ -1714,15 +1606,7 @@ export function mergeTrackResults(
 
   const wsPaths = resolveWorkspacePaths(workspace);
   const progPath = wsPaths.progressFile;
-  let progress: Record<string, unknown> = { schema: 1, batches: {} };
-  if (fs.existsSync(progPath)) {
-    try {
-      progress = JSON.parse(fs.readFileSync(progPath, 'utf8')) as Record<string, unknown>;
-    } catch {
-      progress = { schema: 1, batches: {} };
-    }
-  }
-  const bMap = (progress.batches && typeof progress.batches === 'object' ? progress.batches : {}) as Record<string, unknown>;
+  const { progress, bMap } = readProgressState(progPath);
 
   const mergedRows: Array<Record<string, unknown>> = [];
   const rowBatchIds: string[] = [];
@@ -1738,12 +1622,7 @@ export function mergeTrackResults(
       if (requireAllBatches) throw new BatchCheckinError(`批次 ${batchId} 尚未翻译入库（缺少 ${wsPaths.batchOutRel(batchId)}）。`);
       continue;
     }
-    const rows = fs
-      .readFileSync(outPath, 'utf8')
-      .replace(/^\uFEFF/, '')
-      .split(/\r?\n/)
-      .filter((l) => l.trim())
-      .map((l) => JSON.parse(l) as Record<string, unknown>);
+    const rows = parseJsonlFileStrict(outPath);
 
     batchRowCounts.set(batchId, rows.length);
     let batchFailed = 0;
@@ -1761,7 +1640,7 @@ export function mergeTrackResults(
       const enriched: Record<string, unknown> = { ...r, track, ok };
       if (!ok) {
         enriched.findings = rep.findings;
-        enriched.qa_errors = rep.findings.filter((f) => f.severity === 'error').map((f) => `[${f.rule}] ${f.message}`);
+        enriched.qa_errors = formatQaErrors(rep.findings);
       } else {
         delete enriched.findings;
         delete enriched.qa_errors;
@@ -1780,16 +1659,15 @@ export function mergeTrackResults(
   if (crossFindings.size > 0) {
     for (let i = 0; i < mergedRows.length; i++) {
       const row = mergedRows[i];
-      const rowId = String(row.id ?? `row#${i}`);
-      const extra = crossFindings.get(rowId);
+      const extra = crossFindings.get(String(row.id ?? `row#${i}`));
       if (!extra || extra.length === 0) continue;
       const prevFindings = Array.isArray(row.findings) ? (row.findings as QaFinding[]) : [];
       const combined = [...prevFindings, ...extra];
       const wasOk = row.ok === true;
-      const nowBlocked = combined.some((f) => f.severity === 'error');
+      const qaErrors = formatQaErrors(combined);
       row.findings = combined;
-      row.qa_errors = combined.filter((f) => f.severity === 'error').map((f) => `[${f.rule}] ${f.message}`);
-      if (wasOk && nowBlocked) {
+      row.qa_errors = qaErrors;
+      if (wasOk && qaErrors.length > 0) {
         row.ok = false;
         passed = Math.max(0, passed - 1);
         failed += 1;
@@ -1799,6 +1677,7 @@ export function mergeTrackResults(
     }
   }
 
+  const now = isoNowSec();
   for (const b of trackBatches) {
     const batchId = String(b.batch_id);
     if (!batchRowCounts.has(batchId)) continue;
@@ -1811,28 +1690,16 @@ export function mergeTrackResults(
       rows: batchRowCounts.get(batchId) ?? 0,
       status: batchFailed > 0 ? 'qa_failed' : 'qa_passed',
       failed: batchFailed,
-      updated: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+      updated: now,
     };
   }
 
-  progress.batches = bMap;
-  progress.summary = computeProgressSummary(manifest, bMap);
-  progress.updated = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
-  atomicWriteText(progPath, JSON.stringify(progress, null, 2) + '\n');
+  saveProgressState(progPath, progress, manifest, bMap);
 
-  const resDir = wsPaths.resultsDir;
-  fs.mkdirSync(resDir, { recursive: true });
+  fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
   const resultsPath = wsPaths.resultsTrackFile(track);
-  const payload = mergedRows.map((r) => JSON.stringify(r)).join('\n') + (mergedRows.length ? '\n' : '');
+  const payload = renderJsonl(mergedRows);
   atomicWriteText(resultsPath, payload);
-  const sha = crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
 
-  return {
-    track,
-    rows: mergedRows.length,
-    passed,
-    failed,
-    results_path: resultsPath,
-    results_sha256: sha,
-  };
+  return { track, rows: mergedRows.length, passed, failed, results_path: resultsPath, results_sha256: sha256Hex(payload) };
 }

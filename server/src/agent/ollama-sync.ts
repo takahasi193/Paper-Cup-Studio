@@ -12,6 +12,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { safeIsFile } from '../vn/fs-safe.js';
 import { pickPreferredLocalModel } from './local-translator.js';
 
 const execFileAsync = promisify(execFile);
@@ -92,6 +93,12 @@ let lastManagedState: {
   updatedAt: number;
 } | null = null;
 
+const defaultOptimizations = (): OllamaSyncOptimizations => ({
+  flashAttention: true,
+  kvCacheType: DEFAULT_OLLAMA_OPTIMIZATION_ENV.OLLAMA_KV_CACHE_TYPE,
+  contextLength: Number(DEFAULT_OLLAMA_OPTIMIZATION_ENV.OLLAMA_CONTEXT_LENGTH),
+});
+
 export function isLoopbackHostname(hostname: string): boolean {
   const lower = hostname.trim().toLowerCase();
   return lower === '127.0.0.1' || lower === 'localhost' || lower === '::1' || lower === '[::1]';
@@ -102,16 +109,9 @@ export function isLocalOllamaCandidate(rawBaseUrl: string): boolean {
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
-    return isLoopbackHostname(parsed.hostname) && parsed.port === '11434';
-  } catch {
-    return false;
-  }
-}
-
-function isRegularFileSafe(filePath: string): boolean {
-  try {
-    return fs.existsSync(filePath) && fs.statSync(filePath).isFile();
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+      isLoopbackHostname(parsed.hostname) &&
+      parsed.port === '11434';
   } catch {
     return false;
   }
@@ -125,19 +125,15 @@ export function inspectOllamaBinary(customPath?: string): OllamaBinaryInspection
       if (fs.existsSync(resolved)) {
         const st = fs.statSync(resolved);
         if (st.isDirectory()) {
-          const exeName = process.platform === 'win32' ? 'ollama.exe' : 'ollama';
-          const cand = path.join(resolved, exeName);
-          if (isRegularFileSafe(cand)) {
-            return { binaryPath: cand, source: 'custom' };
-          }
-          return { binaryPath: null, source: 'none', invalidCustomPath: true };
+          const cand = path.join(resolved, process.platform === 'win32' ? 'ollama.exe' : 'ollama');
+          return safeIsFile(cand)
+            ? { binaryPath: cand, source: 'custom' }
+            : { binaryPath: null, source: 'none', invalidCustomPath: true };
         }
         if (st.isFile()) {
           if (process.platform === 'win32' && path.basename(resolved).toLowerCase() === 'ollama app.exe') {
             const siblingCli = path.join(path.dirname(resolved), 'ollama.exe');
-            if (isRegularFileSafe(siblingCli)) {
-              return { binaryPath: siblingCli, source: 'custom' };
-            }
+            if (safeIsFile(siblingCli)) return { binaryPath: siblingCli, source: 'custom' };
           }
           return { binaryPath: resolved, source: 'custom' };
         }
@@ -157,16 +153,11 @@ export function inspectOllamaBinary(customPath?: string): OllamaBinaryInspection
       process.env.ProgramFiles ? path.join(process.env.ProgramFiles, 'Ollama', 'ollama.exe') : '',
     ].filter(Boolean);
     for (const candidate of candidates) {
-      if (isRegularFileSafe(candidate)) {
-        return { binaryPath: candidate, source: 'auto' };
-      }
+      if (safeIsFile(candidate)) return { binaryPath: candidate, source: 'auto' };
     }
     try {
-      const out = execFileSync('where.exe', ['ollama'], { encoding: 'utf8', windowsHide: true });
-      const firstLine = out
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line && isRegularFileSafe(line));
+      const out = execFileSync('where.exe', ['ollama'], { encoding: 'utf8', windowsHide: true, timeout: 2000 });
+      const firstLine = out.split(/\r?\n/).map((line) => line.trim()).find((line) => line && safeIsFile(line));
       if (firstLine) return { binaryPath: firstLine, source: 'auto' };
     } catch {
       return { binaryPath: null, source: 'none' };
@@ -175,17 +166,13 @@ export function inspectOllamaBinary(customPath?: string): OllamaBinaryInspection
   }
 
   try {
-    const found = execFileSync('which', ['ollama'], { encoding: 'utf8' }).trim();
-    if (found && isRegularFileSafe(found)) {
-      return { binaryPath: found, source: 'auto' };
-    }
+    const found = execFileSync('which', ['ollama'], { encoding: 'utf8', timeout: 2000 }).trim();
+    if (found && safeIsFile(found)) return { binaryPath: found, source: 'auto' };
   } catch {
     // Fallback to well-known locations
   }
   for (const candidate of ['/usr/local/bin/ollama', '/opt/homebrew/bin/ollama', '/usr/bin/ollama']) {
-    if (isRegularFileSafe(candidate)) {
-      return { binaryPath: candidate, source: 'auto' };
-    }
+    if (safeIsFile(candidate)) return { binaryPath: candidate, source: 'auto' };
   }
   return { binaryPath: null, source: 'none' };
 }
@@ -194,54 +181,67 @@ export function resolveOllamaBinary(customPath?: string): string | null {
   return inspectOllamaBinary(customPath).binaryPath;
 }
 
+type ParsedLoopbackUrl =
+  | { ok: true; parsed: URL; origin: string }
+  | { ok: false; origin?: string; reason: string };
+
+function parseLoopbackUrl(rawBaseUrl: string): ParsedLoopbackUrl {
+  const trimmed = String(rawBaseUrl || '').trim();
+  if (!trimmed) return { ok: false, reason: 'empty_url' };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: 'invalid_url' };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { ok: false, reason: 'invalid_protocol' };
+  }
+  const origin = `${parsed.protocol}//${parsed.host}`;
+  if (!isLoopbackHostname(parsed.hostname)) {
+    return { ok: false, origin, reason: 'remote_endpoint' };
+  }
+  return { ok: true, parsed, origin };
+}
+
+async function fetchOllamaVersion(
+  origin: string,
+  fetchFn: typeof fetch,
+  timeoutMs: number
+): Promise<{ ok: true; version: string } | { ok: false; reachable: boolean }> {
+  try {
+    const res = await fetchFn(`${origin}/api/version`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { ok: false, reachable: true };
+    const data: any = await res.json().catch(() => null);
+    const version = typeof data?.version === 'string' ? data.version.trim() : '';
+    return version ? { ok: true, version } : { ok: false, reachable: true };
+  } catch {
+    return { ok: false, reachable: false };
+  }
+}
+
 export async function detectLocalOllamaOrigin(
   rawBaseUrl: string,
   fetchImpl?: typeof fetch,
   customOllamaPath?: string
 ): Promise<OllamaOriginDetection> {
-  const trimmed = String(rawBaseUrl || '').trim();
-  if (!trimmed) {
-    return { isOllama: false, reason: 'empty_url' };
+  const parsed = parseLoopbackUrl(rawBaseUrl);
+  if (!parsed.ok) {
+    return { isOllama: false, ...(parsed.origin ? { origin: parsed.origin } : {}), reason: parsed.reason };
   }
 
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return { isOllama: false, reason: 'invalid_url' };
+  const probe = await fetchOllamaVersion(parsed.origin, fetchImpl ?? globalThis.fetch, 2000);
+  if (probe.ok) {
+    return { isOllama: true, origin: parsed.origin, version: probe.version, running: true, reachable: true };
   }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return { isOllama: false, reason: 'invalid_protocol' };
+  if (!probe.reachable && parsed.parsed.port === '11434' && resolveOllamaBinary(customOllamaPath) !== null) {
+    return { isOllama: true, origin: parsed.origin, running: false, reachable: false };
   }
-
-  const origin = `${parsed.protocol}//${parsed.host}`;
-  if (!isLoopbackHostname(parsed.hostname)) {
-    return { isOllama: false, origin, reason: 'remote_endpoint' };
-  }
-
-  const fetchFn = fetchImpl ?? globalThis.fetch;
-  try {
-    const res = await fetchFn(`${origin}/api/version`, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(2000),
-    });
-    if (!res.ok) {
-      return { isOllama: false, origin, reason: 'not_ollama', reachable: true };
-    }
-    const data: any = await res.json().catch(() => null);
-    const version = typeof data?.version === 'string' ? data.version.trim() : '';
-    if (!version) {
-      return { isOllama: false, origin, reason: 'not_ollama', reachable: true };
-    }
-    return { isOllama: true, origin, version, running: true, reachable: true };
-  } catch {
-    if (parsed.port === '11434' && resolveOllamaBinary(customOllamaPath) !== null) {
-      return { isOllama: true, origin, running: false, reachable: false };
-    }
-    return { isOllama: false, origin, reason: 'not_ollama', reachable: false };
-  }
+  return { isOllama: false, origin: parsed.origin, reason: 'not_ollama', reachable: probe.reachable };
 }
 
 export async function getLocalOllamaStatus(input: {
@@ -250,185 +250,88 @@ export async function getLocalOllamaStatus(input: {
   fetchImpl?: typeof fetch;
 }): Promise<OllamaStatusResult> {
   const inspection = inspectOllamaBinary(input.ollamaPath);
-  const trimmed = String(input.baseUrl || '').trim();
   const baseFields = {
     binaryPath: inspection.binaryPath,
     binarySource: inspection.source,
     ...(inspection.invalidCustomPath ? { invalidCustomPath: true } : {}),
   };
+  const emptyStatus = (reason: string, opts?: { isLocalTarget?: boolean; origin?: string }): OllamaStatusResult => ({
+    isLocalTarget: opts?.isLocalTarget ?? false,
+    running: false,
+    ...(opts?.origin ? { origin: opts.origin } : {}),
+    ...baseFields,
+    models: [],
+    suggestedModel: null,
+    managedByPaperCup: false,
+    reason,
+  });
 
-  if (!trimmed) {
-    return {
-      isLocalTarget: false,
-      running: false,
-      ...baseFields,
-      models: [],
-      suggestedModel: null,
-      managedByPaperCup: false,
-      reason: 'empty_url',
-    };
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return {
-      isLocalTarget: false,
-      running: false,
-      ...baseFields,
-      models: [],
-      suggestedModel: null,
-      managedByPaperCup: false,
-      reason: 'invalid_url',
-    };
-  }
-
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    return {
-      isLocalTarget: false,
-      running: false,
-      ...baseFields,
-      models: [],
-      suggestedModel: null,
-      managedByPaperCup: false,
-      reason: 'invalid_protocol',
-    };
-  }
-
-  const origin = `${parsed.protocol}//${parsed.host}`;
-  if (!isLoopbackHostname(parsed.hostname)) {
-    return {
-      isLocalTarget: false,
-      running: false,
-      origin,
-      ...baseFields,
-      models: [],
-      suggestedModel: null,
-      managedByPaperCup: false,
-      reason: 'remote_endpoint',
-    };
-  }
+  const parsed = parseLoopbackUrl(input.baseUrl);
+  if (!parsed.ok) return emptyStatus(parsed.reason, { origin: parsed.origin });
 
   const fetchFn = input.fetchImpl ?? globalThis.fetch;
+  const probe = await fetchOllamaVersion(parsed.origin, fetchFn, 1500);
+  if (!probe.ok) {
+    if (probe.reachable) return emptyStatus('not_ollama', { origin: parsed.origin });
+    const isCandidate = parsed.parsed.port === '11434';
+    const reason = isCandidate
+      ? inspection.invalidCustomPath
+        ? 'invalid_custom_path'
+        : inspection.binaryPath
+          ? 'not_running'
+          : 'binary_not_found'
+      : 'not_ollama';
+    return emptyStatus(reason, { isLocalTarget: isCandidate, origin: parsed.origin });
+  }
+
+  const models: Array<{ id: string; name: string }> = [];
+  const seen = new Set<string>();
   try {
-    const res = await fetchFn(`${origin}/api/version`, {
+    const tagsRes = await fetchFn(`${parsed.origin}/api/tags`, {
       method: 'GET',
       headers: { Accept: 'application/json' },
-      signal: AbortSignal.timeout(1500),
+      signal: AbortSignal.timeout(2000),
     });
-    if (!res.ok) {
-      return {
-        isLocalTarget: false,
-        running: false,
-        origin,
-        ...baseFields,
-        models: [],
-        suggestedModel: null,
-        managedByPaperCup: false,
-        reason: 'not_ollama',
-      };
-    }
-    const data: any = await res.json().catch(() => null);
-    const version = typeof data?.version === 'string' ? data.version.trim() : '';
-    if (!version) {
-      return {
-        isLocalTarget: false,
-        running: false,
-        origin,
-        ...baseFields,
-        models: [],
-        suggestedModel: null,
-        managedByPaperCup: false,
-        reason: 'not_ollama',
-      };
-    }
-
-    const models: Array<{ id: string; name: string }> = [];
-    const seen = new Set<string>();
-    try {
-      const tagsRes = await fetchFn(`${origin}/api/tags`, {
-        method: 'GET',
-        headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(2000),
-      });
-      if (tagsRes.ok) {
-        const tagsPayload: any = await tagsRes.json().catch(() => null);
-        const list = Array.isArray(tagsPayload?.models) ? tagsPayload.models : [];
-        for (const item of list) {
-          const id =
-            typeof item?.name === 'string' && item.name.trim()
-              ? item.name.trim()
-              : typeof item?.model === 'string' && item.model.trim()
-                ? item.model.trim()
-                : typeof item?.id === 'string' && item.id.trim()
-                  ? item.id.trim()
-                  : '';
-          if (!id || seen.has(id)) continue;
-          seen.add(id);
-          models.push({ id, name: id });
-        }
+    if (tagsRes.ok) {
+      const tagsPayload: any = await tagsRes.json().catch(() => null);
+      for (const item of Array.isArray(tagsPayload?.models) ? tagsPayload.models : []) {
+        const raw = [item?.name, item?.model, item?.id].find((v) => typeof v === 'string' && v.trim());
+        const id = typeof raw === 'string' ? raw.trim() : '';
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        models.push({ id, name: id });
       }
-    } catch {
-      // Ignore /api/tags hiccup; version already confirmed running
     }
-
-    const managed = lastManagedState?.origin === origin;
-    return {
-      isLocalTarget: true,
-      running: true,
-      origin,
-      version,
-      ...baseFields,
-      models,
-      suggestedModel: pickPreferredLocalModel(models),
-      managedByPaperCup: managed,
-      ...(managed && lastManagedState
-        ? {
-            lastSyncedConcurrency: lastManagedState.concurrency,
-            optimizations: {
-              flashAttention: true,
-              kvCacheType: DEFAULT_OLLAMA_OPTIMIZATION_ENV.OLLAMA_KV_CACHE_TYPE,
-              contextLength: Number(DEFAULT_OLLAMA_OPTIMIZATION_ENV.OLLAMA_CONTEXT_LENGTH),
-            },
-          }
-        : {}),
-    };
   } catch {
-    const isCandidate = parsed.port === '11434';
-    return {
-      isLocalTarget: isCandidate,
-      running: false,
-      origin,
-      ...baseFields,
-      models: [],
-      suggestedModel: null,
-      managedByPaperCup: false,
-      reason: isCandidate
-        ? inspection.invalidCustomPath
-          ? 'invalid_custom_path'
-          : inspection.binaryPath
-            ? 'not_running'
-            : 'binary_not_found'
-        : 'not_ollama',
-    };
+    // Ignore /api/tags hiccup; version already confirmed running
   }
+
+  const managed = lastManagedState?.origin === parsed.origin;
+  return {
+    isLocalTarget: true,
+    running: true,
+    origin: parsed.origin,
+    version: probe.version,
+    ...baseFields,
+    models,
+    suggestedModel: pickPreferredLocalModel(models),
+    managedByPaperCup: managed,
+    ...(managed && lastManagedState
+      ? { lastSyncedConcurrency: lastManagedState.concurrency, optimizations: defaultOptimizations() }
+      : {}),
+  };
 }
 
 function clampConcurrency(raw: number): number {
-  if (!Number.isFinite(raw)) return 1;
-  return Math.max(1, Math.min(8, Math.round(raw)));
+  return Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : 1;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 function mergeNoProxy(existing?: string | null): string {
   const base = (existing || '').trim();
   if (!base) return 'localhost,127.0.0.1,::1';
-  if (base.includes('127.0.0.1')) return base;
-  return `${base},localhost,127.0.0.1,::1`;
+  return base.includes('127.0.0.1') ? base : `${base},localhost,127.0.0.1,::1`;
 }
 
 export function buildOllamaSpawnEnv(options: {
@@ -439,12 +342,11 @@ export function buildOllamaSpawnEnv(options: {
   noProxy?: string;
 }): NodeJS.ProcessEnv {
   const base = options.baseEnv ?? process.env;
-  const clamped = clampConcurrency(options.concurrency);
   return {
     ...base,
     ...(options.modelsDir ? { OLLAMA_MODELS: options.modelsDir } : {}),
     OLLAMA_HOST: options.origin,
-    OLLAMA_NUM_PARALLEL: String(clamped),
+    OLLAMA_NUM_PARALLEL: String(clampConcurrency(options.concurrency)),
     ...DEFAULT_OLLAMA_OPTIMIZATION_ENV,
     NO_PROXY: mergeNoProxy(options.noProxy ?? base.NO_PROXY),
   };
@@ -470,25 +372,16 @@ export function buildWindowsOllamaPersistScript(): string {
 }
 
 async function readWindowsOllamaEnv(): Promise<{ modelsDir?: string; noProxy?: string }> {
-  const psScript = buildWindowsOllamaReadEnvScript();
-
   try {
     const { stdout } = await execFileAsync(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', psScript],
-      {
-        windowsHide: true,
-        timeout: 4000,
-      }
+      ['-NoProfile', '-NonInteractive', '-Command', buildWindowsOllamaReadEnvScript()],
+      { windowsHide: true, timeout: 4000 }
     );
     const parsed = JSON.parse(stdout.trim() || '{}');
     return {
-      ...(typeof parsed?.models === 'string' && parsed.models.trim()
-        ? { modelsDir: parsed.models.trim() }
-        : {}),
-      ...(typeof parsed?.noProxy === 'string' && parsed.noProxy.trim()
-        ? { noProxy: parsed.noProxy.trim() }
-        : {}),
+      ...(typeof parsed?.models === 'string' && parsed.models.trim() ? { modelsDir: parsed.models.trim() } : {}),
+      ...(typeof parsed?.noProxy === 'string' && parsed.noProxy.trim() ? { noProxy: parsed.noProxy.trim() } : {}),
     };
   } catch {
     return {
@@ -502,17 +395,13 @@ async function forceStopExistingOllama(): Promise<void> {
   if (process.platform === 'win32') {
     for (const imageName of ['ollama app.exe', 'ollama.exe']) {
       try {
-        await execFileAsync('taskkill.exe', ['/F', '/T', '/IM', imageName], {
-          windowsHide: true,
-          timeout: 4000,
-        });
+        await execFileAsync('taskkill.exe', ['/F', '/T', '/IM', imageName], { windowsHide: true, timeout: 4000 });
       } catch {
         // Ignore when target process is not running
       }
     }
     return;
   }
-
   try {
     await execFileAsync('pkill', ['-x', 'ollama'], { timeout: 4000 });
   } catch {
@@ -526,19 +415,25 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
   const inspection = inspectOllamaBinary(input.ollamaPath);
   const detection = await detectLocalOllamaOrigin(input.baseUrl, input.fetchImpl, input.ollamaPath);
 
+  const fail = (reason: string, message: string, origin?: string): OllamaSyncResult => ({
+    attempted: true,
+    synced: false,
+    status: 'failed',
+    concurrency,
+    ...(origin ? { origin } : {}),
+    reason,
+    message,
+  });
+
   if (!detection.isOllama || !detection.origin) {
     if (isLocalOllamaCandidate(input.baseUrl) && detection.reachable === false && !inspection.binaryPath) {
-      return {
-        attempted: true,
-        synced: false,
-        status: 'failed',
-        concurrency,
-        ...(detection.origin ? { origin: detection.origin } : {}),
-        reason: inspection.invalidCustomPath ? 'invalid_custom_path' : 'binary_not_found',
-        message: inspection.invalidCustomPath
+      return fail(
+        inspection.invalidCustomPath ? 'invalid_custom_path' : 'binary_not_found',
+        inspection.invalidCustomPath
           ? '指定的 Ollama 程序路径无效，请重新选择 ollama.exe 或留空以自动检测。'
           : '未在本机找到 ollama 可执行文件，请先安装 Ollama 或点击「浏览…」手动选择 ollama.exe 路径。',
-      };
+        detection.origin
+      );
     }
     return {
       attempted: false,
@@ -555,7 +450,6 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
   const wasRunning = Boolean(detection.running);
 
   if (!forceRestart && wasRunning) {
-    const managed = lastManagedState?.origin === origin;
     return {
       attempted: false,
       synced: true,
@@ -563,7 +457,7 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
       concurrency,
       origin,
       ...(detection.version ? { version: detection.version } : {}),
-      managedByPaperCup: managed,
+      managedByPaperCup: lastManagedState?.origin === origin,
       ...(inspection.binaryPath ? { binaryPath: inspection.binaryPath } : {}),
       message: '本机 Ollama 已在运行。',
     };
@@ -571,28 +465,16 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
 
   const ollamaBin = inspection.binaryPath;
   if (!ollamaBin) {
-    return {
-      attempted: true,
-      synced: false,
-      status: 'failed',
-      concurrency,
-      origin,
-      reason: inspection.invalidCustomPath ? 'invalid_custom_path' : 'binary_not_found',
-      message: inspection.invalidCustomPath
+    return fail(
+      inspection.invalidCustomPath ? 'invalid_custom_path' : 'binary_not_found',
+      inspection.invalidCustomPath
         ? '指定的 Ollama 程序路径无效，请重新选择 ollama.exe 或留空以自动检测。'
         : '未在本机找到 ollama 可执行文件，无法自动启动或同步并发。',
-    };
+      origin
+    );
   }
 
-  let persistedModelsDir: string | undefined;
-  let persistedNoProxy: string | undefined;
-
-  if (process.platform === 'win32') {
-    const envMeta = await readWindowsOllamaEnv();
-    persistedModelsDir = envMeta.modelsDir;
-    persistedNoProxy = envMeta.noProxy;
-  }
-
+  const envMeta = process.platform === 'win32' ? await readWindowsOllamaEnv() : {};
   if (forceRestart || wasRunning) {
     await forceStopExistingOllama();
     await sleep(450);
@@ -601,8 +483,8 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
   const spawnEnv = buildOllamaSpawnEnv({
     origin,
     concurrency,
-    modelsDir: persistedModelsDir,
-    noProxy: persistedNoProxy,
+    modelsDir: envMeta.modelsDir,
+    noProxy: envMeta.noProxy,
   });
 
   let spawnErrorMsg = '';
@@ -618,31 +500,13 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
     });
     child.unref();
   } catch (err: any) {
-    return {
-      attempted: true,
-      synced: false,
-      status: 'failed',
-      concurrency,
-      origin,
-      reason: 'spawn_failed',
-      message: `启动 Ollama 进程失败：${String(err?.message || err)}`,
-    };
+    return fail('spawn_failed', `启动 Ollama 进程失败：${String(err?.message || err)}`, origin);
   }
 
   const fetchFn = input.fetchImpl ?? globalThis.fetch;
   const deadline = Date.now() + Math.max(2000, input.timeoutMs ?? 25_000);
   while (Date.now() < deadline) {
-    if (spawnErrorMsg) {
-      return {
-        attempted: true,
-        synced: false,
-        status: 'failed',
-        concurrency,
-        origin,
-        reason: 'spawn_failed',
-        message: `启动 Ollama 服务出错：${spawnErrorMsg}`,
-      };
-    }
+    if (spawnErrorMsg) return fail('spawn_failed', `启动 Ollama 服务出错：${spawnErrorMsg}`, origin);
     try {
       const res = await fetchFn(`${origin}/api/version`, {
         method: 'GET',
@@ -652,12 +516,7 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
       if (res.ok) {
         const data: any = await res.json().catch(() => null);
         const version = typeof data?.version === 'string' && data.version.trim() ? data.version.trim() : undefined;
-        lastManagedState = {
-          origin,
-          concurrency,
-          ...(version ? { version } : {}),
-          updatedAt: Date.now(),
-        };
+        lastManagedState = { origin, concurrency, ...(version ? { version } : {}), updatedAt: Date.now() };
         return {
           attempted: true,
           synced: true,
@@ -667,11 +526,7 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
           ...(version ? { version } : {}),
           managedByPaperCup: true,
           binaryPath: ollamaBin,
-          optimizations: {
-            flashAttention: true,
-            kvCacheType: DEFAULT_OLLAMA_OPTIMIZATION_ENV.OLLAMA_KV_CACHE_TYPE,
-            contextLength: Number(DEFAULT_OLLAMA_OPTIMIZATION_ENV.OLLAMA_CONTEXT_LENGTH),
-          },
+          optimizations: defaultOptimizations(),
           message: wasRunning
             ? `本机 Ollama 已在后台完成重启（原终端窗口已退出并由 Paper Cup 接管运行），并发=${concurrency}（FA=1 / KV=q8_0 / CTX=2048）已生效。`
             : `本机 Ollama 已在后台自动启动（由 Paper Cup 托管运行），并发=${concurrency}（FA=1 / KV=q8_0 / CTX=2048）已生效。`,
@@ -683,20 +538,5 @@ export async function syncLocalOllamaConcurrency(input: OllamaSyncInput): Promis
     await sleep(350);
   }
 
-  return {
-    attempted: true,
-    synced: false,
-    status: 'failed',
-    concurrency,
-    origin,
-    reason: 'restart_timeout',
-    message: `Ollama 启动后在规定时间内未响应 (${origin})，请检查本机服务日志或 Ollama 路径。`,
-  };
-}
-
-export async function ensureLocalOllamaRunning(input: OllamaSyncInput): Promise<OllamaSyncResult> {
-  return syncLocalOllamaConcurrency({
-    ...input,
-    forceRestart: false,
-  });
+  return fail('restart_timeout', `Ollama 启动后在规定时间内未响应 (${origin})，请检查本机服务日志或 Ollama 路径。`, origin);
 }

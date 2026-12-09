@@ -23,17 +23,80 @@ export interface PersistedApiAuthState {
 }
 
 const VALID_THINKING_LEVELS: ReadonlySet<ThinkingLevel> = new Set([
-  'off',
-  'minimal',
-  'low',
-  'medium',
-  'high',
-  'xhigh',
-  'max',
+  'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max',
 ]);
-
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_CUSTOM_MODELS_PER_PROVIDER = 64;
 const MAX_LIVE_MODELS_PER_PROVIDER = 1000;
+
+const trimmed = (v: unknown): string | undefined =>
+  typeof v === 'string' && v.trim() ? v.trim() : undefined;
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
+function parseHttpBaseUrl(raw: unknown): string | undefined {
+  const s = trimmed(raw);
+  if (!s) return undefined;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return s.replace(/\/+$/, '');
+    }
+  } catch {
+    // Ignore malformed persisted baseUrl
+  }
+  return undefined;
+}
+
+function normalizeCustomModels(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const cleaned = trimmed(item);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    out.push(cleaned);
+    if (out.length >= MAX_CUSTOM_MODELS_PER_PROVIDER) break;
+  }
+  return out;
+}
+
+function normalizeLiveModels(raw: unknown): DiscoveredLiveModel[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DiscoveredLiveModel[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const id = trimmed(item.id);
+    if (!id || seen.has(id) || typeof item.name !== 'string' || typeof item.reasoning !== 'boolean') {
+      continue;
+    }
+    seen.add(id);
+    const contextWindow =
+      typeof item.contextWindow === 'number' &&
+      Number.isFinite(item.contextWindow) &&
+      Number.isInteger(item.contextWindow) &&
+      item.contextWindow >= 2048
+        ? item.contextWindow
+        : undefined;
+    let input: ModelInputModality[] | undefined;
+    if (Array.isArray(item.input)) {
+      if (item.input.includes('image')) input = ['text', 'image'];
+      else if (item.input.includes('text')) input = ['text'];
+    }
+    out.push({
+      id,
+      name: item.name.trim() || id,
+      reasoning: item.reasoning,
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(input !== undefined ? { input } : {}),
+    });
+    if (out.length >= MAX_LIVE_MODELS_PER_PROVIDER) break;
+  }
+  return out;
+}
 
 export function createEmptyPersistedAuthState(): PersistedApiAuthState {
   return {
@@ -46,17 +109,11 @@ export function createEmptyPersistedAuthState(): PersistedApiAuthState {
 }
 
 export function normalizePersistedAuthState(raw: unknown): PersistedApiAuthState {
-  const empty = createEmptyPersistedAuthState();
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return empty;
-  }
+  if (!isRecord(raw)) return createEmptyPersistedAuthState();
 
-  const obj = raw as Record<string, unknown>;
-  const rawActive = typeof obj.activeProvider === 'string' ? obj.activeProvider.trim() : '';
-  const rawPreferredModel = typeof obj.preferredModel === 'string' ? obj.preferredModel.trim() : '';
-  const rawThinking =
-    typeof obj.preferredThinkingLevel === 'string' ? obj.preferredThinkingLevel.trim() : '';
-
+  const rawActive = trimmed(raw.activeProvider) ?? '';
+  const rawPreferredModel = trimmed(raw.preferredModel) ?? '';
+  const rawThinking = trimmed(raw.preferredThinkingLevel) ?? '';
   const preferredThinkingLevel: ThinkingLevel | null = VALID_THINKING_LEVELS.has(
     rawThinking as ThinkingLevel
   )
@@ -64,88 +121,19 @@ export function normalizePersistedAuthState(raw: unknown): PersistedApiAuthState
     : null;
 
   const providers: Record<string, PersistedProviderAuth> = {};
-  if (obj.providers && typeof obj.providers === 'object' && !Array.isArray(obj.providers)) {
-    for (const [rawPid, rawEntry] of Object.entries(obj.providers as Record<string, unknown>)) {
+  if (isRecord(raw.providers)) {
+    for (const [rawPid, rawEntry] of Object.entries(raw.providers)) {
       const pid = rawPid.trim();
-      if (!pid || pid === '__proto__' || pid === 'constructor' || pid === 'prototype') {
-        continue;
-      }
-      if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
-        continue;
-      }
-      const entry = rawEntry as Record<string, unknown>;
-      const apiKey =
-        typeof entry.apiKey === 'string' && entry.apiKey.trim() ? entry.apiKey.trim() : undefined;
-      let baseUrl: string | undefined;
-      if (typeof entry.baseUrl === 'string' && entry.baseUrl.trim()) {
-        try {
-          const parsed = new URL(entry.baseUrl.trim());
-          if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-            baseUrl = entry.baseUrl.trim().replace(/\/+$/, '');
-          }
-        } catch {
-          // Ignore malformed persisted baseUrl
-        }
-      }
-      const keyless = !apiKey && entry.keyless === true ? true : undefined;
-
-      const customModels: string[] = [];
-      if (Array.isArray(entry.customModels)) {
-        const seenCustom = new Set<string>();
-        for (const item of entry.customModels) {
-          if (typeof item !== 'string') continue;
-          const cleaned = item.trim();
-          if (!cleaned || seenCustom.has(cleaned)) continue;
-          seenCustom.add(cleaned);
-          customModels.push(cleaned);
-          if (customModels.length >= MAX_CUSTOM_MODELS_PER_PROVIDER) break;
-        }
-      }
-
-      const liveModels: DiscoveredLiveModel[] = [];
-      if (Array.isArray(entry.liveModels)) {
-        const seenLive = new Set<string>();
-        for (const item of entry.liveModels) {
-          if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-          const rec = item as Record<string, unknown>;
-          const id = typeof rec.id === 'string' ? rec.id.trim() : '';
-          if (!id || seenLive.has(id)) continue;
-          if (typeof rec.name !== 'string' || typeof rec.reasoning !== 'boolean') continue;
-          seenLive.add(id);
-          const contextWindow =
-            typeof rec.contextWindow === 'number' &&
-            Number.isFinite(rec.contextWindow) &&
-            Number.isInteger(rec.contextWindow) &&
-            rec.contextWindow >= 2048
-              ? rec.contextWindow
-              : undefined;
-          let input: ModelInputModality[] | undefined;
-          if (Array.isArray(rec.input)) {
-            const hasImage = rec.input.includes('image');
-            const hasText = rec.input.includes('text');
-            if (hasImage) input = ['text', 'image'];
-            else if (hasText) input = ['text'];
-          }
-          liveModels.push({
-            id,
-            name: rec.name.trim() || id,
-            reasoning: rec.reasoning,
-            ...(contextWindow !== undefined ? { contextWindow } : {}),
-            ...(input !== undefined ? { input } : {}),
-          });
-          if (liveModels.length >= MAX_LIVE_MODELS_PER_PROVIDER) break;
-        }
-      }
-
+      if (!pid || FORBIDDEN_KEYS.has(pid) || !isRecord(rawEntry)) continue;
+      const apiKey = trimmed(rawEntry.apiKey);
+      const baseUrl = parseHttpBaseUrl(rawEntry.baseUrl);
+      const keyless = !apiKey && rawEntry.keyless === true ? true : undefined;
+      const customModels = normalizeCustomModels(rawEntry.customModels);
+      const liveModels = normalizeLiveModels(rawEntry.liveModels);
       if (!apiKey && !keyless && !baseUrl && customModels.length === 0 && liveModels.length === 0) {
         continue;
       }
-
-      const updatedAt =
-        typeof entry.updatedAt === 'string' && entry.updatedAt.trim()
-          ? entry.updatedAt.trim()
-          : undefined;
-
+      const updatedAt = trimmed(rawEntry.updatedAt);
       providers[pid] = {
         ...(apiKey ? { apiKey } : {}),
         ...(baseUrl ? { baseUrl } : {}),
@@ -159,8 +147,7 @@ export function normalizePersistedAuthState(raw: unknown): PersistedApiAuthState
 
   const activeRec = rawActive ? providers[rawActive] : undefined;
   const activeProvider = rawActive && activeRec && (activeRec.apiKey || activeRec.keyless) ? rawActive : null;
-  const updatedAt =
-    typeof obj.updatedAt === 'string' && obj.updatedAt.trim() ? obj.updatedAt.trim() : undefined;
+  const updatedAt = trimmed(raw.updatedAt);
 
   return {
     version: 1,
@@ -178,11 +165,7 @@ export function loadPersistedAuthState(filePath: string): PersistedApiAuthState 
       return createEmptyPersistedAuthState();
     }
     const rawText = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    if (!rawText.trim()) {
-      return createEmptyPersistedAuthState();
-    }
-    const parsed = JSON.parse(rawText);
-    return normalizePersistedAuthState(parsed);
+    return rawText.trim() ? normalizePersistedAuthState(JSON.parse(rawText)) : createEmptyPersistedAuthState();
   } catch {
     return createEmptyPersistedAuthState();
   }
@@ -194,33 +177,25 @@ export function savePersistedAuthState(filePath: string, state: PersistedApiAuth
       throw new Error('Refusing to write credentials to a symbolic link.');
     }
   } catch (err: any) {
-    if (err?.code !== 'ENOENT') {
-      throw err;
-    }
+    if (err?.code !== 'ENOENT') throw err;
   }
 
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-
-  const normalized = normalizePersistedAuthState(state);
   const stamped: PersistedApiAuthState = {
-    ...normalized,
+    ...normalizePersistedAuthState(state),
     updatedAt: new Date().toISOString(),
   };
-
   const tmpPath = path.join(
     dir,
     `${path.basename(filePath)}.tmp.${process.pid}.${crypto.randomBytes(3).toString('hex')}`
   );
-  const payload = `${JSON.stringify(stamped, null, 2)}\n`;
   try {
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    fs.writeFileSync(tmpPath, `${JSON.stringify(stamped, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
-      if (fs.existsSync(tmpPath)) {
-        fs.unlinkSync(tmpPath);
-      }
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {
       // Ignore cleanup failure
     }
@@ -231,9 +206,8 @@ export function savePersistedAuthState(filePath: string, state: PersistedApiAuth
 export function collectPersistedSecrets(state: PersistedApiAuthState): string[] {
   const secrets: string[] = [];
   for (const entry of Object.values(state.providers)) {
-    if (typeof entry?.apiKey === 'string' && entry.apiKey.trim()) {
-      secrets.push(entry.apiKey.trim());
-    }
+    const key = trimmed(entry?.apiKey);
+    if (key) secrets.push(key);
   }
   return secrets;
 }

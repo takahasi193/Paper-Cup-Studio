@@ -4,16 +4,12 @@
  * and engineering status queries without pseudo-CLI argument serialization.
  */
 
-import { execFile } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { config } from '../config.js';
 import {
   BUILTIN_ARCHIVE_KINDS,
-  COMPOSE_MANIFEST,
   NO_UNPACKER_KINDS,
   NSA_MANIFEST,
   PEZIP_MANIFEST,
@@ -21,7 +17,6 @@ import {
   RPA_MANIFEST,
   SKILL_MANIFEST,
   XP3_MANIFEST,
-  collectedNamesInUnpacked,
   detectEngineFingerprintHints,
   findUnpackManifests,
   loadEngineProfile,
@@ -38,11 +33,6 @@ import {
   sha256Hex,
   skillBinding,
   staysInside,
-  unpackNsa,
-  unpackPeZip,
-  unpackRgss,
-  unpackRpa,
-  unpackXp3,
   type EngineFingerprintHint,
 } from './archives.js';
 import {
@@ -50,6 +40,23 @@ import {
   resolveWorkspaceGameAdapter,
   runAdapterBuildPatchForWorkspace,
 } from './adapter.js';
+import {
+  VnDispatchError,
+  classifyVnScripts,
+  requireReadyLocalization,
+  resolveContext,
+  unpackVnArchives,
+  writebackLegacyOrBuiltinPatch,
+} from './pipeline-ops.js';
+export { classifyVnScripts, unpackVnArchives };
+import {
+  atomicWriteFile,
+  readJsonObjectSafe,
+  renderJsonl,
+  safeIsDir,
+  safeIsFile,
+} from './fs-safe.js';
+import { workspaceHasDirectSkillTargets as findDirectSkillWorkspaceMatches } from './fs-ops.js';
 import { detectRgssProject, RgssAmbiguousRootError } from './rgss.js';
 import {
   UnityAmbiguousRootError,
@@ -59,12 +66,8 @@ import {
 import {
   RPGMAKER_ARCHIVE_KIND,
   RpgMakerAmbiguousRootError,
-  buildRpgMakerPatchBundle,
   detectPackedRpgMakerHint,
   detectRpgMakerProject,
-  extractRpgMakerToWorkspace,
-  isRpgMakerEngine,
-  unpackRpgMakerEncryptedUiImages,
 } from './rpgmaker.js';
 import {
   APPLY_REL,
@@ -74,7 +77,6 @@ import {
   analyzeWorkspaceText,
   applyResults,
   checkinBatch,
-  classifyUnpacked,
   defaultPlanConfig,
   generateBatches,
   manifestTrackCount,
@@ -82,9 +84,7 @@ import {
   readManifest,
   readPlan,
   readResultsJsonl,
-  resolveClassifyProfileForUnpacked,
   savePlanConfig,
-  writeClassification,
 } from './classify.js';
 import {
   displayRel,
@@ -99,24 +99,18 @@ import {
   realpathSafe,
   resolveHomeDir,
   resolveWorkspaceControlPattern,
-  type LocalizationProfile,
   type LocalMtPreset,
-  type ProjectMemory,
   type TranslatorMode,
 } from './profile.js';
-import { buildPatchBundle, collectSkillCustomEncodings, inspectPrimaryGameExe } from './patch.js';
+import { collectSkillCustomEncodings, inspectPrimaryGameExe } from './patch.js';
 import { computeAdapterDirectoryFilesDigest, verifyAdapterStatic } from './oracles.js';
 import { qaReport } from './qa.js';
 import {
-  cancelChatForm,
   createCharacterConfirmationForm,
   extractCharacterCandidates,
   findPendingCharacterForm,
-  listChatForms,
   readCharacterRoster,
-  submitCharacterConfirmationForm,
   type CharacterConfirmationProposalItem,
-  type CharacterConfirmationSubmissionItem,
   type CharacterRosterExtractionResult,
   type ChatFormRecord,
 } from './roster.js';
@@ -134,11 +128,9 @@ import {
 } from './smoke.js';
 import type { BatchRouteStats } from './translation-packet.js';
 import {
-  BINARY_CLASSIFY_EXTS,
   DEFAULT_RELEASE_REL,
   acceptanceState,
   buildReleaseNote,
-  buildUnpackNoMatchGuidance,
   createCheckpoint,
   delegatedReport,
   ensureLocalGitRepo,
@@ -146,11 +138,10 @@ import {
   listCheckpoints,
   mergeAcceptance,
   promoteSkill,
-  resolveReadyDirectSkill,
   resolveReadySkillScript,
   rollbackCheckpoint,
-  runSkillExtractRows,
   validateAcceptance,
+  verifyPatchManifestArtifacts,
   writeAcceptance,
   writeRelease,
   type AcceptanceScope,
@@ -161,7 +152,6 @@ import {
   findSkillPackageByEngine,
   type DynamicWorkspaceBinding,
 } from './skill-registry.js';
-import { extractStructuredUnpackedCorpus } from './structured-extract.js';
 import {
   detectStage2Payload,
   formatHumanBytes,
@@ -170,7 +160,6 @@ import {
 } from './toolbox.js';
 import {
   WORKSPACE_ACCEPTANCE_REL,
-  WORKSPACE_BUILD_REL,
   WORKSPACE_CHARACTERS_REL,
   WORKSPACE_FONTS_MANIFEST_REL,
   WORKSPACE_FONT_REMAP_REL,
@@ -188,16 +177,13 @@ import {
   findSystemBaseFont,
   findSystemFallbackCjkFont,
   loadPatchedFontManifest,
-  resolveFontPatchScriptPath,
+  runFontPatchPython,
   savePatchedFontManifest,
   scanWorkspaceBundledFonts,
+  validateSafeFontInstallRel,
   type FontRemapMode,
   type PatchedFontEntry,
 } from './fonts.js';
-
-const execFileAsync = promisify(execFile);
-
-class VnDispatchError extends Error {}
 
 export interface VnGateResult {
   text: string;
@@ -220,79 +206,14 @@ export interface VnMergeSummary {
   tracks: VnMergedTrackSummary[];
 }
 
-function resolveContext(cwd: string): { workspace: string; homeDir: string | null } {
-  return { workspace: realpathSafe(cwd), homeDir: resolveHomeDir() };
-}
-
-function requireReadyLocalization(workspace: string, homeDir: string | null): {
-  profile: LocalizationProfile;
-  memory: ProjectMemory;
-  quality: 'ok' | 'unreviewed' | 'degraded';
-} {
-  const loaded = loadProfile(workspace);
-  if (!loaded.configured) {
-    throw new VnDispatchError('未配置本地化 profile；先在工作区 papercup.toml 写入 [vn.localization]。');
-  }
-  if (loaded.errors.length || !loaded.profile) {
-    throw new VnDispatchError(`本地化 profile 不合法：${loaded.errors.join('；')}`);
-  }
-  const memory = loadProfileMemory(workspace, homeDir, loaded.profile);
-  const state = readiness(loaded.profile, memory);
-  if (!state.ready) {
-    throw new VnDispatchError(`本地化记忆未就绪：${state.reasons.join('；')}`);
-  }
-  return { profile: loaded.profile, memory, quality: state.quality };
-}
-
-function claimUnpackDir(outDir: string, srcArchive: string): Set<string> {
-  if (!fs.existsSync(outDir)) return new Set();
-  if (!fs.statSync(outDir).isDirectory()) throw new VnDispatchError(`解包目标不是目录：${outDir}`);
-  const entries = fs.readdirSync(outDir);
-  if (!entries.length) return new Set();
-  for (const mName of [SKILL_MANIFEST, COMPOSE_MANIFEST, RPA_MANIFEST, XP3_MANIFEST, PEZIP_MANIFEST, NSA_MANIFEST, RGSS_MANIFEST]) {
-    const mp = path.join(outDir, mName);
-    if (!isSymlinkPath(mp) && fs.existsSync(mp) && fs.statSync(mp).isFile()) {
-      try {
-        const data = JSON.parse(fs.readFileSync(mp, 'utf8')) as Record<string, unknown>;
-        const src = typeof data.source === 'string' ? data.source : '';
-        if (!src || realpathSafe(src) !== realpathSafe(srcArchive)) {
-          throw new VnDispatchError(`目标目录属于另一个封包：${outDir}（${src}）。换一个 --dest，或先清空。`);
-        }
-        const files = Array.isArray(data.files)
-          ? (data.files as Array<Record<string, unknown>>).map((f) => String(f.name || '')).filter(Boolean)
-          : Array.isArray(data.entries)
-            ? (data.entries as Array<Record<string, unknown>>).map((e) => String(e.path || e.name || '')).filter(Boolean)
-            : [];
-        return new Set(files);
-      } catch (err) {
-        if (err instanceof VnDispatchError) throw err;
-        break;
-      }
-    }
-  }
-  throw new VnDispatchError(`目标目录非空且没有封包清单：${outDir}。换一个 --dest，或先清空。`);
-}
-
-function pruneStaleFiles(root: string, staleNames: Set<string>): number {
-  let removed = 0;
-  for (const name of [...staleNames].sort()) {
-    const cand = insideWorkspace(root, name);
-    if (cand && !isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-      fs.rmSync(cand, { force: true });
-      removed++;
-    }
-  }
-  return removed;
-}
-
 function countNonEmptyLines(filePath: string): number {
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) return 0;
+  if (!safeIsFile(filePath)) return 0;
   return fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter((l) => l.trim()).length;
 }
 
 function readQaPairsFromFile(workspace: string, pairsArg: string): Array<[string, string]> {
   const p = insideWorkspace(workspace, pairsArg);
-  if (!p || isSymlinkPath(p) || !fs.existsSync(p) || !fs.statSync(p).isFile()) {
+  if (!p || !safeIsFile(p)) {
     throw new VnDispatchError(`QA pairs 文件必须在工作区内且为普通文件：${pairsArg}`);
   }
   const raw = fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '').trim();
@@ -318,7 +239,7 @@ function readQaPairsFromFile(workspace: string, pairsArg: string): Array<[string
   return pairs;
 }
 
-const ENGINE_DISPLAY_NAMES: Record<string, string> = {
+export const ENGINE_DISPLAY_NAMES: Record<string, string> = {
   renpy: "Ren'Py",
   kirikiri: 'KiriKiri',
   nscripter: 'NScripter',
@@ -359,42 +280,6 @@ export interface VnEngineSummary {
     verified: boolean;
     capabilities?: string[];
   };
-}
-
-function findDirectSkillWorkspaceMatches(workspace: string, engineJson: Record<string, unknown>): string[] {
-  const sysText = engineJson.system_text;
-  const targetFiles =
-    sysText && typeof sysText === 'object' && !Array.isArray(sysText) && Array.isArray((sysText as Record<string, unknown>).files)
-      ? ((sysText as Record<string, unknown>).files as unknown[])
-          .filter((f): f is string => typeof f === 'string' && Boolean(f.trim()) && !f.includes('*'))
-          .map((f) => f.trim().replace(/\\/g, '/').replace(/^\.\//, ''))
-      : [];
-  if (!targetFiles.length) return [];
-  const found: string[] = [];
-  for (const rel of targetFiles) {
-    const cand = path.join(workspace, rel);
-    if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-      found.push(rel);
-    }
-  }
-  if (found.length) return found;
-  try {
-    for (const ent of fs.readdirSync(workspace, { withFileTypes: true })) {
-      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-      const low = ent.name.toLowerCase();
-      if (low === 'patch' || low === 'backup' || low === 'backups') continue;
-      for (const rel of targetFiles) {
-        const cand = path.join(workspace, ent.name, rel);
-        if (!isSymlinkPath(cand) && fs.existsSync(cand) && fs.statSync(cand).isFile()) {
-          found.push(`${ent.name}/${rel}`);
-        }
-      }
-      if (found.length) return found;
-    }
-  } catch {
-    // ignore unreadable dir
-  }
-  return found;
 }
 
 export function detectVnEngineSummary(cwd: string, options: { engine?: string } = {}): VnEngineSummary {
@@ -461,56 +346,42 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     }
   }
 
-  let rpgmRaw: ReturnType<typeof detectRpgMakerProject> = null;
-  let rpgmAmbiguousRoots: string[] | null = null;
-  try {
-    rpgmRaw = detectRpgMakerProject(workspace);
-  } catch (err) {
-    if (err instanceof RpgMakerAmbiguousRootError) {
-      rpgmAmbiguousRoots = err.candidates;
-    } else {
+  const tryDetectAmbiguous = <T, E extends { candidates: string[] }>(
+    fn: () => T | null,
+    ErrCtor: new (...args: any[]) => E
+  ): { value: T | null; ambiguous: string[] | null } => {
+    try {
+      return { value: fn(), ambiguous: null };
+    } catch (err) {
+      if (err instanceof ErrCtor) return { value: null, ambiguous: err.candidates };
       throw err;
     }
-  }
+  };
+
+  const rpgmRes = tryDetectAmbiguous(() => detectRpgMakerProject(workspace), RpgMakerAmbiguousRootError);
+  const rpgmAmbiguousRoots = rpgmRes.ambiguous;
   const rpgmDet =
-    rpgmRaw &&
-    (!filterEngine || filterEngine === rpgmRaw.engine || filterEngine === 'rpgmaker')
-      ? rpgmRaw
+    rpgmRes.value && (!filterEngine || filterEngine === rpgmRes.value.engine || filterEngine === 'rpgmaker')
+      ? rpgmRes.value
       : null;
 
-  let rgssRaw: ReturnType<typeof detectRgssProject> = null;
-  let rgssAmbiguousRoots: string[] | null = null;
-  if (!rpgmDet && !rpgmAmbiguousRoots) {
-    try {
-      rgssRaw = detectRgssProject(workspace);
-    } catch (err) {
-      if (err instanceof RgssAmbiguousRootError) {
-        rgssAmbiguousRoots = err.candidates;
-      } else {
-        throw err;
-      }
-    }
-  }
+  const rgssRes =
+    !rpgmDet && !rpgmAmbiguousRoots
+      ? tryDetectAmbiguous(() => detectRgssProject(workspace), RgssAmbiguousRootError)
+      : { value: null, ambiguous: null };
+  const rgssAmbiguousRoots = rgssRes.ambiguous;
   const rgssDet =
-    rgssRaw &&
-    (!filterEngine || filterEngine === rgssRaw.engine || filterEngine === 'rpgmaker' || filterEngine === 'rgss')
-      ? rgssRaw
+    rgssRes.value &&
+    (!filterEngine || filterEngine === rgssRes.value.engine || filterEngine === 'rpgmaker' || filterEngine === 'rgss')
+      ? rgssRes.value
       : null;
 
-  let unityRaw: ReturnType<typeof detectUnityProject> = null;
-  let unityAmbiguousRoots: string[] | null = null;
-  if (!rpgmDet && !rpgmAmbiguousRoots && !rgssDet && !rgssAmbiguousRoots) {
-    try {
-      unityRaw = detectUnityProject(workspace);
-    } catch (err) {
-      if (err instanceof UnityAmbiguousRootError) {
-        unityAmbiguousRoots = err.candidates;
-      } else {
-        throw err;
-      }
-    }
-  }
-  const unityDet = unityRaw && (!filterEngine || filterEngine === 'unity') ? unityRaw : null;
+  const unityRes =
+    !rpgmDet && !rpgmAmbiguousRoots && !rgssDet && !rgssAmbiguousRoots
+      ? tryDetectAmbiguous(() => detectUnityProject(workspace), UnityAmbiguousRootError)
+      : { value: null, ambiguous: null };
+  const unityAmbiguousRoots = unityRes.ambiguous;
+  const unityDet = unityRes.value && (!filterEngine || filterEngine === 'unity') ? unityRes.value : null;
 
   if (
     !hits.length &&
@@ -581,20 +452,14 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     }
   }
 
-  if (rpgmAmbiguousRoots) {
-    lines.push(
-      `rpgmaker_ambiguous_roots  发现多个 RPG Maker 游戏目录候选：[${rpgmAmbiguousRoots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`
-    );
-  }
-  if (rgssAmbiguousRoots) {
-    lines.push(
-      `rgss_ambiguous_roots  发现多个 RPG Maker (RGSS) 游戏目录候选：[${rgssAmbiguousRoots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`
-    );
-  }
-  if (unityAmbiguousRoots) {
-    lines.push(
-      `unity_ambiguous_roots  发现多个 Unity 游戏目录候选：[${unityAmbiguousRoots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`
-    );
+  for (const [key, label, roots] of [
+    ['rpgmaker_ambiguous_roots', 'RPG Maker', rpgmAmbiguousRoots],
+    ['rgss_ambiguous_roots', 'RPG Maker (RGSS)', rgssAmbiguousRoots],
+    ['unity_ambiguous_roots', 'Unity', unityAmbiguousRoots],
+  ] as const) {
+    if (roots) {
+      lines.push(`${key}  发现多个 ${label} 游戏目录候选：[${roots.join(', ')}]；请将工作区直接指向单个游戏目录以避免误匹配。`);
+    }
   }
 
   if (rpgmDet) {
@@ -763,22 +628,15 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
     !hits.length && !projDirectReady && !dynamicDirectDetections.length && !rpgmDet && !rgssDet && !unityDet;
   if (noPrimaryEngine || engineHints.length > 0) {
     const researchDir = resolveWorkspacePaths(workspace).researchDir;
-    if (!isSymlinkPath(researchDir) && fs.existsSync(researchDir)) {
+    if (safeIsDir(researchDir)) {
       try {
-        if (fs.statSync(researchDir).isDirectory()) {
-          const researchDirs = fs
-            .readdirSync(researchDir, { withFileTypes: true })
-            .filter(
-              (ent) =>
-                ent.isDirectory() &&
-                !ent.name.startsWith('.') &&
-                !isSymlinkPath(path.join(researchDir, ent.name))
-            )
-            .map((ent) => ent.name)
-            .sort((a, b) => a.localeCompare(b));
-          if (researchDirs.length > 0) {
-            lines.push(`已有研究目录：${researchDirs.map((d) => `.papercup/research/${d}`).join(', ')}`);
-          }
+        const researchDirs = fs
+          .readdirSync(researchDir, { withFileTypes: true })
+          .filter((ent) => ent.isDirectory() && !ent.name.startsWith('.') && !isSymlinkPath(path.join(researchDir, ent.name)))
+          .map((ent) => ent.name)
+          .sort((a, b) => a.localeCompare(b));
+        if (researchDirs.length > 0) {
+          lines.push(`已有研究目录：${researchDirs.map((d) => `.papercup/research/${d}`).join(', ')}`);
         }
       } catch {
         // ignore unreadable research directory
@@ -815,20 +673,16 @@ export function detectVnEngineSummary(cwd: string, options: { engine?: string } 
   }
 
   const wsPaths = resolveWorkspacePaths(workspace);
-  try {
-    const unpackedExists =
-      !isSymlinkPath(wsPaths.unpackedDir) &&
-      fs.existsSync(wsPaths.unpackedDir) &&
-      fs.statSync(wsPaths.unpackedDir).isDirectory();
-    if (unpackedExists) {
+  if (safeIsDir(wsPaths.unpackedDir)) {
+    try {
       const payload = detectStage2Payload(workspace);
       lines.push('');
       lines.push(
         `阶段 2 已解包载荷（${WORKSPACE_UNPACKED_REL}/）：files=${payload.totalFiles}  dominant=${payload.dominantFormat}  needsSecondaryDecode=${payload.needsSecondaryDecode ?? 'none'}  readyForBuiltinClassify=${payload.readyForBuiltinClassify}`
       );
+    } catch {
+      // ignore unreadable unpacked directory
     }
-  } catch {
-    // ignore unreadable unpacked directory
   }
 
   try {
@@ -1102,193 +956,51 @@ export function getVnStatus(cwd: string, options?: { homeDir?: string | null }):
     else trackParts.push(`${label} 0/${target} 段（待译）`);
   }
   if (trackParts.length) lines.push('翻译进度：' + trackParts.join('｜'));
-  const batchManifestPath = wsPaths.batchesManifestFile;
-  try {
-    if (fs.existsSync(batchManifestPath) && !isSymlinkPath(batchManifestPath) && fs.statSync(batchManifestPath).isFile()) {
-      const bm = JSON.parse(fs.readFileSync(batchManifestPath, 'utf8').replace(/^\uFEFF/, '')) as {
-        total_rows?: number;
-        batches?: Array<{ batch_id?: string; rows?: number; line_count?: number }>;
-      };
-      if (Array.isArray(bm?.batches) && bm.batches.length > 0) {
-        let savedBatches = 0;
-        let savedLines = 0;
-        let totalLines = 0;
-        for (const b of bm.batches) {
-          const bid = typeof b?.batch_id === 'string' ? b.batch_id.trim() : '';
-          const rawRows = b?.rows ?? b?.line_count;
-          const expectedLines = typeof rawRows === 'number' && Number.isFinite(rawRows) ? rawRows : 0;
-          totalLines += expectedLines;
-          if (!bid) continue;
-          const outFile = wsPaths.batchOutFile(bid);
-          const outCount = countNonEmptyLines(outFile);
-          if (outCount > 0) {
-            savedBatches += 1;
-            savedLines += outCount;
-          }
-        }
-        if (totalLines === 0 && typeof bm.total_rows === 'number' && Number.isFinite(bm.total_rows)) {
-          totalLines = bm.total_rows;
-        }
-        const remainingBatches = bm.batches.length - savedBatches;
-        const batchState = remainingBatches === 0 ? '已全部落盘' : `尚缺 ${remainingBatches} 批`;
-        lines.push(`批次进度：已落盘 ${savedBatches}/${bm.batches.length} 批（${savedLines}/${totalLines} 段，${batchState}）`);
+  const bm = readJsonObjectSafe<{
+    total_rows?: number;
+    batches?: Array<{ batch_id?: string; rows?: number; line_count?: number }>;
+  }>(wsPaths.batchesManifestFile);
+  if (Array.isArray(bm?.batches) && bm.batches.length > 0) {
+    let savedBatches = 0;
+    let savedLines = 0;
+    let totalLines = 0;
+    for (const b of bm.batches) {
+      const bid = typeof b?.batch_id === 'string' ? b.batch_id.trim() : '';
+      const rawRows = b?.rows ?? b?.line_count;
+      if (typeof rawRows === 'number' && Number.isFinite(rawRows)) totalLines += rawRows;
+      if (!bid) continue;
+      const outCount = countNonEmptyLines(wsPaths.batchOutFile(bid));
+      if (outCount > 0) {
+        savedBatches += 1;
+        savedLines += outCount;
       }
     }
-  } catch {
-    // Ignore unreadable batches manifest
+    if (totalLines === 0 && typeof bm.total_rows === 'number' && Number.isFinite(bm.total_rows)) {
+      totalLines = bm.total_rows;
+    }
+    const remainingBatches = bm.batches.length - savedBatches;
+    lines.push(
+      `批次进度：已落盘 ${savedBatches}/${bm.batches.length} 批（${savedLines}/${totalLines} 段，${remainingBatches === 0 ? '已全部落盘' : `尚缺 ${remainingBatches} 批`}）`
+    );
   }
   const fontManifest = loadPatchedFontManifest(workspace);
   if (fontManifest.entries.length > 0) {
     lines.push(`字体补丁：已生成 ${fontManifest.entries.length} 个补全字体（${WORKSPACE_FONTS_MANIFEST_REL}）`);
   }
-  const postQaReportPath = wsPaths.postQaReportFile;
-  try {
-    if (fs.existsSync(postQaReportPath) && !fs.lstatSync(postQaReportPath).isSymbolicLink()) {
-      const pq = JSON.parse(fs.readFileSync(postQaReportPath, 'utf8'));
-      const pending = Number(pq?.roleCheckerPendingChunks || 0);
-      const errs = Number(pq?.roleCheckerErrors || 0);
-      const reviewed = Number(pq?.roleCheckerChunksReviewed || 0);
-      const total = Number(pq?.roleCheckerChunksTotal ?? reviewed + pending);
-      if (pq?.interrupted || pending > 0 || errs > 0) {
-        lines.push(
-          `语义QA状态：${pq?.interrupted ? '已中断' : '未完成'}（已复核 ${reviewed}/${total} 片，待续检 ${pending} 片，错误 ${errs}${pq?.interruptKind ? `，原因 ${pq.interruptKind}` : ''}；可直接调用 vn_post_qa_parallel 续检）`
-        );
-      }
+  const pq = readJsonObjectSafe<Record<string, unknown>>(wsPaths.postQaReportFile);
+  if (pq) {
+    const pending = Number(pq.roleCheckerPendingChunks || 0);
+    const errs = Number(pq.roleCheckerErrors || 0);
+    const reviewed = Number(pq.roleCheckerChunksReviewed || 0);
+    const total = Number(pq.roleCheckerChunksTotal ?? reviewed + pending);
+    if (pq.interrupted || pending > 0 || errs > 0) {
+      lines.push(
+        `语义QA状态：${pq.interrupted ? '已中断' : '未完成'}（已复核 ${reviewed}/${total} 片，待续检 ${pending} 片，错误 ${errs}${pq.interruptKind ? `，原因 ${pq.interruptKind}` : ''}；可直接调用 vn_post_qa_parallel 续检）`
+      );
     }
-  } catch {
-    // Ignore unreadable post_qa_report.json
   }
   if (progressLogLine) {
     lines.push(progressLogLine);
-  }
-  return lines.join('\n');
-}
-
-export async function unpackVnArchives(
-  cwd: string,
-  options: { engine?: string; dest?: string; archive?: string; homeDir?: string | null } = {},
-  signal?: AbortSignal
-): Promise<string> {
-  const ctx = resolveContext(cwd);
-  const workspace = ctx.workspace;
-  const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
-  const engineArg = (options.engine ?? '').trim().toLowerCase();
-  const destArg = (options.dest ?? '').trim();
-  const archiveArg = (options.archive ?? '').trim();
-
-  const scan = scanWorkspace(workspace, homeDir);
-  const candidateHits = scan.hits.filter((h) => {
-    if (BUILTIN_ARCHIVE_KINDS.has(h.kind)) return true;
-    const binding = skillBinding(workspace, homeDir, h.engine, h.kind);
-    return binding.state === 'ready' || binding.state === 'mismatch';
-  });
-  let directSkipped = 0;
-  const availableHits = candidateHits.filter((h) => {
-    if (BUILTIN_ARCHIVE_KINDS.has(h.kind) && h.extra?.override_builtin !== 1) return true;
-    const prof = resolveEngineJson(workspace, h.engine, homeDir);
-    if (String(prof?.pipeline || '').trim().toLowerCase() === 'direct') {
-      directSkipped++;
-      return false;
-    }
-    return true;
-  });
-  let hits = availableHits;
-  if (engineArg) hits = hits.filter((h) => h.engine === engineArg);
-  if (archiveArg) {
-    const wantedAbs = path.isAbsolute(archiveArg) ? realpathSafe(archiveArg) : realpathSafe(path.join(workspace, archiveArg));
-    const exact = hits.filter((h) => realpathSafe(path.join(workspace, h.path)) === wantedAbs);
-    hits = exact.length ? exact : hits.filter((h) => path.basename(h.path) === path.basename(archiveArg));
-  }
-  if (!hits.length) {
-    if (directSkipped > 0 && availableHits.length === 0) {
-      throw new VnDispatchError('检测到 direct 直抽/直写技能，无需运行 vn_unpack，请直接调用 vn_classify。');
-    }
-    const rpgm = detectRpgMakerProject(workspace, { scanPluginClues: false });
-    if (
-      rpgm &&
-      (!engineArg || engineArg === rpgm.engine || engineArg === 'rpgmaker' || engineArg === RPGMAKER_ARCHIVE_KIND) &&
-      rpgm.hasEncryptedImages &&
-      rpgm.hasEncryptionKey
-    ) {
-      const wsPathsLocal = resolveWorkspacePaths(workspace);
-      let outDir = path.join(wsPathsLocal.unpackedDir, 'rpgmaker_img');
-      if (destArg) {
-        const customDest = insideWorkspace(workspace, destArg);
-        if (!customDest) {
-          throw new VnDispatchError(`解包目标目录必须在工作区内：${destArg}`);
-        }
-        outDir = customDest;
-      }
-      const res = unpackRpgMakerEncryptedUiImages(workspace, outDir);
-      return [
-        `已透明解密 ${rpgm.displayName} 加密图片资源：${res.unpackedCount} 张 PNG -> ${displayRel(res.unpackedDir, workspace)}${res.skippedCount > 0 ? `（跳过 ${res.skippedCount} 个非标准/超限文件）` : ''}`,
-        `后续可直接用内置技能 vn-ui-localize 扫描 ${displayRel(res.unpackedDir, workspace)}，构包（vn_writeback）时会自动重新加密为 ${rpgm.variant === 'mz' ? '.png_' : '.rpgmvp'}。`,
-      ].join('\n');
-    }
-    throw new VnDispatchError(
-      buildUnpackNoMatchGuidance({
-        availableHits,
-        engineArg,
-        archiveArg,
-        unknownFiles: scan.unknown,
-      })
-    );
-  }
-
-  let destBase: string | null = null;
-  if (destArg) {
-    destBase = insideWorkspace(workspace, destArg);
-    if (!destBase) {
-      throw new VnDispatchError(`解包目标目录必须在工作区内：${destArg}`);
-    }
-  }
-  const wsPaths = resolveWorkspacePaths(workspace);
-  const lines: string[] = [];
-
-  for (const hit of hits) {
-    const src = path.join(workspace, hit.path);
-    const relNoExt = hit.path.replace(/\.[^.]+$/, '');
-    const outDir = !destBase ? path.join(wsPaths.unpackedDir, relNoExt) : hits.length === 1 ? destBase : path.join(destBase, relNoExt);
-    const prevNames = claimUnpackDir(outDir, src);
-
-    let names: string[];
-    const overrideBinding = skillBinding(workspace, homeDir, hit.engine, hit.kind);
-    const useOverrideSkill = Boolean(
-      (hit.extra?.override_builtin === 1 || overrideBinding.overrideBuiltin) &&
-        (overrideBinding.state === 'ready' || overrideBinding.state === 'mismatch')
-    );
-    if (!useOverrideSkill && hit.kind === 'rpa') {
-      names = unpackRpa(src, outDir);
-    } else if (!useOverrideSkill && hit.kind === 'xp3') {
-      names = unpackXp3(src, outDir);
-    } else if (!useOverrideSkill && hit.kind === 'pe-zip') {
-      names = unpackPeZip(src, outDir);
-    } else if (!useOverrideSkill && hit.kind === 'nsa') {
-      names = unpackNsa(src, outDir);
-    } else if (!useOverrideSkill && hit.kind === 'rgss') {
-      unpackRgss(src, outDir);
-      names = collectedNamesInUnpacked(outDir, RGSS_MANIFEST);
-    } else {
-      const binding = overrideBinding;
-      if (binding.state === 'mismatch') throw new VnDispatchError(`${hit.engine} 的技能与画像哈希不一致，拒绝解包。`);
-      if (binding.state !== 'ready' || !binding.directory) throw new VnDispatchError(`${hit.engine} 没有可执行解包器。`);
-      fs.mkdirSync(outDir, { recursive: true });
-      await runPythonScript(path.join(binding.directory, 'unpack.py'), [realpathSafe(src), realpathSafe(outDir)], outDir, undefined, signal);
-      names = collectedNamesInUnpacked(outDir, SKILL_MANIFEST);
-      const manifest = {
-        version: 'skill',
-        source: realpathSafe(src),
-        engine: hit.engine,
-        files: names.map((name) => ({ name })),
-      };
-      fs.writeFileSync(path.join(outDir, SKILL_MANIFEST), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
-    }
-
-    const nameSet = new Set(names);
-    const stale = new Set([...prevNames].filter((n) => !nameSet.has(n)));
-    const removed = pruneStaleFiles(outDir, stale);
-    const suffix = removed ? `；清理 ${removed} 个已移除条目` : '';
-    lines.push(`已解包 ${hit.path} -> ${outDir}（${names.length} 个文件${suffix}）`);
   }
   return lines.join('\n');
 }
@@ -1344,238 +1056,26 @@ export async function repackVnArchives(
       lines.push(`将写出 ${rootDir} -> ${target}`);
       continue;
     }
+    const builtinRepackers: Record<string, (src: string, dst: string) => unknown> = {
+      [RPA_MANIFEST]: repackRpa,
+      [XP3_MANIFEST]: repackXp3,
+      [PEZIP_MANIFEST]: repackPeZip,
+      [NSA_MANIFEST]: repackNsa,
+      [RGSS_MANIFEST]: repackRgss,
+    };
     if (mName === SKILL_MANIFEST) {
       const engine = String(data.engine || '');
       const binding = skillBinding(workspace, homeDir, engine);
       if (binding.state !== 'ready' || !binding.directory) throw new VnDispatchError(`${engine} 的技能与画像不一致，拒绝回包。`);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       await runPythonScript(path.join(binding.directory, 'repack.py'), [realpathSafe(rootDir), path.resolve(target)], rootDir, undefined, signal);
-    } else if (mName === RPA_MANIFEST) {
-      repackRpa(rootDir, target);
-    } else if (mName === XP3_MANIFEST) {
-      repackXp3(rootDir, target);
-    } else if (mName === PEZIP_MANIFEST) {
-      repackPeZip(rootDir, target);
-    } else if (mName === NSA_MANIFEST) {
-      repackNsa(rootDir, target);
-    } else if (mName === RGSS_MANIFEST) {
-      repackRgss(rootDir, target);
+    } else if (builtinRepackers[mName]) {
+      builtinRepackers[mName](rootDir, target);
     }
     lines.push(`已写出 ${rootDir} -> ${target}`);
     lines.push(`原包未改动：${original}`);
   }
   if (dryRun) lines.push(`试运行：没有写任何文件；默认导出目录 ${outRoot}`);
-  return lines.join('\n');
-}
-
-export async function classifyVnScripts(
-  cwd: string,
-  options: { unpacked?: string; out?: string; engine?: string; report?: string; homeDir?: string | null; extraEnv?: Record<string, string> }
-): Promise<string> {
-  const ctx = resolveContext(cwd);
-  const workspace = ctx.workspace;
-  const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
-  const extractEnv: Record<string, string> = {
-    PAPERCUP_EXTRACT_MODE: 'source',
-    ...(options.extraEnv ?? {}),
-  };
-  const wsPaths = resolveWorkspacePaths(workspace);
-  const rawUnpacked = (options.unpacked ?? '').trim();
-  const outArg = (options.out ?? '').trim() || WORKSPACE_BUILD_REL;
-  const projHarness = loadProjectHarnessEngineJson(workspace, homeDir);
-  const explicitEngineProf = options.engine ? resolveEngineJson(workspace, options.engine, homeDir) : null;
-  let directCandidate: Record<string, unknown> | null =
-    explicitEngineProf && String(explicitEngineProf.pipeline || '').trim().toLowerCase() === 'direct'
-      ? explicitEngineProf
-      : projHarness && String(projHarness.pipeline || '').trim().toLowerCase() === 'direct'
-        ? projHarness
-        : null;
-
-  let unpackedArg = rawUnpacked || WORKSPACE_UNPACKED_REL;
-  if (!rawUnpacked || rawUnpacked === WORKSPACE_UNPACKED_REL) {
-    const defaultUnpackedAbs = insideWorkspace(workspace, WORKSPACE_UNPACKED_REL);
-    if (!defaultUnpackedAbs || !fs.existsSync(defaultUnpackedAbs)) {
-      if (!directCandidate) {
-        const dynamicDirect = resolveReadyDirectSkill(workspace, homeDir, options.engine ?? '');
-        if (dynamicDirect) directCandidate = dynamicDirect.profile;
-      }
-      if (directCandidate) {
-        unpackedArg = String(directCandidate.direct_root || '.').trim() || '.';
-      } else if (
-        !rawUnpacked &&
-        (!options.engine || isRpgMakerEngine(options.engine) || options.engine.trim().toLowerCase() === 'rpgmaker')
-      ) {
-        const rpgm = detectRpgMakerProject(workspace, { scanPluginClues: false });
-        if (rpgm) {
-          const outChecked = insideWorkspace(workspace, outArg);
-          if (!outChecked) throw new VnDispatchError('输出目录必须在工作区内。');
-          const extracted = extractRpgMakerToWorkspace(workspace, {
-            outDir: outArg,
-            reportDest: options.report || null,
-          });
-          const lines = [
-            `分类完成：引擎 ${extracted.engine}（${extracted.detection.displayName}）；剧情 ${extracted.scenarioRows.length} 条；界面 ${extracted.uiRows.length} 条。`,
-            `剧情：${displayRel(extracted.scenarioPath, workspace)}`,
-            `界面：${displayRel(extracted.uiPath, workspace)}`,
-            `清单：${displayRel(extracted.manifestPath, workspace)}`,
-          ];
-          if (options.report) lines.push(`报告：${displayRel(path.resolve(workspace, options.report), workspace)}`);
-          if (extracted.warnings.length) lines.push('警告：', ...extracted.warnings.map((w) => `- ${w}`));
-          return lines.join('\n');
-        }
-      }
-    }
-  }
-  if (!unpackedArg || !outArg) throw new VnDispatchError('vn classify 需要 --unpacked 与 --out。');
-  const unpacked = insideWorkspace(workspace, unpackedArg);
-  const out = insideWorkspace(workspace, outArg);
-  if (!unpacked) throw new VnDispatchError('解包目录必须在工作区内。');
-  if (!out) throw new VnDispatchError('输出目录必须在工作区内。');
-  const { engine, profile } = resolveClassifyProfileForUnpacked(
-    workspace,
-    homeDir,
-    options.engine ?? (typeof directCandidate?.name === 'string' ? directCandidate.name : ''),
-    unpacked
-  );
-  const resolvedEngine = (engine || (typeof profile?.name === 'string' ? profile.name : '')).trim().toLowerCase();
-  const binding = resolvedEngine ? skillBinding(workspace, homeDir, resolvedEngine) : { state: 'absent' as const };
-  if (binding.state === 'mismatch') {
-    const detail = binding.errors?.length ? `（${binding.errors.join('；')}）` : '';
-    throw new VnDispatchError(`${resolvedEngine} 的技能 SHA-256 完整性校验失败，拒绝执行 extract.py${detail}。`);
-  }
-  const resolvedPipeline = String(profile?.pipeline || '').trim().toLowerCase();
-  const classifyCfg =
-    profile && profile.classify && typeof profile.classify === 'object' && !Array.isArray(profile.classify)
-      ? (profile.classify as Record<string, unknown>)
-      : null;
-  const classifyCfgExts = Array.isArray(classifyCfg?.extensions)
-    ? classifyCfg.extensions.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
-    : [];
-  const classifyCfgTags =
-    classifyCfg?.tags && typeof classifyCfg.tags === 'object' && !Array.isArray(classifyCfg.tags)
-      ? Object.keys(classifyCfg.tags as Record<string, unknown>)
-      : [];
-  const classifyCfgAttrs = Array.isArray(classifyCfg?.text_attrs) ? classifyCfg.text_attrs.filter(Boolean) : [];
-  const onlyBinaryClassifyExts =
-    Boolean(classifyCfg) &&
-    !String(classifyCfg?.profile || '').trim() &&
-    classifyCfgTags.length === 0 &&
-    classifyCfgAttrs.length === 0 &&
-    classifyCfgExts.length > 0 &&
-    classifyCfgExts.every((ext) => BINARY_CLASSIFY_EXTS.has(ext));
-  const hasClassifyRule = Boolean(classifyCfg) && !onlyBinaryClassifyExts;
-  const extractPyPath =
-    binding.state === 'ready' && binding.directory ? path.join(binding.directory, 'extract.py') : '';
-  const hasExtractPy = Boolean(
-    extractPyPath && !isSymlinkPath(extractPyPath) && fs.existsSync(extractPyPath) && fs.statSync(extractPyPath).isFile()
-  );
-
-  let usedCustomExtractPy = false;
-  let res;
-  if (
-    (resolvedPipeline === 'direct' || resolvedPipeline === 'skill') &&
-    binding.state === 'ready' &&
-    hasExtractPy &&
-    !hasClassifyRule
-  ) {
-    let extractDirs: string[] = [unpacked];
-    if (
-      resolvedPipeline === 'skill' &&
-      !fs.existsSync(path.join(unpacked, SKILL_MANIFEST))
-    ) {
-      const nestedManifests = findUnpackManifests(unpacked).filter(
-        (m) => path.basename(m) === SKILL_MANIFEST
-      );
-      if (nestedManifests.length > 0) {
-        extractDirs = Array.from(new Set(nestedManifests.map((m) => path.dirname(m))));
-      }
-    }
-    const seenIds = new Set<string>();
-    const extraRows: Awaited<ReturnType<typeof runSkillExtractRows>> = [];
-    for (const dir of extractDirs) {
-      const rows = await runSkillExtractRows(dir, extractPyPath, seenIds, undefined, extractEnv);
-      extraRows.push(...rows);
-    }
-    if (extraRows.length > 0) {
-      usedCustomExtractPy = true;
-    }
-    const fileSet = new Set<string>();
-    const scenario = [];
-    const ui = [];
-    for (const row of extraRows) {
-      if (row.kind === 'say') scenario.push(row);
-      else ui.push(row);
-      fileSet.add(row.file);
-    }
-    res = {
-      engine: resolvedEngine,
-      profile: resolvedPipeline,
-      warnings: [],
-      files: Array.from(fileSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
-      lines: extraRows,
-      scenario,
-      ui,
-    };
-  } else {
-    res = classifyUnpacked(unpacked, { engine: resolvedEngine || engine, engineProfile: profile });
-    if (res.engine) {
-      const resBinding = skillBinding(workspace, homeDir, res.engine);
-      if (resBinding.state === 'mismatch') {
-        const detail = resBinding.errors?.length ? `（${resBinding.errors.join('；')}）` : '';
-        throw new VnDispatchError(`${res.engine} 的技能 SHA-256 完整性校验失败，拒绝执行 extract.py${detail}。`);
-      }
-      if (resBinding.state === 'ready' && resBinding.directory) {
-        const extractPy = path.join(resBinding.directory, 'extract.py');
-        if (!isSymlinkPath(extractPy) && fs.existsSync(extractPy) && fs.statSync(extractPy).isFile()) {
-          const existingIds = new Set(res.lines.map((l) => l.id));
-          const extraRows = await runSkillExtractRows(unpacked, extractPy, existingIds, undefined, extractEnv);
-          if (extraRows.length) {
-            usedCustomExtractPy = true;
-            res.lines.push(...extraRows);
-            const fileSet = new Set(res.files);
-            for (const row of extraRows) {
-              if (row.kind === 'say') res.scenario.push(row);
-              else res.ui.push(row);
-              fileSet.add(row.file);
-            }
-            res.files = Array.from(fileSet).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-          }
-        }
-      }
-    }
-  }
-
-  const isDefaultUnpacked =
-    realpathSafe(unpacked) === realpathSafe(wsPaths.unpackedDir) ||
-    (!rawUnpacked && unpackedArg === WORKSPACE_UNPACKED_REL);
-  if (isDefaultUnpacked && !usedCustomExtractPy && res.lines.length === 0) {
-    const structured = extractStructuredUnpackedCorpus(workspace, {
-      engine: resolvedEngine || options.engine,
-    });
-    if (structured && structured.classification.lines.length > 0) {
-      res = structured.classification;
-    }
-  }
-  const sysText = profile?.system_text;
-  if (sysText && typeof sysText === 'object' && !Array.isArray(sysText)) {
-    const rasterUi = (sysText as Record<string, unknown>).raster_ui;
-    if (Array.isArray(rasterUi)) {
-      const list = rasterUi.map((item) => String(item || '').trim()).filter(Boolean);
-      if (list.length) {
-        res.warnings.push(`检测到图片型界面素材（${list.join('、')}）；按当前引擎技能规范暂不翻译图片内文字，系统文本与界面文案已纳入界面轨。`);
-      }
-    }
-  }
-
-  const written = writeClassification(workspace, out, res, options.report || null);
-  const lines = [
-    `分类完成：引擎 ${res.engine || '未识别'}（${res.profile}）；剧情 ${res.scenario.length} 条；界面 ${res.ui.length} 条。`,
-    `剧情：${displayRel(written.scenario, workspace)}`,
-    `界面：${displayRel(written.ui, workspace)}`,
-    `清单：${displayRel(written.manifest, workspace)}`,
-  ];
-  if (written.report) lines.push(`报告：${displayRel(written.report, workspace)}`);
-  if (res.warnings.length) lines.push('警告：', ...res.warnings.map((w) => `- ${w}`));
   return lines.join('\n');
 }
 
@@ -1657,7 +1157,7 @@ export async function applyVnTranslations(
   const inputPath = insideWorkspace(workspace, options.input);
   const rootDir = insideWorkspace(workspace, options.root);
   if (!inputPath) throw new VnDispatchError('--input 必须在工作区内。');
-  if (!rootDir || isSymlinkPath(rootDir) || !fs.existsSync(rootDir) || !fs.statSync(rootDir).isDirectory()) {
+  if (!rootDir || !safeIsDir(rootDir)) {
     throw new VnDispatchError(`--root 必须是工作区内目录：${options.root}`);
   }
   const { profile, memory } = requireReadyLocalization(workspace, homeDir);
@@ -1706,23 +1206,18 @@ export async function applyVnTranslations(
     if (sceneFilter) {
       tmpSceneDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-apply-scene-'));
       effectiveInput = path.join(tmpSceneDir, `${options.track}.jsonl`);
-      fs.writeFileSync(effectiveInput, targetRows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+      fs.writeFileSync(effectiveInput, renderJsonl(targetRows), 'utf8');
     }
     try {
       await runPythonScript(skillApply.scriptPath, [effectiveInput, rootDir], rootDir, undefined, undefined, extraEnv);
     } finally {
-      if (tmpSceneDir) {
-        fs.rmSync(tmpSceneDir, { recursive: true, force: true });
-      }
+      if (tmpSceneDir) fs.rmSync(tmpSceneDir, { recursive: true, force: true });
     }
     const partial = Boolean(sceneFilter || incomplete);
     const manifest = !sceneFilter ? readManifest(workspace) : null;
     const manifestDigest = typeof manifest?.digest === 'string' ? manifest.digest : '';
     const resultsFile = resolveWorkspacePaths(workspace).resultsTrackFile(options.track);
-    let resultsSha256 = '';
-    if (!sceneFilter && !isSymlinkPath(resultsFile) && fs.existsSync(resultsFile) && fs.statSync(resultsFile).isFile()) {
-      resultsSha256 = crypto.createHash('sha256').update(fs.readFileSync(resultsFile)).digest('hex');
-    }
+    const resultsSha256 = !sceneFilter && safeIsFile(resultsFile) ? sha256Hex(fs.readFileSync(resultsFile)) : '';
     const applyReport: Record<string, unknown> = {
       schema: 1,
       created: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
@@ -1744,10 +1239,9 @@ export async function applyVnTranslations(
       ...(manifestDigest ? { manifest_digest: manifestDigest } : {}),
       ...(resultsSha256 ? { results_sha256: resultsSha256 } : {}),
     };
-    fs.mkdirSync(path.dirname(reportPath), { recursive: true });
-    const tmpRep = `${reportPath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpRep, JSON.stringify(applyReport, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmpRep, reportPath);
+    atomicWriteFile(reportPath, JSON.stringify(applyReport, null, 2) + '\n', {
+      onSymlink: (p) => new VnDispatchError(`落盘报告不能是符号链接：${p}`),
+    });
     if (options.json) {
       return JSON.stringify(
         { ok: true, partial, applied: targetRows.length, mode: 'skill_apply', engine: skillApply.engine, report: applyReport },
@@ -1791,40 +1285,30 @@ export function acceptVnRelease(
   }
   const scope: AcceptanceScope = rawScope;
   const { profile, memory, quality } = requireReadyLocalization(workspace, homeDir);
-  const allowNoResidue = Boolean(options.allowNoResidueCheck);
-  const allowSkipSmoke = Boolean(options.allowSkipSmoke);
   const reportArg = (options.report ?? '').trim();
   const trackArg = (options.track ?? '').trim();
   const inputArg = (options.input ?? '').trim();
-
-  let res;
+  const commonAcceptOpts = {
+    scope,
+    allowNoResidueCheck: Boolean(options.allowNoResidueCheck),
+    allowSkipSmoke: Boolean(options.allowSkipSmoke),
+  };
+  let acceptExtra: { reportPath?: string; report?: Record<string, unknown> } = {};
   if (reportArg) {
-    res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
-      reportPath: reportArg,
-      scope,
-      allowNoResidueCheck: allowNoResidue,
-      allowSkipSmoke,
-    });
+    acceptExtra = { reportPath: reportArg };
   } else if (trackArg && inputArg) {
     const rep = delegatedReport(workspace, profile, memory, inputArg, trackArg, quality, { homeDir });
     if (!rep) {
       return { text: `跳过：${TRACK_LABELS[trackArg] || trackArg}结果没有段落，未写验收记录。`, blocked: false };
     }
-    res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
-      report: rep,
-      scope,
-      allowNoResidueCheck: allowNoResidue,
-      allowSkipSmoke,
-    });
-  } else if (scope === 'partial') {
-    res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
-      scope: 'partial',
-      allowNoResidueCheck: allowNoResidue,
-      allowSkipSmoke,
-    });
-  } else {
+    acceptExtra = { report: rep };
+  } else if (scope !== 'partial') {
     throw new VnDispatchError('vn accept 需要 --archive，以及 --report 或 --track + --input。');
   }
+  const res = validateAcceptance(workspace, homeDir, profile, memory, options.archive, {
+    ...commonAcceptOpts,
+    ...acceptExtra,
+  });
 
   let recordPath: string | null = null;
   if (res.ok && res.record) {
@@ -1899,7 +1383,7 @@ export function releaseVnPatch(
   if (archiveBlk && typeof archiveBlk.path === 'string' && archiveBlk.path.trim() && typeof archiveBlk.sha256 === 'string' && archiveBlk.sha256.trim()) {
     const archPath =
       archiveBlk.external === true ? path.resolve(archiveBlk.path) : insideWorkspace(workspace, archiveBlk.path);
-    if (!archPath || isSymlinkPath(archPath) || !fs.existsSync(archPath) || !fs.statSync(archPath).isFile()) {
+    if (!archPath || !safeIsFile(archPath)) {
       throw new VnDispatchError(`验收产物已不存在或不是普通文件：${archiveBlk.path}；请重新生成并验收。`);
     }
     const archBuf = fs.readFileSync(archPath);
@@ -1916,33 +1400,11 @@ export function releaseVnPatch(
       if (!pm || !Array.isArray(pm.artifacts) || pm.artifacts.length === 0) {
         throw new VnDispatchError('补丁清单不含有效产物；发布被拒。');
       }
-      const patchDir = path.dirname(archPath);
-      for (const item of pm.artifacts) {
-        if (!item || typeof item !== 'object') {
-          throw new VnDispatchError('补丁产物条目无效；发布被拒。');
-        }
-        const rec = item as Record<string, unknown>;
-        const pRel = typeof rec.patch_rel === 'string' ? rec.patch_rel.trim() : '';
-        const iRel = typeof rec.install_rel === 'string' ? rec.install_rel.trim() : '';
-        const expSha = typeof rec.sha256 === 'string' ? rec.sha256.trim().toLowerCase() : '';
-        const expBytes = Number(rec.bytes ?? -1);
-        if (!pRel || !iRel || !expSha || !Number.isFinite(expBytes) || expBytes <= 0) {
-          throw new VnDispatchError(`补丁产物元数据不完整：${pRel || '(空路径)'}；发布被拒。`);
-        }
-        try {
-          staysInside('.', iRel);
-        } catch {
-          throw new VnDispatchError(`补丁安装目标路径越界：${iRel}；发布被拒。`);
-        }
-        const artFull = insideWorkspace(patchDir, pRel);
-        if (!artFull || isSymlinkPath(artFull) || !fs.existsSync(artFull) || !fs.statSync(artFull).isFile()) {
-          throw new VnDispatchError(`补丁产物已缺失或越界：${pRel}；请重新生成并验收。`);
-        }
-        const artBuf = fs.readFileSync(artFull);
-        if (artBuf.length !== expBytes || sha256Hex(artBuf).toLowerCase() !== expSha) {
-          throw new VnDispatchError(`补丁产物哈希在验收后被篡改：${pRel}；请重新运行 vn_accept。`);
-        }
-      }
+      verifyPatchManifestArtifacts(path.dirname(archPath), pm.artifacts, (code, rel, detail) => {
+        if (code === 'missing') throw new VnDispatchError(`补丁产物已缺失或越界：${rel}；请重新生成并验收。`);
+        if (code === 'digest') throw new VnDispatchError(`补丁产物哈希在验收后被篡改：${rel}；请重新运行 vn_accept。`);
+        throw new VnDispatchError(`${detail}；发布被拒。`);
+      });
     }
   }
 
@@ -1950,7 +1412,7 @@ export function releaseVnPatch(
   const claimArg = options.claimHumanReviewed ?? '';
   if (claimArg) {
     const cp = insideWorkspace(workspace, claimArg);
-    if (!cp || isSymlinkPath(cp) || !fs.existsSync(cp) || !fs.statSync(cp).isFile()) {
+    if (!cp || !safeIsFile(cp)) {
       throw new VnDispatchError(`人工声明文件无效：${claimArg}`);
     }
     if (fs.statSync(cp).size > 32 * 1024) {
@@ -2267,10 +1729,9 @@ export async function writebackVnCopy(
   const ctx = resolveContext(cwd);
   const workspace = ctx.workspace;
   const homeDir = options.homeDir !== undefined ? options.homeDir : ctx.homeDir;
-  const { profile, memory } = requireReadyLocalization(workspace, homeDir);
+  requireReadyLocalization(workspace, homeDir);
   const wsPaths = resolveWorkspacePaths(workspace);
   const manifestMeta = readManifest(workspace);
-  const manifestEngine = String(manifestMeta?.engine || '').trim().toLowerCase();
   const manifestProfile = String(manifestMeta?.profile || '').trim();
   const hasExplicitUnpacked = Boolean(options.unpacked && options.unpacked.trim());
   const hasDefaultUnpacked =
@@ -2307,29 +1768,8 @@ export async function writebackVnCopy(
       };
     }
   }
-  if (
-    !hasExplicitUnpacked &&
-    (isRpgMakerEngine(manifestEngine) ||
-      (!hasDefaultUnpacked && Boolean(detectRpgMakerProject(workspace, { scanPluginClues: false }))))
-  ) {
-    const outcome = buildRpgMakerPatchBundle(workspace, profile, memory, {
-      dest: options.dest || null,
-      force: Boolean(options.force),
-    });
-    return { ok: true, ...outcome };
-  }
-  const outcome = await buildPatchBundle(workspace, profile, memory, {
-    homeDir,
-    dest: options.dest || null,
-    unpackedRoot: options.unpacked || null,
-    encoding: options.encoding || null,
-    force: Boolean(options.force),
-    signal,
-  });
-  return { ok: true, ...outcome };
+  return writebackLegacyOrBuiltinPatch(cwd, options, signal);
 }
-
-export const buildVnPatchBundle = writebackVnCopy;
 
 export async function runVnSmokeTest(
   cwd: string,
@@ -2347,6 +1787,7 @@ export async function runVnSmokeTest(
     useLocaleEmulator?: boolean;
     skipVision?: boolean;
     verifyUiLocalization?: boolean;
+    muteAudio?: boolean;
     strictSilent?: boolean;
     driver?: SmokeExecutionDriver;
     vision?: SmokeVisionBridge;
@@ -2375,78 +1816,44 @@ export async function runVnSmokeTest(
       if (v2Adapter && v2Adapter.kind === 'v2') {
         const wsPaths = resolveWorkspacePaths(workspace);
         let reusedSavedManifest: string | null = null;
-        if (!isSymlinkPath(wsPaths.adapterVerifyFile) && fs.existsSync(wsPaths.adapterVerifyFile)) {
-          try {
-            const verifyData = JSON.parse(
-              fs.readFileSync(wsPaths.adapterVerifyFile, 'utf8').replace(/^\uFEFF/, '')
-            ) as {
-              ok?: unknown;
-              adapterName?: string;
-              adapterFilesDigest?: string;
-              savedProbePatchDir?: string;
-            };
-            const savedDir =
-              typeof verifyData.savedProbePatchDir === 'string' ? verifyData.savedProbePatchDir.trim() : '';
-            const adapterMatches =
-              verifyData.ok === true &&
-              String(verifyData.adapterName ?? '').trim().toLowerCase() === v2Adapter.name.toLowerCase();
-            const digestFresh =
-              !verifyData.adapterFilesDigest ||
-              !v2Adapter.directory ||
-              verifyData.adapterFilesDigest.trim() === computeAdapterDirectoryFilesDigest(v2Adapter.directory);
-            if (savedDir && adapterMatches && digestFresh) {
-              const wsReal = realpathSafe(workspace);
-              const savedDirAbs = path.resolve(workspace, savedDir);
-              const savedManifest = path.resolve(savedDirAbs, 'patch_manifest.json');
-              const relDir = path.relative(workspace, savedDirAbs);
-              const insideDir = Boolean(relDir && !relDir.startsWith('..') && !path.isAbsolute(relDir));
-              if (
-                insideDir &&
-                !isSymlinkPath(savedDirAbs) &&
-                !isSymlinkPath(savedManifest) &&
-                fs.existsSync(savedManifest)
-              ) {
-                const realManifest = realpathSafe(savedManifest);
-                const realRel = path.relative(wsReal, realManifest);
-                if (realRel && !realRel.startsWith('..') && !path.isAbsolute(realRel)) {
-                  const manifestMtime = fs.statSync(savedManifest).mtimeMs;
-                  const fontManifest = path.join(wsPaths.vnDir, 'fonts', 'manifest.json');
-                  const uiManifest = path.join(wsPaths.vnDir, 'ui-localize', 'manifest.json');
-                  const fontsNewer =
-                    !isSymlinkPath(fontManifest) &&
-                    fs.existsSync(fontManifest) &&
-                    fs.statSync(fontManifest).mtimeMs > manifestMtime;
-                  const uiNewer =
-                    !isSymlinkPath(uiManifest) &&
-                    fs.existsSync(uiManifest) &&
-                    fs.statSync(uiManifest).mtimeMs > manifestMtime;
-                  if (!fontsNewer && !uiNewer) {
-                    reusedSavedManifest = savedManifest;
-                  }
-                }
-              }
+        const verifyData = readJsonObjectSafe<{
+          ok?: unknown;
+          adapterName?: string;
+          adapterFilesDigest?: string;
+          savedProbePatchDir?: string;
+        }>(wsPaths.adapterVerifyFile);
+        const savedDir = typeof verifyData?.savedProbePatchDir === 'string' ? verifyData.savedProbePatchDir.trim() : '';
+        const adapterMatches =
+          verifyData?.ok === true &&
+          String(verifyData.adapterName ?? '').trim().toLowerCase() === v2Adapter.name.toLowerCase();
+        const digestFresh =
+          !verifyData?.adapterFilesDigest ||
+          !v2Adapter.directory ||
+          verifyData.adapterFilesDigest.trim() === computeAdapterDirectoryFilesDigest(v2Adapter.directory);
+        if (savedDir && adapterMatches && digestFresh) {
+          const savedManifest = insideWorkspace(workspace, path.join(savedDir, 'patch_manifest.json'));
+          if (savedManifest && safeIsFile(savedManifest) && !isSymlinkPath(path.resolve(workspace, savedDir))) {
+            const manifestMtime = fs.statSync(savedManifest).mtimeMs;
+            const newerThanManifest = (p: string) => safeIsFile(p) && fs.statSync(p).mtimeMs > manifestMtime;
+            if (
+              !newerThanManifest(path.join(wsPaths.vnDir, 'fonts', 'manifest.json')) &&
+              !newerThanManifest(path.join(wsPaths.vnDir, 'ui-localize', 'manifest.json'))
+            ) {
+              reusedSavedManifest = savedManifest;
             }
-          } catch {
-            reusedSavedManifest = null;
           }
         }
         if (reusedSavedManifest) {
           patchManifestPath = reusedSavedManifest;
-          preTranslateProbe = false;
-          probeModeOverride = 'pre_translate';
         } else {
-          const staticRes = await verifyAdapterStatic(workspace, v2Adapter, {
-            saveProbePatch: true,
-            homeDir,
-            signal,
-          });
+          const staticRes = await verifyAdapterStatic(workspace, v2Adapter, { saveProbePatch: true, homeDir, signal });
           if (!staticRes.savedProbePatchDir) {
             throw new VnDispatchError('v2 适配器静态验证未产出探针补丁目录，无法执行前置冒烟。');
           }
           patchManifestPath = path.resolve(workspace, staticRes.savedProbePatchDir, 'patch_manifest.json');
-          preTranslateProbe = false;
-          probeModeOverride = 'pre_translate';
         }
+        preTranslateProbe = false;
+        probeModeOverride = 'pre_translate';
       }
     }
   }
@@ -2469,6 +1876,7 @@ export async function runVnSmokeTest(
     ...(typeof options.verifyUiLocalization === 'boolean'
       ? { verifyUiLocalization: options.verifyUiLocalization }
       : {}),
+    ...(typeof options.muteAudio === 'boolean' ? { muteAudio: options.muteAudio } : {}),
     ...(typeof options.strictSilent === 'boolean' ? { strictSilent: options.strictSilent } : {}),
     driver: options.driver,
     vision: options.vision,
@@ -2520,39 +1928,33 @@ function assertWorkspaceV2Oracle1VerifiedForRoster(
   if (isSymlinkPath(verifyFile)) {
     failureDetail = '.papercup/data/vn/adapter-verify.json 不能为符号链接';
   } else if (fs.existsSync(verifyFile)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(verifyFile, 'utf8').replace(/^\uFEFF/, '')) as {
-        schema?: unknown;
-        ok?: unknown;
-        kind?: unknown;
-        adapterName?: unknown;
-        adapterFilesDigest?: unknown;
-      };
+    const parsed = readJsonObjectSafe<{
+      schema?: unknown;
+      ok?: unknown;
+      kind?: unknown;
+      adapterName?: unknown;
+      adapterFilesDigest?: unknown;
+    }>(verifyFile);
+    if (!parsed) {
+      failureDetail = '.papercup/data/vn/adapter-verify.json 解析失败';
+    } else {
       const matchedAdapter =
-        typeof parsed?.adapterName === 'string'
+        typeof parsed.adapterName === 'string'
           ? workspaceV2Adapters.find((a) => a.name === parsed.adapterName)
           : undefined;
-      if (
-        parsed?.schema === 1 &&
-        parsed?.ok === true &&
-        parsed?.kind === 'v2' &&
-        matchedAdapter
-      ) {
-        if (typeof parsed.adapterFilesDigest === 'string' && parsed.adapterFilesDigest.trim()) {
-          const currentDigest = computeAdapterDirectoryFilesDigest(matchedAdapter.directory);
-          if (currentDigest !== parsed.adapterFilesDigest.trim()) {
-            failureDetail = `适配器 "${matchedAdapter.name}" 的源码文件在最近一次 vn_adapter_verify 之后已被修改（校验已过期）`;
-          } else {
-            verified = true;
-          }
+      if (parsed.schema === 1 && parsed.ok === true && parsed.kind === 'v2' && matchedAdapter) {
+        if (
+          typeof parsed.adapterFilesDigest === 'string' &&
+          parsed.adapterFilesDigest.trim() &&
+          computeAdapterDirectoryFilesDigest(matchedAdapter.directory) !== parsed.adapterFilesDigest.trim()
+        ) {
+          failureDetail = `适配器 "${matchedAdapter.name}" 的源码文件在最近一次 vn_adapter_verify 之后已被修改（校验已过期）`;
         } else {
           verified = true;
         }
       } else {
         failureDetail = `当前 adapter-verify.json 未满足 schema=1 / ok=true / kind="v2" 且匹配当前工作区适配器 (${adapterNames.join(', ')})`;
       }
-    } catch {
-      failureDetail = '.papercup/data/vn/adapter-verify.json 解析失败';
     }
   }
 
@@ -2629,25 +2031,6 @@ export function requestVnCharacterConfirmation(
   return createCharacterConfirmationForm(workspace, input, { sessionId: options?.sessionId ?? null });
 }
 
-export function listVnChatForms(cwd: string): ChatFormRecord[] {
-  const { workspace } = resolveContext(cwd);
-  return listChatForms(workspace);
-}
-
-export function submitVnCharacterForm(
-  cwd: string,
-  formId: string,
-  submission: { items: CharacterConfirmationSubmissionItem[]; dismissedNames?: string[] }
-) {
-  const { workspace } = resolveContext(cwd);
-  return submitCharacterConfirmationForm(workspace, formId, submission);
-}
-
-export function cancelVnChatForm(cwd: string, formId: string): ChatFormRecord {
-  const { workspace } = resolveContext(cwd);
-  return cancelChatForm(workspace, formId);
-}
-
 const FONT_EXTS = new Set(['.ttf', '.otf', '.ttc']);
 
 export interface PatchFontOptions {
@@ -2659,77 +2042,15 @@ export interface PatchFontOptions {
   signal?: AbortSignal;
 }
 
-function normalizeAndValidateFontInstallRel(rawInstallRel: string): string {
-  const raw = rawInstallRel.trim();
-  if (!raw || raw.includes('\x00') || /^[A-Za-z]:/.test(raw) || raw.startsWith('/') || raw.startsWith('\\')) {
-    throw new VnDispatchError(
-      `installRel 必须是非空的相对 POSIX 路径（不能以 / 或盘符开头）：${rawInstallRel}`
-    );
-  }
-  const posix = raw.replace(/\\/g, '/');
-  if (posix.endsWith('/')) {
-    throw new VnDispatchError(`installRel 必须指向字体文件（不能以 / 结尾）：${rawInstallRel}`);
-  }
-  const rawParts = posix.split('/');
-  if (rawParts.some((p) => p === '..')) {
-    throw new VnDispatchError(`installRel 不能包含路径穿越（..）：${rawInstallRel}`);
-  }
-  const parts = rawParts.filter((p) => p.length > 0 && p !== '.');
-  if (parts.length === 0) {
-    throw new VnDispatchError(`installRel 不能为空：${rawInstallRel}`);
-  }
-  const normalized = parts.join('/');
-  const lower = normalized.toLowerCase();
-  if (
-    lower === '.papercup' ||
-    lower.startsWith('.papercup/') ||
-    lower === 'patch' ||
-    lower.startsWith('patch/')
-  ) {
-    throw new VnDispatchError(`installRel 不能指向内部产物目录（.papercup/ 或 patch/）：${normalized}`);
-  }
-  const ext = path.posix.extname(lower);
-  if (!FONT_EXTS.has(ext)) {
-    throw new VnDispatchError(
-      `installRel 必须以字体扩展名（.ttf / .otf / .ttc）结尾：${normalized}`
-    );
-  }
-  return normalized;
-}
-
 function hasSymlinkSegmentInside(rootDir: string, candidatePath: string): boolean {
   const rel = path.relative(rootDir, candidatePath);
   if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return false;
-  const parts = rel.split(path.sep).filter(Boolean);
   let cur = rootDir;
-  for (const part of parts) {
+  for (const part of rel.split(path.sep).filter(Boolean)) {
     cur = path.join(cur, part);
     if (isSymlinkPath(cur)) return true;
   }
   return false;
-}
-
-function buildSanitizedFontEnv(): Record<string, string> {
-  const allowKeys = [
-    'PATH',
-    'Path',
-    'SYSTEMROOT',
-    'SystemRoot',
-    'COMSPEC',
-    'ComSpec',
-    'WINDIR',
-    'windir',
-    'TEMP',
-    'TMP',
-    'TMPDIR',
-    'LANG',
-    'LC_ALL',
-  ];
-  const env: Record<string, string> = { PYTHONIOENCODING: 'utf-8' };
-  for (const k of allowKeys) {
-    if (process.env[k]) env[k] = process.env[k]!;
-  }
-  return env;
 }
 
 export async function patchWorkspaceFont(
@@ -2745,7 +2066,7 @@ export async function patchWorkspaceFont(
   const remapMode: FontRemapMode = rawRemapMode;
   const explicitInstallRel =
     options.installRel !== undefined && options.installRel.trim() !== ''
-      ? normalizeAndValidateFontInstallRel(options.installRel)
+      ? validateSafeFontInstallRel(options.installRel, (msg) => new VnDispatchError(msg))
       : undefined;
 
   const locLoaded = loadProfile(workspace);
@@ -2777,13 +2098,7 @@ export async function patchWorkspaceFont(
         : path.resolve(workspace, explicitBase);
       const inside = insideWorkspace(workspace, explicitBase);
       if (inside) {
-        if (
-          isSymlinkPath(rawCandidate) ||
-          hasSymlinkSegmentInside(workspace, rawCandidate) ||
-          isSymlinkPath(inside) ||
-          !fs.existsSync(inside) ||
-          !fs.statSync(inside).isFile()
-        ) {
+        if (isSymlinkPath(rawCandidate) || hasSymlinkSegmentInside(workspace, rawCandidate) || !safeIsFile(inside)) {
           throw new VnDispatchError(`基础字体必须在工作区内且为普通文件：${explicitBase}`);
         }
         const ext = path.extname(inside).toLowerCase();
@@ -2888,7 +2203,6 @@ export async function patchWorkspaceFont(
     );
   }
 
-  const scriptPath = resolveFontPatchScriptPath();
   const patchedRel = `files/${installRel}`;
   const outAbs = path.join(wsPaths.fontsDataDir, ...patchedRel.split('/'));
   staysInside(wsPaths.fontsDataDir, patchedRel);
@@ -2905,129 +2219,44 @@ export async function patchWorkspaceFont(
     remapMode === 'sjis_fullwidth_slots'
       ? Array.from(new Set([...targetChars, ...Array.from(ZH_SC_ONLY_PROBE_CHARS)]))
       : targetChars;
-  fs.mkdirSync(wsPaths.tmpDir, { recursive: true });
-  const charsetFile = path.join(wsPaths.tmpDir, `font-charset-${process.pid}-${Date.now()}.txt`);
-  fs.writeFileSync(charsetFile, charsetChars.join(''), 'utf8');
-
   const includeGb2312 = options.includeGb2312 ?? (remapMode === 'sjis_fullwidth_slots' ? false : isZhTarget);
-  const pyArgs = [
-    '-I',
-    scriptPath,
-    resolvedBase,
-    fallbackPath,
-    outAbs,
-    '--charset-file',
-    charsetFile,
-    ...(includeGb2312 ? ['--include-gb2312'] : []),
-    ...(privateFamily ? ['--private-family', privateFamily] : []),
-    ...(remapMode === 'sjis_fullwidth_slots'
-      ? ['--remap-mode', 'sjis_fullwidth_slots', '--remap-out', wsPaths.fontRemapFile]
-      : []),
-  ];
 
-  let stdout = '';
-  try {
-    const res = await execFileAsync(config.pythonPath, pyArgs, {
-      cwd: workspace,
-      timeout: 120_000,
-      signal: options.signal,
-      env: buildSanitizedFontEnv(),
-      windowsHide: true,
-      maxBuffer: 2 * 1024 * 1024,
-    });
-    stdout = res.stdout || '';
-  } catch (err) {
-    const e = err as { killed?: boolean; code?: number | string; stderr?: string; stdout?: string; message?: string };
-    if (e.killed) {
-      throw new VnDispatchError('字体补全超时（超过 120 秒）：patch_font.py');
-    }
-    const detail = ((e.stderr || e.stdout || e.message || '') as string).trim();
-    const tailSnippet = detail.length > 320 ? `...${detail.slice(-320)}` : detail;
-    if (
-      e.code === 3 ||
-      /(?:ModuleNotFoundError|ImportError)[^\r\n]*fontTools|No module named ['"]?fontTools/i.test(detail)
-    ) {
-      throw new VnDispatchError(`字体补全需要 Python fontTools 库；请先执行 pip install fonttools。详情：${tailSnippet}`);
-    }
-    let structuredErr: {
-      code?: unknown;
-      error?: unknown;
-      current_glyphs?: unknown;
-      requested_additions?: unknown;
-      max_glyphs?: unknown;
-      recommended_mode?: unknown;
-    } | null = null;
-    const rawStderr = String(e.stderr || '').trim();
-    const lastStderrLine = rawStderr ? rawStderr.split(/\r?\n/).filter((l) => l.trim()).pop() || '' : '';
-    if (lastStderrLine.startsWith('{') && lastStderrLine.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(lastStderrLine) as Record<string, unknown>;
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          structuredErr = parsed;
-        }
-      } catch {
-        structuredErr = null;
-      }
-    }
-    if (e.code === 4 || structuredErr?.code === 'GLYPH_LIMIT_EXCEEDED') {
-      const curGlyphs =
-        typeof structuredErr?.current_glyphs === 'number' && Number.isFinite(structuredErr.current_glyphs)
-          ? structuredErr.current_glyphs
-          : null;
-      const reqAdd =
-        typeof structuredErr?.requested_additions === 'number' && Number.isFinite(structuredErr.requested_additions)
-          ? structuredErr.requested_additions
-          : null;
-      const maxGlyphs =
-        typeof structuredErr?.max_glyphs === 'number' && Number.isFinite(structuredErr.max_glyphs)
-          ? structuredErr.max_glyphs
-          : 65535;
-      const countSummary =
-        curGlyphs !== null && reqAdd !== null
-          ? `当前已有 ${curGlyphs} 个字形，追加 ${reqAdd} 个后将达到 ${curGlyphs + reqAdd}，超出 OpenType maxp.numGlyphs 上限 ${maxGlyphs}`
-          : `追加字形后将超出 OpenType maxp.numGlyphs 上限 ${maxGlyphs}`;
-      throw new VnDispatchError(
-        `字体补全超出字形上限（GLYPH_LIMIT_EXCEEDED）：${countSummary}。请改用 vn_patch_font(mode="subset") 构建精简中文字体，或在原字体已覆盖目标字符时跳过字体补全。`
-      );
-    }
-    throw new VnDispatchError(
-      `字体补全脚本失败（退出码 ${e.code ?? 1}）：${tailSnippet.replace(/\s+/g, ' ')}`
-    );
-  } finally {
-    try {
-      if (fs.existsSync(charsetFile)) fs.rmSync(charsetFile, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
-  }
-
-  let parsedOut: {
+  const parsedOut = await runFontPatchPython<{
     added_glyphs?: number;
     still_missing_count?: number;
     base_family?: string;
-    out_bytes?: number;
     fallback_instantiated_wght?: number;
-    remap_mode?: FontRemapMode;
     remapped_count?: number;
     remap_overflow_count?: number;
-    remap_file?: string | null;
-  } = {};
-  try {
-    const lastLine = stdout.trim().split(/\r?\n/).pop() || '{}';
-    parsedOut = JSON.parse(lastLine) as typeof parsedOut;
-  } catch {
-    // non-fatal; compute from output file directly below
-  }
+  }>({
+    pythonPath: config.pythonPath,
+    workspace,
+    tmpDir: wsPaths.tmpDir,
+    charsetPrefix: 'font-charset',
+    charsetChars,
+    pyArgsAfterScript: (charsetFile) => [
+      resolvedBase,
+      fallbackPath,
+      outAbs,
+      '--charset-file',
+      charsetFile,
+      ...(includeGb2312 ? ['--include-gb2312'] : []),
+      ...(privateFamily ? ['--private-family', privateFamily] : []),
+      ...(remapMode === 'sjis_fullwidth_slots'
+        ? ['--remap-mode', 'sjis_fullwidth_slots', '--remap-out', wsPaths.fontRemapFile]
+        : []),
+    ],
+    actionLabel: '字体补全',
+    failureLabel: '字体补全脚本失败',
+    signal: options.signal,
+    createError: (msg) => new VnDispatchError(msg),
+    handleGlyphLimit: true,
+  });
 
-  if (isSymlinkPath(outAbs) || !fs.existsSync(outAbs) || !fs.statSync(outAbs).isFile()) {
+  if (!safeIsFile(outAbs)) {
     throw new VnDispatchError(`字体补全未生成有效输出文件：${patchedRel}`);
   }
-  if (
-    remapMode === 'sjis_fullwidth_slots' &&
-    (isSymlinkPath(wsPaths.fontRemapFile) ||
-      !fs.existsSync(wsPaths.fontRemapFile) ||
-      !fs.statSync(wsPaths.fontRemapFile).isFile())
-  ) {
+  if (remapMode === 'sjis_fullwidth_slots' && !safeIsFile(wsPaths.fontRemapFile)) {
     throw new VnDispatchError(`字体重映射未生成有效映射文件：${WORKSPACE_FONT_REMAP_REL}`);
   }
 

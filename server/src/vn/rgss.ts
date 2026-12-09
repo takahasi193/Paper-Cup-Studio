@@ -10,11 +10,12 @@
  *   into Paper Cup's standard `scenario` / `ui` tracks
  */
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import type { TextLine, TrackName } from './classify.js';
-import { decodeCp932Bytes, isSymlinkPath, realpathSafe } from './profile.js';
+import { decodeCp932Bytes } from './encoding.js';
+import { atomicWriteFile, isSymlinkPath, readJsonObjectSafe, realpathSafe, safeIsDir, safeIsFile } from './fs-safe.js';
+import { bfsShallowestGameRoots, joinPosixRel } from './project-detect.js';
+import type { TextLine, TrackName } from './types.js';
 
 export const RGSS_MANIFEST = '.rgss-manifest.json';
 export const RGSS_MAGIC_PREFIX = Buffer.from([0x52, 0x47, 0x53, 0x53, 0x41, 0x44, 0x00]); // "RGSSAD\0"
@@ -47,16 +48,7 @@ const RVPACKER_DISPLAY_NAME_MARKER = 'IN-GAME DISPLAYED NAME';
 const SCENARIO_TXT_STEMS = new Set(['maps', 'commonevents', 'troops']);
 const UI_MENU_TXT_STEMS = new Set(['system']);
 const UI_DB_TXT_STEMS = new Set([
-  'actors',
-  'classes',
-  'skills',
-  'items',
-  'weapons',
-  'armors',
-  'enemies',
-  'states',
-  'scripts',
-  'plugins',
+  'actors', 'classes', 'skills', 'items', 'weapons', 'armors', 'enemies', 'states', 'scripts', 'plugins',
 ]);
 
 export interface RgssHeaderInfo {
@@ -206,13 +198,6 @@ function resolveInsideDest(destRoot: string, relPosix: string): string {
   return full;
 }
 
-function atomicWriteBuffer(filePath: string, data: Buffer | string): void {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, filePath);
-}
-
 /**
  * Inspects an RGSS archive header (`RGSSAD\0` + version byte 1/2/3).
  * Distinguishes `.rgssad` (XP) vs `.rgss2a` (VX) by extension when version byte is `1`.
@@ -260,7 +245,7 @@ export function detectRgssArchiveHeader(filePath: string): RgssHeaderInfo | null
  * writing `.rgss-manifest.json` for deterministic repacking.
  */
 export function unpackRgss(archivePath: string, destDir: string): UnpackRgssResult {
-  if (isSymlinkPath(archivePath) || !fs.existsSync(archivePath) || !fs.statSync(archivePath).isFile()) {
+  if (!safeIsFile(archivePath)) {
     throw new Error(`RGSS 封包不存在或不是普通文件：${archivePath}`);
   }
   const header = detectRgssArchiveHeader(archivePath);
@@ -316,7 +301,7 @@ export function unpackRgss(archivePath: string, destDir: string): UnpackRgssResu
       pos += fileSize;
 
       const outAbs = resolveInsideDest(realDest, relPosix);
-      atomicWriteBuffer(outAbs, payload);
+      atomicWriteFile(outAbs, payload);
       entries.push({
         path: relPosix,
         internal_path: internalPath,
@@ -382,7 +367,7 @@ export function unpackRgss(archivePath: string, destDir: string): UnpackRgssResu
     for (const rec of tocRecords) {
       const payload = cryptRgssPayload(raw.subarray(rec.offset, rec.offset + rec.size), rec.entryKey);
       const outAbs = resolveInsideDest(realDest, rec.relPosix);
-      atomicWriteBuffer(outAbs, payload);
+      atomicWriteFile(outAbs, payload);
       entries.push({
         path: rec.relPosix,
         internal_path: rec.internalPath,
@@ -401,7 +386,7 @@ export function unpackRgss(archivePath: string, destDir: string): UnpackRgssResu
     entries,
   };
   const manifestPath = path.join(realDest, RGSS_MANIFEST);
-  atomicWriteBuffer(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
+  atomicWriteFile(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
 
   return {
     archive: path.resolve(archivePath),
@@ -442,19 +427,11 @@ function collectFilesForRgssRepack(sourceDir: string): string[] {
  * into a byte-valid `.rgssad`, `.rgss2a`, or `.rgss3a` archive atomically.
  */
 export function repackRgss(sourceDir: string, destArchive: string): RepackRgssResult {
-  if (isSymlinkPath(sourceDir) || !fs.existsSync(sourceDir) || !fs.statSync(sourceDir).isDirectory()) {
+  if (!safeIsDir(sourceDir)) {
     throw new Error(`RGSS 重打包源目录不存在：${sourceDir}`);
   }
   const realSrc = realpathSafe(sourceDir);
-  const manifestPath = path.join(realSrc, RGSS_MANIFEST);
-  let manifest: RgssManifestData | null = null;
-  if (!isSymlinkPath(manifestPath) && fs.existsSync(manifestPath) && fs.statSync(manifestPath).isFile()) {
-    try {
-      manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8').replace(/^\uFEFF/, '')) as RgssManifestData;
-    } catch {
-      manifest = null;
-    }
-  }
+  const manifest = readJsonObjectSafe<RgssManifestData>(path.join(realSrc, RGSS_MANIFEST));
 
   if (manifest?.source && realpathSafe(manifest.source) === realpathSafe(destArchive)) {
     throw new Error('拒绝覆盖原 RGSS 封包');
@@ -604,7 +581,7 @@ export function repackRgss(sourceDir: string, destArchive: string): RepackRgssRe
     }
   }
 
-  atomicWriteBuffer(destArchive, Buffer.concat(chunks));
+  atomicWriteFile(destArchive, Buffer.concat(chunks));
   return {
     sourceDir: realSrc,
     destArchive: path.resolve(destArchive),
@@ -616,21 +593,9 @@ export function repackRgss(sourceDir: string, destArchive: string): RepackRgssRe
 }
 
 function readGameIni(gameIniPath: string): { title: string; library: string | null; scripts: string | null } {
-  if (isSymlinkPath(gameIniPath) || !fs.existsSync(gameIniPath)) {
-    return { title: '', library: null, scripts: null };
-  }
+  if (!safeIsFile(gameIniPath)) return { title: '', library: null, scripts: null };
   try {
-    const rawBuf = fs.readFileSync(gameIniPath);
-    let text: string;
-    try {
-      text = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
-    } catch {
-      try {
-        text = decodeCp932Bytes(rawBuf);
-      } catch {
-        text = rawBuf.toString('utf8');
-      }
-    }
+    const text = decodeRgssEntryPath(fs.readFileSync(gameIniPath));
     let title = '';
     let library: string | null = null;
     let scripts: string | null = null;
@@ -653,9 +618,8 @@ function readGameIni(gameIniPath: string): { title: string; library: string | nu
 
 function listRgssFonts(root: string): string[] {
   const fontsDir = path.join(root, 'Fonts');
-  if (isSymlinkPath(fontsDir) || !fs.existsSync(fontsDir)) return [];
+  if (!safeIsDir(fontsDir)) return [];
   try {
-    if (!fs.statSync(fontsDir).isDirectory()) return [];
     return fs
       .readdirSync(fontsDir, { withFileTypes: true })
       .filter((e) => e.isFile() && /\.(?:ttf|otf|ttc)$/i.test(e.name))
@@ -667,10 +631,7 @@ function listRgssFonts(root: string): string[] {
 }
 
 function resolveRgssExe(root: string): string | null {
-  const gameExe = path.join(root, 'Game.exe');
-  if (!isSymlinkPath(gameExe) && fs.existsSync(gameExe) && fs.statSync(gameExe).isFile()) {
-    return 'Game.exe';
-  }
+  if (safeIsFile(path.join(root, 'Game.exe'))) return 'Game.exe';
   try {
     const exes = fs
       .readdirSync(root, { withFileTypes: true })
@@ -683,71 +644,14 @@ function resolveRgssExe(root: string): string | null {
   }
 }
 
-const MAX_RGSS_BFS_DEPTH = 3;
-const MAX_RGSS_BFS_DIRS = 512;
-const RGSS_BFS_SKIP_DIRS = new Set([
-  '.papercup',
-  '.git',
-  '.hg',
-  '.svn',
-  'node_modules',
-  '__pycache__',
-  '__macosx',
-  'backup',
-  'backups',
-  '.papercup_backup',
-  'papercup_backup',
-  'patch',
-  'release',
-  'unpacked',
-  'build',
-  'work',
-  'results',
-  'tmp',
-  '_distill',
-]);
-
-function joinRgssPosixRel(prefix: string, rel: string): string {
-  const cleanPrefix = prefix.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  const cleanRel = rel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
-  if (!cleanPrefix || cleanPrefix === '.') {
-    return cleanRel || '.';
-  }
-  if (!cleanRel || cleanRel === '.') {
-    return cleanPrefix;
-  }
-  return `${cleanPrefix}/${cleanRel}`;
-}
-
-function listRgssBfsChildDirs(workspaceRoot: string, relDir: string): string[] {
-  const absDir = relDir === '.' ? workspaceRoot : path.join(workspaceRoot, ...relDir.split('/'));
-  if (isSymlinkPath(absDir) || !fs.existsSync(absDir)) return [];
-  try {
-    if (!fs.statSync(absDir).isDirectory()) return [];
-    const ents = fs.readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    const out: string[] = [];
-    for (const ent of ents) {
-      if (!ent.isDirectory()) continue;
-      if (ent.name.startsWith('.')) continue;
-      if (RGSS_BFS_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
-      const childAbs = path.join(absDir, ent.name);
-      if (isSymlinkPath(childAbs)) continue;
-      out.push(joinRgssPosixRel(relDir, ent.name));
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
 function detectRgssProjectAtDir(workspaceRoot: string, gameRootRel: string): RgssProjectDetection | null {
   const dirAbs = gameRootRel === '.' ? workspaceRoot : path.join(workspaceRoot, ...gameRootRel.split('/'));
-  if (isSymlinkPath(dirAbs) || !fs.existsSync(dirAbs) || !fs.statSync(dirAbs).isDirectory()) return null;
+  if (!safeIsDir(dirAbs)) return null;
 
   const ini = readGameIni(path.join(dirAbs, 'Game.ini'));
-  const fonts = listRgssFonts(dirAbs).map((f) => joinRgssPosixRel(gameRootRel, f));
+  const fonts = listRgssFonts(dirAbs).map((f) => joinPosixRel(gameRootRel, f));
   const localExe = resolveRgssExe(dirAbs);
-  const defaultExe = localExe ? joinRgssPosixRel(gameRootRel, localExe) : null;
+  const defaultExe = localExe ? joinPosixRel(gameRootRel, localExe) : null;
 
   // 1) Packed archive in dirAbs (.rgss3a / .rgss2a / .rgssad)
   try {
@@ -769,7 +673,7 @@ function detectRgssProjectAtDir(workspaceRoot: string, gameRootRel: string): Rgs
         rgssVersion,
         layout: 'archive',
         gameRootRel,
-        archiveRel: joinRgssPosixRel(gameRootRel, ent.name),
+        archiveRel: joinPosixRel(gameRootRel, ent.name),
         dataDirRel: null,
         systemDataRel: null,
         hasScriptsData: true,
@@ -797,10 +701,10 @@ function detectRgssProjectAtDir(workspaceRoot: string, gameRootRel: string): Rgs
   ];
 
   const dataDirAbs = path.join(dirAbs, 'Data');
-  if (!isSymlinkPath(dataDirAbs) && fs.existsSync(dataDirAbs) && fs.statSync(dataDirAbs).isDirectory()) {
+  if (safeIsDir(dataDirAbs)) {
     for (const spec of looseSpecs) {
       const sysAbs = path.join(dataDirAbs, `System${spec.ext}`);
-      if (isSymlinkPath(sysAbs) || !fs.existsSync(sysAbs) || !fs.statSync(sysAbs).isFile()) continue;
+      if (!safeIsFile(sysAbs)) continue;
       // Verify Ruby Marshal v4.8 signature (0x04 0x08) to avoid false positives
       let isMarshal = false;
       try {
@@ -817,8 +721,6 @@ function detectRgssProjectAtDir(workspaceRoot: string, gameRootRel: string): Rgs
         isMarshal = false;
       }
       if (!isMarshal) continue;
-      const scriptsAbs = path.join(dataDirAbs, `Scripts${spec.ext}`);
-      const hasScriptsData = !isSymlinkPath(scriptsAbs) && fs.existsSync(scriptsAbs) && fs.statSync(scriptsAbs).isFile();
       return {
         engine: spec.engine,
         displayName: spec.displayName,
@@ -826,9 +728,9 @@ function detectRgssProjectAtDir(workspaceRoot: string, gameRootRel: string): Rgs
         layout: 'loose',
         gameRootRel,
         archiveRel: null,
-        dataDirRel: joinRgssPosixRel(gameRootRel, 'Data'),
-        systemDataRel: joinRgssPosixRel(gameRootRel, `Data/System${spec.ext}`),
-        hasScriptsData,
+        dataDirRel: joinPosixRel(gameRootRel, 'Data'),
+        systemDataRel: joinPosixRel(gameRootRel, `Data/System${spec.ext}`),
+        hasScriptsData: safeIsFile(path.join(dataDirAbs, `Scripts${spec.ext}`)),
         gameTitle: ini.title,
         libraryDll: ini.library,
         defaultExe,
@@ -848,36 +750,9 @@ function detectRgssProjectAtDir(workspaceRoot: string, gameRootRel: string): Rgs
  */
 export function detectRgssProject(gameDir: string): RgssProjectDetection | null {
   const root = realpathSafe(gameDir);
-  if (isSymlinkPath(root) || !fs.existsSync(root) || !fs.statSync(root).isDirectory()) return null;
-
-  let currentLevel: string[] = ['.'];
-  let visitedDirs = 0;
-
-  for (let depth = 0; depth <= MAX_RGSS_BFS_DEPTH && currentLevel.length > 0; depth++) {
-    const matches: RgssProjectDetection[] = [];
-    const nextLevel: string[] = [];
-
-    for (const relDir of currentLevel) {
-      if (visitedDirs >= MAX_RGSS_BFS_DIRS) break;
-      visitedDirs += 1;
-      const hit = detectRgssProjectAtDir(root, relDir);
-      if (hit) {
-        matches.push(hit);
-      } else if (depth < MAX_RGSS_BFS_DEPTH) {
-        nextLevel.push(...listRgssBfsChildDirs(root, relDir));
-      }
-    }
-
-    if (matches.length === 1) {
-      return matches[0];
-    }
-    if (matches.length > 1) {
-      throw new RgssAmbiguousRootError(matches.map((m) => m.gameRootRel));
-    }
-    currentLevel = nextLevel;
-  }
-
-  return null;
+  const matches = bfsShallowestGameRoots(root, (relDir) => detectRgssProjectAtDir(root, relDir));
+  if (matches.length > 1) throw new RgssAmbiguousRootError(matches.map((m) => m.gameRootRel));
+  return matches[0] ?? null;
 }
 
 function basenameStemLower(relPath: string): string {
@@ -1027,7 +902,7 @@ export function stageTranslatedRvpackerTxtDir(
   translatedById: ReadonlyMap<string, string>
 ): { filesWritten: number; appliedRows: number } {
   const srcRoot = realpathSafe(sourceTxtDir);
-  if (isSymlinkPath(srcRoot) || !fs.existsSync(srcRoot) || !fs.statSync(srcRoot).isDirectory()) {
+  if (!safeIsDir(srcRoot)) {
     throw new Error(`rvpacker_txt 源目录不存在：${sourceTxtDir}`);
   }
   if (isSymlinkPath(outTxtDir)) {
@@ -1071,11 +946,11 @@ export function stageTranslatedRvpackerTxtDir(
               break;
             }
           }
-          atomicWriteBuffer(dst, res.text);
+          atomicWriteFile(dst, res.text);
           appliedRows += res.appliedCount;
           filesWritten += 1;
         } else {
-          atomicWriteBuffer(dst, fs.readFileSync(full));
+          atomicWriteFile(dst, fs.readFileSync(full));
           filesWritten += 1;
         }
       }

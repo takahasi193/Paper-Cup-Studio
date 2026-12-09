@@ -725,9 +725,6 @@ class KifArchive:
             return self.blowfish.decipher_bytes_le(data)
         return data
 
-    def has_entry(self, name: str) -> bool:
-        return name.lower() in self._by_lower
-
 
 def write_kif_archive(
     out_path: str,

@@ -18,9 +18,16 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Set, Tuple
+
+sys.dont_write_bytecode = True
+
+_ADAPTER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
 
 import cst_codec
 import fes_codec
@@ -194,6 +201,230 @@ def _collect_staged_ui_pngs(
     return by_stem
 
 
+def _normalize_rel_path(raw: str) -> str:
+    norm = str(raw or "").replace("\\", "/").strip()
+    if not norm or "\x00" in norm or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        raise ValueError(f"Unsafe relative path: {raw!r}")
+    parts = [p for p in norm.split("/") if p and p != "."]
+    if not parts or any(p == ".." for p in parts):
+        raise ValueError(f"Path traversal not allowed: {raw!r}")
+    return "/".join(parts)
+
+
+def _prepend_rel_prefix(rel_path: str, prefix: str) -> str:
+    norm = _normalize_rel_path(rel_path)
+    pref = prefix.replace("\\", "/").strip("/")
+    if not pref:
+        return norm
+    if norm.lower() == pref.lower() or norm.lower().startswith(pref.lower() + "/"):
+        return norm
+    return f"{pref}/{norm}"
+
+
+def _strip_rel_prefix(rel_path: str, prefix: str) -> str:
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    pref = prefix.replace("\\", "/").strip("/")
+    if not pref:
+        return norm
+    if norm.lower().startswith(pref.lower() + "/"):
+        return norm[len(pref) + 1 :]
+    return norm
+
+
+def _collect_patched_fonts(
+    workspace_dir: Optional[str],
+    game_dir: str,
+    engine_root: str,
+    engine_root_rel: str,
+    game_root_rel: str,
+    archive_font_entries: Dict[str, Tuple[str, str]],
+    bare_font_entries: Dict[str, List[Tuple[str, str]]],
+) -> Tuple[Dict[str, Dict[str, bytes]], List[Tuple[str, str, bool]], List[str]]:
+    """Collect workspace patched fonts and route archive-resident fonts into owning KIF `.int` archives.
+
+    Returns `(archive_font_updates[stem_low][entry_name] = bytes, loose_font_specs[(install_rel, src_abs, requires_proxy_load)], merged_rels)`.
+    - Fonts with `requires_proxy_load=True` always stay loose (for Win32 proxy `AddFontResourceExW`).
+    - Fonts that already exist loose on disk stay loose (loose-over-KIF precedence).
+    - Fonts whose target path matches a KIF archive entry are packed into that owning `.int` archive.
+    """
+    if not workspace_dir:
+        return {}, [], []
+    fonts_dir = os.path.join(workspace_dir, ".papercup", "data", "vn", "fonts")
+    manifest_path = os.path.join(fonts_dir, "manifest.json")
+    safe_manifest = _is_safe_file_inside(manifest_path, workspace_dir)
+    if not safe_manifest:
+        return {}, [], []
+    try:
+        data = json.loads(open(safe_manifest, "r", encoding="utf-8-sig").read())
+    except (OSError, ValueError):
+        return {}, [], []
+    entries = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return {}, [], []
+
+    archive_updates: Dict[str, Dict[str, bytes]] = {}
+    loose_specs: List[Tuple[str, str, bool]] = []
+    seen_targets: Set[str] = set()
+    merged_rels: List[str] = []
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        install_rel_raw = str(entry.get("install_rel", "")).strip()
+        patched_rel_raw = str(entry.get("patched_rel", "")).strip()
+        if not install_rel_raw or not patched_rel_raw:
+            continue
+        try:
+            raw_install_rel = _normalize_rel_path(install_rel_raw)
+            patched_rel = _normalize_rel_path(patched_rel_raw)
+        except ValueError:
+            continue
+
+        engine_local_rel = _strip_rel_prefix(_strip_rel_prefix(raw_install_rel, game_root_rel), engine_root_rel)
+        install_rel = _strip_rel_prefix(raw_install_rel, game_root_rel)
+        if engine_root_rel and not os.path.isfile(os.path.join(game_dir, *install_rel.split("/"))):
+            install_rel = _prepend_rel_prefix(engine_local_rel, engine_root_rel)
+
+        arc_match = archive_font_entries.get(engine_local_rel.lower())
+        if arc_match is None and "/" not in engine_local_rel:
+            cands = bare_font_entries.get(engine_local_rel.lower(), [])
+            if len(cands) == 1:
+                arc_match = cands[0]
+
+        mode = str(entry.get("mode", "")).strip().lower()
+        if mode == "subset":
+            targets_existing = (
+                os.path.isfile(os.path.join(game_dir, *install_rel.split("/")))
+                or os.path.isfile(os.path.join(engine_root, *engine_local_rel.split("/")))
+                or (arc_match is not None)
+            )
+            if not targets_existing:
+                continue
+
+        dedupe_key = install_rel.lower()
+        if dedupe_key in seen_targets:
+            continue
+        src_font = _is_safe_file_inside(os.path.join(fonts_dir, *patched_rel.split("/")), fonts_dir)
+        if src_font is None:
+            continue
+
+        requires_proxy_load = bool(entry.get("requires_proxy_load"))
+        loose_disk_target = os.path.join(engine_root, *engine_local_rel.split("/"))
+        exists_loose_on_disk = not os.path.islink(loose_disk_target) and os.path.isfile(loose_disk_target)
+
+        if not requires_proxy_load and not exists_loose_on_disk and arc_match is not None:
+            stem_low, ent_name = arc_match
+            archive_updates.setdefault(stem_low, {})[ent_name] = open(src_font, "rb").read()
+        else:
+            loose_specs.append((install_rel, src_font, requires_proxy_load))
+
+        seen_targets.add(dedupe_key)
+        merged_rels.append(install_rel)
+        if raw_install_rel.lower() != install_rel.lower():
+            merged_rels.append(raw_install_rel)
+
+    return archive_updates, loose_specs, sorted(set(merged_rels))
+
+
+def _emit_loose_patched_fonts(
+    game_dir: str,
+    out_patch_dir: str,
+    artifacts: List[Dict[str, object]],
+    changed_files: List[str],
+    loose_font_specs: List[Tuple[str, str, bool]],
+) -> int:
+    seen_installs = {str(a.get("install_rel", "")).lower() for a in artifacts}
+    emitted = 0
+    for install_rel, src_font, requires_proxy_load in loose_font_specs:
+        if install_rel.lower() in seen_installs:
+            continue
+        patch_rel = f"files/{install_rel}"
+        dst_font = os.path.join(out_patch_dir, *patch_rel.split("/"))
+        os.makedirs(os.path.dirname(dst_font), exist_ok=True)
+        shutil.copy2(src_font, dst_font)
+        disk_target = os.path.join(game_dir, *install_rel.split("/"))
+        action = (
+            "replace"
+            if (not requires_proxy_load and not os.path.islink(disk_target) and os.path.isfile(disk_target))
+            else "add"
+        )
+        font_bytes = open(dst_font, "rb").read()
+        artifacts.append(
+            {
+                "kind": "font",
+                "patch_rel": patch_rel,
+                "install_rel": install_rel,
+                "action": action,
+                "sha256": _sha256_bytes(font_bytes),
+                "bytes": len(font_bytes),
+            }
+        )
+        changed_files.append(install_rel)
+        seen_installs.add(install_rel.lower())
+        emitted += 1
+    return emitted
+
+
+def _collect_scene_jump_overlay(
+    game_dir: str,
+    engine_root: str,
+) -> Tuple[List[Tuple[str, Optional[str], str, bytes]], int]:
+    """Collect smoke-only CatSystem2 `.cst`/`.fes` overrides from PAPERCUP_SCENE_JUMP_OVERLAY_DIR.
+
+    Never auto-discovers workspace directories; only active when the env var is explicitly set.
+    Returns `(archive_candidates[(raw_rel, stem_hint, entry_name, data)], total_overlay_files)`.
+    Non-archive files (e.g. save files) are counted in `total_overlay_files` so they remain
+    unconsumed for loose sandbox overlay.
+    """
+    raw_dir = (os.environ.get("PAPERCUP_SCENE_JUMP_OVERLAY_DIR") or "").strip()
+    if not raw_dir or os.path.islink(raw_dir) or not os.path.isdir(raw_dir):
+        return [], 0
+
+    real_root = os.path.realpath(raw_dir)
+    engine_root_rel = ""
+    try:
+        rel_eng = os.path.relpath(engine_root, game_dir).replace("\\", "/")
+        if rel_eng and rel_eng != "." and not rel_eng.startswith(".."):
+            engine_root_rel = rel_eng
+    except ValueError:
+        engine_root_rel = ""
+    game_root_rel = (os.environ.get("PAPERCUP_GAME_ROOT_REL") or "").replace("\\", "/").strip("/")
+
+    items: List[Tuple[str, Optional[str], str, bytes]] = []
+    total_files = 0
+
+    for dirpath, dirnames, filenames in os.walk(real_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".") and d != "__pycache__" and not os.path.islink(os.path.join(dirpath, d))
+        )
+        for fname in sorted(filenames, key=lambda s: s.lower()):
+            if fname.startswith("."):
+                continue
+            fpath = os.path.join(dirpath, fname)
+            safe_p = _is_safe_file_inside(fpath, real_root)
+            if not safe_p:
+                continue
+            total_files += 1
+            raw_rel = os.path.relpath(safe_p, real_root).replace("\\", "/")
+            local_rel = _strip_rel_prefix(_strip_rel_prefix(raw_rel, game_root_rel), engine_root_rel)
+            if not local_rel.lower().endswith((".cst", ".fes")):
+                continue
+            parts = [p for p in local_rel.split("/") if p]
+            if len(parts) == 2:
+                stem_hint: Optional[str] = parts[0].lower()
+                entry_name = parts[1]
+            elif len(parts) == 1:
+                stem_hint = None
+                entry_name = parts[0]
+            else:
+                continue
+            items.append((raw_rel, stem_hint, entry_name, open(safe_p, "rb").read()))
+
+    return items, total_files
+
+
 def _load_char_remap() -> Optional[Dict[str, str]]:
     remap_path = (os.environ.get("PAPERCUP_CHAR_REMAP_PATH") or "").strip()
     if not remap_path or not os.path.isfile(remap_path):
@@ -356,8 +587,61 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
 
     by_id, name_map = _load_translations(translated_jsonl)
     staged_ui_by_stem = _collect_staged_ui_pngs(game_dir)
-    if not by_id and not name_map and not staged_ui_by_stem:
-        raise ValueError("No translated rows found in translated JSONL")
+    engine_root, vcode, exe_rel = kif_codec.find_game_engine_root_and_vcode(game_dir)
+    scene_jump_items, total_scene_jump_files = _collect_scene_jump_overlay(game_dir, engine_root)
+
+    engine_root_rel = ""
+    try:
+        rel_eng = os.path.relpath(engine_root, game_dir).replace("\\", "/")
+        if rel_eng and rel_eng != "." and not rel_eng.startswith(".."):
+            engine_root_rel = rel_eng
+    except ValueError:
+        engine_root_rel = ""
+
+    ws_env = (os.environ.get("PAPERCUP_WORKSPACE") or "").strip()
+    workspace_dir = os.path.abspath(ws_env) if ws_env else None
+    game_root_rel = (os.environ.get("PAPERCUP_GAME_ROOT_REL") or "").replace("\\", "/").strip("/")
+
+    # Pre-scan non-audio/video KIF TOCs for archive-resident font entries (zero payload reads)
+    scanned_archives: List[Tuple[str, str, kif_codec.KifArchive]] = []
+    archive_font_entries: Dict[str, Tuple[str, str]] = {}
+    bare_font_entries: Dict[str, List[Tuple[str, str]]] = {}
+    if os.path.isdir(engine_root):
+        for fname in sorted(os.listdir(engine_root), key=lambda s: s.lower()):
+            if not fname.lower().endswith(".int"):
+                continue
+            stem = os.path.splitext(fname)[0].lower()
+            is_audio_video = bool(_AUDIO_VIDEO_ARCHIVE_RE.match(stem))
+            is_image_archive = bool(_IMAGE_ARCHIVE_RE.match(stem))
+            if is_audio_video:
+                continue
+            if is_image_archive and not staged_ui_by_stem:
+                continue
+            arc_abs = os.path.join(engine_root, fname)
+            if not os.path.isfile(arc_abs):
+                continue
+            try:
+                arc = kif_codec.KifArchive(arc_abs, vcode=vcode)
+            except Exception:
+                continue
+            scanned_archives.append((stem, arc_abs, arc))
+            for ent in arc.entries:
+                if ent.name.lower().endswith((".ttf", ".otf", ".ttc")):
+                    full_key = f"{stem}/{ent.name}".lower()
+                    archive_font_entries[full_key] = (stem, ent.name)
+                    bare_font_entries.setdefault(ent.name.lower(), []).append((stem, ent.name))
+
+    archive_font_updates, loose_font_specs, merged_font_rels = _collect_patched_fonts(
+        workspace_dir,
+        game_dir,
+        engine_root,
+        engine_root_rel,
+        game_root_rel,
+        archive_font_entries,
+        bare_font_entries,
+    )
+    if not by_id and not name_map and not staged_ui_by_stem and not scene_jump_items and not merged_font_rels:
+        raise ValueError("No translated rows, staged UI assets, or patched fonts found")
 
     char_remap = _load_char_remap()
     explicit_enc = (os.environ.get("PAPERCUP_TARGET_ENCODING") or "").strip().lower()
@@ -371,12 +655,13 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
         target_encoding = "gb18030"
         use_path_a = True
 
-    engine_root, vcode, exe_rel = kif_codec.find_game_engine_root_and_vcode(game_dir)
     artifacts: List[Dict[str, object]] = []
     changed_files: List[str] = []
     total_changed_slots = 0
     total_merged_ui_hg3 = 0
+    total_archive_fonts = 0
     merged_ui_install_rels: Set[str] = set()
+    consumed_scene_jump_rels: Set[str] = set()
 
     def emit_artifact(install_rel: str, data: bytes, kind: str, action: str) -> None:
         install_rel = install_rel.replace("\\", "/").lstrip("/")
@@ -397,146 +682,156 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
         )
         changed_files.append(install_rel)
 
-    # 1. Patch KIF (.int) archives: scripts (.cst / .fes) AND staged localized UI images (.png -> .hg3 -> *.int)
-    if os.path.isdir(engine_root):
-        for fname in sorted(os.listdir(engine_root), key=lambda s: s.lower()):
-            if not fname.lower().endswith(".int"):
-                continue
-            stem = os.path.splitext(fname)[0].lower()
-            is_audio_video = bool(_AUDIO_VIDEO_ARCHIVE_RE.match(stem))
-            is_image_archive = bool(_IMAGE_ARCHIVE_RE.match(stem))
-            is_script_candidate = not is_audio_video and not is_image_archive
-            # Never scan pure audio/video archives
-            if is_audio_video:
-                continue
-            # Skip image archives completely when no staged UI PNGs exist (fast path)
-            if is_image_archive and not staged_ui_by_stem:
-                continue
-            arc_abs = os.path.join(engine_root, fname)
-            if not os.path.isfile(arc_abs):
+    # 1. Patch KIF (.int) archives: scripts (.cst / .fes), staged UI (.png -> .hg3), archive fonts, and smoke scene-jump
+    for stem, arc_abs, arc in scanned_archives:
+        is_image_archive = bool(_IMAGE_ARCHIVE_RE.match(stem))
+        is_script_candidate = not is_image_archive
+
+        has_cst = is_script_candidate and any(e.name.lower().endswith(".cst") for e in arc.entries)
+        has_fes = is_script_candidate and any(e.name.lower().endswith(".fes") for e in arc.entries)
+        entry_name_by_lower = {e.name.lower(): e.name for e in arc.entries}
+        matching_sj_items: List[Tuple[str, str, bytes]] = []
+        if is_script_candidate and scene_jump_items:
+            for raw_rel, stem_hint, entry_name, sj_bytes in scene_jump_items:
+                if raw_rel in consumed_scene_jump_rels:
+                    continue
+                ent_low = entry_name.lower()
+                if stem_hint is not None:
+                    if stem_hint == stem:
+                        matching_sj_items.append((raw_rel, entry_name_by_lower.get(ent_low, entry_name), sj_bytes))
+                elif ent_low in entry_name_by_lower:
+                    matching_sj_items.append((raw_rel, entry_name_by_lower[ent_low], sj_bytes))
+        matching_hg3_entries = (
+            [
+                e
+                for e in arc.entries
+                if e.name.lower().endswith(".hg3")
+                and os.path.splitext(e.name)[0].lower() in staged_ui_by_stem
+            ]
+            if staged_ui_by_stem
+            else []
+        )
+        matching_font_map = archive_font_updates.get(stem, {})
+        if not has_cst and not has_fes and not matching_hg3_entries and not matching_sj_items and not matching_font_map:
+            continue
+
+        arc_replacements: Dict[str, bytes] = {}
+        arc_changed_slots = 0
+        arc_changed_hg3 = 0
+        arc_changed_sj = 0
+        arc_changed_fonts = 0
+
+        # Pass 1a: apply script translations (.cst / .fes)
+        if (has_cst or has_fes) and (by_id or name_map):
+            for ent in arc.entries:
+                low = ent.name.lower()
+                if low.endswith(".cst"):
+                    raw = arc.read_entry(ent)
+                    file_rel = f"{stem}/{ent.name}"
+                    try:
+                        patched_raw, chg = cst_codec.patch_cst_bytes(
+                            file_rel,
+                            raw,
+                            by_id,
+                            name_map,
+                            source_encoding="cp932",
+                            target_encoding=target_encoding,
+                            char_remap=char_remap,
+                            reencode_untouched=use_path_a,
+                        )
+                        if chg > 0:
+                            arc_changed_slots += chg
+                        if patched_raw != raw:
+                            arc_replacements[ent.name] = patched_raw
+                    except Exception:
+                        pass
+                elif low.endswith(".fes"):
+                    raw = arc.read_entry(ent)
+                    file_rel = f"{stem}/{ent.name}"
+                    try:
+                        patched_raw, chg = fes_codec.patch_fes_bytes(
+                            file_rel,
+                            raw,
+                            by_id,
+                            target_encoding=target_encoding,
+                        )
+                        if chg > 0:
+                            arc_changed_slots += chg
+                        if patched_raw != raw:
+                            arc_replacements[ent.name] = patched_raw
+                    except Exception:
+                        pass
+
+        # Pass 1b: auto-merge staged localized UI PNG frames into matching .hg3 entries
+        for ent in matching_hg3_entries:
+            hg3_stem_low = os.path.splitext(ent.name)[0].lower()
+            staged_frames = staged_ui_by_stem.get(hg3_stem_low)
+            if not staged_frames:
                 continue
             try:
-                arc = kif_codec.KifArchive(arc_abs, vcode=vcode)
+                orig_hg3 = arc.read_entry(ent)
+                _ver, frames = hg3_codec.parse_hg3_frames(orig_hg3)
             except Exception:
                 continue
-
-            has_cst = is_script_candidate and any(e.name.lower().endswith(".cst") for e in arc.entries)
-            has_fes = is_script_candidate and any(e.name.lower().endswith(".fes") for e in arc.entries)
-            matching_hg3_entries = (
-                [
-                    e
-                    for e in arc.entries
-                    if e.name.lower().endswith(".hg3")
-                    and os.path.splitext(e.name)[0].lower() in staged_ui_by_stem
-                ]
-                if staged_ui_by_stem
-                else []
-            )
-            if not has_cst and not has_fes and not matching_hg3_entries:
-                continue
-
-            arc_replacements: Dict[str, bytes] = {}
-            arc_changed_slots = 0
-            arc_changed_hg3 = 0
-
-            # Pass 1a: apply script translations (.cst / .fes)
-            if (has_cst or has_fes) and (by_id or name_map):
-                for ent in arc.entries:
-                    low = ent.name.lower()
-                    if low.endswith(".cst"):
-                        raw = arc.read_entry(ent)
-                        file_rel = f"{stem}/{ent.name}"
-                        try:
-                            patched_raw, chg = cst_codec.patch_cst_bytes(
-                                file_rel,
-                                raw,
-                                by_id,
-                                name_map,
-                                source_encoding="cp932",
-                                target_encoding=target_encoding,
-                                char_remap=char_remap,
-                                reencode_untouched=use_path_a,
-                            )
-                            if chg > 0:
-                                arc_changed_slots += chg
-                            if patched_raw != raw:
-                                arc_replacements[ent.name] = patched_raw
-                        except Exception:
-                            pass
-                    elif low.endswith(".fes"):
-                        raw = arc.read_entry(ent)
-                        file_rel = f"{stem}/{ent.name}"
-                        try:
-                            patched_raw, chg = fes_codec.patch_fes_bytes(
-                                file_rel,
-                                raw,
-                                by_id,
-                                target_encoding=target_encoding,
-                            )
-                            if chg > 0:
-                                arc_changed_slots += chg
-                            if patched_raw != raw:
-                                arc_replacements[ent.name] = patched_raw
-                        except Exception:
-                            pass
-
-            # Pass 1b: auto-merge staged localized UI PNG frames into matching .hg3 entries
-            for ent in matching_hg3_entries:
-                hg3_stem_low = os.path.splitext(ent.name)[0].lower()
-                staged_frames = staged_ui_by_stem.get(hg3_stem_low)
-                if not staged_frames:
+            frame_count = len(frames)
+            frame_replacements: Dict[int, Tuple[int, int, bytes]] = {}
+            consumed_rels: Set[str] = set()
+            for f_idx, (png_abs, rels, _is_explicit) in sorted(staged_frames.items()):
+                if f_idx < 0 or f_idx >= frame_count:
                     continue
                 try:
-                    orig_hg3 = arc.read_entry(ent)
-                    _ver, frames = hg3_codec.parse_hg3_frames(orig_hg3)
+                    w, h, rgba = hg3_codec.decode_rgba_png(open(png_abs, "rb").read())
                 except Exception:
                     continue
-                frame_count = len(frames)
-                frame_replacements: Dict[int, Tuple[int, int, bytes]] = {}
-                consumed_rels: Set[str] = set()
-                for f_idx, (png_abs, rels, _is_explicit) in sorted(staged_frames.items()):
-                    if f_idx < 0 or f_idx >= frame_count:
-                        continue
-                    try:
-                        w, h, rgba = hg3_codec.decode_rgba_png(open(png_abs, "rb").read())
-                    except Exception:
-                        continue
-                    frame_replacements[f_idx] = (w, h, rgba)
-                    consumed_rels.update(rels)
-                if not frame_replacements:
-                    continue
-                rebuilt_hg3 = hg3_codec.rebuild_hg3_bytes(orig_hg3, frame_replacements)
-                arc_replacements[ent.name] = rebuilt_hg3
-                arc_changed_hg3 += 1
-                merged_ui_install_rels.update(consumed_rels)
-
-            if arc_changed_slots <= 0 and arc_changed_hg3 <= 0:
+                frame_replacements[f_idx] = (w, h, rgba)
+                consumed_rels.update(rels)
+            if not frame_replacements:
                 continue
+            rebuilt_hg3 = hg3_codec.rebuild_hg3_bytes(orig_hg3, frame_replacements)
+            arc_replacements[ent.name] = rebuilt_hg3
+            arc_changed_hg3 += 1
+            merged_ui_install_rels.update(consumed_rels)
 
-            total_changed_slots += arc_changed_slots
-            total_merged_ui_hg3 += arc_changed_hg3
-            install_rel = os.path.relpath(arc_abs, game_dir).replace("\\", "/")
-            patch_rel = f"files/{install_rel}"
-            dst_abs = os.path.join(out_patch_dir, *patch_rel.split("/"))
-            # Fast stream raw-copy repack (copies untouched encrypted entries verbatim without decrypt/re-encrypt)
-            out_size, out_sha256 = kif_codec.repack_kif_archive(
-                arc,
-                dst_abs,
-                arc_replacements,
-                vcode=vcode,
-            )
-            artifacts.append(
-                {
-                    "kind": "replace_archive",
-                    "patch_rel": patch_rel,
-                    "install_rel": install_rel,
-                    "action": "replace",
-                    "sha256": out_sha256,
-                    "bytes": out_size,
-                    "changed_files": len(arc_replacements),
-                }
-            )
-            changed_files.append(install_rel)
+        # Pass 1c: pack archive-resident patched fonts into owning .int archive
+        for font_ent_name, font_bytes in sorted(matching_font_map.items(), key=lambda kv: kv[0].lower()):
+            arc_replacements[font_ent_name] = font_bytes
+            arc_changed_fonts += 1
+
+        # Pass 1d: pack smoke-only scene-jump .cst/.fes overrides into matching script archive
+        for raw_rel, canon_name, sj_bytes in matching_sj_items:
+            arc_replacements[canon_name] = sj_bytes
+            arc_changed_sj += 1
+            consumed_scene_jump_rels.add(raw_rel)
+
+        if arc_changed_slots <= 0 and arc_changed_hg3 <= 0 and arc_changed_sj <= 0 and arc_changed_fonts <= 0:
+            continue
+
+        total_changed_slots += arc_changed_slots
+        total_merged_ui_hg3 += arc_changed_hg3
+        total_archive_fonts += arc_changed_fonts
+        install_rel = os.path.relpath(arc_abs, game_dir).replace("\\", "/")
+        patch_rel = f"files/{install_rel}"
+        dst_abs = os.path.join(out_patch_dir, *patch_rel.split("/"))
+        # Fast stream raw-copy repack (copies untouched encrypted entries verbatim without decrypt/re-encrypt)
+        out_size, out_sha256 = kif_codec.repack_kif_archive(
+            arc,
+            dst_abs,
+            arc_replacements,
+            vcode=vcode,
+        )
+        artifacts.append(
+            {
+                "kind": "replace_archive",
+                "patch_rel": patch_rel,
+                "install_rel": install_rel,
+                "action": "replace",
+                "sha256": out_sha256,
+                "bytes": out_size,
+                "changed_files": len(arc_replacements),
+                **({"patched_fonts": arc_changed_fonts} if arc_changed_fonts else {}),
+            }
+        )
+        changed_files.append(install_rel)
 
     # 2. Patch loose disk scripts if present
     for subdir, ext in (("scene", ".cst"), ("fes", ".fes")):
@@ -571,13 +866,31 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
                 install_rel = os.path.relpath(fpath, game_dir).replace("\\", "/")
                 emit_artifact(install_rel, patched_raw, "replace_file", "replace")
 
-    if total_changed_slots == 0 and total_merged_ui_hg3 == 0:
-        raise ValueError("No CatSystem2 script or UI HG-3 entries were modified by translated JSONL or staged UI assets")
+    # 2b. Emit remaining loose patched fonts (proxy-loaded, disk-resident, or non-archive paths)
+    loose_fonts_emitted = _emit_loose_patched_fonts(
+        game_dir,
+        out_patch_dir,
+        artifacts,
+        changed_files,
+        loose_font_specs,
+    )
+
+    if (
+        total_changed_slots == 0
+        and total_merged_ui_hg3 == 0
+        and total_archive_fonts == 0
+        and loose_fonts_emitted == 0
+        and not consumed_scene_jump_rels
+    ):
+        raise ValueError("No CatSystem2 script, UI HG-3, or patched font entries were modified")
 
     # 3. Optional config/startup.xml font face update for CJK display
+    env_font_family = (os.environ.get("PAPERCUP_FONT_FAMILY") or "").strip()
+    path_a_font = env_font_family or DEFAULT_ZH_FONT
+    target_xml_font = path_a_font if use_path_a else env_font_family
     startup_xml = os.path.join(engine_root, "config", "startup.xml")
-    if use_path_a and os.path.isfile(startup_xml):
-        patched_xml = _patch_startup_xml_font(open(startup_xml, "rb").read(), DEFAULT_ZH_FONT)
+    if target_xml_font and os.path.isfile(startup_xml):
+        patched_xml = _patch_startup_xml_font(open(startup_xml, "rb").read(), target_xml_font)
         if patched_xml is not None:
             xml_rel = os.path.relpath(startup_xml, game_dir).replace("\\", "/")
             emit_artifact(xml_rel, patched_xml, "replace_file", "replace")
@@ -590,7 +903,7 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
             ini_install_rel = "papercup_patch.ini"
         else:
             ini_install_rel = f"{exe_dir_rel}/papercup_patch.ini"
-        ini_bytes = _build_papercup_patch_ini(54936, 134, DEFAULT_ZH_FONT)
+        ini_bytes = _build_papercup_patch_ini(54936, 134, path_a_font)
         emit_artifact(ini_install_rel, ini_bytes, "hook_config", "add")
 
         exe_arch = "x86"
@@ -614,14 +927,14 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
             "phase": "phase2_proxy_bundled" if proxy_bundled else "phase1_config_ready",
             "codepage": 54936,
             "charset": 134,
-            "font_name": DEFAULT_ZH_FONT,
+            "font_name": path_a_font,
             "force_font_name": True,
             "enable_width_compat": True,
             "config_file": ini_install_rel,
             "target_exe": exe_rel,
             "target_arch": exe_arch,
             **({"proxy_dll": "version.dll"} if proxy_bundled else {}),
-            "note": "CatSystem2 Path A: GB18030 script encoding with Win32 proxy codepage=54936 & Microsoft YaHei.",
+            "note": f"CatSystem2 Path A: GB18030 script encoding with Win32 proxy codepage=54936 & {path_a_font}.",
         }
     else:
         hook_meta = {
@@ -651,10 +964,27 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
         manifest["ui_localize_handled"] = True
         manifest["ui_localize_consumed"] = consumed_ui
         manifest["merged_ui_install_rels"] = consumed_ui
+    if merged_font_rels:
+        manifest["fonts_handled"] = True
+        manifest["fonts_consumed"] = merged_font_rels
+    if consumed_scene_jump_rels:
+        consumed_sj = sorted(consumed_scene_jump_rels)
+        manifest["scene_jump_overlay_consumed"] = consumed_sj
+        if total_scene_jump_files > 0 and len(consumed_sj) >= total_scene_jump_files:
+            manifest["scene_jump_overlay_handled"] = True
     manifest_path = os.path.join(out_patch_dir, "patch_manifest.json")
-    with open(manifest_path, "w", encoding="utf-8") as fh:
-        json.dump(manifest, fh, ensure_ascii=False, indent=2)
-        fh.write("\n")
+    tmp_manifest = f"{manifest_path}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_manifest, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_manifest, manifest_path)
+    finally:
+        if os.path.exists(tmp_manifest):
+            try:
+                os.remove(tmp_manifest)
+            except OSError:
+                pass
 
     return {
         "ok": True,
@@ -662,6 +992,9 @@ def build_patch(game_dir: str, translated_jsonl: str, out_patch_dir: str) -> Dic
         "changed_slots": total_changed_slots,
         "merged_ui_hg3": total_merged_ui_hg3,
         "merged_ui_pngs": len(merged_ui_install_rels),
+        "archive_fonts": total_archive_fonts,
+        "loose_fonts": loose_fonts_emitted,
+        "merged_fonts": len(merged_font_rels),
         "artifacts": len(artifacts),
         "manifest_path": manifest_path,
     }

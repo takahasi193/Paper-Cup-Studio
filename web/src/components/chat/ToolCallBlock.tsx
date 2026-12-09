@@ -3,6 +3,7 @@ import { ArrowUpRight, ChevronRight, FileText } from 'lucide-react';
 import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
 import { SubagentTaskSummary } from '@/lib/api.js';
 import { useGsapDetails } from '@/lib/gsap.js';
+import { prefetchSubagentTask } from '@/lib/subagentTaskCache.js';
 import { getToolDisplayLabel } from '@/lib/toolLabels.js';
 import { cn } from '@/lib/utils.js';
 
@@ -23,6 +24,22 @@ interface ToolCallBlockProps {
 
 export type ToolTone = 'running' | 'ok' | 'error' | 'warn';
 
+export const TOOL_TONE_DOT: Record<ToolTone, string> = {
+  running: 'bg-string',
+  ok: 'bg-ok',
+  error: 'bg-danger',
+  warn: 'bg-warn',
+};
+
+const PREVIEW_KEYS = ['command', 'path', 'file', 'pattern', 'query', 'role', 'track', 'batchId', 'message'] as const;
+
+const ACTIVITY_LABELS: Record<string, string> = {
+  running_tool: '执行工具中',
+  aborted: '已中止',
+  unknown: '状态未知',
+  error: '执行失败',
+};
+
 function formatValue(value: unknown): string {
   if (typeof value === 'string') return value;
   try {
@@ -32,34 +49,18 @@ function formatValue(value: unknown): string {
   }
 }
 
-const PREVIEW_KEYS = [
-  'command',
-  'path',
-  'file',
-  'pattern',
-  'query',
-  'role',
-  'track',
-  'batchId',
-  'message',
-] as const;
-
 function previewArgs(args: unknown): string {
   if (!args || typeof args !== 'object') return '';
   const record = args as Record<string, unknown>;
   for (const key of PREVIEW_KEYS) {
     const val = record[key];
-    if (typeof val === 'string' && val.trim()) {
-      return val.replace(/\s+/g, ' ');
-    }
+    if (typeof val === 'string' && val.trim()) return val.replace(/\s+/g, ' ');
   }
   const values = Object.values(record);
   const firstString = values.find((v): v is string => typeof v === 'string' && v.trim() !== '');
-  if (firstString) return firstString.replace(/\s+/g, ' ');
-  return values.length > 0 ? JSON.stringify(args) : '';
+  return firstString ? firstString.replace(/\s+/g, ' ') : values.length > 0 ? JSON.stringify(args) : '';
 }
 
-/** IN：命令类参数直接显示原文，其余以 JSON 展示。 */
 function formatInput(args: unknown): string {
   if (args && typeof args === 'object') {
     const record = args as Record<string, unknown>;
@@ -70,21 +71,17 @@ function formatInput(args: unknown): string {
   return formatValue(args);
 }
 
-/** OUT：优先提取 Pi 工具结果中的文本块，否则回退到完整 JSON。 */
 function formatOutput(result: unknown): string {
   if (typeof result === 'string') return result;
   if (result && typeof result === 'object') {
     const content = (result as Record<string, unknown>).content;
     if (Array.isArray(content)) {
       const texts = content
-        .filter(
-          (c): c is { type: string; text: string } =>
-            Boolean(c) && typeof c === 'object' && (c as any).type === 'text' && typeof (c as any).text === 'string'
-        )
+        .filter((c): c is { type: string; text: string } => Boolean(c) && typeof c === 'object' && (c as any).type === 'text' && typeof (c as any).text === 'string')
         .map((c) => c.text);
-      if (texts.length > 0 && texts.some((t) => t.trim() !== '')) return texts.join('\n');
+      if (texts.some((t) => t.trim() !== '')) return texts.join('\n');
       const images = content.filter(
-        (c): c is { type: string; mimeType?: string; approxBytes?: number; omittedInHistory?: boolean } =>
+        (c): c is { type: string; mimeType?: string; approxBytes?: number } =>
           Boolean(c) && typeof c === 'object' && (c as any).type === 'image'
       );
       if (images.length > 0) {
@@ -106,27 +103,17 @@ function formatOutput(result: unknown): string {
 
 export function formatToolDuration(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return '';
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
-}
-
-function formatTokens(n: number): string {
-  if (!Number.isFinite(n) || n <= 0) return '';
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
-  return `${Math.round(n)}`;
+  return ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
 }
 
 function formatMetricsBadge(metrics: unknown): string {
   if (!metrics || typeof metrics !== 'object') return '';
   const record = metrics as Record<string, unknown>;
   const parts: string[] = [];
-  if (typeof record.durationMs === 'number') {
-    parts.push(formatToolDuration(record.durationMs));
-  }
-  const usage = record.usage as Record<string, unknown> | undefined;
-  const totalTok = usage?.totalTokens;
-  if (typeof totalTok === 'number' && totalTok > 0) {
-    parts.push(`${formatTokens(totalTok)} tok`);
+  if (typeof record.durationMs === 'number') parts.push(formatToolDuration(record.durationMs));
+  const totalTok = (record.usage as Record<string, unknown> | undefined)?.totalTokens;
+  if (typeof totalTok === 'number' && Number.isFinite(totalTok) && totalTok > 0) {
+    parts.push(`${totalTok >= 1000 ? `${(totalTok / 1000).toFixed(1)}k` : Math.round(totalTok)} tok`);
   }
   if (typeof record.stopReason === 'string' && record.stopReason && record.stopReason !== 'stop') {
     parts.push(record.stopReason);
@@ -135,24 +122,11 @@ function formatMetricsBadge(metrics: unknown): string {
 }
 
 function describeSubagentActivity(task: SubagentTaskSummary): string {
-  if (task.activityState === 'running_tool') return '执行工具中';
   if (task.activityState === 'waiting_model') {
-    if (task.isThinking) return '思考中';
-    if (task.lastProgressSummary) return '生成中';
-    return '等待模型';
+    return task.isThinking ? '思考中' : task.lastProgressSummary ? '生成中' : '等待模型';
   }
-  if (task.activityState === 'aborted') return '已中止';
-  if (task.activityState === 'unknown') return '状态未知';
-  if (task.activityState === 'error') return '执行失败';
-  return '已完成';
+  return ACTIVITY_LABELS[task.activityState] ?? '已完成';
 }
-
-export const TOOL_TONE_DOT: Record<ToolTone, string> = {
-  running: 'bg-string',
-  ok: 'bg-ok',
-  error: 'bg-danger',
-  warn: 'bg-warn',
-};
 
 export function ToolCallBlock({
   tool,
@@ -168,14 +142,7 @@ export function ToolCallBlock({
   controlledOpen,
   onOpenChange,
 }: ToolCallBlockProps) {
-  const {
-    detailsRef,
-    bodyRef,
-    chevronRef,
-    handleSummaryClick,
-    handleToggle,
-    isContentMounted,
-  } = useGsapDetails({
+  const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle, isContentMounted } = useGsapDetails({
     controlledOpen,
     onOpenChange,
     lazy: true,
@@ -183,60 +150,39 @@ export function ToolCallBlock({
 
   const isFinished = result !== undefined && result !== null;
   const resultObj = result && typeof result === 'object' ? (result as Record<string, any>) : null;
-  const isInterrupted = Boolean(resultObj?.details?.status === 'interrupted');
-  const isAborted = Boolean(resultObj?.details?.status === 'aborted');
+  const details = resultObj?.details;
+  const isInterrupted = details?.status === 'interrupted';
+  const isAborted = details?.status === 'aborted';
   const hasError = isError || Boolean(resultObj?.isError);
-  const metrics = resultObj?.details?.metrics;
+  const metrics = details?.metrics;
   const metricsBadge = isFinished ? formatMetricsBadge(metrics) : '';
   const durationMs = typeof metrics?.durationMs === 'number' ? (metrics.durationMs as number) : undefined;
   const preview = previewArgs(args);
   const hasArgs = Boolean(args && typeof args === 'object' && Object.keys(args as object).length > 0);
-  const displayLabel = getToolDisplayLabel(tool, args);
-  const savedOutputPath =
-    typeof resultObj?.details?.savedOutputPath === 'string'
-      ? (resultObj.details.savedOutputPath as string)
-      : undefined;
+  const savedOutputPath = typeof details?.savedOutputPath === 'string' ? (details.savedOutputPath as string) : undefined;
 
   const targetTaskId =
     linkedSubagentTask?.taskId ||
     subagentTaskId ||
-    (typeof resultObj?.details?.taskId === 'string' ? resultObj.details.taskId : undefined) ||
+    (typeof details?.taskId === 'string' ? details.taskId : undefined) ||
     subagentTaskIds?.[subagentTaskIds.length - 1] ||
-    (Array.isArray(resultObj?.details?.subagentTaskIds)
-      ? String(resultObj.details.subagentTaskIds[resultObj.details.subagentTaskIds.length - 1] || '')
+    (Array.isArray(details?.subagentTaskIds)
+      ? String(details.subagentTaskIds[details.subagentTaskIds.length - 1] || '')
       : undefined);
 
   const effectiveRole =
-    linkedSubagentTask?.role ||
-    subagentRole ||
-    (typeof resultObj?.details?.role === 'string' ? resultObj.details.role : undefined);
+    linkedSubagentTask?.role || subagentRole || (typeof details?.role === 'string' ? details.role : undefined);
 
-  const tone: ToolTone = !isFinished
-    ? 'running'
-    : isInterrupted || isAborted
-      ? 'warn'
-      : hasError
-        ? 'error'
-        : 'ok';
-
+  const tone: ToolTone = !isFinished ? 'running' : isInterrupted || isAborted ? 'warn' : hasError ? 'error' : 'ok';
   const statusText =
-    tone === 'running'
-      ? '执行中'
-      : isInterrupted
-        ? '已中断'
-        : isAborted
-          ? '已中止'
-          : tone === 'error'
-            ? '失败'
-            : '完成';
+    tone === 'running' ? '执行中' : isInterrupted ? '已中断' : isAborted ? '已中止' : tone === 'error' ? '失败' : '完成';
+
+  const handlePrefetch = () => {
+    if (targetTaskId) prefetchSubagentTask(targetTaskId, { summary: linkedSubagentTask });
+  };
 
   return (
-    <details
-      ref={detailsRef}
-      open={controlledOpen}
-      onToggle={handleToggle}
-      className="pc-details group/tool w-full"
-    >
+    <details ref={detailsRef} open={controlledOpen} onToggle={handleToggle} className="pc-details group/tool w-full">
       <summary
         onClick={handleSummaryClick}
         title={`${tool} · ${statusText}`}
@@ -253,7 +199,7 @@ export function ToolCallBlock({
             tone === 'error' ? 'text-danger' : tone === 'running' ? 'text-ink' : 'text-ink-2'
           )}
         >
-          {displayLabel}
+          {getToolDisplayLabel(tool, args)}
         </span>
 
         <span className="min-w-0 flex-1 truncate font-mono text-xs text-ink-3">{preview}</span>
@@ -276,6 +222,8 @@ export function ToolCallBlock({
           {targetTaskId && onOpenSubagentTask && (
             <button
               type="button"
+              onPointerEnter={handlePrefetch}
+              onFocus={handlePrefetch}
               onClick={(e: React.MouseEvent) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -297,12 +245,8 @@ export function ToolCallBlock({
             </>
           ) : (
             <>
-              {tone !== 'ok' && (
-                <span className={tone === 'error' ? 'text-danger' : 'text-warn'}>{statusText}</span>
-              )}
-              {durationMs !== undefined && (
-                <span className="font-mono tabular-nums">{formatToolDuration(durationMs)}</span>
-              )}
+              {tone !== 'ok' && <span className={tone === 'error' ? 'text-danger' : 'text-warn'}>{statusText}</span>}
+              {durationMs !== undefined && <span className="font-mono tabular-nums">{formatToolDuration(durationMs)}</span>}
             </>
           )}
 

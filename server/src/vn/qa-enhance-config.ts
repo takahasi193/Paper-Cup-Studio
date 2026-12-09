@@ -8,10 +8,9 @@
  * Pure TypeScript, zero external npm dependencies.
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFile, readJsonSafe } from './fs-safe.js';
 import {
-  isSymlinkPath,
   pickTomlBool,
   pickTomlInt,
   pickTomlString,
@@ -90,17 +89,10 @@ export function mergeQaEnhanceConfig(
 }
 
 export function loadGlobalQaEnhanceConfig(homeDir?: string | null): QaEnhanceConfig {
-  const filePath = resolveQaEnhanceConfigPath(homeDir);
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) {
-    return { ...DEFAULT_QA_ENHANCE_CONFIG };
-  }
-  try {
-    if (!fs.statSync(filePath).isFile()) return { ...DEFAULT_QA_ENHANCE_CONFIG };
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-    return normalizeQaEnhanceConfig(parsed, DEFAULT_QA_ENHANCE_CONFIG);
-  } catch {
-    return { ...DEFAULT_QA_ENHANCE_CONFIG };
-  }
+  const parsed = readJsonSafe<Record<string, unknown>>(resolveQaEnhanceConfigPath(homeDir));
+  return parsed && typeof parsed === 'object'
+    ? normalizeQaEnhanceConfig(parsed, DEFAULT_QA_ENHANCE_CONFIG)
+    : { ...DEFAULT_QA_ENHANCE_CONFIG };
 }
 
 export function saveGlobalQaEnhanceConfig(
@@ -108,16 +100,11 @@ export function saveGlobalQaEnhanceConfig(
   homeDir?: string | null
 ): QaEnhanceConfig {
   const filePath = resolveQaEnhanceConfigPath(homeDir);
-  if (isSymlinkPath(filePath)) {
-    throw new Error(`Refusing to write symlink qa-enhance config: ${filePath}`);
-  }
   const current = loadGlobalQaEnhanceConfig(homeDir);
   const next = normalizeQaEnhanceConfig({ ...current, ...patch }, current);
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteFile(filePath, JSON.stringify(next, null, 2) + '\n', {
+    onSymlink: (p) => new Error(`Refusing to write symlink qa-enhance config: ${p}`),
+  });
   return next;
 }
 

@@ -9,6 +9,8 @@
     "build_patch",
     "incremental_overlay"
   ],
+  "script_overlay_mode": "archive_overlay",
+  "ui_asset_mode": "adapter_packed",
   "description": "Artemis Engine (.pfs pf2/pf6/pf8 + UTF-8 Lua .ast) streaming script extractor and minimal-delta incremental overlay patch builder.",
   "match": {
     "extensions": [
@@ -39,11 +41,11 @@
   },
   "notes": "Streams only .ast scripts from root.pfs/root.pfs.NNN + loose disk overrides without unpacking multi-GB media assets, and emits KB-level incremental root.pfs.NNN overlays.",
   "sha256_files": {
-    "ast_parser.py": "a32a5fd4796a5fde23945c7341594759286c03ce627493471440bed07ad32cc8",
-    "build_patch.py": "0992c7a9adc0a143c0c054e56d79ca37959a87709d9bd2b7672c701a4734bcfd",
-    "extract.py": "02e146dd6de2b722d988ec51934af7a97a0293c2e1568f2ca97f3eb10c75120d",
-    "pfs_codec.py": "bca1f39114aab2e69e1a3f58fabf6d6b7e5ba4b238d237aca797f78cdec10cb9",
-    "SKILL.md": "3dd9786df6785bd4ab62c6074cb374edad26b6ced37245eaf1b39645612c2bfa",
-    "test_fixture.py": "401eb5e2be90e94477ce1d2e26aed2bd473c7ae6843b65dedb9372486ec1c10b"
+    "ast_parser.py": "f9485eeafac5b49f078915147ca74e7df2034b06a4f3ec235828ca2bb5468b69",
+    "build_patch.py": "77b439e7a13376465d484c639104c49dcd012b3c55634e9033de20093d18003d",
+    "extract.py": "4d634bf46ca7adad585408e4ebca872948de270bf2b9b0adfc25001fd5b47167",
+    "pfs_codec.py": "3ebb0ca7a3be45be201ddb80c11e14e5dca599a55ca6c25dc7aec8dc70433f9f",
+    "SKILL.md": "11b12cb3909fefd77dc59cb177d9e0c98b67c16387358422bc6765c4227cd304",
+    "test_fixture.py": "f5c4e770291a30d446e0bd1253d897b4c96696b82a02171318034f2a8a701109"
   }
 }

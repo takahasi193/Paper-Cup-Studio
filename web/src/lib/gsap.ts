@@ -1,17 +1,61 @@
 import * as React from 'react';
 import gsap from 'gsap';
-import { DrawSVGPlugin } from 'gsap/DrawSVGPlugin';
 import { ScrollToPlugin } from 'gsap/ScrollToPlugin';
 
-gsap.registerPlugin(DrawSVGPlugin, ScrollToPlugin);
+gsap.registerPlugin(ScrollToPlugin);
 
-export { gsap, DrawSVGPlugin, ScrollToPlugin };
+export { gsap, ScrollToPlugin };
 
 export function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return false;
   }
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+export function useCursorPulse(
+  cursorRef: React.RefObject<HTMLElement | null>,
+  active: boolean
+): void {
+  React.useLayoutEffect(() => {
+    if (!active || !cursorRef.current) return undefined;
+    const mm = gsap.matchMedia();
+    mm.add('(prefers-reduced-motion: no-preference)', () => {
+      if (!cursorRef.current) return;
+      gsap.to(cursorRef.current, {
+        opacity: 0.25,
+        scaleY: 0.8,
+        duration: 0.52,
+        repeat: -1,
+        yoyo: true,
+        ease: 'sine.inOut',
+      });
+    });
+    return () => mm.revert();
+  }, [active, cursorRef]);
+}
+
+export function useStaggerReveal(
+  listRef: React.RefObject<HTMLElement | null>,
+  opts: { y: number; duration: number; stagger: number }
+): void {
+  React.useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list) return undefined;
+    const mm = gsap.matchMedia();
+    mm.add('(prefers-reduced-motion: no-preference)', () => {
+      gsap.from(Array.from(list.children), {
+        y: opts.y,
+        opacity: 0,
+        duration: opts.duration,
+        stagger: opts.stagger,
+        ease: 'power2.out',
+        clearProps: 'transform,opacity',
+      });
+    });
+    return () => mm.revert();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 }
 
 interface UseGsapDetailsOptions {
@@ -80,6 +124,15 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
     );
   }, []);
 
+  const openOrMountBody = React.useCallback(() => {
+    if (lazy && !isContentMounted) {
+      pendingOpenAnimRef.current = true;
+      setIsContentMounted(true);
+    } else {
+      animateOpen();
+    }
+  }, [animateOpen, isContentMounted, lazy]);
+
   const animateClose = React.useCallback(() => {
     const details = detailsRef.current;
     const body = bodyRef.current;
@@ -98,14 +151,16 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
       });
     }
 
-    if (!body) {
+    const finishClose = () => {
       isClosingRef.current = false;
       details.open = false;
       wasOpenRef.current = false;
-      if (lazy) {
-        setIsContentMounted(false);
-      }
+      if (lazy) setIsContentMounted(false);
       onOpenChangeRef.current?.(false);
+    };
+
+    if (!body) {
+      finishClose();
       return;
     }
 
@@ -121,14 +176,8 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
         duration: reduced ? 0.08 : 0.2,
         ease: 'power2.in',
         onComplete: () => {
-          isClosingRef.current = false;
-          details.open = false;
-          wasOpenRef.current = false;
           gsap.set(body, { clearProps: 'height,opacity,overflow' });
-          if (lazy) {
-            setIsContentMounted(false);
-          }
-          onOpenChangeRef.current?.(false);
+          finishClose();
         },
       }
     );
@@ -147,7 +196,6 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
     };
   }, []);
 
-  // Sync controlled `open` changes (e.g. ThinkingBlock auto-open/collapse on stream)
   React.useEffect(() => {
     if (options?.controlledOpen === undefined) return;
     const details = detailsRef.current;
@@ -160,23 +208,15 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
     if (options.controlledOpen && !details.open) {
       details.open = true;
       wasOpenRef.current = true;
-      if (lazy && !isContentMounted) {
-        pendingOpenAnimRef.current = true;
-        setIsContentMounted(true);
-      } else {
-        animateOpen();
-      }
+      openOrMountBody();
     } else if (!options.controlledOpen && details.open) {
       animateClose();
     }
-  }, [animateClose, animateOpen, isContentMounted, lazy, options?.controlledOpen]);
+  }, [animateClose, openOrMountBody, options?.controlledOpen]);
 
-  // Sync initial chevron angle if initially open
   React.useLayoutEffect(() => {
-    const details = detailsRef.current;
-    const chevron = chevronRef.current;
-    if (details?.open && chevron) {
-      gsap.set(chevron, { rotate: 90 });
+    if (detailsRef.current?.open && chevronRef.current) {
+      gsap.set(chevronRef.current, { rotate: 90 });
     }
   }, []);
 
@@ -186,18 +226,12 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
       if (!details) return;
 
       if (isClosingRef.current) {
-        // Re-opening mid-close
         e.preventDefault();
         isClosingRef.current = false;
         gsap.killTweensOf(bodyRef.current);
         details.open = true;
         wasOpenRef.current = true;
-        if (lazy && !isContentMounted) {
-          pendingOpenAnimRef.current = true;
-          setIsContentMounted(true);
-        } else {
-          animateOpen();
-        }
+        openOrMountBody();
         onOpenChangeRef.current?.(true);
         return;
       }
@@ -207,7 +241,7 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
         animateClose();
       }
     },
-    [animateClose, animateOpen, isContentMounted, lazy]
+    [animateClose, openOrMountBody]
   );
 
   const handleToggle = React.useCallback(() => {
@@ -216,12 +250,7 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
     if (details.open) {
       if (wasOpenRef.current) return;
       wasOpenRef.current = true;
-      if (lazy && !isContentMounted) {
-        pendingOpenAnimRef.current = true;
-        setIsContentMounted(true);
-      } else {
-        animateOpen();
-      }
+      openOrMountBody();
       onOpenChangeRef.current?.(true);
     } else {
       if (!wasOpenRef.current) return;
@@ -240,7 +269,7 @@ export function useGsapDetails(options?: UseGsapDetailsOptions) {
       }
       onOpenChangeRef.current?.(false);
     }
-  }, [animateOpen, isContentMounted, lazy]);
+  }, [lazy, openOrMountBody]);
 
   return {
     detailsRef,

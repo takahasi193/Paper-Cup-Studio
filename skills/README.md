@@ -1,6 +1,7 @@
-# Paper Cup Community Engine Skills
+# Paper Cup Engine Skills (Legacy v1)
 
-This directory hosts verified, self-contained visual novel engine skills bundled with Paper Cup. The package layout is designed to be standalone and directly compatible with a future dedicated `Paper-Cup-Skills` repository.
+> [!NOTE]
+> New engine contributions should use the v2 plugin format under [`adapters/`](../adapters/README.md) (see [Adapters Contributing Guide](../adapters/CONTRIBUTING.md)). This `skills/` directory is retained for legacy v1 (`engine.json`) compatibility and experimental packages.
 
 ## 3-Tier Discovery Priority
 
@@ -73,6 +74,6 @@ python skills/engine-<name>/test_fixture.py
 
 ## Bundled Skills
 
-| Skill | Engine | Pipeline | Container / Format |
-| --- | --- | --- | --- |
-| [`engine-nexas-pacf`](./engine-nexas-pacf/) | `nexas-pacf` | `skill` | NeXAS PACF `.pac` (zstd + trailing `^ 0xFF` MSB-first Huffman TOC) + `.binu8` (`0x1C` text pool) + `.lngt` |
+| Skill | Engine | Status | Pipeline | Container / Format |
+| --- | --- | --- | --- | --- |
+| [`engine-nexas-pacf`](./engine-nexas-pacf/) | `nexas-pacf` | Experimental (legacy v1) | `skill` | NeXAS PACF `.pac` (zstd + trailing `^ 0xFF` MSB-first Huffman TOC) + `.binu8` (`0x1C` text pool) + `.lngt` |

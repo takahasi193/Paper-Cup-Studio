@@ -43,13 +43,24 @@ A plugin package only needs two deterministic CLI verbs (`extract` and `build_pa
 - **`build_patch.py <game_dir> <translated.jsonl> <out_patch_dir>`**
   - Never mutate `<game_dir>`. Write minimal delta files under `<out_patch_dir>/files/<install_rel>`.
   - Preserve nested subdirectory prefixes in `install_rel` (relative to `<game_dir>`).
-  - Write `<out_patch_dir>/patch_manifest.json` (`schema: 1`, `format: "papercup-delta-patch"`, `artifacts[]` with `kind`, `patch_rel`, `install_rel`, `action`, `sha256`, `bytes`). Paper Cup automatically generates verified `install_patch.bat` / `uninstall_patch.bat`.
-- **Declarative matching in `adapter.json` (`match`)**
-  - `extensions`: e.g. `[".int"]`
-  - `filenames`: exact case-insensitive basenames, e.g. `["nscript.dat", "0.txt"]`
-  - `magic_hex` or `magic_hex_any`: single or multiple alternative hex headers at `magic_offset`
-  - `companion_files`: optional co-presence marker files (e.g. `["BGI.exe", "Ethornell.exe"]`) to prevent false positives on generic extensions like `.arc` or `.dat`
-  - `priority`: optional integer `-100..100` (default `0`) to break ties within the same tier
+  - Honor `PAPERCUP_FONT_FAMILY` (if set by Paper Cup's staged font manifest) when updating engine font configs.
+  - For archive-packed UI assets (`ui_asset_mode: "adapter_packed"`), merge staged UI files from `<workspace>/.papercup/data/vn/ui_localize/staged/` into the engine's delta archive (preserving exact internal paths/formats) and emit `ui_localize_handled` / `ui_localize_consumed` in `patch_manifest.json`.
+  - For archive-driven engines (`script_overlay_mode: "archive_overlay" | "replace_archive"`), honor smoke-only `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` by packing matching jump files into the smoke overlay archive and emitting `scene_jump_overlay_handled` / `scene_jump_overlay_consumed` in `patch_manifest.json` (never include jump triggers in formal `patch/` builds).
+  - Write `<out_patch_dir>/patch_manifest.json` (`schema: 1`, `format: "papercup-delta-patch"`, `artifacts[]` with `kind`, `patch_rel`, `install_rel`, `action`, `sha256`, `bytes`, plus optional standard fields `hook`, `ui_localize_handled`, `ui_localize_consumed`, `scene_jump_overlay_handled`, `scene_jump_overlay_consumed`). Paper Cup automatically generates verified `install_patch.bat` / `uninstall_patch.bat` (and auto-assembles Win32 Proxy DLL + `papercup_patch.ini` via `RuntimeAssembler` when private fonts or runtime hooks are staged).
+- **Declarative capabilities & matching in `adapter.json`**
+  - `capabilities`: declarative list such as `["extract", "build_patch", "incremental_overlay"]`
+  - `control_pattern`: optional regex string protecting engine inline control tags/codes during translation and QA
+  - `script_overlay_mode`: optional `"loose_files"` (default) | `"archive_overlay"` | `"replace_archive"`
+  - `ui_asset_mode`: optional `"platform_loose"` (default) | `"adapter_packed"`
+  - `match.extensions`: e.g. `[".int"]`
+  - `match.filenames`: exact case-insensitive basenames, e.g. `["nscript.dat", "0.txt"]`
+  - `match.magic_hex` or `match.magic_hex_any`: single or multiple alternative hex headers at `magic_offset`
+  - `match.companion_files`: optional co-presence marker files (e.g. `["BGI.exe", "Ethornell.exe"]`) to prevent false positives on generic extensions like `.arc` or `.dat`
+  - `match.priority`: optional integer `-100..100` (default `0`) to break ties within the same tier
+- **Operational guidance in `SKILL.md`** (use `adapters/artemis-pfs/SKILL.md` as the reference template)
+  - Document **selective/streaming unpacking** explicitly (how to inspect script/config/UI entries directly from archive indexes without extracting multi-GB voice/CG archives).
+  - Document **encoding & font handling** (native UTF-8 vs Shift-JIS/GB18030 proxy or slot remap, plus font patching behavior).
+  - Document the **zero-click direct-scene smoke jump pattern** (`.papercup/tmp/scene-jump/` files that bypass logos/title screens to land directly in dialogue for `vn_smoke_live(smokeMode="direct_scene", preTranslateProbe=true, ...)`, kept strictly out of formal patches).
 
 ### 3. Recompute SHA-256 digests & run automated tests
 
@@ -73,4 +84,5 @@ Keep your PR self-contained under `adapters/<name>/` (and optionally add one row
 - Pure Python standard library only (no `subprocess`, network, `ctypes`, `eval`/`exec`, or out-of-bounds writes)
 - **Zero copyrighted game assets, zero game titles, and zero hardcoded proprietary encryption keys** (extract keys dynamically from game files or read via environment variables)
 - `test_fixture.py` constructs 100% synthetic inputs in a temporary directory and passes cleanly with `python -B`
+- `SKILL.md` documents selective unpacking, encoding/font rules, and the smoke-only direct-scene jump pattern (see `adapters/artemis-pfs/SKILL.md`)
 - `npm run adapter:test` exits `0` with no `__pycache__/` committed

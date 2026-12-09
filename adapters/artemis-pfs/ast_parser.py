@@ -454,34 +454,15 @@ def serialize_message_table(table: LuaTable) -> str:
     return "".join(chunks).strip()
 
 
+def _detect_newline(src: str) -> str:
+    return "\r\n" if "\r\n" in src else "\n"
+
+
 def rebuild_message_table_lua(original_src: str, table: LuaTable, new_text: str) -> str:
     """Rebuild a message LuaTable preserving all existing named attributes verbatim."""
     # Preserve every named attribute slice from the original source verbatim (name={...}, vo={...}, etc.)
     attr_slices = [original_src[a.start : a.end] for a in table.attr_items()]
-    pos_parts: List[str] = []
-
-    cursor = 0
-    for m in MESSAGE_SPLIT_RE.finditer(new_text):
-        if m.start() > cursor:
-            seg = new_text[cursor : m.start()]
-            if seg:
-                pos_parts.append(escape_lua_string(seg))
-        tok = m.group(0)
-        if tok == "\\n":
-            pos_parts.append('{"rt2"}')
-        else:
-            pos_parts.append(_deserialize_command_tag(tok))
-        cursor = m.end()
-    if cursor < len(new_text):
-        tail = new_text[cursor:]
-        if tail:
-            pos_parts.append(escape_lua_string(tail))
-
-    if not pos_parts:
-        pos_parts.append(escape_lua_string(new_text))
-
-    all_parts = attr_slices + pos_parts
-    return "{\n\t\t\t\t" + ",\n\t\t\t\t".join(all_parts) + ",\n\t\t\t}"
+    return _rebuild_message_with_attr_slices(attr_slices, new_text, newline=_detect_newline(original_src))
 
 
 def _line_number_at(src: str, offset: int) -> int:
@@ -638,6 +619,36 @@ def _extract_v2_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
 
 def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstSlot]:
     slots: List[AstSlot] = []
+
+    # 1) Positional command blocks at top level (e.g. multilingual ast = { { {"savetitle", text="..."}, ... }, text = { ... } })
+    for b_idx, block in enumerate(ast_table.positional_items()):
+        if not isinstance(block, LuaTable):
+            continue
+        for cmd_idx, item in enumerate(block.positional_items()):
+            if not isinstance(item, LuaTable):
+                continue
+            pos = item.positional_items()
+            if not pos or not isinstance(pos[0], LuaString):
+                continue
+            if pos[0].value.lower() == "savetitle":
+                txt_node = item.get_attr("text")
+                if isinstance(txt_node, LuaString):
+                    cleaned = txt_node.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+                    if cleaned:
+                        slots.append(
+                            AstSlot(
+                                slot_id=f"{file_rel}::v1::block_{b_idx}::savetitle:{cmd_idx}",
+                                file_rel=file_rel,
+                                line=_line_number_at(src, txt_node.start),
+                                scene=f"block_{b_idx}",
+                                speaker="",
+                                kind="system",
+                                track="ui",
+                                source=cleaned,
+                                node=txt_node,
+                            )
+                        )
+
     texts = ast_table.get_attr("text")
     if not isinstance(texts, LuaTable):
         return slots
@@ -648,9 +659,15 @@ def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
         t_tbl = t_attr.value
         speaker = ""
 
+        # Speaker name: prefer explicit localized display override (`name = { name="id", ja="Display" }`),
+        # falling back to `name = { name="Display" }` or positional `name = { "Display" }`.
         name_tbl = t_tbl.get_attr("name")
         if isinstance(name_tbl, LuaTable):
-            n_str = name_tbl.get_attr("name")
+            n_ja = name_tbl.get_attr("ja")
+            n_str = n_ja if isinstance(n_ja, LuaString) else name_tbl.get_attr("name")
+            if not isinstance(n_str, LuaString):
+                pos_names = [n for n in name_tbl.positional_items() if isinstance(n, LuaString)]
+                n_str = pos_names[0] if pos_names else None
             if isinstance(n_str, LuaString):
                 n_clean = n_str.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
                 if n_clean:
@@ -668,45 +685,87 @@ def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
                             node=n_str,
                         )
                     )
+        elif isinstance(name_tbl, LuaString):
+            n_clean = name_tbl.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+            if n_clean:
+                speaker = n_clean
+                slots.append(
+                    AstSlot(
+                        slot_id=f"{file_rel}::v1::{t_key}::name:0",
+                        file_rel=file_rel,
+                        line=_line_number_at(src, name_tbl.start),
+                        scene=t_key,
+                        speaker="",
+                        kind="name",
+                        track="ui",
+                        source=n_clean,
+                        node=name_tbl,
+                    )
+                )
 
+        # Choices: supports both `select = { "A", "B" }` and multilingual `select = { ja = { "A", "B" } }`.
         sel_tbl = t_tbl.get_attr("select")
         if isinstance(sel_tbl, LuaTable):
-            for c_idx, c_item in enumerate(sel_tbl.positional_items()):
-                if isinstance(c_item, LuaString):
-                    c_clean = c_item.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
-                    if c_clean:
-                        slots.append(
-                            AstSlot(
-                                slot_id=f"{file_rel}::v1::{t_key}::select:{c_idx}",
-                                file_rel=file_rel,
-                                line=_line_number_at(src, c_item.start),
-                                scene=t_key,
-                                speaker="",
-                                kind="choice",
-                                track="ui",
-                                source=c_clean,
-                                node=c_item,
+            sel_lang = _pick_lang_table(sel_tbl)
+            if isinstance(sel_lang, LuaTable):
+                for c_idx, c_item in enumerate(sel_lang.positional_items()):
+                    if isinstance(c_item, LuaString):
+                        c_clean = c_item.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+                        if c_clean:
+                            slots.append(
+                                AstSlot(
+                                    slot_id=f"{file_rel}::v1::{t_key}::select:{c_idx}",
+                                    file_rel=file_rel,
+                                    line=_line_number_at(src, c_item.start),
+                                    scene=t_key,
+                                    speaker="",
+                                    kind="choice",
+                                    track="ui",
+                                    source=c_clean,
+                                    node=c_item,
+                                )
                             )
-                        )
 
-        for m_idx, pos_item in enumerate(t_tbl.positional_items()):
-            if isinstance(pos_item, LuaTable):
-                msg_text = serialize_message_table(pos_item)
+        # Dialogue: supports both multilingual `ja = { { "Line 1", {"rt2"} } }` and legacy positional `{ "Line 1" }`.
+        ja_tbl = t_tbl.get_attr("ja")
+        if isinstance(ja_tbl, LuaTable):
+            for m_idx, msg_item in enumerate(ja_tbl.positional_items()):
+                if not isinstance(msg_item, LuaTable):
+                    continue
+                msg_text = serialize_message_table(msg_item)
                 if msg_text:
                     slots.append(
                         AstSlot(
-                            slot_id=f"{file_rel}::v1::{t_key}::text:{m_idx}",
+                            slot_id=f"{file_rel}::v1::{t_key}::ja:{m_idx}",
                             file_rel=file_rel,
-                            line=_line_number_at(src, pos_item.start),
+                            line=_line_number_at(src, msg_item.start),
                             scene=t_key,
                             speaker=speaker,
                             kind="say",
                             track="scenario",
                             source=msg_text,
-                            node=pos_item,
+                            node=msg_item,
                         )
                     )
-                break
+        else:
+            for m_idx, pos_item in enumerate(t_tbl.positional_items()):
+                if isinstance(pos_item, LuaTable):
+                    msg_text = serialize_message_table(pos_item)
+                    if msg_text:
+                        slots.append(
+                            AstSlot(
+                                slot_id=f"{file_rel}::v1::{t_key}::text:{m_idx}",
+                                file_rel=file_rel,
+                                line=_line_number_at(src, pos_item.start),
+                                scene=t_key,
+                                speaker=speaker,
+                                kind="say",
+                                track="scenario",
+                                source=msg_text,
+                                node=pos_item,
+                            )
+                        )
+                    break
     return slots
 
 
@@ -786,7 +845,7 @@ def apply_ast_translations(
                 for rs, re_pos, rep in sorted(rel_edits, key=lambda x: x[0], reverse=True):
                     slice_text = slice_text[:rs] + rep + slice_text[re_pos:]
                 attr_slices.append(slice_text)
-            rebuilt = _rebuild_message_with_attr_slices(attr_slices, target_text)
+            rebuilt = _rebuild_message_with_attr_slices(attr_slices, target_text, newline=_detect_newline(src))
         else:
             rebuilt = rebuild_message_table_lua(src, tbl, target_text)
         final_edits.append((t_start, t_end, rebuilt))
@@ -805,7 +864,11 @@ def apply_ast_translations(
     return out, changed
 
 
-def _rebuild_message_with_attr_slices(attr_slices: Sequence[str], new_text: str) -> str:
+def _rebuild_message_with_attr_slices(
+    attr_slices: Sequence[str],
+    new_text: str,
+    newline: str = "\n",
+) -> str:
     pos_parts: List[str] = []
     cursor = 0
     for m in MESSAGE_SPLIT_RE.finditer(new_text):
@@ -826,4 +889,5 @@ def _rebuild_message_with_attr_slices(attr_slices: Sequence[str], new_text: str)
     if not pos_parts:
         pos_parts.append(escape_lua_string(new_text))
     all_parts = list(attr_slices) + pos_parts
-    return "{\n\t\t\t\t" + ",\n\t\t\t\t".join(all_parts) + ",\n\t\t\t}"
+    sep = f",{newline}\t\t\t\t"
+    return f"{{{newline}\t\t\t\t" + sep.join(all_parts) + f",{newline}\t\t\t}}"

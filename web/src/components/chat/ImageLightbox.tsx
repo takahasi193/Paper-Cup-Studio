@@ -10,11 +10,10 @@ interface ImageLightboxProps {
   onChangeIndex: (nextIndex: number | null) => void;
 }
 
-export function ImageLightbox({
-  images,
-  activeIndex,
-  onChangeIndex,
-}: ImageLightboxProps) {
+const NAV_BTN_CLS =
+  'absolute top-1/2 -translate-y-1/2 inline-flex size-9 items-center justify-center rounded-full border border-line-strong bg-surface-raised/90 text-ink shadow-[var(--shadow-card)] backdrop-blur-sm transition-colors hover:border-string hover:text-string-ink cursor-pointer';
+
+export function ImageLightbox({ images, activeIndex, onChangeIndex }: ImageLightboxProps) {
   const isOpen = activeIndex !== null && activeIndex >= 0 && activeIndex < images.length;
   const current = isOpen && activeIndex !== null ? images[activeIndex] : null;
   const src = current ? toImageDataUrl(current) : null;
@@ -23,25 +22,16 @@ export function ImageLightbox({
   React.useEffect(() => {
     if (!isOpen || activeIndex === null || count <= 1) return undefined;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'ArrowLeft') {
-        e.preventDefault();
-        onChangeIndex((activeIndex - 1 + count) % count);
-      } else if (e.key === 'ArrowRight') {
-        e.preventDefault();
-        onChangeIndex((activeIndex + 1) % count);
-      }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      e.preventDefault();
+      onChangeIndex((activeIndex + (e.key === 'ArrowLeft' ? -1 : 1) + count) % count);
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, activeIndex, count, onChangeIndex]);
 
-  const title = current?.name
-    ? count > 1 && activeIndex !== null
-      ? `${current.name} (${activeIndex + 1}/${count})`
-      : current.name
-    : count > 1 && activeIndex !== null
-      ? `图片预览 (${activeIndex + 1}/${count})`
-      : '图片预览';
+  const baseTitle = current?.name || '图片预览';
+  const title = count > 1 && activeIndex !== null ? `${baseTitle} (${activeIndex + 1}/${count})` : baseTitle;
 
   return (
     <Dialog
@@ -68,7 +58,7 @@ export function ImageLightbox({
               type="button"
               onClick={() => onChangeIndex((activeIndex - 1 + count) % count)}
               aria-label="上一张图片"
-              className="absolute left-3 top-1/2 -translate-y-1/2 inline-flex size-9 items-center justify-center rounded-full border border-line-strong bg-surface-raised/90 text-ink shadow-[var(--shadow-card)] backdrop-blur-sm transition-colors hover:border-string hover:text-string-ink cursor-pointer"
+              className={`${NAV_BTN_CLS} left-3`}
             >
               <ChevronLeft className="size-4" aria-hidden="true" />
             </button>
@@ -76,7 +66,7 @@ export function ImageLightbox({
               type="button"
               onClick={() => onChangeIndex((activeIndex + 1) % count)}
               aria-label="下一张图片"
-              className="absolute right-3 top-1/2 -translate-y-1/2 inline-flex size-9 items-center justify-center rounded-full border border-line-strong bg-surface-raised/90 text-ink shadow-[var(--shadow-card)] backdrop-blur-sm transition-colors hover:border-string hover:text-string-ink cursor-pointer"
+              className={`${NAV_BTN_CLS} right-3`}
             >
               <ChevronRight className="size-4" aria-hidden="true" />
             </button>

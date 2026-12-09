@@ -12,21 +12,18 @@
  * Pure TypeScript, zero external npm dependencies.
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
 import {
-  isSymlinkPath,
-  pickTomlBool,
-  pickTomlString,
-  readWorkspaceTomlSection,
+  atomicWriteFile,
+  readJsonObjectSafe,
+  readJsonSafe,
   realpathSafe,
   resolveHomeDir,
-} from './profile.js';
-import { staysInside } from './archives.js';
-import {
-  WORKSPACE_UI_LOCALIZE_MANIFEST_REL,
-  resolveWorkspacePaths,
-} from './workspace-paths.js';
+  safeIsFile,
+  staysInside,
+} from './fs-safe.js';
+import { pickTomlBool, pickTomlString, readWorkspaceTomlSection } from './profile.js';
+import { WORKSPACE_UI_LOCALIZE_MANIFEST_REL, resolveWorkspacePaths } from './workspace-paths.js';
 
 export type UiLocalizeFontStyle = 'sans' | 'serif' | 'round';
 
@@ -115,17 +112,10 @@ export function mergeUiLocalizeConfig(
 }
 
 export function loadGlobalUiLocalizeConfig(homeDir?: string | null): UiLocalizeConfig {
-  const filePath = resolveUiLocalizeConfigPath(homeDir);
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) {
-    return { ...DEFAULT_UI_LOCALIZE_CONFIG };
-  }
-  try {
-    if (!fs.statSync(filePath).isFile()) return { ...DEFAULT_UI_LOCALIZE_CONFIG };
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-    return normalizeUiLocalizeConfig(parsed, DEFAULT_UI_LOCALIZE_CONFIG);
-  } catch {
-    return { ...DEFAULT_UI_LOCALIZE_CONFIG };
-  }
+  const parsed = readJsonSafe<Record<string, unknown>>(resolveUiLocalizeConfigPath(homeDir));
+  return parsed && typeof parsed === 'object'
+    ? normalizeUiLocalizeConfig(parsed, DEFAULT_UI_LOCALIZE_CONFIG)
+    : { ...DEFAULT_UI_LOCALIZE_CONFIG };
 }
 
 export function saveGlobalUiLocalizeConfig(
@@ -133,15 +123,11 @@ export function saveGlobalUiLocalizeConfig(
   homeDir?: string | null
 ): UiLocalizeConfig {
   const filePath = resolveUiLocalizeConfigPath(homeDir);
-  if (isSymlinkPath(filePath)) {
-    throw new Error(`Refusing to write symlink ui-localize config: ${filePath}`);
-  }
   const current = loadGlobalUiLocalizeConfig(homeDir);
   const next = normalizeUiLocalizeConfig({ ...current, ...patch }, current);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteFile(filePath, JSON.stringify(next, null, 2) + '\n', {
+    onSymlink: (p) => new Error(`Refusing to write symlink ui-localize config: ${p}`),
+  });
   return next;
 }
 
@@ -179,67 +165,56 @@ export function getUiLocalizeConfigState(
   };
 }
 
+const normRelField = (raw: unknown): string =>
+  typeof raw === 'string' ? raw.replace(/\\/g, '/').replace(/^\/+/, '').trim() : '';
+
 export function loadUiLocalizeManifest(workspace: string): UiLocalizeManifest {
   const ws = realpathSafe(workspace);
   const manifestFile = resolveWorkspacePaths(ws).uiLocalizeManifestFile;
   const empty: UiLocalizeManifest = { schema: 1, updated_at: '', entries: [] };
-  if (isSymlinkPath(manifestFile) || !fs.existsSync(manifestFile)) return empty;
-  try {
-    if (!fs.statSync(manifestFile).isFile()) return empty;
-    const raw = JSON.parse(fs.readFileSync(manifestFile, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.entries)) return empty;
-    const entries: LocalizedUiAssetEntry[] = [];
-    for (const item of raw.entries) {
-      if (!item || typeof item !== 'object') continue;
-      const rec = item as Record<string, unknown>;
-      const rel = typeof rec.rel === 'string' ? rec.rel.replace(/\\/g, '/').replace(/^\/+/, '').trim() : '';
-      const installRel =
-        typeof rec.install_rel === 'string' ? rec.install_rel.replace(/\\/g, '/').replace(/^\/+/, '').trim() : '';
-      const stagedRel =
-        typeof rec.staged_rel === 'string' ? rec.staged_rel.replace(/\\/g, '/').replace(/^\/+/, '').trim() : '';
-      if (!rel || !installRel || !stagedRel) continue;
-      try {
-        staysInside('.', installRel);
-        staysInside('.', stagedRel);
-      } catch {
-        continue;
-      }
-      entries.push({
-        rel,
-        install_rel: installRel,
-        staged_rel: stagedRel,
-        sha256: typeof rec.sha256 === 'string' ? rec.sha256 : '',
-        bytes: typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) ? rec.bytes : 0,
-        ...(typeof rec.translated_regions === 'number' && Number.isFinite(rec.translated_regions)
-          ? { translated_regions: rec.translated_regions }
-          : {}),
-      });
+  const raw = readJsonObjectSafe(manifestFile);
+  if (!raw || !Array.isArray(raw.entries)) return empty;
+  const entries: LocalizedUiAssetEntry[] = [];
+  for (const item of raw.entries) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const rel = normRelField(rec.rel);
+    const installRel = normRelField(rec.install_rel);
+    const stagedRel = normRelField(rec.staged_rel);
+    if (!rel || !installRel || !stagedRel) continue;
+    try {
+      staysInside('.', installRel);
+      staysInside('.', stagedRel);
+    } catch {
+      continue;
     }
-    return {
-      schema: 1,
-      updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
-      ...(typeof raw.input_root_rel === 'string' ? { input_root_rel: raw.input_root_rel } : {}),
-      ...(typeof raw.install_prefix === 'string' ? { install_prefix: raw.install_prefix } : {}),
-      entries,
-    };
-  } catch {
-    return empty;
+    entries.push({
+      rel,
+      install_rel: installRel,
+      staged_rel: stagedRel,
+      sha256: typeof rec.sha256 === 'string' ? rec.sha256 : '',
+      bytes: typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) ? rec.bytes : 0,
+      ...(typeof rec.translated_regions === 'number' && Number.isFinite(rec.translated_regions)
+        ? { translated_regions: rec.translated_regions }
+        : {}),
+    });
   }
+  return {
+    schema: 1,
+    updated_at: typeof raw.updated_at === 'string' ? raw.updated_at : '',
+    ...(typeof raw.input_root_rel === 'string' ? { input_root_rel: raw.input_root_rel } : {}),
+    ...(typeof raw.install_prefix === 'string' ? { install_prefix: raw.install_prefix } : {}),
+    entries,
+  };
 }
 
 export function resolveLocalizedUiAssetFile(workspace: string, entry: LocalizedUiAssetEntry): string | null {
   const ws = realpathSafe(workspace);
-  const stagedRel = String(entry.staged_rel || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const stagedRel = normRelField(entry.staged_rel);
   if (!stagedRel) return null;
-  let abs: string;
   try {
-    abs = staysInside(ws, stagedRel);
-  } catch {
-    return null;
-  }
-  if (isSymlinkPath(abs) || !fs.existsSync(abs)) return null;
-  try {
-    if (!fs.statSync(abs).isFile()) return null;
+    const abs = staysInside(ws, stagedRel);
+    if (!safeIsFile(abs)) return null;
     const real = realpathSafe(abs);
     staysInside(ws, path.relative(ws, real));
     return real;

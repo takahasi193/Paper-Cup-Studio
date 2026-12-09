@@ -17,13 +17,22 @@ import {
   XCircle,
 } from 'lucide-react';
 import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
+import { CompactionStatusBanner } from '@/components/chat/CompactionStatusBanner.js';
 import { formatCompactionTokens } from '@/components/chat/CompactionDividerCard.js';
 import { ImageAttachmentStrip } from '@/components/chat/ImageAttachmentStrip.js';
+import { LoadEarlierBar } from '@/components/chat/LoadEarlierBar.js';
 import { MessageItem } from '@/components/chat/MessageItem.js';
 import { PendingQueueTray } from '@/components/chat/PendingQueueTray.js';
 import { ToolCallGroup } from '@/components/chat/ToolCallGroup.js';
 import { ToastItem } from '@/components/ui/ToastRegion.js';
 import { ChatMessage, ToolCallItem } from '@/hooks/useAgentStream.js';
+import { useImageAttachments } from '@/hooks/useImageAttachments.js';
+import {
+  EMPTY_PENDING_QUEUE,
+  focusTextareaEnd,
+  syncTextareaHeight,
+  usePendingQueueController,
+} from '@/hooks/usePendingQueueController.js';
 import {
   ApiRequestError,
   ChatImageAttachment,
@@ -32,10 +41,10 @@ import {
   enqueueSubagentMessage,
   fetchSubagentTaskDetail,
   MAX_IMAGES_PER_MESSAGE,
+  MessageWindowMeta,
   parseSlashCompactCommand,
   PendingQueueState,
   QueuedCompactionInfo,
-  QueuedMessageItem,
   QueuedMessageMode,
   removeSubagentQueueItem,
   RestoredDraftPayload,
@@ -51,9 +60,11 @@ import {
   switchSubagentQueueItemMode,
 } from '@/lib/api.js';
 import {
-  extractClipboardImageFiles,
-  readImageFilesToAttachments,
-} from '@/lib/imageAttachments.js';
+  getCachedSubagentTask,
+  isSubagentTaskCacheFreshForSummary,
+  loadSubagentTaskCached,
+  setCachedSubagentTask,
+} from '@/lib/subagentTaskCache.js';
 import {
   applyOffsetDeltaChunk,
   LiveMessageOverlay,
@@ -67,25 +78,24 @@ import { cn } from '@/lib/utils.js';
 export interface SubagentTaskViewProps {
   taskId: string | null;
   roleFilter?: string;
+  workspace?: string;
   tasks: SubagentTaskSummary[];
   currentSessionId: string | null;
   isMainTurnRunning: boolean;
+  isStopping?: boolean;
   motionAllowed?: boolean;
   modelSupportsImage?: boolean;
   activeDirectSubagentTaskId?: string | null;
+  sseReconnectSeq?: number;
   subscribeSubagentStream?: (listener: (ev: SubagentStreamDeltaEvent) => void) => () => void;
   subscribeSubagentQueue?: (listener: (ev: SubagentQueueUpdatedEvent) => void) => () => void;
-  subscribeSubagentQueueRestored?: (
-    listener: (ev: SubagentQueueRestoredEvent) => void
-  ) => () => void;
+  subscribeSubagentQueueRestored?: (listener: (ev: SubagentQueueRestoredEvent) => void) => () => void;
   onShowToast?: (toast: Omit<ToastItem, 'id'>) => void;
   onBackToChat: () => void;
   onSelectTask: (taskId: string) => void;
-  onAbortTurn: () => void;
+  onAbortTurn: () => Promise<void> | void;
   onAbortSubagentTask?: (taskId: string) => Promise<RestoredDraftPayload | null | void> | void;
 }
-
-const EMPTY_QUEUE: PendingQueueState = { steering: [], followUp: [] };
 
 interface SubagentThreadGroup {
   threadId: string;
@@ -94,129 +104,61 @@ interface SubagentThreadGroup {
   taskIds: string[];
 }
 
-const supportsFieldSizing =
-  typeof window !== 'undefined' && Boolean(window.CSS?.supports?.('field-sizing', 'content'));
+type DisplayEntry = { chatMessage: ChatMessage; origin?: 'delegated' | 'direct_user'; turnTaskId?: string };
 
-function roleDisplayName(role?: string | null): string {
-  switch (role) {
-    case 'role-checker':
-      return 'Role Checker 审校专家';
-    case 'translator':
-      return 'Translator 批量译员';
-    case 'scene-summarizer':
-      return 'Scene Summarizer 剧情摘要';
-    case 'story-analyst':
-      return 'Story Analyst 剧情与人设分析';
-    default:
-      return role || 'Subagent';
-  }
-}
+const SUBAGENT_ROLE_LABELS: Record<string, { display: string; assistant: string }> = {
+  'role-checker': { display: 'Role Checker 审校专家', assistant: 'Role Checker' },
+  translator: { display: 'Translator 批量译员', assistant: 'Translator' },
+  'scene-summarizer': { display: 'Scene Summarizer 剧情摘要', assistant: 'Scene Summarizer' },
+  'story-analyst': { display: 'Story Analyst 剧情与人设分析', assistant: 'Story Analyst' },
+};
 
-function roleAssistantLabel(role?: string | null): string {
-  switch (role) {
-    case 'role-checker':
-      return 'Role Checker';
-    case 'translator':
-      return 'Translator';
-    case 'scene-summarizer':
-      return 'Scene Summarizer';
-    case 'story-analyst':
-      return 'Story Analyst';
-    default:
-      return role || 'Subagent';
+const TERMINAL_STATUS_META = {
+  completed: { label: '已完成', className: 'border-ok/35 bg-ok-soft text-ok', icon: 'ok' as const },
+  aborted: { label: '已中断', className: 'border-warn/35 bg-warn-soft text-warn', icon: 'warn' as const },
+  error: { label: '失败', className: 'border-danger/35 bg-danger-soft text-danger', icon: 'error' as const },
+};
+
+function statusMeta(status: SubagentTaskSummary['status'], isThinking?: boolean, activityState?: string) {
+  if (activityState === 'compacting') {
+    return { label: '正在压缩上下文…', className: 'border-string/35 bg-string-soft text-string-ink', icon: 'loader' as const };
   }
+  if (status === 'running') {
+    return {
+      label: isThinking ? '思考中' : activityState === 'running_tool' ? '执行工具中' : '生成中',
+      className: 'border-string/35 bg-string-soft text-string-ink',
+      icon: 'loader' as const,
+    };
+  }
+  return TERMINAL_STATUS_META[status] ?? TERMINAL_STATUS_META.error;
 }
 
 function formatDuration(ms?: number): string {
   if (!ms || ms < 0) return '0s';
   if (ms < 1000) return `${ms}ms`;
   const sec = ms / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  const mins = Math.floor(sec / 60);
-  const rem = Math.round(sec % 60);
-  return `${mins}m ${rem}s`;
+  return sec < 60 ? `${sec.toFixed(1)}s` : `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
 }
 
 function formatClockTime(isoOrLabel?: string): string {
   if (!isoOrLabel) return '';
   const d = new Date(isoOrLabel);
-  if (Number.isNaN(d.getTime())) return isoOrLabel;
-  return d.toLocaleTimeString();
+  return Number.isNaN(d.getTime()) ? isoOrLabel : d.toLocaleTimeString();
 }
 
-function statusMeta(status: SubagentTaskSummary['status'], isThinking?: boolean, activityState?: string) {
-  if (activityState === 'compacting') {
-    return {
-      label: '正在压缩上下文…',
-      className: 'border-string/35 bg-string-soft text-string-ink',
-      icon: 'loader' as const,
-    };
-  }
-  switch (status) {
-    case 'running':
-      return {
-        label: isThinking
-          ? '思考中'
-          : activityState === 'running_tool'
-            ? '执行工具中'
-            : '生成中',
-        className: 'border-string/35 bg-string-soft text-string-ink',
-        icon: 'loader' as const,
-      };
-    case 'completed':
-      return {
-        label: '已完成',
-        className: 'border-ok/35 bg-ok-soft text-ok',
-        icon: 'ok' as const,
-      };
-    case 'aborted':
-      return {
-        label: '已中断',
-        className: 'border-warn/35 bg-warn-soft text-warn',
-        icon: 'warn' as const,
-      };
-    case 'error':
-    default:
-      return {
-        label: '失败',
-        className: 'border-danger/35 bg-danger-soft text-danger',
-        icon: 'error' as const,
-      };
-  }
-}
-
-function mapChatToolToItem(tc: SubagentChatToolCall): ToolCallItem {
+function mapSubagentToolToItem(tc: SubagentChatToolCall | SubagentTaskToolEvent): ToolCallItem {
+  const resultText = 'resultSummary' in tc ? tc.resultSummary : 'result' in tc ? tc.result : undefined;
+  const args = 'argsSummary' in tc ? (tc.args ?? tc.argsSummary) : tc.args;
   return {
     callId: tc.callId,
     tool: tc.tool,
-    args: tc.args,
+    args,
     isError: tc.isError,
     result:
       tc.status === 'running'
         ? undefined
         : {
-            content: tc.result ? [{ type: 'text', text: tc.result }] : [],
-            isError: tc.isError,
-            details: {
-              ...(tc.durationMs !== undefined ? { metrics: { durationMs: tc.durationMs } } : {}),
-              ...(tc.savedOutputPath ? { savedOutputPath: tc.savedOutputPath } : {}),
-              status: tc.status,
-            },
-          },
-  };
-}
-
-function mapLegacyToolToItem(tc: SubagentTaskToolEvent): ToolCallItem {
-  return {
-    callId: tc.callId,
-    tool: tc.tool,
-    args: tc.args ?? tc.argsSummary,
-    isError: tc.isError,
-    result:
-      tc.status === 'running'
-        ? undefined
-        : {
-            content: tc.resultSummary ? [{ type: 'text', text: tc.resultSummary }] : [],
+            content: resultText ? [{ type: 'text', text: resultText }] : [],
             isError: tc.isError,
             details: {
               ...(tc.durationMs !== undefined ? { metrics: { durationMs: tc.durationMs } } : {}),
@@ -230,58 +172,51 @@ function mapLegacyToolToItem(tc: SubagentTaskToolEvent): ToolCallItem {
 function toDisplayMessages(
   snapshot: SubagentTaskSnapshot,
   overlays: Record<string, LiveMessageOverlay>
-): Array<{ chatMessage: ChatMessage; origin?: 'delegated' | 'direct_user'; turnTaskId?: string }> {
+): DisplayEntry[] {
   const source: SubagentChatMessage[] = Array.isArray(snapshot.messages)
     ? snapshot.messages
     : [
         ...(snapshot.taskPrompt
-          ? [
-              {
-                id: `${snapshot.taskId}-legacy-u`,
-                role: 'user' as const,
-                content: snapshot.taskPrompt,
-                timestamp: snapshot.startedAt,
-                turnTaskId: snapshot.taskId,
-                origin: 'delegated' as const,
-              },
-            ]
+          ? [{
+              id: `${snapshot.taskId}-legacy-u`,
+              role: 'user' as const,
+              content: snapshot.taskPrompt,
+              timestamp: snapshot.startedAt,
+              turnTaskId: snapshot.taskId,
+              origin: 'delegated' as const,
+            }]
           : []),
         ...(snapshot.responsePreview || snapshot.toolCalls.length > 0 || snapshot.error
-          ? [
-              {
-                id: `${snapshot.taskId}-legacy-a`,
-                role: 'assistant' as const,
-                content: snapshot.responsePreview || snapshot.error || '',
-                tools: snapshot.toolCalls.map((t) => ({
-                  callId: t.callId,
-                  tool: t.tool,
-                  args: t.args,
-                  result: t.resultSummary,
-                  isError: t.isError,
-                  status: t.status,
-                  durationMs: t.durationMs,
-                  savedOutputPath: t.savedOutputPath,
-                  producedArtifact: t.producedArtifact,
-                })),
-                timestamp: snapshot.endedAt || snapshot.lastActivityAt,
-                error: snapshot.status === 'error' || snapshot.status === 'aborted',
-                turnTaskId: snapshot.taskId,
-              },
-            ]
+          ? [{
+              id: `${snapshot.taskId}-legacy-a`,
+              role: 'assistant' as const,
+              content: snapshot.responsePreview || snapshot.error || '',
+              tools: snapshot.toolCalls.map((t) => ({
+                callId: t.callId,
+                tool: t.tool,
+                args: t.args,
+                result: t.resultSummary,
+                isError: t.isError,
+                status: t.status,
+                durationMs: t.durationMs,
+                savedOutputPath: t.savedOutputPath,
+                producedArtifact: t.producedArtifact,
+              })),
+              timestamp: snapshot.endedAt || snapshot.lastActivityAt,
+              error: snapshot.status === 'error' || snapshot.status === 'aborted',
+              turnTaskId: snapshot.taskId,
+            }]
           : []),
       ];
 
   return source.map((m) => {
     const live = overlays[m.id];
     const snapThinking = m.thinking ?? '';
-    const snapThinkingOffset = m.thinkingOffset ?? snapThinking.length;
     const snapContent = m.content ?? '';
-    const snapContentOffset = m.contentOffset ?? snapContent.length;
     const resolvedThinking =
-      live && live.thinking.offset > snapThinkingOffset ? live.thinking.text : snapThinking;
+      live && live.thinking.offset > (m.thinkingOffset ?? snapThinking.length) ? live.thinking.text : snapThinking;
     const resolvedContent =
-      live && live.content.offset > snapContentOffset ? live.content.text : snapContent;
-
+      live && live.content.offset > (m.contentOffset ?? snapContent.length) ? live.content.text : snapContent;
     return {
       origin: m.origin,
       turnTaskId: m.turnTaskId,
@@ -291,9 +226,7 @@ function toDisplayMessages(
         content: resolvedContent,
         ...(Array.isArray(m.images) && m.images.length > 0 ? { images: m.images } : {}),
         ...(resolvedThinking ? { thinking: resolvedThinking } : {}),
-        ...(Array.isArray(m.tools) && m.tools.length > 0
-          ? { tools: m.tools.map(mapChatToolToItem) }
-          : {}),
+        ...(Array.isArray(m.tools) && m.tools.length > 0 ? { tools: m.tools.map(mapSubagentToolToItem) } : {}),
         timestamp: formatClockTime(m.timestamp),
         ...(m.error ? { error: true } : {}),
         ...(m.deliveryMode ? { deliveryMode: m.deliveryMode } : {}),
@@ -303,15 +236,43 @@ function toDisplayMessages(
   });
 }
 
+function StopButton({
+  stopping,
+  onClick,
+  className,
+}: {
+  stopping: boolean;
+  onClick: () => void;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={stopping}
+      onClick={onClick}
+      className={cn(
+        'inline-flex h-8 items-center gap-1.5 rounded-xl border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition-colors hover:bg-danger/15 disabled:cursor-wait disabled:opacity-65 cursor-pointer',
+        className
+      )}
+    >
+      <Square className="size-3 fill-current" aria-hidden="true" />
+      <span>{stopping ? '正在停止…' : '停止'}</span>
+    </button>
+  );
+}
+
 export function SubagentTaskView({
   taskId,
   roleFilter,
+  workspace,
   tasks,
   currentSessionId,
   isMainTurnRunning,
+  isStopping = false,
   motionAllowed = true,
   modelSupportsImage,
   activeDirectSubagentTaskId = null,
+  sseReconnectSeq = 0,
   subscribeSubagentStream,
   subscribeSubagentQueue,
   subscribeSubagentQueueRestored,
@@ -321,49 +282,6 @@ export function SubagentTaskView({
   onAbortTurn,
   onAbortSubagentTask,
 }: SubagentTaskViewProps) {
-  const [detail, setDetail] = React.useState<SubagentTaskSnapshot | null>(null);
-  const [loading, setLoading] = React.useState(false);
-  const [fetchError, setFetchError] = React.useState<string | null>(null);
-  const [overlays, setOverlays] = React.useState<Record<string, LiveMessageOverlay>>({});
-  const [pendingQueue, setPendingQueue] = React.useState<PendingQueueState>(EMPTY_QUEUE);
-  const [queueBusyItemId, setQueueBusyItemId] = React.useState<string | null>(null);
-  const [queueClearing, setQueueClearing] = React.useState(false);
-  const [queueAnnouncement, setQueueAnnouncement] = React.useState('');
-  const [optimisticTurn, setOptimisticTurn] = React.useState<{
-    taskId: string;
-    role: string;
-    priorEntries: Array<{ chatMessage: ChatMessage; origin?: 'delegated' | 'direct_user'; turnTaskId?: string }>;
-    userMessage: ChatMessage;
-  } | null>(null);
-
-  const [draft, setDraft] = React.useState('');
-  const [images, setImages] = React.useState<ChatImageAttachment[]>([]);
-  const [imageNotice, setImageNotice] = React.useState<string | null>(null);
-  const [isDraggingImage, setIsDraggingImage] = React.useState(false);
-  const [sending, setSending] = React.useState(false);
-  const [compactingSubagent, setCompactingSubagent] = React.useState(false);
-  const [localQueuedCompaction, setLocalQueuedCompaction] = React.useState<QueuedCompactionInfo | null>(null);
-  const [sendError, setSendError] = React.useState<string | null>(null);
-  const [isAtBottom, setIsAtBottom] = React.useState(true);
-
-  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
-  const bottomSentinelRef = React.useRef<HTMLDivElement>(null);
-  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = React.useRef<HTMLInputElement>(null);
-  const baselineReadyTaskRef = React.useRef<string | null>(null);
-  const preBaselineBufferRef = React.useRef<Record<string, PreBaselineMessageBuffer>>({});
-  const handledRestoreIdsRef = React.useRef<Set<string>>(new Set());
-  const detailRef = React.useRef<SubagentTaskSnapshot | null>(null);
-  detailRef.current = detail;
-  const optimisticTaskIdRef = React.useRef<string | null>(null);
-  optimisticTaskIdRef.current = optimisticTurn?.taskId ?? null;
-  const activeDirectTaskIdRef = React.useRef<string | null>(null);
-  activeDirectTaskIdRef.current = activeDirectSubagentTaskId;
-  const loadDetailAbortRef = React.useRef<AbortController | null>(null);
-  const loadDetailSeqRef = React.useRef(0);
-  const gapReloadTimerRef = React.useRef<number | null>(null);
-
-  // Build thread selector groups ordered newest-first
   const { threadGroups, resolvedTaskId, activeSummary } = React.useMemo(() => {
     const filtered = roleFilter ? tasks.filter((t) => t.role === roleFilter) : tasks;
     const baseList = filtered.length > 0 ? filtered : tasks;
@@ -378,155 +296,237 @@ export function SubagentTaskView({
     for (const item of sorted) {
       const tid = item.threadId || item.taskId;
       const existing = groupsMap.get(tid);
-      if (!existing) {
-        groupsMap.set(tid, {
-          threadId: tid,
-          latestTask: item,
-          turnCount: 1,
-          taskIds: [item.taskId],
-        });
-      } else {
+      if (existing) {
         existing.turnCount += 1;
         existing.taskIds.push(item.taskId);
+      } else {
+        groupsMap.set(tid, { threadId: tid, latestTask: item, turnCount: 1, taskIds: [item.taskId] });
       }
     }
 
-    const explicitMatch = taskId ? tasks.find((t) => t.taskId === taskId) : undefined;
-    const fallbackTaskId = sorted[0]?.taskId ?? null;
-    const resolved = taskId ?? fallbackTaskId;
-    const summary = explicitMatch ?? (resolved ? tasks.find((t) => t.taskId === resolved) : undefined) ?? null;
-
-    return {
-      threadGroups: Array.from(groupsMap.values()),
-      resolvedTaskId: resolved,
-      activeSummary: summary,
-    };
+    const resolved = taskId ?? sorted[0]?.taskId ?? null;
+    const summary = (resolved ? tasks.find((t) => t.taskId === resolved) : undefined) ?? null;
+    return { threadGroups: Array.from(groupsMap.values()), resolvedTaskId: resolved, activeSummary: summary };
   }, [tasks, taskId, roleFilter, currentSessionId]);
 
+  const initialCachedSnapshot = React.useMemo(
+    () => getCachedSubagentTask(resolvedTaskId, workspace),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+
+  const [detail, setDetail] = React.useState<SubagentTaskSnapshot | null>(initialCachedSnapshot);
+  const [loading, setLoading] = React.useState(() => Boolean(resolvedTaskId && !initialCachedSnapshot));
+  const [revalidating, setRevalidating] = React.useState(false);
+  const [stopping, setStopping] = React.useState(false);
+  const [fetchError, setFetchError] = React.useState<string | null>(null);
+  const [overlays, setOverlays] = React.useState<Record<string, LiveMessageOverlay>>({});
+  const [pendingQueue, setPendingQueue] = React.useState<PendingQueueState>(() =>
+    initialCachedSnapshot?.status === 'running' && initialCachedSnapshot.pendingQueue
+      ? initialCachedSnapshot.pendingQueue
+      : EMPTY_PENDING_QUEUE
+  );
+  const [optimisticTurn, setOptimisticTurn] = React.useState<{
+    taskId: string;
+    role: string;
+    priorEntries: DisplayEntry[];
+    userMessage: ChatMessage;
+  } | null>(null);
+  const [draft, setDraft] = React.useState('');
+  const [sending, setSending] = React.useState(false);
+  const [compactingSubagent, setCompactingSubagent] = React.useState(false);
+  const [localQueuedCompaction, setLocalQueuedCompaction] = React.useState<QueuedCompactionInfo | null>(() =>
+    initialCachedSnapshot?.status === 'running' ? (initialCachedSnapshot.queuedCompaction ?? null) : null
+  );
+  const [sendError, setSendError] = React.useState<string | null>(null);
+  const [isAtBottom, setIsAtBottom] = React.useState(true);
+
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
+  const bottomSentinelRef = React.useRef<HTMLDivElement>(null);
+  const textareaRef = React.useRef<HTMLTextAreaElement>(null);
+  const baselineReadyTaskRef = React.useRef<string | null>(initialCachedSnapshot?.taskId ?? null);
+  const hydratedMessageIdsRef = React.useRef<Set<string>>(
+    new Set((initialCachedSnapshot?.messages ?? []).map((m) => m.id))
+  );
+  const preBaselineBufferRef = React.useRef<Record<string, PreBaselineMessageBuffer>>({});
+  const detailRef = React.useRef<SubagentTaskSnapshot | null>(detail);
+  detailRef.current = detail;
+  const workspaceRef = React.useRef<string | undefined>(workspace);
+  workspaceRef.current = workspace;
+  const activeSummaryRef = React.useRef<SubagentTaskSummary | null>(activeSummary);
+  activeSummaryRef.current = activeSummary;
+  const optimisticTaskIdRef = React.useRef<string | null>(null);
+  optimisticTaskIdRef.current = optimisticTurn?.taskId ?? null;
+  const activeDirectTaskIdRef = React.useRef<string | null>(null);
+  activeDirectTaskIdRef.current = activeDirectSubagentTaskId;
+  const loadDetailSeqRef = React.useRef(0);
+  const inFlightTaskRef = React.useRef<string | null>(null);
+  const trailingRefreshTaskRef = React.useRef<string | null>(null);
+  const lastStructuralKeyRef = React.useRef<string | null>(null);
+  const initialScrolledTaskRef = React.useRef<string | null>(null);
+  const gapReloadTimerRef = React.useRef<number | null>(null);
   const resolvedTaskIdRef = React.useRef<string | null>(resolvedTaskId);
   resolvedTaskIdRef.current = resolvedTaskId;
 
+  const structuralSummaryKey = React.useMemo(() => {
+    if (!resolvedTaskId || !activeSummary) return '';
+    return [
+      resolvedTaskId,
+      activeSummary.status,
+      activeSummary.activityState,
+      activeSummary.toolCallCount,
+      activeSummary.artifactsCount,
+      activeSummary.resumable ? 1 : 0,
+      activeSummary.isThinking ? 1 : 0,
+      activeSummary.compactionCount ?? 0,
+      activeSummary.queuedCompaction ? `q:${activeSummary.queuedCompaction.focus ?? ''}` : '',
+      activeSummary.pendingQueueCount ?? 0,
+      activeSummary.userSteerCount ?? 0,
+      activeSummary.role === 'translator' ? (activeSummary.lastProgressSummary ?? '') : '',
+    ].join('|');
+  }, [
+    resolvedTaskId,
+    activeSummary?.status,
+    activeSummary?.activityState,
+    activeSummary?.toolCallCount,
+    activeSummary?.artifactsCount,
+    activeSummary?.resumable,
+    activeSummary?.isThinking,
+    activeSummary?.compactionCount,
+    activeSummary?.queuedCompaction?.focus,
+    Boolean(activeSummary?.queuedCompaction),
+    activeSummary?.pendingQueueCount,
+    activeSummary?.userSteerCount,
+    activeSummary?.role,
+    activeSummary?.lastProgressSummary,
+  ]);
+
   const scheduleGapReloadRef = React.useRef<(targetId: string) => void>(() => {});
 
-  const applySnapshotAndReconcile = React.useCallback((snap: SubagentTaskSnapshot) => {
-    const firstForTask = baselineReadyTaskRef.current !== snap.taskId;
-    baselineReadyTaskRef.current = snap.taskId;
-    const preBuf = firstForTask ? preBaselineBufferRef.current : {};
-    if (firstForTask) {
-      preBaselineBufferRef.current = {};
-    }
-
-    let needGapReload = false;
-    setOverlays((prev) => {
-      const next: Record<string, LiveMessageOverlay> = firstForTask ? {} : { ...prev };
-      const msgs = snap.messages ?? [];
-      for (const m of msgs) {
-        if (m.role !== 'assistant') continue;
-        const snapThinking = m.thinking ?? '';
-        const snapContent = m.content ?? '';
-        if (firstForTask) {
-          const buf = preBuf[m.id];
-          if (buf) {
-            const recThinking = reconcileBufferedChunks(snapThinking, m.thinkingOffset, buf.thinking);
-            const recContent = reconcileBufferedChunks(snapContent, m.contentOffset, buf.content);
-            if (recThinking.gapDetected || recContent.gapDetected) {
-              needGapReload = true;
-            }
-            if (recThinking.aheadOfSnapshot || recContent.aheadOfSnapshot) {
-              next[m.id] = {
-                thinking: recThinking.field,
-                content: recContent.field,
-              };
-            }
-          }
-        } else {
-          const existing = next[m.id];
-          if (existing) {
-            const recThinking = reconcileOverlayWithSnapshot(
-              snapThinking,
-              m.thinkingOffset,
-              existing.thinking
-            );
-            const recContent = reconcileOverlayWithSnapshot(
-              snapContent,
-              m.contentOffset,
-              existing.content
-            );
-            if (!recThinking.aheadOfSnapshot && !recContent.aheadOfSnapshot) {
-              delete next[m.id];
-            } else {
-              next[m.id] = {
-                thinking: recThinking.field,
-                content: recContent.field,
-              };
-            }
-          }
-        }
-      }
-      return next;
-    });
-
+  const hydrateSnapFields = React.useCallback((snap: SubagentTaskSnapshot | null) => {
     detailRef.current = snap;
     setDetail(snap);
-    setLoading(false);
-    setPendingQueue(snap.status === 'running' && snap.pendingQueue ? snap.pendingQueue : EMPTY_QUEUE);
-    if (snap.status !== 'running') {
+    setPendingQueue(snap?.status === 'running' && snap.pendingQueue ? snap.pendingQueue : EMPTY_PENDING_QUEUE);
+    if (!snap || snap.status !== 'running') {
       setLocalQueuedCompaction(null);
     } else if (snap.queuedCompaction !== undefined) {
       setLocalQueuedCompaction(snap.queuedCompaction ?? null);
     }
-    setOptimisticTurn((prev) => (prev && prev.taskId === snap.taskId ? null : prev));
-    setFetchError(null);
-
-    if (needGapReload) {
-      scheduleGapReloadRef.current(snap.taskId);
-    }
   }, []);
 
-  const loadDetail = React.useCallback(
-    async (targetId: string, silent = false) => {
-      if (!targetId) return;
-      loadDetailAbortRef.current?.abort();
-      const controller = new AbortController();
-      loadDetailAbortRef.current = controller;
-      const reqSeq = ++loadDetailSeqRef.current;
+  const [isLoadingEarlier, setIsLoadingEarlier] = React.useState(false);
+  const loadingEarlierRef = React.useRef(false);
+  const pendingScrollRestoreRef = React.useRef<{ prevHeight: number; prevTop: number } | null>(null);
+  const lastReconnectSeqRef = React.useRef(sseReconnectSeq);
 
-      if (!silent) {
-        setLoading(true);
+  const applySnapshotAndReconcile = React.useCallback(
+    (snap: SubagentTaskSnapshot) => {
+      setCachedSubagentTask(snap, workspaceRef.current);
+      const prevSnap = detailRef.current;
+      let mergedSnap = snap;
+      if (
+        prevSnap &&
+        prevSnap.taskId === snap.taskId &&
+        Array.isArray(prevSnap.messages) &&
+        Array.isArray(snap.messages) &&
+        prevSnap.messageWindow &&
+        snap.messageWindow &&
+        prevSnap.messageWindow.startIndex < snap.messageWindow.startIndex
+      ) {
+        const incomingIds = new Set(snap.messages.map((m) => m.id));
+        const keptEarlier = prevSnap.messages.filter((m) => !incomingIds.has(m.id));
+        if (keptEarlier.length > 0) {
+          mergedSnap = {
+            ...snap,
+            messages: [...keptEarlier, ...snap.messages],
+            messageWindow: {
+              totalCount: Math.max(prevSnap.messageWindow.totalCount, snap.messageWindow.totalCount),
+              startIndex: prevSnap.messageWindow.startIndex,
+              endIndex: snap.messageWindow.endIndex,
+              hasMore: prevSnap.messageWindow.hasMore,
+            },
+          };
+        }
       }
+
+      const firstForTask = baselineReadyTaskRef.current !== mergedSnap.taskId;
+      baselineReadyTaskRef.current = mergedSnap.taskId;
+      if (firstForTask) hydratedMessageIdsRef.current = new Set((mergedSnap.messages ?? []).map((m) => m.id));
+      const preBuf = firstForTask ? preBaselineBufferRef.current : {};
+      if (firstForTask) preBaselineBufferRef.current = {};
+
+      let needGapReload = false;
+      setOverlays((prev) => {
+        const next: Record<string, LiveMessageOverlay> = firstForTask ? {} : { ...prev };
+        for (const m of mergedSnap.messages ?? []) {
+          if (m.role !== 'assistant') continue;
+          const snapThinking = m.thinking ?? '';
+          const snapContent = m.content ?? '';
+          if (firstForTask) {
+            const buf = preBuf[m.id];
+            if (!buf) continue;
+            const recT = reconcileBufferedChunks(snapThinking, m.thinkingOffset, buf.thinking);
+            const recC = reconcileBufferedChunks(snapContent, m.contentOffset, buf.content);
+            if (recT.gapDetected || recC.gapDetected) needGapReload = true;
+            if (recT.aheadOfSnapshot || recC.aheadOfSnapshot) next[m.id] = { thinking: recT.field, content: recC.field };
+          } else {
+            const existing = next[m.id];
+            if (!existing) continue;
+            const recT = reconcileOverlayWithSnapshot(snapThinking, m.thinkingOffset, existing.thinking);
+            const recC = reconcileOverlayWithSnapshot(snapContent, m.contentOffset, existing.content);
+            if (!recT.aheadOfSnapshot && !recC.aheadOfSnapshot) delete next[m.id];
+            else next[m.id] = { thinking: recT.field, content: recC.field };
+          }
+        }
+        return next;
+      });
+
+      hydrateSnapFields(mergedSnap);
+      setLoading(false);
+      setRevalidating(false);
+      setOptimisticTurn((prev) => (prev && prev.taskId === mergedSnap.taskId ? null : prev));
+      setFetchError(null);
+      if (needGapReload) scheduleGapReloadRef.current(mergedSnap.taskId);
+    },
+    [hydrateSnapFields]
+  );
+
+  const loadDetail = React.useCallback(
+    async (targetId: string, silent = false, force = false) => {
+      if (!targetId) return;
+      if (inFlightTaskRef.current === targetId) {
+        if (force) trailingRefreshTaskRef.current = targetId;
+        return;
+      }
+
+      const reqSeq = ++loadDetailSeqRef.current;
+      inFlightTaskRef.current = targetId;
+      const hasVisibleSnap = detailRef.current?.taskId === targetId;
+      if (!silent && !hasVisibleSnap) setLoading(true);
+      else if (hasVisibleSnap) setRevalidating(true);
+
       try {
-        const snap = await fetchSubagentTaskDetail(targetId, controller.signal);
-        if (
-          controller.signal.aborted ||
-          resolvedTaskIdRef.current !== targetId ||
-          reqSeq !== loadDetailSeqRef.current ||
-          snap.taskId !== targetId
-        ) {
+        const snap = await loadSubagentTaskCached(targetId, { workspace: workspaceRef.current, force });
+        if (resolvedTaskIdRef.current !== targetId || reqSeq !== loadDetailSeqRef.current || snap.taskId !== targetId) {
           return;
         }
         applySnapshotAndReconcile(snap);
       } catch (err: any) {
-        if (
-          controller.signal.aborted ||
-          err?.name === 'AbortError' ||
-          resolvedTaskIdRef.current !== targetId ||
-          reqSeq !== loadDetailSeqRef.current
-        ) {
+        if (err?.name === 'AbortError' || resolvedTaskIdRef.current !== targetId || reqSeq !== loadDetailSeqRef.current) {
           return;
         }
-        const msg = String(err?.message || err || '加载子代理详情失败');
         const waitingOptimistic =
           optimisticTaskIdRef.current === targetId || activeDirectTaskIdRef.current === targetId;
-        if (!waitingOptimistic) {
-          setFetchError(msg);
-        }
+        if (!waitingOptimistic) setFetchError(String(err?.message || err || '加载子代理详情失败'));
       } finally {
-        if (
-          !silent &&
-          resolvedTaskIdRef.current === targetId &&
-          reqSeq === loadDetailSeqRef.current
-        ) {
+        if (inFlightTaskRef.current === targetId) inFlightTaskRef.current = null;
+        if (resolvedTaskIdRef.current === targetId && reqSeq === loadDetailSeqRef.current) {
           setLoading(false);
+          setRevalidating(false);
+        }
+        if (trailingRefreshTaskRef.current === targetId) {
+          trailingRefreshTaskRef.current = null;
+          if (resolvedTaskIdRef.current === targetId) void loadDetailRef.current(targetId, true, true);
         }
       }
     },
@@ -540,87 +540,167 @@ export function SubagentTaskView({
     if (gapReloadTimerRef.current !== null) return;
     gapReloadTimerRef.current = window.setTimeout(() => {
       gapReloadTimerRef.current = null;
-      if (resolvedTaskIdRef.current === targetId) {
-        void loadDetailRef.current(targetId, true);
-      }
+      if (resolvedTaskIdRef.current === targetId) void loadDetailRef.current(targetId, true, true);
     }, 120);
   };
 
-  // Reset per-task overlay state cleanly ONLY when switching resolvedTaskId
-  React.useEffect(() => {
-    loadDetailAbortRef.current?.abort();
-    loadDetailAbortRef.current = null;
+  const clearGapTimer = () => {
     if (gapReloadTimerRef.current !== null) {
       window.clearTimeout(gapReloadTimerRef.current);
       gapReloadTimerRef.current = null;
     }
-    baselineReadyTaskRef.current = null;
+  };
+
+  const currentSnap = detail && detail.taskId === resolvedTaskId ? detail : null;
+  const activeRole = activeSummary?.role ?? currentSnap?.role ?? optimisticTurn?.role ?? roleFilter;
+  const isTranslator = currentSnap?.interactive === false || activeRole === 'translator';
+  const isWaitingOptimistic = Boolean(optimisticTurn && optimisticTurn.taskId === resolvedTaskId);
+  const isCurrentRunning =
+    activeSummary?.status === 'running' ||
+    currentSnap?.status === 'running' ||
+    (Boolean(resolvedTaskId) && activeDirectSubagentTaskId === resolvedTaskId) ||
+    isWaitingOptimistic;
+  const isCurrentThinking = Boolean(activeSummary?.isThinking ?? currentSnap?.isThinking);
+  const liveProgressSummary = activeSummary?.lastProgressSummary ?? currentSnap?.lastProgressSummary ?? null;
+  const effectiveActivityState = activeSummary?.activityState ?? currentSnap?.activityState;
+  const isSubagentCompacting = effectiveActivityState === 'compacting' || compactingSubagent;
+  const queuedSubagentCompaction =
+    activeSummary?.queuedCompaction ?? currentSnap?.queuedCompaction ?? localQueuedCompaction;
+  const canQueueCurrent = Boolean(resolvedTaskId && !isTranslator && isCurrentRunning && !isWaitingOptimistic);
+  const isBlockedByOtherTask = !isCurrentRunning && (isMainTurnRunning || Boolean(activeDirectSubagentTaskId));
+  const isInputDisabled =
+    isBlockedByOtherTask || isWaitingOptimistic || sending || (!canQueueCurrent && isSubagentCompacting);
+
+  const {
+    images,
+    setImages,
+    imageNotice,
+    isDraggingImage,
+    fileInputRef,
+    handlePaste,
+    handleDragOver,
+    handleDragLeave,
+    handleDrop,
+    handleFileChange,
+    removeImage,
+    clearImages,
+  } = useImageAttachments(isInputDisabled);
+
+  const appendDraftSafely = React.useCallback((restoredText: string) => {
+    const cleaned = restoredText.trim();
+    if (!cleaned) return;
+    setDraft((prev) => (!prev.trim() ? cleaned : `${prev.trimEnd()}\n\n${cleaned}`));
+    requestAnimationFrame(() => focusTextareaEnd(textareaRef.current));
+  }, []);
+
+  const handleRestoreDraftAndImages = React.useCallback(
+    (_id: string, text: string, recalledImages?: ChatImageAttachment[]) => {
+      if (text) appendDraftSafely(text);
+      if (recalledImages && recalledImages.length > 0) {
+        setImages((prev) => [...prev, ...recalledImages].slice(0, MAX_IMAGES_PER_MESSAGE));
+      }
+    },
+    [appendDraftSafely, setImages]
+  );
+
+  const {
+    busyItemId: queueBusyItemId,
+    clearing: queueClearing,
+    announcement: queueAnnouncement,
+    setAnnouncement: setQueueAnnouncement,
+    applyRestoredDraft,
+    handleSwitchMode: handleSwitchQueueMode,
+    handleRecallItem: handleRecallQueueItem,
+    handleDeleteItem: handleDeleteQueueItem,
+    handleClearAll: handleClearQueue,
+    resetQueueUi,
+  } = usePendingQueueController({
+    setQueue: setPendingQueue,
+    switchMode: (itemId, nextMode) => switchSubagentQueueItemMode(resolvedTaskIdRef.current!, itemId, nextMode),
+    removeItem: (itemId) => removeSubagentQueueItem(resolvedTaskIdRef.current!, itemId),
+    clearAll: () => clearSubagentQueue(resolvedTaskIdRef.current!),
+    onRestoreText: handleRestoreDraftAndImages,
+    onShowToast,
+    onError: (_title, message) => setSendError(message),
+    onBeforeAction: () => setSendError(null),
+  });
+
+  // Hydrate synchronously from client cache & fetch at most ONCE when switching resolvedTaskId
+  React.useEffect(() => {
+    clearGapTimer();
+    inFlightTaskRef.current = null;
+    trailingRefreshTaskRef.current = null;
+    initialScrolledTaskRef.current = null;
     preBaselineBufferRef.current = {};
     setOverlays({});
-    setPendingQueue(EMPTY_QUEUE);
-    setQueueBusyItemId(null);
-    setQueueClearing(false);
+    resetQueueUi();
     setCompactingSubagent(false);
-    setLocalQueuedCompaction(null);
     setFetchError(null);
     setSendError(null);
+    setIsAtBottom(true);
+
     if (!resolvedTaskId) {
-      setDetail(null);
+      baselineReadyTaskRef.current = null;
+      hydratedMessageIdsRef.current = new Set();
+      lastStructuralKeyRef.current = null;
+      hydrateSnapFields(null);
       setLoading(false);
+      setRevalidating(false);
       return;
     }
-    void loadDetailRef.current(resolvedTaskId, false);
-    return () => {
-      loadDetailAbortRef.current?.abort();
-      if (gapReloadTimerRef.current !== null) {
-        window.clearTimeout(gapReloadTimerRef.current);
-        gapReloadTimerRef.current = null;
+
+    lastStructuralKeyRef.current = structuralSummaryKey || null;
+    const cached = getCachedSubagentTask(resolvedTaskId, workspace);
+    if (cached) {
+      baselineReadyTaskRef.current = cached.taskId;
+      hydratedMessageIdsRef.current = new Set((cached.messages ?? []).map((m) => m.id));
+      hydrateSnapFields(cached);
+      setLoading(false);
+      if (!isSubagentTaskCacheFreshForSummary(cached, activeSummaryRef.current)) {
+        void loadDetailRef.current(resolvedTaskId, true, false);
+      } else {
+        setRevalidating(false);
       }
-    };
-  }, [resolvedTaskId]);
+    } else {
+      baselineReadyTaskRef.current = null;
+      hydratedMessageIdsRef.current = new Set();
+      hydrateSnapFields(null);
+      setRevalidating(false);
+      void loadDetailRef.current(resolvedTaskId, false, false);
+    }
 
-  // Refresh snapshot when SSE summary changes for active task
-  React.useEffect(() => {
-    if (!resolvedTaskId || !activeSummary) return;
-    void loadDetailRef.current(resolvedTaskId, true);
-  }, [
-    resolvedTaskId,
-    activeSummary?.status,
-    activeSummary?.activityState,
-    activeSummary?.toolCallCount,
-    activeSummary?.artifactsCount,
-    activeSummary?.lastActivityAt,
-    activeSummary?.resumable,
-    activeSummary?.isThinking,
-    activeSummary?.lastProgressSummary,
-    activeSummary?.compactionCount,
-    Boolean(activeSummary?.queuedCompaction),
-    activeSummary?.queuedCompaction?.focus,
-  ]);
+    return clearGapTimer;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resolvedTaskId, workspace]);
 
-  // Safety poll while running (catches edge cases like optimistic handoff or long tool stdout)
-  const effectiveStatus = activeSummary?.status ?? detail?.status;
-  const isWaitingOptimistic = Boolean(optimisticTurn && optimisticTurn.taskId === resolvedTaskId);
   React.useEffect(() => {
-    if (!resolvedTaskId || (effectiveStatus !== 'running' && !isWaitingOptimistic)) return undefined;
-    const intervalMs = isWaitingOptimistic ? 350 : 1800;
-    const timer = window.setInterval(() => {
-      void loadDetailRef.current(resolvedTaskId, true);
-    }, intervalMs);
+    if (!resolvedTaskId || !structuralSummaryKey || lastStructuralKeyRef.current === structuralSummaryKey) return;
+    lastStructuralKeyRef.current = structuralSummaryKey;
+    void loadDetailRef.current(resolvedTaskId, true, true);
+  }, [resolvedTaskId, structuralSummaryKey]);
+
+  React.useEffect(() => {
+    if (!resolvedTaskId || !isWaitingOptimistic) return undefined;
+    const timer = window.setInterval(
+      () => void loadDetailRef.current(resolvedTaskId, true, true),
+      350
+    );
     return () => window.clearInterval(timer);
-  }, [resolvedTaskId, effectiveStatus, isWaitingOptimistic]);
+  }, [resolvedTaskId, isWaitingOptimistic]);
 
-  // Subscribe to live subagent_stream_delta SSE events for resolvedTaskId
+  React.useEffect(() => {
+    if (sseReconnectSeq === lastReconnectSeqRef.current) return;
+    lastReconnectSeqRef.current = sseReconnectSeq;
+    if (resolvedTaskId) {
+      void loadDetailRef.current(resolvedTaskId, true, true);
+    }
+  }, [resolvedTaskId, sseReconnectSeq]);
+
   React.useEffect(() => {
     if (!subscribeSubagentStream || !resolvedTaskId) return undefined;
     return subscribeSubagentStream((ev) => {
       if (ev.taskId !== resolvedTaskId || !ev.delta) return;
-      const chunk = {
-        seq: ev.seq,
-        offset: ev.offset,
-        endOffset: ev.endOffset,
-        delta: ev.delta,
-      };
+      const chunk = { seq: ev.seq, offset: ev.offset, endOffset: ev.endOffset, delta: ev.delta };
       if (baselineReadyTaskRef.current !== resolvedTaskId) {
         const cur = preBaselineBufferRef.current[ev.messageId] ?? { thinking: [], content: [] };
         preBaselineBufferRef.current[ev.messageId] = {
@@ -636,239 +716,192 @@ export function SubagentTaskView({
         const snapThinking = snapMsg?.thinking ?? '';
         const snapContent = snapMsg?.content ?? '';
         const base: LiveMessageOverlay = prev[ev.messageId] ?? {
-          thinking: {
-            text: snapThinking,
-            offset: snapMsg?.thinkingOffset ?? snapThinking.length,
-          },
-          content: {
-            text: snapContent,
-            offset: snapMsg?.contentOffset ?? snapContent.length,
-          },
+          thinking: { text: snapThinking, offset: snapMsg?.thinkingOffset ?? snapThinking.length },
+          content: { text: snapContent, offset: snapMsg?.contentOffset ?? snapContent.length },
         };
-        if (ev.kind === 'thinking') {
-          const applied = applyOffsetDeltaChunk(base.thinking, chunk, { allowLegacyAppend: true });
-          if (applied.gapDetected) detectedGap = true;
-          if (!applied.changed) return prev;
-          return {
-            ...prev,
-            [ev.messageId]: {
-              ...base,
-              thinking: applied.next,
-            },
-          };
-        }
-        const applied = applyOffsetDeltaChunk(base.content, chunk, { allowLegacyAppend: true });
+        const fieldKey = ev.kind === 'thinking' ? 'thinking' : 'content';
+        const applied = applyOffsetDeltaChunk(base[fieldKey], chunk, { allowLegacyAppend: true });
         if (applied.gapDetected) detectedGap = true;
         if (!applied.changed) return prev;
-        return {
-          ...prev,
-          [ev.messageId]: {
-            ...base,
-            content: applied.next,
-          },
-        };
+        return { ...prev, [ev.messageId]: { ...base, [fieldKey]: applied.next } };
       });
-      if (detectedGap) {
-        scheduleGapReloadRef.current(resolvedTaskId);
-      }
+      if (detectedGap) scheduleGapReloadRef.current(resolvedTaskId);
     });
   }, [subscribeSubagentStream, resolvedTaskId]);
 
-  const appendDraftSafely = React.useCallback((restoredText: string) => {
-    const cleaned = restoredText.trim();
-    if (!cleaned) return;
-    setDraft((prev) => (!prev.trim() ? cleaned : `${prev.trimEnd()}\n\n${cleaned}`));
-    requestAnimationFrame(() => {
-      const el = textareaRef.current;
-      if (el) {
-        el.focus();
-        const end = el.value.length;
-        try {
-          el.setSelectionRange(end, end);
-        } catch {
-          // Ignore selection error
-        }
-      }
-    });
-  }, []);
-
-  const applyRestoredDraft = React.useCallback(
-    (restored: RestoredDraftPayload, reason: 'aborted' | 'error' | 'cleared') => {
-      if (!restored?.text?.trim()) return;
-      if (handledRestoreIdsRef.current.has(restored.restoreId)) return;
-      handledRestoreIdsRef.current.add(restored.restoreId);
-      if (handledRestoreIdsRef.current.size > 40) {
-        const first = handledRestoreIdsRef.current.values().next().value;
-        if (first) handledRestoreIdsRef.current.delete(first);
-      }
-      appendDraftSafely(restored.text);
-      const dropHint =
-        restored.droppedFollowUpCount > 0
-          ? `（已舍弃其余 ${restored.droppedFollowUpCount} 条后续排队）`
-          : '';
-      const msg =
-        reason === 'cleared'
-          ? `已清空队列并将消息恢复到输入框${dropHint}`
-          : `已将未送达消息恢复到输入框${dropHint}`;
-      setQueueAnnouncement(msg);
-      onShowToast?.({
-        tone: 'info',
-        title: '未送达指令已回填输入框',
-        message: msg,
-        durationMs: 5200,
-      });
-    },
-    [appendDraftSafely, onShowToast]
-  );
-
-  // Subscribe to live subagent_queue_updated SSE events for resolvedTaskId
   React.useEffect(() => {
     if (!subscribeSubagentQueue || !resolvedTaskId) return undefined;
     return subscribeSubagentQueue((ev) => {
-      if (ev.taskId !== resolvedTaskId) return;
-      setPendingQueue(ev.queue ?? EMPTY_QUEUE);
+      if (ev.taskId === resolvedTaskId) setPendingQueue(ev.queue ?? EMPTY_PENDING_QUEUE);
     });
   }, [subscribeSubagentQueue, resolvedTaskId]);
 
-  // Subscribe to subagent_queue_restored SSE events for resolvedTaskId
   React.useEffect(() => {
     if (!subscribeSubagentQueueRestored || !resolvedTaskId) return undefined;
     return subscribeSubagentQueueRestored((ev) => {
       if (ev.taskId !== resolvedTaskId || !ev.restoredDraft) return;
-      setPendingQueue(EMPTY_QUEUE);
+      setPendingQueue(EMPTY_PENDING_QUEUE);
       applyRestoredDraft(ev.restoredDraft, ev.reason);
     });
   }, [subscribeSubagentQueueRestored, resolvedTaskId, applyRestoredDraft]);
 
-  // Track scroll position to preserve sticky auto-scroll while streaming
+  const snapMessageWindow: MessageWindowMeta | null = currentSnap?.messageWindow ?? null;
+  const hasMoreMessages = Boolean(snapMessageWindow?.hasMore && (snapMessageWindow?.startIndex ?? 0) > 0);
+  const remainingEarlierCount = hasMoreMessages ? (snapMessageWindow?.startIndex ?? 0) : 0;
+
+  const handleLoadEarlierMessages = React.useCallback(async () => {
+    const snap = detailRef.current;
+    const win = snap?.messageWindow;
+    if (
+      loadingEarlierRef.current ||
+      !resolvedTaskId ||
+      !snap ||
+      snap.taskId !== resolvedTaskId ||
+      !win?.hasMore ||
+      win.startIndex <= 0
+    ) {
+      return;
+    }
+    loadingEarlierRef.current = true;
+    setIsLoadingEarlier(true);
+    try {
+      const olderSnap = await fetchSubagentTaskDetail(resolvedTaskId, undefined, {
+        before: win.startIndex,
+        limit: 60,
+      });
+      if (resolvedTaskIdRef.current !== resolvedTaskId || olderSnap.taskId !== resolvedTaskId) return;
+      const scroller = scrollContainerRef.current;
+      if (scroller) {
+        pendingScrollRestoreRef.current = { prevHeight: scroller.scrollHeight, prevTop: scroller.scrollTop };
+      }
+      const olderMsgs = olderSnap.messages ?? [];
+      for (const m of olderMsgs) {
+        hydratedMessageIdsRef.current.add(m.id);
+      }
+      setDetail((prev) => {
+        if (!prev || prev.taskId !== resolvedTaskId) return prev;
+        const curMsgs = prev.messages ?? [];
+        const existingIds = new Set(curMsgs.map((m) => m.id));
+        const freshOlder = olderMsgs.filter((m) => !existingIds.has(m.id));
+        const nextWin: MessageWindowMeta = olderSnap.messageWindow
+          ? {
+              totalCount: Math.max(prev.messageWindow?.totalCount ?? 0, olderSnap.messageWindow.totalCount),
+              startIndex: Math.min(prev.messageWindow?.startIndex ?? win.startIndex, olderSnap.messageWindow.startIndex),
+              endIndex: Math.max(prev.messageWindow?.endIndex ?? curMsgs.length, olderSnap.messageWindow.endIndex),
+              hasMore: olderSnap.messageWindow.hasMore,
+            }
+          : {
+              totalCount: curMsgs.length + freshOlder.length,
+              startIndex: 0,
+              endIndex: curMsgs.length + freshOlder.length,
+              hasMore: false,
+            };
+        const updated: SubagentTaskSnapshot = {
+          ...prev,
+          messages: freshOlder.length > 0 ? [...freshOlder, ...curMsgs] : curMsgs,
+          messageWindow: nextWin,
+        };
+        detailRef.current = updated;
+        return updated;
+      });
+    } catch (err) {
+      console.error('Failed to load earlier subagent messages:', err);
+    } finally {
+      loadingEarlierRef.current = false;
+      setIsLoadingEarlier(false);
+    }
+  }, [resolvedTaskId]);
+
   React.useEffect(() => {
     const scroller = scrollContainerRef.current;
     if (!scroller) return undefined;
     const handleScroll = () => {
-      const distance = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-      setIsAtBottom(distance < 96);
+      setIsAtBottom(scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 96);
+      if (scroller.scrollTop < 160 && hasMoreMessages && !loadingEarlierRef.current) {
+        void handleLoadEarlierMessages();
+      }
     };
     scroller.addEventListener('scroll', handleScroll, { passive: true });
     return () => scroller.removeEventListener('scroll', handleScroll);
-  }, []);
+  }, [handleLoadEarlierMessages, hasMoreMessages]);
 
-  const currentSnap = detail && detail.taskId === resolvedTaskId ? detail : null;
-  const activeRole = activeSummary?.role ?? currentSnap?.role ?? optimisticTurn?.role ?? roleFilter;
-  const isTranslator = currentSnap?.interactive === false || activeRole === 'translator';
-  const isCurrentRunning =
-    activeSummary?.status === 'running' ||
-    currentSnap?.status === 'running' ||
-    (Boolean(resolvedTaskId) && activeDirectSubagentTaskId === resolvedTaskId) ||
-    isWaitingOptimistic;
-  const isCurrentThinking = Boolean(activeSummary?.isThinking ?? currentSnap?.isThinking);
-  const liveProgressSummary = activeSummary?.lastProgressSummary ?? currentSnap?.lastProgressSummary ?? null;
-  const effectiveActivityState = activeSummary?.activityState ?? currentSnap?.activityState;
-  const isSubagentCompacting = effectiveActivityState === 'compacting' || compactingSubagent;
-  const queuedSubagentCompaction =
-    activeSummary?.queuedCompaction ?? currentSnap?.queuedCompaction ?? localQueuedCompaction;
-  const canQueueCurrent = Boolean(resolvedTaskId && !isTranslator && isCurrentRunning && !isWaitingOptimistic);
-  const isBlockedByOtherTask =
-    !isCurrentRunning && (isMainTurnRunning || Boolean(activeDirectSubagentTaskId));
-  const isInputDisabled = isBlockedByOtherTask || isWaitingOptimistic || sending || (!canQueueCurrent && isSubagentCompacting);
   const modelBlocksImages = images.length > 0 && modelSupportsImage === false;
   const hasDraft = draft.trim().length > 0 || images.length > 0;
   const canSubmitSubagent = hasDraft && !sending && !modelBlocksImages;
 
-  const appendIncomingImages = React.useCallback(
-    async (files: File[]) => {
-      if (files.length === 0) return;
-      const { added, errors } = await readImageFilesToAttachments(files, images);
-      if (added.length > 0) {
-        setImages((prev) => [...prev, ...added].slice(0, MAX_IMAGES_PER_MESSAGE));
-      }
-      setImageNotice(errors.length > 0 ? errors[0] : null);
-    },
-    [images]
-  );
-
-  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const pastedImages = extractClipboardImageFiles(e.clipboardData);
-    if (pastedImages.length === 0) return;
-    const hasPlainText = Boolean(e.clipboardData?.getData('text/plain')?.trim());
-    if (!hasPlainText) {
-      e.preventDefault();
-    }
-    void appendIncomingImages(pastedImages);
-  };
-
-  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setIsDraggingImage(false);
-    if (isInputDisabled) return;
-    const dropped = Array.from(e.dataTransfer?.files ?? []).filter(
-      (f) => f.type.toLowerCase().startsWith('image/') || /\.(?:png|jpe?g|gif|webp|bmp)$/i.test(f.name)
-    );
-    if (dropped.length > 0) {
-      void appendIncomingImages(dropped);
-    }
-  };
-
-  const displayMessages = React.useMemo(() => {
+  const displayMessages = React.useMemo<DisplayEntry[]>(() => {
     if (currentSnap && currentSnap.interactive !== false && currentSnap.role !== 'translator') {
       return toDisplayMessages(currentSnap, overlays);
     }
     if (optimisticTurn && optimisticTurn.taskId === resolvedTaskId) {
       return [
         ...optimisticTurn.priorEntries,
-        {
-          origin: 'direct_user' as const,
-          turnTaskId: optimisticTurn.taskId,
-          chatMessage: optimisticTurn.userMessage,
-        },
+        { origin: 'direct_user', turnTaskId: optimisticTurn.taskId, chatMessage: optimisticTurn.userMessage },
         {
           origin: undefined,
           turnTaskId: optimisticTurn.taskId,
-          chatMessage: {
-            id: `${optimisticTurn.taskId}-pending-a`,
-            role: 'assistant' as const,
-            content: '',
-            timestamp: '',
-          },
+          chatMessage: { id: `${optimisticTurn.taskId}-pending-a`, role: 'assistant', content: '', timestamp: '' },
         },
       ];
     }
     return [];
   }, [currentSnap, overlays, optimisticTurn, resolvedTaskId]);
 
-  // Auto-scroll on new messages / deltas when already at bottom
+  React.useLayoutEffect(() => {
+    const restore = pendingScrollRestoreRef.current;
+    const scroller = scrollContainerRef.current;
+    if (!restore || !scroller) return;
+    pendingScrollRestoreRef.current = null;
+    const delta = scroller.scrollHeight - restore.prevHeight;
+    scroller.scrollTop = Math.max(0, restore.prevTop + delta);
+  }, [displayMessages.length]);
+
+  React.useLayoutEffect(() => {
+    if (!resolvedTaskId || displayMessages.length === 0 || initialScrolledTaskRef.current === resolvedTaskId) return;
+    if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+    initialScrolledTaskRef.current = resolvedTaskId;
+  }, [resolvedTaskId, displayMessages.length]);
+
   const lastEntry = displayMessages[displayMessages.length - 1]?.chatMessage;
   const streamTick = `${displayMessages.length}:${lastEntry?.thinking?.length ?? 0}:${lastEntry?.content.length ?? 0}:${lastEntry?.tools?.length ?? 0}`;
   React.useEffect(() => {
-    if (!isAtBottom) return;
-    bottomSentinelRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    if (isAtBottom && !pendingScrollRestoreRef.current) {
+      bottomSentinelRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+    }
   }, [isAtBottom, streamTick]);
 
-  // JS scrollHeight fallback when field-sizing: content is unavailable
   React.useEffect(() => {
-    if (supportsFieldSizing) return;
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 208)}px`;
+    if (!isCurrentRunning && !isMainTurnRunning) setStopping(false);
+  }, [isCurrentRunning, isMainTurnRunning]);
+
+  React.useEffect(() => {
+    syncTextareaHeight(textareaRef.current);
   }, [draft]);
 
+  const isStoppingActive = stopping || isStopping;
+
   const handleStopActive = async () => {
-    if (resolvedTaskId && activeDirectSubagentTaskId === resolvedTaskId && onAbortSubagentTask) {
-      const restored = await onAbortSubagentTask(resolvedTaskId);
-      if (restored?.text) {
-        applyRestoredDraft(restored, 'aborted');
+    if (isStoppingActive) return;
+    setStopping(true);
+    const abortSubagent = async (targetId: string) => {
+      const restored = await onAbortSubagentTask!(targetId);
+      if (restored?.text) applyRestoredDraft(restored, 'aborted');
+      setOptimisticTurn((prev) => (prev && prev.taskId === targetId ? null : prev));
+      void loadDetailRef.current(targetId, true, true);
+    };
+    try {
+      if (resolvedTaskId && activeDirectSubagentTaskId === resolvedTaskId && onAbortSubagentTask) {
+        await abortSubagent(resolvedTaskId);
+      } else if (isMainTurnRunning) {
+        await Promise.resolve(onAbortTurn());
+        if (resolvedTaskId) void loadDetailRef.current(resolvedTaskId, true, true);
+      } else if (resolvedTaskId && onAbortSubagentTask) {
+        await abortSubagent(resolvedTaskId);
+      } else {
+        await Promise.resolve(onAbortTurn());
       }
-      return;
-    }
-    if (isMainTurnRunning) {
-      onAbortTurn();
-      return;
-    }
-    if (resolvedTaskId && onAbortSubagentTask) {
-      const restored = await onAbortSubagentTask(resolvedTaskId);
-      if (restored?.text) {
-        applyRestoredDraft(restored, 'aborted');
-      }
+    } finally {
+      setStopping(false);
     }
   };
 
@@ -876,14 +909,12 @@ export function SubagentTaskView({
     if (!resolvedTaskId || isTranslator) return;
     const priorSnapEntries = displayMessages;
     const hasImages = Boolean(attachedImages && attachedImages.length > 0);
-    const optimisticText = trimmed || (hasImages ? '请查看附带的图片并协助定位问题。' : '');
     setSending(true);
     setSendError(null);
     try {
       const res = await sendSubagentMessage(resolvedTaskId, trimmed, attachedImages);
       setDraft('');
-      setImages([]);
-      setImageNotice(null);
+      clearImages();
       setOptimisticTurn({
         taskId: res.taskId,
         role: activeRole || 'role-checker',
@@ -891,7 +922,7 @@ export function SubagentTaskView({
         userMessage: {
           id: `${res.taskId}-opt-u`,
           role: 'user',
-          content: optimisticText,
+          content: trimmed || (hasImages ? '请查看附带的图片并协助定位问题。' : ''),
           ...(hasImages ? { images: attachedImages } : {}),
           timestamp: new Date().toLocaleTimeString(),
         },
@@ -924,7 +955,7 @@ export function SubagentTaskView({
           message: res.message || '将在子代理当前回合完成后自动执行上下文压缩。',
           durationMs: 4200,
         });
-        void loadDetail(resolvedTaskId, true);
+        void loadDetail(resolvedTaskId, true, true);
       } else if (res.status === 'noop') {
         onShowToast?.({
           tone: 'info',
@@ -934,7 +965,7 @@ export function SubagentTaskView({
         });
       } else if (res.status === 'compacted') {
         setLocalQueuedCompaction(null);
-        void loadDetail(resolvedTaskId, true);
+        void loadDetail(resolvedTaskId, true, true);
       }
     } catch (err: any) {
       setDraft(previousDraft);
@@ -951,18 +982,14 @@ export function SubagentTaskView({
     const attachedImages = images.length > 0 ? [...images] : undefined;
     if (!trimmed && !attachedImages) return;
     const compactCmd = !attachedImages ? parseSlashCompactCommand(trimmed) : null;
-    if (compactCmd) {
-      await handleCompactSubagent(compactCmd.focus);
-      return;
-    }
+    if (compactCmd) return handleCompactSubagent(compactCmd.focus);
     setSending(true);
     setSendError(null);
     try {
       const res = await enqueueSubagentMessage(resolvedTaskId, trimmed, mode, attachedImages);
       setPendingQueue(res.queue);
       setDraft('');
-      setImages([]);
-      setImageNotice(null);
+      clearImages();
       setQueueAnnouncement(mode === 'steer' ? '已加入子代理插话队列' : '已加入子代理排队队列');
     } catch (err: any) {
       if (err instanceof ApiRequestError && err.code === 'TASK_NOT_RUNNING' && !isMainTurnRunning && !activeDirectSubagentTaskId) {
@@ -976,99 +1003,6 @@ export function SubagentTaskView({
     }
   };
 
-  const handleSwitchQueueMode = async (item: QueuedMessageItem, nextMode: QueuedMessageMode) => {
-    if (!resolvedTaskId) return;
-    setQueueBusyItemId(item.id);
-    setSendError(null);
-    try {
-      const res = await switchSubagentQueueItemMode(resolvedTaskId, item.id, nextMode);
-      setPendingQueue(res.queue);
-      setQueueAnnouncement(nextMode === 'steer' ? '已升为插话' : '已转为排队');
-    } catch (err: any) {
-      if (err instanceof ApiRequestError && err.queue) {
-        setPendingQueue(err.queue);
-      }
-      if (err instanceof ApiRequestError && err.code === 'ALREADY_DELIVERED') {
-        setQueueAnnouncement('该消息已送达模型');
-      } else {
-        setSendError(err instanceof Error ? err.message : '切换队列模式失败');
-      }
-    } finally {
-      setQueueBusyItemId(null);
-    }
-  };
-
-  const handleRecallQueueItem = async (item: QueuedMessageItem) => {
-    if (!resolvedTaskId) return;
-    setQueueBusyItemId(item.id);
-    setSendError(null);
-    try {
-      const res = await removeSubagentQueueItem(resolvedTaskId, item.id);
-      setPendingQueue(res.queue);
-      const textToRestore = res.removed?.text || item.text;
-      const recalledImages = res.removedImages;
-      if (textToRestore || (recalledImages && recalledImages.length > 0)) {
-        if (textToRestore) {
-          appendDraftSafely(textToRestore);
-        }
-        if (recalledImages && recalledImages.length > 0) {
-          setImages((prev) => [...prev, ...recalledImages].slice(0, MAX_IMAGES_PER_MESSAGE));
-        }
-        setQueueAnnouncement('已撤回至输入框编辑');
-      }
-    } catch (err: any) {
-      if (err instanceof ApiRequestError && err.queue) {
-        setPendingQueue(err.queue);
-      }
-      if (err instanceof ApiRequestError && err.code === 'ALREADY_DELIVERED') {
-        setQueueAnnouncement('该消息已送达模型，无法撤回');
-      } else {
-        setSendError(err instanceof Error ? err.message : '撤回队列消息失败');
-      }
-    } finally {
-      setQueueBusyItemId(null);
-    }
-  };
-
-  const handleDeleteQueueItem = async (item: QueuedMessageItem) => {
-    if (!resolvedTaskId) return;
-    setQueueBusyItemId(item.id);
-    setSendError(null);
-    try {
-      const res = await removeSubagentQueueItem(resolvedTaskId, item.id);
-      setPendingQueue(res.queue);
-      setQueueAnnouncement('已删除待投递消息');
-    } catch (err: any) {
-      if (err instanceof ApiRequestError && err.queue) {
-        setPendingQueue(err.queue);
-      }
-      if (!(err instanceof ApiRequestError && err.code === 'ALREADY_DELIVERED')) {
-        setSendError(err instanceof Error ? err.message : '删除队列消息失败');
-      }
-    } finally {
-      setQueueBusyItemId(null);
-    }
-  };
-
-  const handleClearQueue = async () => {
-    if (!resolvedTaskId) return;
-    setQueueClearing(true);
-    setSendError(null);
-    try {
-      const res = await clearSubagentQueue(resolvedTaskId);
-      setPendingQueue(res.queue);
-      if (res.restoredDraft?.text) {
-        applyRestoredDraft(res.restoredDraft, 'cleared');
-      } else {
-        setQueueAnnouncement('已清空全部待投递消息');
-      }
-    } catch (err: any) {
-      setSendError(err instanceof Error ? err.message : '清空队列失败');
-    } finally {
-      setQueueClearing(false);
-    }
-  };
-
   const handleSendDirect = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!resolvedTaskId || isTranslator || isInputDisabled || modelBlocksImages) return;
@@ -1076,52 +1010,32 @@ export function SubagentTaskView({
     const attachedImages = images.length > 0 ? [...images] : undefined;
     if (!trimmed && !attachedImages) return;
     const compactCmd = !attachedImages ? parseSlashCompactCommand(trimmed) : null;
-    if (compactCmd) {
-      await handleCompactSubagent(compactCmd.focus);
-      return;
-    }
-    if (canQueueCurrent) {
-      await handleQueueSend('steer');
-      return;
-    }
+    if (compactCmd) return handleCompactSubagent(compactCmd.focus);
+    if (canQueueCurrent) return handleQueueSend('steer');
     await startNewDirectTurn(trimmed, attachedImages);
   };
 
   const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-      if (canQueueCurrent) {
-        e.preventDefault();
-        void handleQueueSend(e.altKey ? 'followUp' : 'steer');
-        return;
-      }
-      if (!e.altKey) {
-        e.preventDefault();
-        void handleSendDirect();
-      }
+    if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (canQueueCurrent) {
+      e.preventDefault();
+      void handleQueueSend(e.altKey ? 'followUp' : 'steer');
+    } else if (!e.altKey) {
+      e.preventDefault();
+      void handleSendDirect();
     }
   };
 
-  const activeThreadId = activeSummary?.threadId ?? currentSnap?.threadId ?? resolvedTaskId;
-  const currentThreadTurnCount =
-    threadGroups.find((g) => g.threadId === activeThreadId)?.turnCount ?? 1;
-  const meta = activeSummary
-    ? statusMeta(
-        activeSummary.status,
-        isCurrentThinking,
-        compactingSubagent ? 'compacting' : activeSummary.activityState
-      )
-    : currentSnap
-      ? statusMeta(
-          currentSnap.status,
-          isCurrentThinking,
-          compactingSubagent ? 'compacting' : currentSnap.activityState
-        )
-      : null;
-  const assistantDisplayLabel = roleAssistantLabel(activeRole);
+  const primaryInfo = activeSummary ?? currentSnap;
+  const activeThreadId = primaryInfo?.threadId ?? resolvedTaskId;
+  const currentThreadTurnCount = threadGroups.find((g) => g.threadId === activeThreadId)?.turnCount ?? 1;
+  const meta = primaryInfo
+    ? statusMeta(primaryInfo.status, isCurrentThinking, compactingSubagent ? 'compacting' : primaryInfo.activityState)
+    : null;
+  const roleLabel = (activeRole && SUBAGENT_ROLE_LABELS[activeRole]) || null;
+  const assistantDisplayLabel = roleLabel?.assistant || activeRole || 'Subagent';
   const streamingAssistantIdx =
-    displayMessages.length > 0 &&
-    displayMessages[displayMessages.length - 1].chatMessage.role === 'assistant'
+    displayMessages.length > 0 && displayMessages[displayMessages.length - 1].chatMessage.role === 'assistant'
       ? displayMessages.length - 1
       : -1;
 
@@ -1136,10 +1050,7 @@ export function SubagentTaskView({
     if (!subagentContextUsage || subagentContextUsage.tokens === null) return null;
     const { tokens, contextWindow, percent, triggerTokens } = subagentContextUsage;
     const hasEffectiveTrigger =
-      typeof triggerTokens === 'number' &&
-      Number.isFinite(triggerTokens) &&
-      triggerTokens > 0 &&
-      triggerTokens < contextWindow;
+      typeof triggerTokens === 'number' && Number.isFinite(triggerTokens) && triggerTokens > 0 && triggerTokens < contextWindow;
     if (hasEffectiveTrigger) {
       const triggerPct = Math.min(100, Math.max(0, (tokens / triggerTokens) * 100));
       return {
@@ -1162,10 +1073,10 @@ export function SubagentTaskView({
   return (
     <section
       aria-label="子代理详情与对话视图"
-      className="flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas/35"
+      className="pc-subagent-enter flex min-h-0 flex-1 flex-col overflow-hidden bg-canvas/35"
     >
-      {/* Compact telemetry header */}
-      <header className="shrink-0 border-b border-line bg-sheet/92 px-4 py-2.5 backdrop-blur-sm sm:px-6">
+      <header className="relative shrink-0 border-b border-line bg-sheet/92 px-4 py-2.5 backdrop-blur-sm sm:px-6">
+        {(loading || revalidating) && <div className="pc-subagent-hairline" aria-hidden="true" />}
         <div className="mx-auto flex w-full max-w-[49rem] flex-col gap-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -1177,14 +1088,9 @@ export function SubagentTaskView({
                 <ArrowLeft className="size-3.5" aria-hidden="true" />
                 <span>返回主对话</span>
               </button>
-              <span className="text-sm font-semibold text-ink">{roleDisplayName(activeRole)}</span>
+              <span className="text-sm font-semibold text-ink">{roleLabel?.display || activeRole || 'Subagent'}</span>
               {meta && (
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium',
-                    meta.className
-                  )}
-                >
+                <span className={cn('inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium', meta.className)}>
                   {meta.icon === 'loader' && <PixelCupLoader className="text-string" />}
                   {meta.icon === 'ok' && <CheckCircle2 className="size-3" aria-hidden="true" />}
                   {meta.icon === 'warn' && <AlertTriangle className="size-3" aria-hidden="true" />}
@@ -1225,9 +1131,7 @@ export function SubagentTaskView({
                     value={activeThreadId ?? ''}
                     onChange={(e) => {
                       const picked = threadGroups.find((g) => g.threadId === e.target.value);
-                      if (picked) {
-                        onSelectTask(picked.latestTask.taskId);
-                      }
+                      if (picked) onSelectTask(picked.latestTask.taskId);
                     }}
                     className="h-8 max-w-[16rem] rounded-xl border border-line-strong bg-surface-raised px-2.5 text-xs text-ink focus:outline-none focus:ring-2 focus:ring-string/40"
                   >
@@ -1250,53 +1154,34 @@ export function SubagentTaskView({
               {resolvedTaskId && (
                 <button
                   type="button"
-                  onClick={() => void loadDetail(resolvedTaskId, false)}
-                  disabled={loading}
+                  onClick={() => void loadDetail(resolvedTaskId, false, true)}
+                  disabled={loading || revalidating}
                   aria-label="刷新子代理详情"
                   className="inline-flex size-8 items-center justify-center rounded-xl border border-transparent text-ink-3 transition-colors hover:border-line-strong hover:bg-surface-raised hover:text-ink disabled:opacity-50 cursor-pointer"
                 >
-                  <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} aria-hidden="true" />
+                  <RefreshCw className={cn('size-3.5', (loading || revalidating) && 'animate-spin')} aria-hidden="true" />
                 </button>
               )}
 
               {(isCurrentRunning || isMainTurnRunning) && (
-                <button
-                  type="button"
-                  onClick={() => void handleStopActive()}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition-colors hover:bg-danger/15 cursor-pointer"
-                >
-                  <Square className="size-3 fill-current" aria-hidden="true" />
-                  <span>停止</span>
-                </button>
+                <StopButton stopping={isStoppingActive} onClick={() => void handleStopActive()} />
               )}
             </div>
           </div>
 
-          {/* Compact telemetry strip */}
-          {(activeSummary || currentSnap) && (
+          {primaryInfo && (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3">
               <span
                 className="inline-flex items-center gap-1 rounded-md border border-line bg-well/75 px-1.5 py-0.5 font-mono text-ink-2"
                 title="子代理当前使用的模型与思考强度"
               >
                 <span>{(activeSummary?.model ?? currentSnap?.model) || '默认模型'}</span>
-                <span className="text-ink-3/70" aria-hidden="true">
-                  ·
-                </span>
+                <span className="text-ink-3/70" aria-hidden="true">·</span>
                 <span>思考 {(activeSummary?.thinkingLevel ?? currentSnap?.thinkingLevel) || '默认'}</span>
               </span>
-              <span>
-                工具 {toolCount}
-                {maxTools ? `/${maxTools}` : ''} 次
-              </span>
-              {maxStall !== undefined && stallCount !== undefined && (
-                <span>
-                  停滞 {stallCount}/{maxStall}
-                </span>
-              )}
-              {currentSnap && (
-                <span>Tokens {currentSnap.usage.totalTokens.toLocaleString()}</span>
-              )}
+              <span>工具 {toolCount}{maxTools ? `/${maxTools}` : ''} 次</span>
+              {maxStall !== undefined && stallCount !== undefined && <span>停滞 {stallCount}/{maxStall}</span>}
+              {currentSnap && <span>Tokens {currentSnap.usage.totalTokens.toLocaleString()}</span>}
               {subagentContextDisplay && (
                 <span className="font-mono tabular-nums" title={subagentContextDisplay.title}>
                   {subagentContextDisplay.label}
@@ -1317,14 +1202,11 @@ export function SubagentTaskView({
             </div>
           )}
 
-          {/* Secondary collapsible details (content-first noise reduction) */}
           {(artifacts.length > 0 || pivotWarnings.length > 0) && (
             <div className="flex flex-wrap items-start gap-2 pt-0.5 text-xs">
               {artifacts.length > 0 && (
                 <details className="rounded-lg border border-line bg-well/70 px-2.5 py-1 text-ink-2">
-                  <summary className="cursor-pointer select-none font-medium text-ink">
-                    落盘产物 ({artifacts.length})
-                  </summary>
+                  <summary className="cursor-pointer select-none font-medium text-ink">落盘产物 ({artifacts.length})</summary>
                   <ul className="mt-1.5 space-y-1 border-t border-line/70 pt-1.5 font-mono text-[11px]">
                     {artifacts.map((art) => (
                       <li key={art} className="flex items-center gap-1.5 break-all">
@@ -1335,17 +1217,12 @@ export function SubagentTaskView({
                   </ul>
                 </details>
               )}
-
               {pivotWarnings.length > 0 && (
                 <details className="rounded-lg border border-warn/35 bg-warn-soft/50 px-2.5 py-1 text-warn">
-                  <summary className="cursor-pointer select-none font-medium">
-                    拐点 / 熔断提醒 ({pivotWarnings.length})
-                  </summary>
+                  <summary className="cursor-pointer select-none font-medium">拐点 / 熔断提醒 ({pivotWarnings.length})</summary>
                   <ul className="mt-1.5 space-y-1 border-t border-warn/25 pt-1.5 text-[11px] leading-5">
                     {pivotWarnings.map((w, idx) => (
-                      <li key={`${idx}-${w.slice(0, 20)}`} className="whitespace-pre-wrap break-words">
-                        {w}
-                      </li>
+                      <li key={`${idx}-${w.slice(0, 20)}`} className="whitespace-pre-wrap break-words">{w}</li>
                     ))}
                   </ul>
                 </details>
@@ -1355,11 +1232,7 @@ export function SubagentTaskView({
         </div>
       </header>
 
-      {/* Main scroll region */}
-      <div
-        ref={scrollContainerRef}
-        className="pc-stage-scroll pc-scroller min-h-0 flex-1 overflow-y-auto"
-      >
+      <div ref={scrollContainerRef} className="pc-stage-scroll pc-scroller min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto w-full max-w-[49rem] px-4 pt-5 pb-12 sm:px-6">
           {!resolvedTaskId && (
             <div className="rounded-2xl border border-dashed border-line-strong bg-surface-raised/60 p-8 text-center text-sm text-ink-3">
@@ -1368,15 +1241,12 @@ export function SubagentTaskView({
           )}
 
           {fetchError && !currentSnap && (
-            <div
-              role="alert"
-              className="mb-4 rounded-xl border border-danger/35 bg-danger-soft px-4 py-3 text-xs text-danger"
-            >
+            <div role="alert" className="mb-4 rounded-xl border border-danger/35 bg-danger-soft px-4 py-3 text-xs text-danger">
               {fetchError}
             </div>
           )}
 
-          {resolvedTaskId && isTranslator && (currentSnap || activeSummary) && (
+          {resolvedTaskId && isTranslator && primaryInfo && (
             <div className="space-y-4">
               <div className="rounded-2xl border border-line bg-surface-raised p-4 text-xs leading-6 text-ink-2">
                 <p className="font-medium text-ink">
@@ -1398,13 +1268,11 @@ export function SubagentTaskView({
                   <p className="mt-2 font-mono text-[11px] text-ink-3">{currentSnap.taskPrompt}</p>
                 )}
                 {(currentSnap?.error ?? activeSummary?.error) && (
-                  <p className="mt-2 whitespace-pre-wrap text-danger">
-                    {currentSnap?.error ?? activeSummary?.error}
-                  </p>
+                  <p className="mt-2 whitespace-pre-wrap text-danger">{currentSnap?.error ?? activeSummary?.error}</p>
                 )}
               </div>
               {currentSnap && currentSnap.toolCalls.length > 0 && (
-                <ToolCallGroup tools={currentSnap.toolCalls.map(mapLegacyToolToItem)} />
+                <ToolCallGroup tools={currentSnap.toolCalls.map(mapSubagentToolToItem)} />
               )}
             </div>
           )}
@@ -1412,60 +1280,78 @@ export function SubagentTaskView({
           {resolvedTaskId && !isTranslator && (
             <>
               {loading && displayMessages.length === 0 ? (
-                <div className="flex items-center gap-2 py-8 text-xs text-ink-3">
-                  <PixelCupLoader className="text-string" />
-                  <span>加载子代理对话历史…</span>
+                <div role="status" aria-live="polite" className="space-y-6 py-2">
+                  {activeSummary?.taskSummary && (
+                    <div className="flex flex-col items-end gap-1.5">
+                      <span className="rounded-full border border-string/30 bg-string-soft/75 px-2 py-0.5 text-[10px] font-medium text-string-ink">
+                        任务摘要
+                      </span>
+                      <div className="max-w-[min(82%,36rem)] rounded-[18px] bg-well/85 px-4 py-2.5 text-[0.9375rem] leading-6 text-ink/90">
+                        {activeSummary.taskSummary}
+                      </div>
+                    </div>
+                  )}
+                  <div className="space-y-3 rounded-2xl border border-line/80 bg-surface-raised/65 p-4">
+                    <div className="flex items-center gap-2 text-xs text-ink-3">
+                      <PixelCupLoader className="text-string" />
+                      <span>加载子代理对话历史…</span>
+                    </div>
+                    <div className="space-y-2 pt-1" aria-hidden="true">
+                      <div className="pc-skeleton-bar h-3.5 w-3/4" />
+                      <div className="pc-skeleton-bar h-3.5 w-11/12" />
+                      <div className="pc-skeleton-bar h-3.5 w-1/2" />
+                    </div>
+                  </div>
                 </div>
               ) : (
-                <div role="log" aria-label={`${assistantDisplayLabel} 对话记录`} className="space-y-7">
-                  {displayMessages.map((entry, idx) => {
-                    const isStreamingMsg =
-                      isCurrentRunning && !isSubagentCompacting && idx === streamingAssistantIdx;
-                    const isMsgThinking = isStreamingMsg && isCurrentThinking;
-                    const userBadge =
-                      entry.chatMessage.role === 'user' &&
-                      !entry.chatMessage.deliveryMode &&
-                      entry.origin === 'delegated'
-                        ? '主代理委派'
-                        : undefined;
-                    return (
-                      <MessageItem
-                        key={entry.chatMessage.id}
-                        message={entry.chatMessage}
-                        isStreaming={isStreamingMsg}
-                        isThinking={isMsgThinking}
-                        statusLabel={
-                          isMsgThinking
-                            ? '深度思考中…'
-                            : effectiveActivityState === 'running_tool'
-                              ? '执行工具中…'
-                              : '生成中…'
-                        }
-                        assistantLabel={assistantDisplayLabel}
-                        userBadge={userBadge}
-                        motionAllowed={motionAllowed}
-                      />
-                    );
-                  })}
-                </div>
+                <>
+                  <LoadEarlierBar
+                    remainingCount={remainingEarlierCount}
+                    loading={isLoadingEarlier}
+                    onLoadEarlier={() => void handleLoadEarlierMessages()}
+                  />
+                  <div role="log" aria-label={`${assistantDisplayLabel} 对话记录`} className="space-y-7">
+                    {displayMessages.map((entry, idx) => {
+                      const isStreamingMsg = isCurrentRunning && !isSubagentCompacting && idx === streamingAssistantIdx;
+                      const isMsgThinking = isStreamingMsg && isCurrentThinking;
+                      const userBadge =
+                        entry.chatMessage.role === 'user' && !entry.chatMessage.deliveryMode && entry.origin === 'delegated'
+                          ? '主代理委派'
+                          : undefined;
+                      return (
+                        <MessageItem
+                          key={entry.chatMessage.id}
+                          message={entry.chatMessage}
+                          isStreaming={isStreamingMsg}
+                          isThinking={isMsgThinking}
+                          skipEntranceAnimation={hydratedMessageIdsRef.current.has(entry.chatMessage.id)}
+                          statusLabel={
+                            isMsgThinking ? '深度思考中…' : effectiveActivityState === 'running_tool' ? '执行工具中…' : '生成中…'
+                          }
+                          assistantLabel={assistantDisplayLabel}
+                          userBadge={userBadge}
+                          motionAllowed={motionAllowed}
+                        />
+                      );
+                    })}
+                  </div>
+                </>
               )}
 
-              {currentSnap &&
-                (currentSnap.status === 'error' || currentSnap.status === 'aborted') &&
-                currentSnap.error && (
-                  <div
-                    role="alert"
-                    className={cn(
-                      'mt-5 flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-5',
-                      currentSnap.status === 'aborted'
-                        ? 'border-warn/35 bg-warn-soft/60 text-warn'
-                        : 'border-danger/35 bg-danger-soft text-danger'
-                    )}
-                  >
-                    <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-                    <span className="whitespace-pre-wrap break-words">{currentSnap.error}</span>
-                  </div>
-                )}
+              {currentSnap && (currentSnap.status === 'error' || currentSnap.status === 'aborted') && currentSnap.error && (
+                <div
+                  role="alert"
+                  className={cn(
+                    'mt-5 flex items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-5',
+                    currentSnap.status === 'aborted'
+                      ? 'border-warn/35 bg-warn-soft/60 text-warn'
+                      : 'border-danger/35 bg-danger-soft text-danger'
+                  )}
+                >
+                  <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+                  <span className="whitespace-pre-wrap break-words">{currentSnap.error}</span>
+                </div>
+              )}
             </>
           )}
 
@@ -1480,10 +1366,7 @@ export function SubagentTaskView({
                 setIsAtBottom(true);
                 const scroller = scrollContainerRef.current;
                 if (scroller) {
-                  scroller.scrollTo({
-                    top: scroller.scrollHeight,
-                    behavior: prefersReducedMotion() ? 'auto' : 'smooth',
-                  });
+                  scroller.scrollTo({ top: scroller.scrollHeight, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
                 } else {
                   bottomSentinelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
                 }
@@ -1497,7 +1380,6 @@ export function SubagentTaskView({
         )}
       </div>
 
-      {/* Standalone bottom composer for interactive subagent roles */}
       {resolvedTaskId && !isTranslator && (
         <div
           className="pc-composer-scrim shrink-0 px-3 pt-3 sm:px-6"
@@ -1525,58 +1407,17 @@ export function SubagentTaskView({
               onClearAll={() => void handleClearQueue()}
             />
 
-            {isSubagentCompacting && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="mb-2 flex items-center gap-2 rounded-xl border border-line bg-well/75 px-3 py-1.5 text-[11px] text-ink-2"
-              >
-                <PixelCupLoader className="text-string" />
-                <span className="font-medium text-ink">正在压缩上下文…</span>
-              </div>
-            )}
-
-            {queuedSubagentCompaction && !isSubagentCompacting && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="mb-2 flex items-center gap-2 rounded-xl border border-line bg-well/75 px-3 py-1.5 text-[11px] text-ink-2"
-              >
-                <Minimize2 className="size-3.5 shrink-0 text-string" aria-hidden="true" />
-                <span className="font-medium text-ink">本轮结束后将自动执行 /compact</span>
-                {queuedSubagentCompaction.focus && (
-                  <span
-                    className="min-w-0 truncate text-ink-3"
-                    title={queuedSubagentCompaction.focus}
-                  >
-                    · {queuedSubagentCompaction.focus}
-                  </span>
-                )}
-              </div>
-            )}
+            <CompactionStatusBanner isCompacting={isSubagentCompacting} queuedCompaction={queuedSubagentCompaction} />
 
             {sendError && (
-              <div
-                role="alert"
-                className="mb-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-1.5 text-xs text-danger"
-              >
+              <div role="alert" className="mb-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-1.5 text-xs text-danger">
                 {sendError}
               </div>
             )}
 
             <div
-              onDragOver={(e) => {
-                if (isInputDisabled) return;
-                if (e.dataTransfer?.types?.includes('Files')) {
-                  e.preventDefault();
-                  setIsDraggingImage(true);
-                }
-              }}
-              onDragLeave={(e) => {
-                if (e.currentTarget === e.target || !e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                  setIsDraggingImage(false);
-                }
-              }}
+              onDragOver={handleDragOver}
+              onDragLeave={handleDragLeave}
               onDrop={handleDrop}
               className={cn(
                 'relative overflow-hidden rounded-2xl border bg-surface-raised/92 backdrop-blur-md transition-[border-color,box-shadow] shadow-[var(--shadow-float)]',
@@ -1595,30 +1436,18 @@ export function SubagentTaskView({
                 className="visually-hidden"
                 aria-hidden="true"
                 tabIndex={-1}
-                onChange={(e) => {
-                  const chosen = e.target.files ? Array.from(e.target.files) : [];
-                  e.target.value = '';
-                  if (chosen.length > 0) {
-                    void appendIncomingImages(chosen);
-                  }
-                }}
+                onChange={handleFileChange}
               />
 
               <ImageAttachmentStrip
                 images={images}
                 disabled={sending}
                 modelSupportsImage={modelSupportsImage}
-                onRemove={(idx) => {
-                  setImages((prev) => prev.filter((_, i) => i !== idx));
-                  setImageNotice(null);
-                }}
+                onRemove={removeImage}
               />
 
               {imageNotice && (
-                <div
-                  role="status"
-                  className="border-b border-line/60 bg-danger-soft/70 px-4 py-1.5 text-[11px] text-danger"
-                >
+                <div role="status" className="border-b border-line/60 bg-danger-soft/70 px-4 py-1.5 text-[11px] text-danger">
                   {imageNotice}
                 </div>
               )}
@@ -1632,9 +1461,7 @@ export function SubagentTaskView({
                 rows={1}
                 disabled={isInputDisabled}
                 aria-label={
-                  canQueueCurrent
-                    ? `向运行中的 ${assistantDisplayLabel} 发送插话或排队指令`
-                    : `向 ${assistantDisplayLabel} 发送消息`
+                  canQueueCurrent ? `向运行中的 ${assistantDisplayLabel} 发送插话或排队指令` : `向 ${assistantDisplayLabel} 发送消息`
                 }
                 placeholder={
                   canQueueCurrent
@@ -1682,14 +1509,11 @@ export function SubagentTaskView({
                 <div className="ml-auto flex items-center gap-1.5">
                   {canQueueCurrent ? (
                     <>
-                      <button
-                        type="button"
+                      <StopButton
+                        stopping={isStoppingActive}
                         onClick={() => void handleStopActive()}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition-colors hover:bg-danger/15 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger cursor-pointer"
-                      >
-                        <Square className="size-3 fill-current" aria-hidden="true" />
-                        <span>停止</span>
-                      </button>
+                        className="focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger"
+                      />
                       <button
                         type="button"
                         disabled={!canSubmitSubagent}
@@ -1713,14 +1537,7 @@ export function SubagentTaskView({
                       </button>
                     </>
                   ) : isBlockedByOtherTask || isWaitingOptimistic ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleStopActive()}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-danger/35 bg-danger-soft px-2.5 text-xs font-medium text-danger transition-colors hover:bg-danger/15 cursor-pointer"
-                    >
-                      <Square className="size-3 fill-current" aria-hidden="true" />
-                      <span>停止</span>
-                    </button>
+                    <StopButton stopping={isStoppingActive} onClick={() => void handleStopActive()} />
                   ) : (
                     <button
                       type="submit"
@@ -1728,9 +1545,7 @@ export function SubagentTaskView({
                       aria-label="发送给子代理"
                       className={cn(
                         'inline-flex size-8 items-center justify-center rounded-xl transition-colors cursor-pointer',
-                        canSubmitSubagent
-                          ? 'bg-string text-on-string shadow-sm hover:bg-string/90'
-                          : 'bg-well text-ink-3 cursor-not-allowed'
+                        canSubmitSubagent ? 'bg-string text-on-string shadow-sm hover:bg-string/90' : 'bg-well text-ink-3 cursor-not-allowed'
                       )}
                     >
                       <ArrowUp className="size-4" aria-hidden="true" />

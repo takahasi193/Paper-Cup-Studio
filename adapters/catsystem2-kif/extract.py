@@ -20,6 +20,12 @@ import re
 import sys
 from typing import Dict, List, Optional, Set, Tuple
 
+sys.dont_write_bytecode = True
+
+_ADAPTER_DIR = os.path.dirname(os.path.abspath(__file__))
+if _ADAPTER_DIR not in sys.path:
+    sys.path.insert(0, _ADAPTER_DIR)
+
 import cst_codec
 import fes_codec
 import kif_codec
@@ -89,12 +95,13 @@ def _collect_script_entries(
     game_dir: str,
     engine_root: str,
     vcode: Optional[str],
-) -> Tuple[List[Tuple[str, str, bytes]], List[Tuple[str, str, bytes]]]:
-    """Return (cst_items, fes_items) as lists of (file_rel, archive_rel_from_game_dir, raw_bytes)."""
+) -> Tuple[List[Tuple[str, str, bytes]], List[Tuple[str, str, bytes]], List[str]]:
+    """Return (cst_items, fes_items, archive_fonts) from KIF archives and loose overrides."""
     cst_by_key: Dict[str, Tuple[str, str, bytes]] = {}
     fes_by_key: Dict[str, Tuple[str, str, bytes]] = {}
     cst_order: List[str] = []
     fes_order: List[str] = []
+    archive_font_map: Dict[str, str] = {}
 
     for stem, arc_abs in _iter_kif_archives(engine_root):
         if not _should_scan_archive_for_scripts(stem):
@@ -106,7 +113,10 @@ def _collect_script_entries(
             continue
         for ent in sorted(arc.entries, key=lambda e: e.name.lower()):
             low = ent.name.lower()
-            if low.endswith(".cst"):
+            if low.endswith((".ttf", ".otf", ".ttc")):
+                font_rel = f"{stem}/{ent.name}"
+                archive_font_map[font_rel.lower()] = font_rel
+            elif low.endswith(".cst"):
                 file_rel = f"{stem}/{ent.name}"
                 key = ent.name.lower()
                 if key not in cst_by_key:
@@ -140,7 +150,8 @@ def _collect_script_entries(
                 order_list.append(key)
             target_map[key] = (file_rel, rel_from_game, open(fpath, "rb").read())
 
-    return [cst_by_key[k] for k in cst_order], [fes_by_key[k] for k in fes_order]
+    archive_fonts = [archive_font_map[k] for k in sorted(archive_font_map.keys())][:32]
+    return [cst_by_key[k] for k in cst_order], [fes_by_key[k] for k in fes_order], archive_fonts
 
 
 def extract_corpus(game_dir: str, out_corpus: str) -> Dict[str, object]:
@@ -153,7 +164,7 @@ def extract_corpus(game_dir: str, out_corpus: str) -> Dict[str, object]:
         target_enc = "cp932" if remap_inv else "gb18030"
 
     engine_root, vcode, _exe_rel = kif_codec.find_game_engine_root_and_vcode(game_dir)
-    cst_items, fes_items = _collect_script_entries(game_dir, engine_root, vcode)
+    cst_items, fes_items, archive_fonts = _collect_script_entries(game_dir, engine_root, vcode)
 
     all_rows: List[Dict[str, object]] = []
     seen_speakers: Dict[str, str] = {}
@@ -187,14 +198,24 @@ def extract_corpus(game_dir: str, out_corpus: str) -> Dict[str, object]:
         except Exception:
             continue
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_corpus)), exist_ok=True)
-    with open(out_corpus, "w", encoding="utf-8") as fh:
-        for row in all_rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    out_abs = os.path.abspath(out_corpus)
+    os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+    tmp_out = f"{out_abs}.{os.getpid()}.tmp"
+    try:
+        with open(tmp_out, "w", encoding="utf-8", newline="\n") as fh:
+            for row in all_rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp_out, out_abs)
+    finally:
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
 
     say_cnt = sum(1 for r in all_rows if r.get("kind") == "say")
     ui_cnt = len(all_rows) - say_cnt
-    return {
+    result: Dict[str, object] = {
         "ok": True,
         "engine": "catsystem2",
         "rows": len(all_rows),
@@ -203,6 +224,9 @@ def extract_corpus(game_dir: str, out_corpus: str) -> Dict[str, object]:
         "cst_files": len(cst_items),
         "fes_files": len(fes_items),
     }
+    if archive_fonts:
+        result["archive_fonts"] = archive_fonts
+    return result
 
 
 def main(argv: List[str]) -> int:

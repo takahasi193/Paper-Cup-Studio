@@ -28,10 +28,11 @@ interface CorpusEditorDialogProps {
 }
 
 const PAGE_SIZE = 30;
+const TRACK_OPTIONS = [['all', '全部轨道'], ['scenario', '剧情轨'], ['ui', '界面轨']] as const;
+const FILTER_OPTIONS = [['all', '全部'], ['untranslated', '未译'], ['translated', '已译'], ['qa_issue', 'QA 告警']] as const;
+const PAGE_BTN_CLS = 'inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 disabled:opacity-45 cursor-pointer';
 
-function rowKey(row: WorkbenchCorpusRow): string {
-  return `${row.track}:${row.id}`;
-}
+const rowKey = (row: WorkbenchCorpusRow): string => `${row.track}:${row.id}`;
 
 export function CorpusEditorDialog({
   isOpen,
@@ -60,34 +61,28 @@ export function CorpusEditorDialog({
     return () => window.clearTimeout(timer);
   }, [search]);
 
+  const fetchCurrentPage = React.useCallback(
+    () => fetchWorkbenchCorpus({ track, filter, search: debouncedSearch, page, pageSize: PAGE_SIZE }),
+    [debouncedSearch, filter, page, track]
+  );
+
   const loadCorpus = React.useCallback(async () => {
     if (!isOpen) return;
     const seq = ++reqSeqRef.current;
     setLoading(true);
     setLoadError('');
     try {
-      const data = await fetchWorkbenchCorpus({
-        track,
-        filter,
-        search: debouncedSearch,
-        page,
-        pageSize: PAGE_SIZE,
-      });
-      if (reqSeqRef.current !== seq) return;
-      setCorpus(data);
+      const data = await fetchCurrentPage();
+      if (reqSeqRef.current === seq) setCorpus(data);
     } catch (err: unknown) {
-      if (reqSeqRef.current !== seq) return;
-      setLoadError(err instanceof Error ? err.message : '加载双语语料失败');
+      if (reqSeqRef.current === seq) setLoadError(err instanceof Error ? err.message : '加载双语语料失败');
     } finally {
-      if (reqSeqRef.current === seq) {
-        setLoading(false);
-      }
+      if (reqSeqRef.current === seq) setLoading(false);
     }
-  }, [debouncedSearch, filter, isOpen, page, track]);
+  }, [fetchCurrentPage, isOpen]);
 
   React.useEffect(() => {
-    if (!isOpen) return;
-    void loadCorpus();
+    if (isOpen) void loadCorpus();
   }, [isOpen, loadCorpus]);
 
   const handleSaveRow = async (row: WorkbenchCorpusRow) => {
@@ -96,18 +91,9 @@ export function CorpusEditorDialog({
     setSavingRowKey(key);
     setLoadError('');
     try {
-      const res = await updateWorkbenchCorpusRow({
-        id: row.id,
-        track: row.track,
-        target: nextTarget,
-      });
+      const res = await updateWorkbenchCorpusRow({ id: row.id, track: row.track, target: nextTarget });
       setCorpus((prev) =>
-        prev
-          ? {
-              ...prev,
-              rows: prev.rows.map((item) => (rowKey(item) === key ? res.row : item)),
-            }
-          : prev
+        prev ? { ...prev, rows: prev.rows.map((item) => (rowKey(item) === key ? res.row : item)) } : prev
       );
       setDraftTargets((prev) => {
         const next = { ...prev };
@@ -115,25 +101,11 @@ export function CorpusEditorDialog({
         return next;
       });
       onCorpusUpdated?.();
-      // Refresh corpus stats & QA counts immediately after saving
-      void fetchWorkbenchCorpus({
-        track,
-        filter,
-        search: debouncedSearch,
-        page,
-        pageSize: PAGE_SIZE,
-      })
+      void fetchCurrentPage()
         .then((refreshed) => {
           setCorpus((prev) => {
-            if (!prev) return refreshed;
-            // Preserve the edited row inline if a narrow filter (e.g. qa_issue) would otherwise hide it immediately
-            const hasRow = refreshed.rows.some((r) => rowKey(r) === key);
-            if (hasRow) return refreshed;
-            const prevRows = prev.rows.map((item) => (rowKey(item) === key ? res.row : item));
-            return {
-              ...refreshed,
-              rows: prevRows,
-            };
+            if (!prev || refreshed.rows.some((r) => rowKey(r) === key)) return refreshed;
+            return { ...refreshed, rows: prev.rows.map((item) => (rowKey(item) === key ? res.row : item)) };
           });
         })
         .catch(() => undefined);
@@ -146,11 +118,7 @@ export function CorpusEditorDialog({
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : '保存译文失败';
       setLoadError(msg);
-      onShowToast?.({
-        tone: 'error',
-        title: '保存译文失败',
-        message: msg,
-      });
+      onShowToast?.({ tone: 'error', title: '保存译文失败', message: msg });
     } finally {
       setSavingRowKey(null);
     }
@@ -167,16 +135,9 @@ export function CorpusEditorDialog({
       maxWidthClass="[--dialog-max-w:68rem]"
     >
       <div className="space-y-4 p-5">
-        {/* Filter toolbar & stats */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                ['all', '全部轨道'],
-                ['scenario', '剧情轨'],
-                ['ui', '界面轨'],
-              ] as const
-            ).map(([val, label]) => (
+            {TRACK_OPTIONS.map(([val, label]) => (
               <button
                 key={val}
                 type="button"
@@ -195,14 +156,7 @@ export function CorpusEditorDialog({
 
             <span className="mx-1 h-4 w-px bg-line" aria-hidden="true" />
 
-            {(
-              [
-                ['all', '全部'],
-                ['untranslated', '未译'],
-                ['translated', '已译'],
-                ['qa_issue', 'QA 告警'],
-              ] as const
-            ).map(([val, label]) => (
+            {FILTER_OPTIONS.map(([val, label]) => (
               <button
                 key={val}
                 type="button"
@@ -224,13 +178,8 @@ export function CorpusEditorDialog({
 
           <div className="flex flex-wrap items-center gap-2">
             <search className="relative min-w-[210px]">
-              <label htmlFor={searchInputId} className="visually-hidden">
-                搜索原文、译文、说话人或文件
-              </label>
-              <Search
-                className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3"
-                aria-hidden="true"
-              />
+              <label htmlFor={searchInputId} className="visually-hidden">搜索原文、译文、说话人或文件</label>
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ink-3" aria-hidden="true" />
               <input
                 id={searchInputId}
                 type="search"
@@ -263,9 +212,7 @@ export function CorpusEditorDialog({
             </span>
             <span>
               QA 告警{' '}
-              <strong
-                className={cn('font-mono', corpus.stats.qaIssues > 0 ? 'text-warn' : 'text-ok')}
-              >
+              <strong className={cn('font-mono', corpus.stats.qaIssues > 0 ? 'text-warn' : 'text-ok')}>
                 {corpus.stats.qaIssues}
               </strong>
             </span>
@@ -273,10 +220,7 @@ export function CorpusEditorDialog({
         )}
 
         {loadError && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs text-danger"
-          >
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs text-danger">
             <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             <span>{loadError}</span>
           </div>
@@ -312,30 +256,15 @@ export function CorpusEditorDialog({
                       <tr key={key} className="align-top hover:bg-well/25">
                         <td className="px-3 py-2.5">
                           <div className="flex items-center gap-1">
-                            <span className="rounded bg-well px-1.5 py-0.5 font-mono text-[10px] text-ink-2">
-                              {row.track}
-                            </span>
-                            <span
-                              className="truncate font-mono text-[10.5px] text-ink-3"
-                              title={row.id}
-                            >
+                            <span className="rounded bg-well px-1.5 py-0.5 font-mono text-[10px] text-ink-2">{row.track}</span>
+                            <span className="truncate font-mono text-[10.5px] text-ink-3" title={row.id}>
                               {row.line ? `L${row.line}` : row.id}
                             </span>
                           </div>
-                          {row.speaker && (
-                            <div className="mt-1 font-medium text-ink">{row.speaker}</div>
-                          )}
-                          <div
-                            className="mt-0.5 truncate font-mono text-[10px] text-ink-3"
-                            title={row.file}
-                          >
-                            {row.file}
-                          </div>
+                          {row.speaker && <div className="mt-1 font-medium text-ink">{row.speaker}</div>}
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-ink-3" title={row.file}>{row.file}</div>
                         </td>
-                        <td
-                          className="px-3 py-2.5 leading-relaxed text-ink"
-                          style={{ fontFamily: 'var(--font-editorial-jp)' }}
-                        >
+                        <td className="px-3 py-2.5 leading-relaxed text-ink" style={{ fontFamily: 'var(--font-editorial-jp)' }}>
                           {row.source}
                         </td>
                         <td className="px-3 py-2">
@@ -343,9 +272,7 @@ export function CorpusEditorDialog({
                             rows={2}
                             value={currentVal}
                             disabled={isSaving}
-                            onChange={(e) =>
-                              setDraftTargets((prev) => ({ ...prev, [key]: e.target.value }))
-                            }
+                            onChange={(e) => setDraftTargets((prev) => ({ ...prev, [key]: e.target.value }))}
                             placeholder="（未翻译，可在此直接填写译文）"
                             className={cn(
                               'w-full resize-y rounded-lg border bg-surface-raised px-2.5 py-1.5 text-xs text-ink focus:border-string focus:outline-none disabled:opacity-60',
@@ -406,15 +333,13 @@ export function CorpusEditorDialog({
             </div>
 
             <div className="flex items-center justify-between text-xs text-ink-2">
-              <span>
-                第 {corpus.page} / {totalPages} 页 · 共 {corpus.filteredTotal} 条匹配
-              </span>
+              <span>第 {corpus.page} / {totalPages} 页 · 共 {corpus.filteredTotal} 条匹配</span>
               <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   disabled={corpus.page <= 1 || loading}
                   onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 disabled:opacity-45 cursor-pointer"
+                  className={PAGE_BTN_CLS}
                 >
                   <ChevronLeft className="size-3.5" aria-hidden="true" />
                   <span>上一页</span>
@@ -423,7 +348,7 @@ export function CorpusEditorDialog({
                   type="button"
                   disabled={corpus.page >= totalPages || loading}
                   onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                  className="inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 disabled:opacity-45 cursor-pointer"
+                  className={PAGE_BTN_CLS}
                 >
                   <span>下一页</span>
                   <ChevronRight className="size-3.5" aria-hidden="true" />

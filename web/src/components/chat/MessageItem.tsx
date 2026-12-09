@@ -14,7 +14,7 @@ import {
   SubmitChatFormItemPayload,
 } from '@/lib/api.js';
 import { toImageDataUrl } from '@/lib/imageAttachments.js';
-import { gsap } from '@/lib/gsap.js';
+import { gsap, useCursorPulse } from '@/lib/gsap.js';
 import { cn } from '@/lib/utils.js';
 
 interface MessageItemProps {
@@ -84,26 +84,7 @@ export const MessageItem = React.memo(function MessageItem({
     return () => mm.revert();
   }, []);
 
-  // Streaming cursor pulse
-  const hasContent = Boolean(message.content);
-  React.useLayoutEffect(() => {
-    if (!isStreaming || isThinking || !hasContent || !cursorRef.current) {
-      return undefined;
-    }
-    const mm = gsap.matchMedia();
-    mm.add('(prefers-reduced-motion: no-preference)', () => {
-      if (!cursorRef.current) return;
-      gsap.to(cursorRef.current, {
-        opacity: 0.25,
-        scaleY: 0.8,
-        duration: 0.52,
-        repeat: -1,
-        yoyo: true,
-        ease: 'sine.inOut',
-      });
-    });
-    return () => mm.revert();
-  }, [isStreaming, isThinking, hasContent]);
+  useCursorPulse(cursorRef, isStreaming && !isThinking && Boolean(message.content));
 
   if (message.role === 'user') {
     const resolvedBadge =

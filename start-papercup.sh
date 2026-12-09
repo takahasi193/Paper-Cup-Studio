@@ -65,9 +65,24 @@ bootstrap_node() {
       ;;
   esac
 
-  local base_url="${PAPERCUP_NODE_MIRROR:-https://nodejs.org/dist}"
-  base_url="${base_url%/}"
-  local download_url="${base_url}/${NODE_VERSION}/${archive_name}"
+  local mirrors=()
+  if [ -n "${PAPERCUP_NODE_MIRROR:-}" ]; then
+    local custom_item
+    IFS=',' read -r -a custom_items <<< "${PAPERCUP_NODE_MIRROR//;/,}"
+    for custom_item in "${custom_items[@]}"; do
+      custom_item="${custom_item#"${custom_item%%[![:space:]]*}"}"
+      custom_item="${custom_item%"${custom_item##*[![:space:]]}"}"
+      custom_item="${custom_item%/}"
+      if [ -n "$custom_item" ]; then
+        mirrors+=("$custom_item")
+      fi
+    done
+  fi
+  mirrors+=(
+    "https://npmmirror.com/mirrors/node"
+    "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release"
+    "https://nodejs.org/dist"
+  )
 
   mkdir -p "$RUNTIME_DIR"
   local tmp_dir
@@ -81,39 +96,59 @@ bootstrap_node() {
   }
   trap cleanup_bootstrap EXIT
 
-  echo "[Paper Cup] Node.js >= 22.19.0 not found. Downloading isolated Node.js ${NODE_VERSION} (${platform_key}) ..."
-  if command -v curl >/dev/null 2>&1; then
-    if ! curl -fSL --retry 3 -o "$tmp_tar" "$download_url"; then
-      echo "[Paper Cup] Failed to download Node.js from $download_url" >&2
-      echo "[Paper Cup] Please check your network, optionally set PAPERCUP_NODE_MIRROR, or install Node.js >= 22.19.0 manually: https://nodejs.org/" >&2
-      exit 1
-    fi
-  elif command -v wget >/dev/null 2>&1; then
-    if ! wget -O "$tmp_tar" "$download_url"; then
-      echo "[Paper Cup] Failed to download Node.js from $download_url" >&2
-      echo "[Paper Cup] Please check your network, optionally set PAPERCUP_NODE_MIRROR, or install Node.js >= 22.19.0 manually: https://nodejs.org/" >&2
-      exit 1
-    fi
-  else
+  if ! command -v sha256sum >/dev/null 2>&1 && ! command -v shasum >/dev/null 2>&1; then
+    echo "[Paper Cup] Neither sha256sum nor shasum is available to verify Node.js download integrity." >&2
+    exit 1
+  fi
+
+  if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
     echo "[Paper Cup] Neither curl nor wget is available to download Node.js." >&2
     echo "[Paper Cup] Please install Node.js >= 22.19.0 manually: https://nodejs.org/" >&2
     exit 1
   fi
 
-  local actual_sha256=""
-  if command -v sha256sum >/dev/null 2>&1; then
-    actual_sha256="$(sha256sum "$tmp_tar" | awk '{print $1}')"
-  elif command -v shasum >/dev/null 2>&1; then
-    actual_sha256="$(shasum -a 256 "$tmp_tar" | awk '{print $1}')"
-  else
-    echo "[Paper Cup] Neither sha256sum nor shasum is available to verify Node.js download integrity." >&2
-    exit 1
-  fi
+  echo "[Paper Cup] Node.js >= 22.19.0 not found. Downloading isolated Node.js ${NODE_VERSION} (${platform_key}) ..."
+  local downloaded_ok=0
+  local idx=0
+  local total="${#mirrors[@]}"
+  local base_url download_url actual_sha256
+  for base_url in "${mirrors[@]}"; do
+    idx=$((idx + 1))
+    download_url="${base_url}/${NODE_VERSION}/${archive_name}"
+    rm -f "$tmp_tar"
+    echo "[Paper Cup] [${idx}/${total}] Downloading from ${download_url} ..."
+    if command -v curl >/dev/null 2>&1; then
+      if ! curl -fL --progress-bar --connect-timeout 15 --speed-time 20 --speed-limit 10240 --retry 1 --retry-delay 2 -o "$tmp_tar" "$download_url"; then
+        echo "[Paper Cup] [${idx}/${total}] Download failed from ${download_url}." >&2
+        continue
+      fi
+    else
+      if ! wget --connect-timeout=15 --read-timeout=20 --tries=2 -O "$tmp_tar" "$download_url"; then
+        echo "[Paper Cup] [${idx}/${total}] Download failed from ${download_url}." >&2
+        continue
+      fi
+    fi
 
-  if [ "$actual_sha256" != "$expected_sha256" ]; then
-    echo "[Paper Cup] SHA-256 checksum mismatch for ${archive_name}." >&2
-    echo "[Paper Cup] Expected: ${expected_sha256}" >&2
-    echo "[Paper Cup] Actual:   ${actual_sha256}" >&2
+    actual_sha256=""
+    if command -v sha256sum >/dev/null 2>&1; then
+      actual_sha256="$(sha256sum "$tmp_tar" | awk '{print $1}')"
+    else
+      actual_sha256="$(shasum -a 256 "$tmp_tar" | awk '{print $1}')"
+    fi
+
+    if [ "$actual_sha256" != "$expected_sha256" ]; then
+      echo "[Paper Cup] [${idx}/${total}] SHA-256 mismatch for ${archive_name} (expected ${expected_sha256}, got ${actual_sha256})." >&2
+      rm -f "$tmp_tar"
+      continue
+    fi
+
+    downloaded_ok=1
+    break
+  done
+
+  if [ "$downloaded_ok" -ne 1 ]; then
+    echo "[Paper Cup] Failed to download verified Node.js ${NODE_VERSION} from all mirrors." >&2
+    echo "[Paper Cup] Please check your network/proxy, optionally set PAPERCUP_NODE_MIRROR, or install Node.js >= 22.19.0 manually: https://nodejs.org/" >&2
     exit 1
   fi
 

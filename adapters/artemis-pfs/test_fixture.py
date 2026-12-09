@@ -11,6 +11,7 @@ Verifies:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -212,13 +213,161 @@ def run_pf6_roundtrip(tmp_root: Path) -> None:
     arc = PfsArchive(patch_dir / art["patch_rel"])
     assert arc.version == 6 and arc.key == b""
 
+    # Verify smoke-only PAPERCUP_SCENE_JUMP_OVERLAY_DIR packs jump trigger into .pfs.000
+    sj_dir = tmp_root / "pf6_scene_jump"
+    (sj_dir / "script").mkdir(parents=True, exist_ok=True)
+    sj_payload = b'ast = { scene_jump = true }\n'
+    (sj_dir / "script" / "jump_entry.ast").write_bytes(sj_payload)
+    sj_patch_dir = tmp_root / "pf6_sj_patch"
+    prev_sj = os.environ.get("PAPERCUP_SCENE_JUMP_OVERLAY_DIR")
+    os.environ["PAPERCUP_SCENE_JUMP_OVERLAY_DIR"] = str(sj_dir)
+    try:
+        sj_manifest = build_artemis_patch(game_dir, tr_path, sj_patch_dir)
+    finally:
+        if prev_sj is None:
+            os.environ.pop("PAPERCUP_SCENE_JUMP_OVERLAY_DIR", None)
+        else:
+            os.environ["PAPERCUP_SCENE_JUMP_OVERLAY_DIR"] = prev_sj
+    assert sj_manifest.get("scene_jump_overlay_handled") is True
+    assert sj_manifest.get("scene_jump_overlay_consumed") == ["script/jump_entry.ast"]
+    sj_art = sj_manifest["artifacts"][0]
+    sj_arc = PfsArchive(sj_patch_dir / sj_art["patch_rel"])
+    sj_entries = {e.name: sj_arc.read_entry(e) for e in sj_arc.entries}
+    assert sj_entries.get("script/jump_entry.ast") == sj_payload
+    assert "script/intro.ast" in sj_entries
+
+
+def run_archive_font_overlay_roundtrip(tmp_root: Path) -> None:
+    game_dir = tmp_root / "pf8_font_game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+
+    write_pfs_archive(
+        game_dir / "root.pfs",
+        [
+            ("script/001.ast", SAMPLE_V2_OVERLAY.encode("utf-8")),
+            ("font/game_base.ttf", b"\x00\x01\x00\x00ORIG_ARCHIVE_TTF"),
+            ("font/proxy_only.ttf", b"\x00\x01\x00\x00ORIG_PROXY_TTF"),
+            ("font/loose_on_disk.ttf", b"\x00\x01\x00\x00ORIG_DISK_TTF"),
+        ],
+        version=8,
+    )
+    # Loose font on disk shadows .pfs in Artemis load precedence -> must stay loose
+    loose_disk_font = game_dir / "font" / "loose_on_disk.ttf"
+    loose_disk_font.parent.mkdir(parents=True, exist_ok=True)
+    loose_disk_font.write_bytes(b"\x00\x01\x00\x00DISK_EXISTING_TTF")
+
+    corpus_path = tmp_root / "font_corpus.jsonl"
+    ext_stats = extract_game_to_jsonl(game_dir, corpus_path)
+    assert ext_stats.get("archive_fonts") == [
+        "font/game_base.ttf",
+        "font/loose_on_disk.ttf",
+        "font/proxy_only.ttf",
+    ], f"Expected zero-I/O archive_fonts list from extract.py, got {ext_stats}"
+
+    rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for r in rows:
+        if r["kind"] == "system":
+            r["target"] = "第一章·字体封包测试"
+    tr_path = tmp_root / "font_tr.jsonl"
+    tr_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
+
+    # Stage patched fonts in workspace .papercup/data/vn/fonts/manifest.json
+    fonts_dir = game_dir / ".papercup" / "data" / "vn" / "fonts"
+    staged_dir = fonts_dir / "files" / "font"
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    archive_font_bytes = b"\x00\x01\x00\x00PATCHED_ARCHIVE_FONT_BYTES"
+    proxy_font_bytes = b"\x00\x01\x00\x00PATCHED_PROXY_FONT_BYTES"
+    loose_font_bytes = b"\x00\x01\x00\x00PATCHED_LOOSE_DISK_FONT_BYTES"
+    extra_font_bytes = b"\x00\x01\x00\x00PATCHED_EXTRA_FONT_BYTES"
+    (staged_dir / "game_base.ttf").write_bytes(archive_font_bytes)
+    (staged_dir / "proxy_only.ttf").write_bytes(proxy_font_bytes)
+    (staged_dir / "loose_on_disk.ttf").write_bytes(loose_font_bytes)
+    (staged_dir / "extra_new.ttf").write_bytes(extra_font_bytes)
+
+    (fonts_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "entries": [
+                    {
+                        "install_rel": "font/game_base.ttf",
+                        "patched_rel": "files/font/game_base.ttf",
+                        "requires_proxy_load": False,
+                    },
+                    {
+                        "install_rel": "font/proxy_only.ttf",
+                        "patched_rel": "files/font/proxy_only.ttf",
+                        "requires_proxy_load": True,
+                    },
+                    {
+                        "install_rel": "font/loose_on_disk.ttf",
+                        "patched_rel": "files/font/loose_on_disk.ttf",
+                        "requires_proxy_load": False,
+                    },
+                    {
+                        "install_rel": "font/extra_new.ttf",
+                        "patched_rel": "files/font/extra_new.ttf",
+                        "requires_proxy_load": False,
+                    },
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    patch_dir = tmp_root / "pf8_font_patch"
+    prev_ws = os.environ.get("PAPERCUP_WORKSPACE")
+    os.environ["PAPERCUP_WORKSPACE"] = str(game_dir)
+    try:
+        manifest = build_artemis_patch(game_dir, tr_path, patch_dir)
+    finally:
+        if prev_ws is None:
+            os.environ.pop("PAPERCUP_WORKSPACE", None)
+        else:
+            os.environ["PAPERCUP_WORKSPACE"] = prev_ws
+
+    assert manifest.get("fonts_handled") is True, manifest
+    assert set(manifest.get("fonts_consumed") or []) == {
+        "font/game_base.ttf",
+        "font/proxy_only.ttf",
+        "font/loose_on_disk.ttf",
+        "font/extra_new.ttf",
+    }, manifest
+    assert manifest["summary"]["pfs_fonts"] == 1, manifest["summary"]
+    assert manifest["summary"]["loose_fonts"] == 3, manifest["summary"]
+
+    artifacts = manifest["artifacts"]
+    overlay_art = next(a for a in artifacts if a["kind"] == "archive_overlay")
+    assert overlay_art.get("patched_fonts") == 1, overlay_art
+    arc = PfsArchive(patch_dir / overlay_art["patch_rel"])
+    arc_entries = {e.name: arc.read_entry(e) for e in arc.entries}
+    assert arc_entries.get("font/game_base.ttf") == archive_font_bytes
+    assert "font/proxy_only.ttf" not in arc_entries
+    assert "font/loose_on_disk.ttf" not in arc_entries
+    assert "font/extra_new.ttf" not in arc_entries
+
+    loose_fonts = {a["install_rel"]: a for a in artifacts if a["kind"] == "font"}
+    assert set(loose_fonts.keys()) == {
+        "font/proxy_only.ttf",
+        "font/loose_on_disk.ttf",
+        "font/extra_new.ttf",
+    }, loose_fonts
+    assert loose_fonts["font/proxy_only.ttf"]["action"] == "add"
+    assert (patch_dir / loose_fonts["font/proxy_only.ttf"]["patch_rel"]).read_bytes() == proxy_font_bytes
+    assert loose_fonts["font/loose_on_disk.ttf"]["action"] == "replace"
+    assert (patch_dir / loose_fonts["font/loose_on_disk.ttf"]["patch_rel"]).read_bytes() == loose_font_bytes
+    assert loose_fonts["font/extra_new.ttf"]["action"] == "add"
+    assert (patch_dir / loose_fonts["font/extra_new.ttf"]["patch_rel"]).read_bytes() == extra_font_bytes
+
 
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="papercup-artemis-fixture-"))
     try:
         run_pf8_overlay_roundtrip(tmp_root)
         run_pf6_roundtrip(tmp_root)
-        print("[artemis-pfs] synthetic pf8 overlay + pf6 roundtrip PASSED")
+        run_archive_font_overlay_roundtrip(tmp_root)
+        print("[artemis-pfs] synthetic pf8 overlay + pf6 + archive font overlay roundtrip PASSED")
         return 0
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

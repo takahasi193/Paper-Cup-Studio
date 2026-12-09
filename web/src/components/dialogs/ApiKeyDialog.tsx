@@ -13,33 +13,42 @@ interface ApiKeyDialogProps {
   onModelsUpdated: (state: ModelsState) => void;
 }
 
-const FALLBACK_PROVIDERS: ProviderStatusInfo[] = [
-  { id: 'google', name: 'Google AI Studio (Gemini)', envVar: 'GEMINI_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'anthropic', name: 'Anthropic (Claude)', envVar: 'ANTHROPIC_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'openai', name: 'OpenAI', envVar: 'OPENAI_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'deepseek', name: 'DeepSeek', envVar: 'DEEPSEEK_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'openrouter', name: 'OpenRouter', envVar: 'OPENROUTER_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'xai', name: 'xAI (Grok)', envVar: 'XAI_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'modelscope', name: 'ModelScope (魔搭)', envVar: 'MODELSCOPE_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'volcengine', name: '火山方舟 (Volcengine Ark)', envVar: 'ARK_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'siliconflow', name: 'SiliconFlow (硅基流动)', envVar: 'SILICONFLOW_API_KEY', configured: false, source: null, modelCount: 0 },
-  {
-    id: 'magpie',
-    name: 'Magpie (本地网关)',
-    envVar: 'MAGPIE_API_KEY',
-    configured: false,
-    source: null,
-    modelCount: 0,
-    supportsBaseUrl: true,
-    baseUrl: 'http://127.0.0.1:3425/v1',
-    defaultBaseUrl: 'http://127.0.0.1:3425/v1',
-    apiKeyOptional: true,
-    hasApiKey: false,
-  },
-  { id: 'groq', name: 'Groq', envVar: 'GROQ_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'moonshotai', name: 'Moonshot (Kimi)', envVar: 'MOONSHOT_API_KEY', configured: false, source: null, modelCount: 0 },
-  { id: 'minimax', name: 'MiniMax', envVar: 'MINIMAX_API_KEY', configured: false, source: null, modelCount: 0 },
-];
+const FALLBACK_PROVIDERS: ProviderStatusInfo[] = (
+  [
+    ['google', 'Google AI Studio (Gemini)', 'GEMINI_API_KEY'],
+    ['anthropic', 'Anthropic (Claude)', 'ANTHROPIC_API_KEY'],
+    ['openai', 'OpenAI', 'OPENAI_API_KEY'],
+    ['deepseek', 'DeepSeek', 'DEEPSEEK_API_KEY'],
+    ['openrouter', 'OpenRouter', 'OPENROUTER_API_KEY'],
+    ['xai', 'xAI (Grok)', 'XAI_API_KEY'],
+    ['modelscope', 'ModelScope (魔搭)', 'MODELSCOPE_API_KEY'],
+    ['volcengine', '火山方舟 (Volcengine Ark)', 'ARK_API_KEY'],
+    ['siliconflow', 'SiliconFlow (硅基流动)', 'SILICONFLOW_API_KEY'],
+    [
+      'magpie',
+      'Magpie (本地网关)',
+      'MAGPIE_API_KEY',
+      {
+        supportsBaseUrl: true,
+        baseUrl: 'http://127.0.0.1:3425/v1',
+        defaultBaseUrl: 'http://127.0.0.1:3425/v1',
+        apiKeyOptional: true,
+        hasApiKey: false,
+      },
+    ],
+    ['groq', 'Groq', 'GROQ_API_KEY'],
+    ['moonshotai', 'Moonshot (Kimi)', 'MOONSHOT_API_KEY'],
+    ['minimax', 'MiniMax', 'MINIMAX_API_KEY'],
+  ] as ReadonlyArray<[string, string, string, Partial<ProviderStatusInfo>?]>
+).map(([id, name, envVar, extra]) => ({
+  id,
+  name,
+  envVar,
+  configured: false,
+  source: null,
+  modelCount: 0,
+  ...extra,
+}));
 
 const QUICK_PROVIDER_COUNT = 10;
 
@@ -66,34 +75,26 @@ const CUSTOM_MODEL_FIELD_META: Record<string, { label: string; placeholder: stri
   },
 };
 
-function getProviderShortName(provider?: ProviderStatusInfo): string {
-  if (!provider) return '';
-  return QUICK_PROVIDER_SHORT_NAMES[provider.id] ?? provider.name.split(' ')[0];
-}
+const FIELD_CLS =
+  'h-9 w-full rounded-xl border border-field bg-well px-3 font-mono text-[0.8125rem] text-ink placeholder:text-ink-3 transition-colors focus:border-string focus:outline-none';
+const QUICK_PILL_CLS =
+  'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer';
+
+const getProviderShortName = (provider?: ProviderStatusInfo): string =>
+  provider ? (QUICK_PROVIDER_SHORT_NAMES[provider.id] ?? provider.name.split(' ')[0]) : '';
 
 function validateGatewayBaseUrl(rawUrl: string, providerLabel: string, exampleUrl: string): string {
   const trimmed = rawUrl.trim();
   const hint = exampleUrl ? `，例如 ${exampleUrl}` : '';
-  if (!trimmed) {
-    return `请输入 ${providerLabel} 网关地址${hint}。`;
-  }
+  if (!trimmed) return `请输入 ${providerLabel} 网关地址${hint}。`;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return `网关地址需以 http:// 或 https:// 开头${hint}。`;
-    }
-    return '';
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+      ? ''
+      : `网关地址需以 http:// 或 https:// 开头${hint}。`;
   } catch {
     return `网关地址格式无效，请输入完整 URL${hint}。`;
   }
-}
-
-function inferAutoDetectHint(rawKey: string): string {
-  const key = rawKey.trim();
-  if (!key) {
-    return '粘贴任意厂商 API Key 后点击保存，系统将由服务端自动识别提供商、过滤不可用模型并加载当前受支持的对话模型；密钥将持久保存于本机 ~/.papercup/auth.json，重启后自动恢复。';
-  }
-  return '已输入密钥 · 保存时将由服务端自动探测归属网关并同步当前受支持的对话模型';
 }
 
 function resolveInitialActiveBadge(
@@ -109,12 +110,12 @@ function resolveInitialActiveBadge(
 }
 
 function formatSourceLabel(provider?: ProviderStatusInfo): string {
-  if (!provider?.configured) {
-    return provider?.savedLocally ? '本地已保存 · 未启用' : '未配置';
-  }
-  if (provider.source === 'runtime') return '已配置 · 运行时';
-  if (provider.source === 'stored') return '已配置 · 本地持久';
-  return '已配置 · 环境变量';
+  if (!provider?.configured) return provider?.savedLocally ? '本地已保存 · 未启用' : '未配置';
+  return provider.source === 'runtime'
+    ? '已配置 · 运行时'
+    : provider.source === 'stored'
+      ? '已配置 · 本地持久'
+      : '已配置 · 环境变量';
 }
 
 export function ApiKeyDialog({
@@ -128,14 +129,17 @@ export function ApiKeyDialog({
   const inputRef = React.useRef<HTMLInputElement>(null);
   const baseUrlInputRef = React.useRef<HTMLInputElement>(null);
   const closeTimerRef = React.useRef<number | null>(null);
-  const providerSelectId = React.useId();
-  const baseUrlInputId = React.useId();
-  const baseUrlHintId = React.useId();
-  const baseUrlErrorId = React.useId();
-  const keyInputId = React.useId();
-  const customModelInputId = React.useId();
-  const hintId = React.useId();
-  const errorId = React.useId();
+  const uid = React.useId();
+  const ids = {
+    provider: `${uid}-p`,
+    baseUrl: `${uid}-u`,
+    baseUrlHint: `${uid}-uh`,
+    baseUrlErr: `${uid}-ue`,
+    key: `${uid}-k`,
+    customModel: `${uid}-cm`,
+    hint: `${uid}-h`,
+    error: `${uid}-e`,
+  };
 
   const availableProviders = providers.length > 0 ? providers : FALLBACK_PROVIDERS;
   const quickProviders = availableProviders.slice(0, QUICK_PROVIDER_COUNT);
@@ -161,34 +165,30 @@ export function ApiKeyDialog({
 
   React.useEffect(() => clearCloseTimer, [clearCloseTimer]);
 
+  const clearTransientFields = React.useCallback(() => {
+    clearCloseTimer();
+    setCustomModel('');
+    setConnectKeyless(false);
+    setError('');
+    setBaseUrlError('');
+    setBaseUrlTouched(false);
+    setStatusMessage('');
+  }, [clearCloseTimer]);
+
   const syncProviderFields = React.useCallback(
     (nextProviderId: string) => {
-      clearCloseTimer();
+      clearTransientFields();
       setSelectedProvider(nextProviderId);
-      setCustomModel('');
-      setConnectKeyless(false);
-      setError('');
-      setBaseUrlError('');
-      setBaseUrlTouched(false);
-      setStatusMessage('');
       const target = availableProviders.find((p) => p.id === nextProviderId);
-      if (target?.supportsBaseUrl) {
-        setBaseUrl(target.baseUrl || target.defaultBaseUrl || '');
-      }
+      if (target?.supportsBaseUrl) setBaseUrl(target.baseUrl || target.defaultBaseUrl || '');
     },
-    [availableProviders, clearCloseTimer]
+    [availableProviders, clearTransientFields]
   );
 
   React.useEffect(() => {
     if (isOpen) {
-      clearCloseTimer();
-      setError('');
-      setBaseUrlError('');
-      setBaseUrlTouched(false);
-      setStatusMessage('');
+      clearTransientFields();
       setApiKey('');
-      setConnectKeyless(false);
-      setCustomModel('');
       setShowKey(false);
       setSelectedProvider('auto');
       const firstGateway = availableProviders.find((p) => p.supportsBaseUrl);
@@ -196,7 +196,8 @@ export function ApiKeyDialog({
     } else {
       clearCloseTimer();
     }
-  }, [clearCloseTimer, isOpen]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [clearCloseTimer, clearTransientFields, isOpen]);
 
   React.useEffect(() => {
     if (selectedProvider !== 'auto' && !availableProviders.some((p) => p.id === selectedProvider)) {
@@ -208,6 +209,7 @@ export function ApiKeyDialog({
   const activeProvider = isAutoMode
     ? resolveInitialActiveBadge(availableProviders, currentModel)
     : availableProviders.find((p) => p.id === selectedProvider) ?? availableProviders[0];
+  const activeLabel = activeProvider?.name || selectedProvider;
   const activeShortName = getProviderShortName(activeProvider) || selectedProvider;
   const supportsBaseUrl = !isAutoMode && Boolean(activeProvider?.supportsBaseUrl);
   const defaultBaseUrl = activeProvider?.defaultBaseUrl || '';
@@ -215,26 +217,57 @@ export function ApiKeyDialog({
   const canUseStored = !isAutoMode && Boolean(activeProvider?.savedLocally);
   const hasSavedSecretKey = Boolean(canUseStored && (!isOptionalKey || activeProvider?.hasApiKey));
   const canSubmitWithoutKey = isOptionalKey || canUseStored;
+  const disabled = saving || busy;
+
   const customModelMeta = isAutoMode
     ? undefined
     : CUSTOM_MODEL_FIELD_META[selectedProvider] ??
       (supportsBaseUrl
-        ? {
-            label: '自定义模型 ID（可选）',
-            placeholder: '留空自动拉取 /v1/models，或手填具体模型 ID',
-          }
+        ? { label: '自定义模型 ID（可选）', placeholder: '留空自动拉取 /v1/models，或手填具体模型 ID' }
         : undefined);
+
   const keyFormatHint = isAutoMode
-    ? inferAutoDetectHint(apiKey)
+    ? apiKey.trim()
+      ? '已输入密钥 · 保存时将由服务端自动探测归属网关并同步当前受支持的对话模型'
+      : '粘贴任意厂商 API Key 后点击保存，系统将由服务端自动识别提供商、过滤不可用模型并加载当前受支持的对话模型；密钥将持久保存于本机 ~/.papercup/auth.json，重启后自动恢复。'
     : isOptionalKey
       ? hasSavedSecretKey
         ? connectKeyless
-          ? `将以无密钥模式连接 ${activeProvider?.name || selectedProvider}（不沿用本地已保存令牌）。`
+          ? `将以无密钥模式连接 ${activeLabel}（不沿用本地已保存令牌）。`
           : `已检测到本地保存的 ${activeShortName} 访问令牌（~/.papercup/auth.json），留空沿用当前令牌并刷新模型，或输入新令牌覆盖。`
-        : `${activeProvider?.name || selectedProvider} 默认无需密钥，可直接留空点击连接；若网关已启用鉴权令牌，请在此填写并自动持久保存。`
+        : `${activeLabel} 默认无需密钥，可直接留空点击连接；若网关已启用鉴权令牌，请在此填写并自动持久保存。`
       : canUseStored
-        ? `手动指定 ${activeProvider?.name || selectedProvider} · 已检测到本地持久化密钥（~/.papercup/auth.json），留空可直接启用/刷新模型，或输入新密钥覆盖`
-        : `手动指定 ${activeProvider?.name || selectedProvider} · 保存时将校验密钥并持久保存至本机（~/.papercup/auth.json），重启后自动恢复`;
+        ? `手动指定 ${activeLabel} · 已检测到本地持久化密钥（~/.papercup/auth.json），留空可直接启用/刷新模型，或输入新密钥覆盖`
+        : `手动指定 ${activeLabel} · 保存时将校验密钥并持久保存至本机（~/.papercup/auth.json），重启后自动恢复`;
+
+  const keyPlaceholder = isAutoMode
+    ? '直接粘贴 Gemini / Claude / OpenAI / DeepSeek / OpenRouter 等 Key…'
+    : isOptionalKey
+      ? hasSavedSecretKey && !connectKeyless
+        ? '已本地保存令牌（留空沿用当前令牌，或输入新令牌覆盖）…'
+        : `本地网关默认可留空；若已开启鉴权请填写 ${activeShortName} 令牌…`
+      : canUseStored
+        ? activeProvider?.configured
+          ? '已本地保存（留空直接刷新模型，或输入新密钥覆盖）…'
+          : '已本地保存（留空直接启用该厂商，或输入新密钥覆盖）…'
+        : activeProvider?.configured
+          ? '输入新密钥以覆盖…'
+          : '粘贴 API Key…';
+
+  const submitLabel = isAutoMode
+    ? '自动识别并保存'
+    : isOptionalKey
+      ? !apiKey.trim() &&
+        !connectKeyless &&
+        activeProvider?.configured &&
+        baseUrl.trim().replace(/\/+$/, '') === (activeProvider.baseUrl || defaultBaseUrl).replace(/\/+$/, '')
+        ? `刷新 ${activeShortName} 模型`
+        : '连接并拉取模型'
+      : !apiKey.trim() && canUseStored
+        ? activeProvider?.configured
+          ? '刷新模型'
+          : '启用已保存密钥'
+        : '保存并刷新模型';
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,9 +298,9 @@ export function ApiKeyDialog({
     setError('');
     setStatusMessage(
       isOptionalKey
-        ? `正在连接 ${activeProvider?.name || selectedProvider} (${trimmedBaseUrl}) 并拉取可用模型…`
+        ? `正在连接 ${activeLabel} (${trimmedBaseUrl}) 并拉取可用模型…`
         : useStored
-          ? `正在使用本地保存的 ${activeProvider?.name || selectedProvider} 凭据同步模型…`
+          ? `正在使用本地保存的 ${activeLabel} 凭据同步模型…`
           : isAutoMode
             ? '正在自动识别密钥归属并拉取可用模型…'
             : '正在校验密钥并同步受支持模型…'
@@ -278,10 +311,7 @@ export function ApiKeyDialog({
         selectedProvider,
         useStored ? '' : trimmed,
         !isAutoMode && customModel.trim() ? customModel.trim() : undefined,
-        {
-          ...(useStored ? { useStored: true } : {}),
-          ...(supportsBaseUrl ? { baseUrl: trimmedBaseUrl } : {}),
-        }
+        { ...(useStored ? { useStored: true } : {}), ...(supportsBaseUrl ? { baseUrl: trimmedBaseUrl } : {}) }
       );
       onModelsUpdated(updated);
       setApiKey('');
@@ -290,9 +320,7 @@ export function ApiKeyDialog({
       const providerLabel = updated.detectedProviderName || updated.detectedProvider || selectedProvider;
       const liveText =
         typeof updated.liveModelCount === 'number'
-          ? `已加载 ${updated.liveModelCount} 个可用模型${
-              updated.filteredOutCount ? `（已过滤 ${updated.filteredOutCount} 个过时/非对话模型）` : ''
-            }`
+          ? `已加载 ${updated.liveModelCount} 个可用模型${updated.filteredOutCount ? `（已过滤 ${updated.filteredOutCount} 个过时/非对话模型）` : ''}`
           : `共 ${updated.models.length} 个可用模型`;
       setStatusMessage(`已启用 ${providerLabel} · ${liveText}`);
 
@@ -303,11 +331,7 @@ export function ApiKeyDialog({
     } catch (err: unknown) {
       setStatusMessage('');
       setError(err instanceof Error ? err.message : '保存 API Key 失败');
-      if (supportsBaseUrl) {
-        baseUrlInputRef.current?.focus();
-      } else {
-        inputRef.current?.focus();
-      }
+      (supportsBaseUrl ? baseUrlInputRef : inputRef).current?.focus();
     } finally {
       setSaving(false);
     }
@@ -331,10 +355,10 @@ export function ApiKeyDialog({
       }
       setStatusMessage(
         isOptionalKey
-          ? `已清除 ${activeProvider?.name || selectedProvider} 的本地连接配置`
+          ? `已清除 ${activeLabel} 的本地连接配置`
           : activeProvider?.savedLocally
-            ? `已清除 ${activeProvider?.name || selectedProvider} 的本地持久化密钥`
-            : `已清除 ${activeProvider?.name || selectedProvider} 密钥`
+            ? `已清除 ${activeLabel} 的本地持久化密钥`
+            : `已清除 ${activeLabel} 密钥`
       );
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : '清除 API Key 失败');
@@ -352,27 +376,15 @@ export function ApiKeyDialog({
     >
       <form method="post" onSubmit={handleSubmit} noValidate className="space-y-4 p-5">
         {error && (
-          <div
-            id={errorId}
-            role="alert"
-            className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs leading-5 text-danger"
-          >
+          <div id={ids.error} role="alert" className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs leading-5 text-danger">
             <CircleAlert className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
             <span>{error}</span>
           </div>
         )}
 
         {statusMessage && !error && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="flex items-center gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs leading-5 text-ok"
-          >
-            {saving ? (
-              <progress className="pc-spinner text-ok" aria-hidden="true" />
-            ) : (
-              <Check className="size-4 shrink-0" aria-hidden="true" />
-            )}
+          <div role="status" aria-live="polite" className="flex items-center gap-2 rounded-xl border border-ok/35 bg-ok-soft px-3 py-2 text-xs leading-5 text-ok">
+            {saving ? <progress className="pc-spinner text-ok" aria-hidden="true" /> : <Check className="size-4 shrink-0" aria-hidden="true" />}
             <span>{statusMessage}</span>
           </div>
         )}
@@ -380,14 +392,12 @@ export function ApiKeyDialog({
         <div className="flex flex-wrap gap-1.5" role="group" aria-label="快速选择提供商或自动识别">
           <button
             type="button"
-            disabled={saving || busy}
+            disabled={disabled}
             aria-pressed={isAutoMode}
             onClick={() => syncProviderFields('auto')}
             className={cn(
-              'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer',
-              isAutoMode
-                ? 'border-string bg-string-soft text-string-ink'
-                : 'border-line bg-canvas text-ink-2 hover:border-line-strong hover:text-ink'
+              QUICK_PILL_CLS,
+              isAutoMode ? 'border-string bg-string-soft text-string-ink' : 'border-line bg-canvas text-ink-2 hover:border-line-strong hover:text-ink'
             )}
           >
             <Sparkles className="size-3 shrink-0 text-string" aria-hidden="true" />
@@ -396,20 +406,16 @@ export function ApiKeyDialog({
 
           {quickProviders.map((provider) => {
             const active = provider.id === selectedProvider;
-            const shortName = getProviderShortName(provider);
-
             return (
               <button
                 key={provider.id}
                 type="button"
-                disabled={saving || busy}
+                disabled={disabled}
                 aria-pressed={active}
                 onClick={() => syncProviderFields(provider.id)}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer',
-                  active
-                    ? 'border-string bg-string-soft text-string-ink'
-                    : 'border-line bg-canvas text-ink-2 hover:border-line-strong hover:text-ink'
+                  QUICK_PILL_CLS,
+                  active ? 'border-string bg-string-soft text-string-ink' : 'border-line bg-canvas text-ink-2 hover:border-line-strong hover:text-ink'
                 )}
               >
                 {provider.configured ? (
@@ -417,12 +423,9 @@ export function ApiKeyDialog({
                 ) : provider.savedLocally ? (
                   <KeyRound className="size-3 shrink-0 text-string" aria-hidden="true" />
                 ) : (
-                  <span
-                    className="size-1.5 shrink-0 rounded-full bg-ink-3/50"
-                    aria-hidden="true"
-                  />
+                  <span className="size-1.5 shrink-0 rounded-full bg-ink-3/50" aria-hidden="true" />
                 )}
-                <span>{shortName}</span>
+                <span>{getProviderShortName(provider)}</span>
               </button>
             );
           })}
@@ -430,9 +433,7 @@ export function ApiKeyDialog({
 
         <div className="space-y-1.5">
           <div className="flex items-center justify-between gap-2">
-            <label htmlFor={providerSelectId} className="text-xs font-medium text-ink-2">
-              提供商识别模式
-            </label>
+            <label htmlFor={ids.provider} className="text-xs font-medium text-ink-2">提供商识别模式</label>
             <span
               className={cn(
                 'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium',
@@ -456,10 +457,10 @@ export function ApiKeyDialog({
             </span>
           </div>
           <select
-            id={providerSelectId}
+            id={ids.provider}
             name="provider"
             value={selectedProvider}
-            disabled={saving || busy}
+            disabled={disabled}
             onChange={(e) => syncProviderFields(e.target.value)}
             className="pc-select h-9 w-full rounded-xl border border-field bg-well px-3 text-[0.8125rem] font-medium text-ink cursor-pointer"
           >
@@ -477,16 +478,14 @@ export function ApiKeyDialog({
         {supportsBaseUrl && (
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
-              <label htmlFor={baseUrlInputId} className="block text-xs font-medium text-ink-2">
+              <label htmlFor={ids.baseUrl} className="block text-xs font-medium text-ink-2">
                 本地网关地址 (Base URL)
-                <span className="ml-1 text-string-ink" aria-hidden="true">
-                  *
-                </span>
+                <span className="ml-1 text-string-ink" aria-hidden="true">*</span>
               </label>
               {baseUrl.trim() !== defaultBaseUrl && (
                 <button
                   type="button"
-                  disabled={saving || busy}
+                  disabled={disabled}
                   onClick={() => {
                     setBaseUrl(defaultBaseUrl);
                     setBaseUrlError('');
@@ -498,12 +497,12 @@ export function ApiKeyDialog({
                 </button>
               )}
             </div>
-            <p id={baseUrlHintId} className="text-[11px] leading-4 text-ink-3">
+            <p id={ids.baseUrlHint} className="text-[11px] leading-4 text-ink-3">
               默认 {defaultBaseUrl}，兼容 OpenAI 协议（/v1/models 与 /v1/chat/completions），可按本地端口自定义。
             </p>
             <input
               ref={baseUrlInputRef}
-              id={baseUrlInputId}
+              id={ids.baseUrl}
               name="baseUrl"
               type="url"
               inputMode="url"
@@ -524,11 +523,9 @@ export function ApiKeyDialog({
                 if (error) setError('');
               }}
               onBlur={() => {
-                if (baseUrlTouched) {
-                  setBaseUrlError(validateGatewayBaseUrl(baseUrl, activeShortName, defaultBaseUrl));
-                }
+                if (baseUrlTouched) setBaseUrlError(validateGatewayBaseUrl(baseUrl, activeShortName, defaultBaseUrl));
               }}
-              disabled={saving || busy}
+              disabled={disabled}
               required
               autoComplete="url"
               autoCorrect="off"
@@ -536,20 +533,15 @@ export function ApiKeyDialog({
               spellCheck={false}
               enterKeyHint="next"
               aria-invalid={baseUrlError ? 'true' : 'false'}
-              aria-describedby={baseUrlError ? `${baseUrlHintId} ${baseUrlErrorId}` : baseUrlHintId}
+              aria-describedby={baseUrlError ? `${ids.baseUrlHint} ${ids.baseUrlErr}` : ids.baseUrlHint}
               placeholder={defaultBaseUrl}
               className={cn(
                 'h-9 w-full rounded-xl border bg-well px-3 font-mono text-[0.8125rem] text-ink placeholder:text-ink-3 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-string-ink',
-                baseUrlError
-                  ? 'border-danger focus:border-danger'
-                  : 'border-field focus:border-string'
+                baseUrlError ? 'border-danger focus:border-danger' : 'border-field focus:border-string'
               )}
             />
             {baseUrlError && (
-              <p
-                id={baseUrlErrorId}
-                className="flex items-start gap-1.5 text-[11px] leading-4 text-danger"
-              >
+              <p id={ids.baseUrlErr} className="flex items-start gap-1.5 text-[11px] leading-4 text-danger">
                 <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
                 <span>{baseUrlError}</span>
               </p>
@@ -558,26 +550,22 @@ export function ApiKeyDialog({
         )}
 
         <div className="space-y-1.5">
-          <label htmlFor={keyInputId} className="block text-xs font-medium text-ink-2">
+          <label htmlFor={ids.key} className="block text-xs font-medium text-ink-2">
             {isAutoMode
               ? 'API Key（自动探测厂商与最新模型）'
               : isOptionalKey
                 ? `API Key（可选${activeProvider?.envVar ? ` · ${activeProvider.envVar}` : ''}）`
                 : activeProvider?.envVar || 'API Key'}
-            {!canSubmitWithoutKey && (
-              <span className="ml-1 text-string-ink" aria-hidden="true">
-                *
-              </span>
-            )}
+            {!canSubmitWithoutKey && <span className="ml-1 text-string-ink" aria-hidden="true">*</span>}
           </label>
           <div className="relative flex items-center">
             <input
               ref={inputRef}
-              id={keyInputId}
+              id={ids.key}
               name="apiKey"
               type={showKey ? 'text' : 'password'}
               value={apiKey}
-              disabled={saving || busy}
+              disabled={disabled}
               onChange={(e) => {
                 setApiKey(e.target.value);
                 if (e.target.value.trim()) setConnectKeyless(false);
@@ -591,37 +579,19 @@ export function ApiKeyDialog({
               spellCheck={false}
               enterKeyHint="done"
               aria-invalid={error ? 'true' : 'false'}
-              aria-describedby={error ? `${hintId} ${errorId}` : hintId}
-              placeholder={
-                isAutoMode
-                  ? '直接粘贴 Gemini / Claude / OpenAI / DeepSeek / OpenRouter 等 Key…'
-                  : isOptionalKey
-                    ? hasSavedSecretKey && !connectKeyless
-                      ? '已本地保存令牌（留空沿用当前令牌，或输入新令牌覆盖）…'
-                      : `本地网关默认可留空；若已开启鉴权请填写 ${activeShortName} 令牌…`
-                    : canUseStored
-                      ? activeProvider?.configured
-                        ? '已本地保存（留空直接刷新模型，或输入新密钥覆盖）…'
-                        : '已本地保存（留空直接启用该厂商，或输入新密钥覆盖）…'
-                      : activeProvider?.configured
-                        ? '输入新密钥以覆盖…'
-                        : '粘贴 API Key…'
-              }
+              aria-describedby={error ? `${ids.hint} ${ids.error}` : ids.hint}
+              placeholder={keyPlaceholder}
               className="h-9 w-full rounded-xl border border-field bg-well pr-10 pl-3 font-mono text-[0.8125rem] text-ink placeholder:text-ink-3 transition-colors focus:border-string focus:outline-none disabled:cursor-not-allowed disabled:opacity-55"
             />
             <button
               type="button"
-              disabled={saving || busy}
+              disabled={disabled}
               onClick={() => setShowKey((v) => !v)}
               aria-pressed={showKey}
               aria-label={showKey ? '隐藏 API Key' : '显示 API Key'}
               className="absolute right-1 inline-flex size-7 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-sheet hover:text-ink disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
             >
-              {showKey ? (
-                <EyeOff className="size-3.5" aria-hidden="true" />
-              ) : (
-                <Eye className="size-3.5" aria-hidden="true" />
-              )}
+              {showKey ? <EyeOff className="size-3.5" aria-hidden="true" /> : <Eye className="size-3.5" aria-hidden="true" />}
             </button>
           </div>
           {isOptionalKey && hasSavedSecretKey && !apiKey.trim() && (
@@ -629,36 +599,34 @@ export function ApiKeyDialog({
               <input
                 type="checkbox"
                 checked={connectKeyless}
-                disabled={saving || busy}
+                disabled={disabled}
                 onChange={(e) => setConnectKeyless(e.target.checked)}
                 className="size-3.5 shrink-0"
               />
               <span>无密钥直连（不使用已保存令牌）</span>
             </label>
           )}
-          <p id={hintId} className="text-[11px] leading-4 text-ink-3">
-            {keyFormatHint}
-          </p>
+          <p id={ids.hint} className="text-[11px] leading-4 text-ink-3">{keyFormatHint}</p>
         </div>
 
         {customModelMeta && (
           <div className="space-y-1.5">
-            <label htmlFor={customModelInputId} className="block text-xs font-medium text-ink-2">
+            <label htmlFor={ids.customModel} className="block text-xs font-medium text-ink-2">
               {customModelMeta.label}
             </label>
             <input
-              id={customModelInputId}
+              id={ids.customModel}
               name="customModel"
               type="text"
               value={customModel}
               onChange={(e) => setCustomModel(e.target.value)}
-              disabled={saving || busy}
+              disabled={disabled}
               autoComplete="off"
               autoCorrect="off"
               autoCapitalize="none"
               spellCheck={false}
               placeholder={customModelMeta.placeholder}
-              className="h-9 w-full rounded-xl border border-field bg-well px-3 font-mono text-[0.8125rem] text-ink placeholder:text-ink-3 transition-colors focus:border-string focus:outline-none"
+              className={FIELD_CLS}
             />
           </div>
         )}
@@ -669,17 +637,11 @@ export function ApiKeyDialog({
               <button
                 type="button"
                 onClick={() => void handleClearKey()}
-                disabled={saving || busy}
+                disabled={disabled}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-danger/35 px-3 py-1.5 text-xs font-medium text-danger transition-colors hover:bg-danger-soft disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
               >
                 <Trash2 className="size-3.5" aria-hidden="true" />
-                <span>
-                  {isOptionalKey
-                    ? '清除本地配置'
-                    : activeProvider?.savedLocally
-                      ? '清除本地密钥'
-                      : '清除密钥'}
-                </span>
+                <span>{isOptionalKey ? '清除本地配置' : activeProvider?.savedLocally ? '清除本地密钥' : '清除密钥'}</span>
               </button>
             )}
           </div>
@@ -694,27 +656,11 @@ export function ApiKeyDialog({
             </button>
             <button
               type="submit"
-              disabled={saving || busy}
+              disabled={disabled}
               className="inline-flex items-center gap-1.5 rounded-xl bg-string px-4 py-1.5 text-[0.8125rem] font-medium text-on-string transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
             >
               {saving && <progress className="pc-spinner text-on-string" aria-hidden="true" />}
-              <span>
-                {isAutoMode
-                  ? '自动识别并保存'
-                  : isOptionalKey
-                    ? !apiKey.trim() &&
-                      !connectKeyless &&
-                      activeProvider?.configured &&
-                      baseUrl.trim().replace(/\/+$/, '') ===
-                        (activeProvider.baseUrl || defaultBaseUrl).replace(/\/+$/, '')
-                      ? `刷新 ${activeShortName} 模型`
-                      : '连接并拉取模型'
-                    : !apiKey.trim() && canUseStored
-                      ? activeProvider?.configured
-                        ? '刷新模型'
-                        : '启用已保存密钥'
-                      : '保存并刷新模型'}
-              </span>
+              <span>{submitLabel}</span>
             </button>
           </div>
         </div>

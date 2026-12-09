@@ -34,7 +34,6 @@ import {
 import { createApiRouter } from '../src/api/routes.js';
 import { SubagentManager, classifySubagentError } from '../src/subagents/subagent-manager.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
-import { PAPERCUP_SYSTEM_PROMPT } from '../src/agent/prompt.js';
 import { config } from '../src/config.js';
 import {
   collectProtectedWorkspaceSnapshot,
@@ -1490,6 +1489,7 @@ async function runTests() {
       );
 
       const s2Faux = createFauxCore({ tokensPerSecond: 10000 });
+      await s2.initSession();
       const s2Sess = (s2 as any).currentSession;
       s2Sess.agent.state.model = s2Faux.getModel();
       s2Sess.agent.streamFunction = s2Faux.streamSimple;
@@ -1543,6 +1543,7 @@ async function runTests() {
       );
 
       const s2BFaux = createFauxCore({ tokensPerSecond: 10000 });
+      await s2.initSession();
       const s2BSess = (s2 as any).currentSession;
       s2BSess.agent.state.model = s2BFaux.getModel();
       s2BSess.agent.streamFunction = s2BFaux.streamSimple;
@@ -1729,8 +1730,8 @@ async function runTests() {
       try {
         const rAvail: string[] = rCheck.session.getAvailableThinkingLevels?.() ?? [];
         assert(
-          rAvail.includes('low') && rCheck.session.thinkingLevel === 'low',
-          `Expected role-checker with reasoning model to select thinkingLevel='low', avail=${JSON.stringify(rAvail)}, got=${rCheck.session.thinkingLevel}`
+          rAvail.includes('medium') && rCheck.session.thinkingLevel === 'medium',
+          `Expected role-checker with reasoning model to select thinkingLevel='medium', avail=${JSON.stringify(rAvail)}, got=${rCheck.session.thinkingLevel}`
         );
       } finally {
         rCheck.session.dispose?.();
@@ -2641,6 +2642,7 @@ async function runTests() {
         raceRouter.request('/api/models'),
       ]);
       const histAfterSwitch = await histAfterSwitchRes.json();
+      await raceService.initSession();
       const raceSession2 = (raceService as any).currentSession;
       assert(
         raceSession2 && raceSession2._eventListeners?.length === 1,
@@ -3754,6 +3756,7 @@ async function runTests() {
         'Session 2 history must filter subagentTasks to current sessionId'
       );
       const sA2Faux = createFauxCore({ tokensPerSecond: 10000 });
+      await u21Svc.initSession();
       const sA2Sess = (u21Svc as any).currentSession;
       sA2Sess.agent.state.model = sA2Faux.getModel();
       sA2Sess.agent.streamFunction = sA2Faux.streamSimple;
@@ -5779,7 +5782,7 @@ async function runTests() {
       await svc26c.executeTurn('测试连续失败硬熔断');
 
       const tasksDir26c = path.join(ws26c, '.papercup', 'tmp', 'diagnostics', 'subagent-tasks');
-      const taskFiles26c = fs.readdirSync(tasksDir26c).filter((f) => f.endsWith('.json')).sort();
+      const taskFiles26c = fs.readdirSync(tasksDir26c).filter((f) => !f.startsWith('.') && f.endsWith('.json')).sort();
       assert(taskFiles26c.length === 1, `Expected 1 persisted task json, got ${taskFiles26c.length}`);
       const snap1 = JSON.parse(fs.readFileSync(path.join(tasksDir26c, taskFiles26c[0]), 'utf8'));
       assert(
@@ -5867,14 +5870,6 @@ async function runTests() {
       assert(
         tieredObservations[8]?.includes('[预算提醒]') && tieredObservations[8]?.includes('8/10') && tieredObservations[8]?.includes('仅剩 2 次'),
         `Expected 8/10 (remaining 2) budget warning on call 8/10, got: ${tieredObservations[8]}`
-      );
-      assert(
-        !('reverser' in BUILTIN_SUBAGENTS) &&
-          PAPERCUP_SYSTEM_PROMPT.includes('harness') &&
-          PAPERCUP_SYSTEM_PROMPT.includes('vn_promote_skill') &&
-          PAPERCUP_SYSTEM_PROMPT.includes('全局依赖目录') &&
-          PAPERCUP_SYSTEM_PROMPT.includes('heredoc'),
-        'Updated system prompts missing required generic main-agent guardrail clauses'
       );
 
       // 无进展停滞熔断测试: max_reverser_stall_calls = 6 (写文件重置计数后再连续 6 次纯读/ls 触发熔断)
@@ -6808,6 +6803,7 @@ async function runTests() {
           !JSON.stringify(restoredModelsBody).includes(dsSecret28),
         `Expected offline restart restore of model/thinking/models, got: ${JSON.stringify(restoredModelsBody)}`
       );
+      await svc28_2.initSession();
       const restoredSession2 = (svc28_2 as any).currentSession;
       const resolvedAuth2 = await restoredSession2?.modelRuntime?.getAuth?.(restoredSession2.model);
       assert(
@@ -7429,12 +7425,6 @@ async function runTests() {
       assert(!fs.existsSync(path.join(dummyGame, 'papercup_patch.ini')), 'uninstall_patch.bat did not remove papercup_patch.ini');
       assert(!fs.existsSync(path.join(dummyGame, '.papercup_backup')), 'uninstall_patch.bat did not clean up empty .papercup_backup');
     }
-
-    // 29e. Prompt regression guard: no Stage 0 CP932 hard stop anywhere
-    assert(
-      !PAPERCUP_SYSTEM_PROMPT.includes('EARLY_BLOCKER: CP932_VS_ZH_CN') && !('reverser' in BUILTIN_SUBAGENTS),
-      'CP932 early blocker hard stop must be removed from prompts and reverser must be removed from BUILTIN_SUBAGENTS'
-    );
   });
 
   // 30. 系统护栏加固（禁 bash 越界写盘、禁 heredoc、禁启停游戏进程、消费端寻址约束与手工 unpack 提示）
@@ -7558,16 +7548,6 @@ async function runTests() {
     assert(
       manualUnpackErr.includes('vn_unpack') && manualUnpackErr.includes('.skill-manifest.json'),
       `Expected actionable vn_unpack manifest error, got: ${manualUnpackErr}`
-    );
-
-    // 30f. Prompt constraint regression checks
-    assert(
-      !('reverser' in BUILTIN_SUBAGENTS) &&
-        PAPERCUP_SYSTEM_PROMPT.includes('消费端寻址') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('崩溃/异常与“补丁未生效”故障排查铁律') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('严禁手工调用 `unpack.py`') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('严禁通过 `bash` 启动或 `taskkill` 游戏'),
-      'Main system prompt missing crash-diagnosis, consumer-side addressing, or sandbox/process-guard constraints'
     );
   });
 
@@ -8003,7 +7983,7 @@ async function runTests() {
             completeSimple: async () => ({
               role: 'assistant',
               stopReason: 'stop',
-              content: [{ type: 'text', text: '{"found": true, "xNorm": 0.52, "yNorm": 0.74, "label": "はじめから"}' }],
+              content: [{ type: 'text', text: '{"found": true, "xNorm": 0.52, "yNorm": 0.74, "label": "環境設定"}' }],
               usage: { input: 120, output: 18, cacheRead: 0, cacheWrite: 0, totalTokens: 138, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
             }),
           }) as any,
@@ -8011,10 +7991,10 @@ async function runTests() {
           recordedVisionUsage = true;
         },
       });
-      const btnRes = await workingVisionBridge.locateStartButton!(frameSample);
+      const btnRes = await workingVisionBridge.locateConfigButton!(frameSample);
       assert(
         btnRes.found === true && btnRes.xNorm === 0.52 && btnRes.yNorm === 0.74 && recordedVisionUsage,
-        `Unexpected vision start-button parse result: ${JSON.stringify(btnRes)}`
+        `Unexpected vision config-button parse result: ${JSON.stringify(btnRes)}`
       );
 
       // 31e. Tool registration, nested Textractor dir + LEConfig.xml profile selection + Textractor UTF-16LE/Clipboard filter + prompt coverage
@@ -8067,10 +8047,6 @@ async function runTests() {
 
       const vnTools31 = createVnTools(() => ws31);
       assert(vnTools31.some((t) => t.name === 'vn_smoke_test'), 'vn_smoke_test must be registered in createVnTools');
-      assert(
-        PAPERCUP_SYSTEM_PROMPT.includes('vn_smoke_test') && PAPERCUP_SYSTEM_PROMPT.includes('最多 2 轮'),
-        'PAPERCUP_SYSTEM_PROMPT missing vn_smoke_test and 2-round repair limit guidance'
-      );
     } finally {
       (svc31 as any)?.disposeCurrentSessionState?.(true);
       (svc31Reload as any)?.disposeCurrentSessionState?.(true);
@@ -8709,14 +8685,6 @@ async function runTests() {
       diffRes32.some((m) => m.rel === '.papercup/data/results/extra.jsonl' && m.change === 'created') &&
         diffRes32.some((m) => m.rel === 'game/engine.dll' && m.change === 'deleted'),
       `diffProtectedWorkspaceSnapshots failed to detect created/deleted protected files: ${JSON.stringify(diffRes32)}`
-    );
-
-    // Prompt regression check for newly added rules
-    assert(
-      PAPERCUP_SYSTEM_PROMPT.includes('禁止擅自改写 `.papercup/data/results/*.jsonl` 与游戏原始文件') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('harness.driver_failed') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('严禁从 `backup/`'),
-      'PAPERCUP_SYSTEM_PROMPT missing protected-file guard, harness.driver_failed, or backup-unpack constraint'
     );
   });
 
@@ -9568,6 +9536,7 @@ async function runTests() {
       const app34b = createApiRouter(svc34b);
       const restoredState = await (await app34b.request('/api/models')).json();
       const restoredProv = (restoredState.providers as any[]).find((p) => p.id === 'magpie');
+      await svc34b.initSession();
       assert(
         restoredState.current === 'magpie/deepseek-chat' &&
           restoredState.models.length === 3 &&
@@ -10880,48 +10849,22 @@ async function runTests() {
       });
       assert(traversalRes.status === 404, `Expected 404 for unsafe formId traversal, got ${traversalRes.status}`);
 
-      // Verify POST /api/vn/forms/:formId/submit with autoContinue=true returns 409 when busy WITHOUT mutating state!
+      // Verify POST /api/vn/forms/:formId/submit with autoContinue=true while main turn is running
+      // saves & locks the form immediately and queues a tagged followUp turn (updated in-place on re-edit)
       let notifyBusy36!: () => void;
       const busyStarted36 = new Promise<void>((r) => (notifyBusy36 = r));
       let releaseBusy36!: () => void;
       const busyGate36 = new Promise<void>((r) => (releaseBusy36 = r));
+      let wakeUpPromptSeen = '';
+      let postSubmitTranslateRes: any = null;
+      let postSubmitQaRes: any = null;
+
       mainFaux36.setResponses([
         async () => {
           notifyBusy36();
           await busyGate36;
           return fauxAssistantMessage('临时忙碌轮次结束。');
         },
-      ]);
-      const busyTurnPromise = svc36.executeTurn('占用当前轮次以测试 409');
-      await busyStarted36;
-
-      const busySubmitRes = await fetch(`${baseUrl36}/api/vn/forms/${encodeURIComponent(createdFormId36)}/submit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          autoContinue: true,
-          items: [
-            { sourceName: 'エル', targetName: '艾露' },
-            { sourceName: 'レイ', targetName: '雷伊' },
-          ],
-        }),
-      });
-      assert(busySubmitRes.status === 409, `Expected 409 submitting with autoContinue=true while busy, got ${busySubmitRes.status}`);
-      const afterBusyState = await (await fetch(`${baseUrl36}/api/vn/forms`)).json();
-      assert(
-        afterBusyState.forms.find((f: any) => f.formId === createdFormId36)?.status === 'pending' &&
-          afterBusyState.roster?.status === 'draft',
-        `Busy 409 submit MUST NOT mutate form or characters.json: ${JSON.stringify(afterBusyState)}`
-      );
-      releaseBusy36();
-      await busyTurnPromise;
-
-      // Now submit edited target names & aliases with autoContinue=true -> locks characters.json, emits SSE, wakes Agent!
-      let wakeUpPromptSeen = '';
-      let postSubmitTranslateRes: any = null;
-      let postSubmitQaRes: any = null;
-
-      mainFaux36.setResponses([
         (ctx) => {
           const lastUser = [...ctx.messages].reverse().find((m: any) => m.role === 'user') as any;
           wakeUpPromptSeen =
@@ -10945,12 +10888,38 @@ async function runTests() {
           return fauxAssistantMessage('已按锁定角色译名完成翻译与审校。');
         },
       ]);
+      const busyTurnPromise = svc36.executeTurn('占用当前轮次以测试流式表单自动续传');
+      await busyStarted36;
 
-      const submitRes36 = await fetch(`${baseUrl36}/api/vn/forms/${encodeURIComponent(createdFormId36)}/submit`, {
+      const busySubmitRes = await fetch(`${baseUrl36}/api/vn/forms/${encodeURIComponent(createdFormId36)}/submit`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           autoContinue: true,
+          items: [
+            { sourceName: 'エル', targetName: '艾露初版' },
+            { sourceName: 'レイ', targetName: '雷伊' },
+          ],
+        }),
+      });
+      assert(busySubmitRes.status === 200, `Expected 200 queueing followUp while main turn is running, got ${busySubmitRes.status}`);
+      const busySubmitBody = await busySubmitRes.json();
+      assert(
+        busySubmitBody.ok === true &&
+          busySubmitBody.startedTurn === false &&
+          busySubmitBody.queuedTurn === true &&
+          !busySubmitBody.replacedQueuedItem &&
+          busySubmitBody.form?.status === 'submitted' &&
+          busySubmitBody.roster?.status === 'locked',
+        `Expected streaming submit to lock form and queue followUp, got: ${JSON.stringify(busySubmitBody)}`
+      );
+
+      // Re-edit the locked form while still queued -> updates the queued followUp prompt in-place without duplicating turns
+      const submitRes36 = await fetch(`${baseUrl36}/api/vn/forms/${encodeURIComponent(createdFormId36)}/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          autoContinue: false,
           items: [
             {
               sourceName: 'エル',
@@ -10967,19 +10936,24 @@ async function runTests() {
           ],
         }),
       });
-      assert(submitRes36.status === 200, `Expected 200 submitting character form, got ${submitRes36.status}`);
+      assert(submitRes36.status === 200, `Expected 200 refreshing queued character form, got ${submitRes36.status}`);
       const submitBody36 = await submitRes36.json();
       assert(
         submitBody36.ok === true &&
-          submitBody36.startedTurn === true &&
+          submitBody36.startedTurn === false &&
+          submitBody36.queuedTurn === true &&
+          submitBody36.replacedQueuedItem === true &&
           submitBody36.editedCount === 2 &&
           submitBody36.glossaryEntriesAdded === 3 &&
           submitBody36.form?.status === 'submitted' &&
           submitBody36.roster?.status === 'locked' &&
           String(submitBody36.userPrompt || '').includes('エル → 艾露') &&
           String(submitBody36.userPrompt || '').includes('レイ → 雷伊'),
-        `Unexpected submit response: ${JSON.stringify(submitBody36)}`
+        `Unexpected refreshed submit response: ${JSON.stringify(submitBody36)}`
       );
+
+      releaseBusy36();
+      await busyTurnPromise;
 
       // Wait for auto-woken Agent turn to complete
       await waitUntil36(() => !svc36.isBusy() && postSubmitQaRes !== null, 'auto-continued turn completion');
@@ -13218,6 +13192,7 @@ async function runTests() {
       fakeVisionFaux41.setResponses([
         () => fauxAssistantMessage(JSON.stringify({ rendered_ok: true, legible: true, mojibake: false, notes: 'ok' })),
       ]);
+      await svc41.initSession();
       const sessB41 = (svc41 as any).currentSession;
       sessB41.agent.state.model = fakeVisionFaux41.getModel();
       sessB41.agent.streamFunction = fakeVisionFaux41.streamSimple;
@@ -13697,11 +13672,11 @@ async function runTests() {
           defBody.global?.roles?.custom?.thinkingLevel === 'default' &&
           defBody.roleDefaults?.translator?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.translator?.fallbackModelSource === 'main' &&
-          defBody.roleDefaults?.['role-checker']?.defaultThinkingLevel === 'low' &&
+          defBody.roleDefaults?.['role-checker']?.defaultThinkingLevel === 'medium' &&
           defBody.roleDefaults?.['role-checker']?.fallbackModelSource === 'qa_enhance_or_main' &&
-          defBody.roleDefaults?.['scene-summarizer']?.defaultThinkingLevel === 'low' &&
+          defBody.roleDefaults?.['scene-summarizer']?.defaultThinkingLevel === 'medium' &&
           defBody.roleDefaults?.['scene-summarizer']?.fallbackModelSource === 'qa_enhance_or_main' &&
-          defBody.roleDefaults?.['story-analyst']?.defaultThinkingLevel === 'max' &&
+          defBody.roleDefaults?.['story-analyst']?.defaultThinkingLevel === 'medium' &&
           defBody.roleDefaults?.['story-analyst']?.fallbackModelSource === 'qa_enhance_or_main' &&
           defBody.roleDefaults?.custom?.defaultThinkingLevel === null &&
           defBody.roleDefaults?.custom?.fallbackModelSource === 'main',

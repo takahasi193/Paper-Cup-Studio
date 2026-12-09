@@ -15,10 +15,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
-import zlib
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -186,12 +186,32 @@ def run_tests() -> None:
         with open(os.path.join(setup_dir, "config", "startup.xml"), "w", encoding="utf-8") as fh:
             fh.write('<?xml version="1.0" encoding="UTF-8"?><document><FONT><name>MS Gothic</name></FONT></document>\n')
 
+        orig_ui_font = b"\x00\x01\x00\x00ORIG_CS2_UI_MAIN_TTF"
+        orig_proxy_font = b"\x00\x01\x00\x00ORIG_CS2_PROXY_TTF"
+        orig_disk_font = b"\x00\x01\x00\x00ORIG_CS2_DISK_TTF"
+        kif_codec.write_kif_archive(
+            os.path.join(setup_dir, "font.int"),
+            [
+                ("ui_main.ttf", orig_ui_font),
+                ("proxy_f.ttf", orig_proxy_font),
+                ("disk_f.ttf", orig_disk_font),
+            ],
+            encrypted=True,
+            vcode=synthetic_vcode,
+            seed=0x13579BDF,
+        )
+
         # 3. Run extract.py (source mode)
         orig_corpus = os.path.join(tmp, "orig.jsonl")
         os.environ["PAPERCUP_EXTRACT_MODE"] = "source"
         os.environ.pop("PAPERCUP_VERIFY_PATCHED_FILES", None)
         ext_res = extract.extract_corpus(game_dir, orig_corpus)
         assert ext_res["ok"] is True
+        assert ext_res.get("archive_fonts") == [
+            "font/disk_f.ttf",
+            "font/proxy_f.ttf",
+            "font/ui_main.ttf",
+        ], f"Expected archive_fonts from font.int, got {ext_res}"
         orig_rows = [json.loads(l) for l in open(orig_corpus, "r", encoding="utf-8") if l.strip()]
         # Expect: 2 deduplicated speakers + 3 say + 2 choices + 2 fes UI = 9 rows (dbgstr excluded!)
         assert len(orig_rows) == 9, f"Expected 9 rows, got {len(orig_rows)}: {orig_rows}"
@@ -218,6 +238,7 @@ def run_tests() -> None:
         assert patch_res["ok"] is True
         manifest = json.loads(open(os.path.join(patch_dir, "patch_manifest.json"), "r", encoding="utf-8").read())
         assert manifest["hook"]["needed"] is True and manifest["hook"]["codepage"] == 54936
+        assert not any(a["install_rel"].endswith("font.int") for a in manifest["artifacts"])
 
         # 5. Overlay patch into isolated copy and verify_readback
         sandbox = os.path.join(tmp, "sandbox")
@@ -280,7 +301,207 @@ def run_tests() -> None:
         assert hg3_codec.decode_hg3_frame_rgba(rep_frames[0]) == (w, h, bytes(f0))
         assert hg3_codec.decode_hg3_frame_rgba(rep_frames[1]) == (w, h, bytes(f1))
 
-    print("[test_fixture] catsystem2-kif PASS (PE V_CODE2 + KIF enc/plain + CST + FES + multi-frame HG-3)")
+        # 7. Path B + PAPERCUP_FONT_FAMILY updates config/startup.xml while leaving runtime proxy to RuntimeAssembler
+        remap_path = os.path.join(tmp, "char_remap.json")
+        with open(remap_path, "w", encoding="utf-8") as fh:
+            json.dump({"schema": 1, "char_map": {"早": "漢", "上": "字"}}, fh, ensure_ascii=False)
+        path_b_jsonl = os.path.join(tmp, "path_b.jsonl")
+        with open(path_b_jsonl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps({**say0, "target": "早上好"}, ensure_ascii=False) + "\n")
+        path_b_patch = os.path.join(tmp, "patch_b")
+        prev_remap = os.environ.get("PAPERCUP_CHAR_REMAP_PATH")
+        prev_font = os.environ.get("PAPERCUP_FONT_FAMILY")
+        try:
+            os.environ["PAPERCUP_CHAR_REMAP_PATH"] = remap_path
+            os.environ["PAPERCUP_FONT_FAMILY"] = "PCupFont"
+            build_patch.build_patch(game_dir, path_b_jsonl, path_b_patch)
+        finally:
+            if prev_remap is None:
+                os.environ.pop("PAPERCUP_CHAR_REMAP_PATH", None)
+            else:
+                os.environ["PAPERCUP_CHAR_REMAP_PATH"] = prev_remap
+            if prev_font is None:
+                os.environ.pop("PAPERCUP_FONT_FAMILY", None)
+            else:
+                os.environ["PAPERCUP_FONT_FAMILY"] = prev_font
+        manifest_b = json.loads(open(os.path.join(path_b_patch, "patch_manifest.json"), "r", encoding="utf-8").read())
+        assert manifest_b["encoding"]["target"] == "cp932"
+        assert manifest_b["hook"]["needed"] is False
+        xml_art = next((a for a in manifest_b["artifacts"] if a["install_rel"].endswith("config/startup.xml")), None)
+        assert xml_art is not None, "Expected Path B with PAPERCUP_FONT_FAMILY to patch config/startup.xml"
+        patched_xml_text = open(os.path.join(path_b_patch, *xml_art["patch_rel"].split("/")), "r", encoding="utf-8").read()
+        assert "<name>PCupFont</name>" in patched_xml_text
+
+        # 8. Smoke-only PAPERCUP_SCENE_JUMP_OVERLAY_DIR packs scene/*.cst into scene.int and leaves non-archive files unconsumed
+        sj_dir = os.path.join(tmp, "cs2_scene_jump")
+        os.makedirs(os.path.join(sj_dir, "scene"), exist_ok=True)
+        os.makedirs(os.path.join(sj_dir, "save"), exist_ok=True)
+        sj_cst = _make_synthetic_cst([(cst_codec.TYPE_COMMAND, "call 02_next")])
+        with open(os.path.join(sj_dir, "scene", "01_intro.cst"), "wb") as fh:
+            fh.write(sj_cst)
+        with open(os.path.join(sj_dir, "save", "quick.sav"), "wb") as fh:
+            fh.write(b"SAVE_DATA")
+        sj_patch = os.path.join(tmp, "patch_sj")
+        prev_sj = os.environ.get("PAPERCUP_SCENE_JUMP_OVERLAY_DIR")
+        os.environ["PAPERCUP_SCENE_JUMP_OVERLAY_DIR"] = sj_dir
+        try:
+            build_patch.build_patch(game_dir, probe_jsonl, sj_patch)
+        finally:
+            if prev_sj is None:
+                os.environ.pop("PAPERCUP_SCENE_JUMP_OVERLAY_DIR", None)
+            else:
+                os.environ["PAPERCUP_SCENE_JUMP_OVERLAY_DIR"] = prev_sj
+        sj_manifest = json.loads(open(os.path.join(sj_patch, "patch_manifest.json"), "r", encoding="utf-8").read())
+        assert sj_manifest.get("scene_jump_overlay_consumed") == ["scene/01_intro.cst"]
+        # save/quick.sav is non-archive so scene_jump_overlay_handled must NOT be True
+        assert sj_manifest.get("scene_jump_overlay_handled") is not True
+        sj_scene_arc = kif_codec.KifArchive(os.path.join(sj_patch, "files", "setup", "scene.int"), vcode=synthetic_vcode)
+        assert sj_scene_arc.read_entry("01_intro.cst") == sj_cst
+
+        # When ALL files in PAPERCUP_SCENE_JUMP_OVERLAY_DIR are archive scripts, scene_jump_overlay_handled=True
+        sj_all_dir = os.path.join(tmp, "cs2_scene_jump_all")
+        os.makedirs(os.path.join(sj_all_dir, "scene"), exist_ok=True)
+        with open(os.path.join(sj_all_dir, "scene", "01_intro.cst"), "wb") as fh:
+            fh.write(sj_cst)
+        sj_all_patch = os.path.join(tmp, "patch_sj_all")
+        os.environ["PAPERCUP_SCENE_JUMP_OVERLAY_DIR"] = sj_all_dir
+        try:
+            build_patch.build_patch(game_dir, probe_jsonl, sj_all_patch)
+        finally:
+            if prev_sj is None:
+                os.environ.pop("PAPERCUP_SCENE_JUMP_OVERLAY_DIR", None)
+            else:
+                os.environ["PAPERCUP_SCENE_JUMP_OVERLAY_DIR"] = prev_sj
+        sj_all_manifest = json.loads(open(os.path.join(sj_all_patch, "patch_manifest.json"), "r", encoding="utf-8").read())
+        assert sj_all_manifest.get("scene_jump_overlay_handled") is True
+        assert sj_all_manifest.get("scene_jump_overlay_consumed") == ["scene/01_intro.cst"]
+
+        # 9. 4-way patched font routing + non-targeted subset skip
+        font_game = os.path.join(tmp, "font_game")
+        shutil.copytree(game_dir, font_game)
+        loose_disk_font_path = os.path.join(font_game, "setup", "font", "disk_f.ttf")
+        os.makedirs(os.path.dirname(loose_disk_font_path), exist_ok=True)
+        with open(loose_disk_font_path, "wb") as fh:
+            fh.write(b"\x00\x01\x00\x00DISK_EXISTING_CS2_TTF")
+
+        fonts_dir = os.path.join(font_game, ".papercup", "data", "vn", "fonts")
+        staged_fonts_dir = os.path.join(fonts_dir, "files", "font")
+        os.makedirs(staged_fonts_dir, exist_ok=True)
+        patched_ui_font = b"\x00\x01\x00\x00PATCHED_CS2_UI_MAIN_TTF"
+        patched_proxy_font = b"\x00\x01\x00\x00PATCHED_CS2_PROXY_TTF"
+        patched_disk_font = b"\x00\x01\x00\x00PATCHED_CS2_DISK_TTF"
+        patched_extra_font = b"\x00\x01\x00\x00PATCHED_CS2_EXTRA_TTF"
+        patched_subset_font = b"\x00\x01\x00\x00PATCHED_CS2_SUBSET_SKIP"
+        for fname, payload in (
+            ("ui_main.ttf", patched_ui_font),
+            ("proxy_f.ttf", patched_proxy_font),
+            ("disk_f.ttf", patched_disk_font),
+            ("new_extra.ttf", patched_extra_font),
+            ("missing_subset.ttf", patched_subset_font),
+        ):
+            with open(os.path.join(staged_fonts_dir, fname), "wb") as fh:
+                fh.write(payload)
+
+        with open(os.path.join(fonts_dir, "manifest.json"), "w", encoding="utf-8") as fh:
+            json.dump(
+                {
+                    "schema": 1,
+                    "entries": [
+                        {
+                            "install_rel": "font/ui_main.ttf",
+                            "patched_rel": "files/font/ui_main.ttf",
+                            "requires_proxy_load": False,
+                        },
+                        {
+                            "install_rel": "font/proxy_f.ttf",
+                            "patched_rel": "files/font/proxy_f.ttf",
+                            "requires_proxy_load": True,
+                        },
+                        {
+                            "install_rel": "font/disk_f.ttf",
+                            "patched_rel": "files/font/disk_f.ttf",
+                            "requires_proxy_load": False,
+                        },
+                        {
+                            "install_rel": "font/new_extra.ttf",
+                            "patched_rel": "files/font/new_extra.ttf",
+                            "requires_proxy_load": False,
+                        },
+                        {
+                            "install_rel": "font/missing_subset.ttf",
+                            "patched_rel": "files/font/missing_subset.ttf",
+                            "mode": "subset",
+                            "requires_proxy_load": False,
+                        },
+                    ],
+                },
+                fh,
+                indent=2,
+            )
+
+        font_patch_dir = os.path.join(tmp, "patch_fonts")
+        prev_ws = os.environ.get("PAPERCUP_WORKSPACE")
+        os.environ["PAPERCUP_WORKSPACE"] = font_game
+        try:
+            font_res = build_patch.build_patch(font_game, probe_jsonl, font_patch_dir)
+        finally:
+            if prev_ws is None:
+                os.environ.pop("PAPERCUP_WORKSPACE", None)
+            else:
+                os.environ["PAPERCUP_WORKSPACE"] = prev_ws
+
+        assert font_res["ok"] is True
+        assert font_res["archive_fonts"] == 1, font_res
+        assert font_res["loose_fonts"] == 3, font_res
+        font_manifest = json.loads(
+            open(os.path.join(font_patch_dir, "patch_manifest.json"), "r", encoding="utf-8").read()
+        )
+        assert font_manifest.get("fonts_handled") is True, font_manifest
+        consumed_fonts = set(font_manifest.get("fonts_consumed") or [])
+        assert {
+            "font/ui_main.ttf",
+            "setup/font/ui_main.ttf",
+            "font/proxy_f.ttf",
+            "setup/font/proxy_f.ttf",
+            "font/disk_f.ttf",
+            "setup/font/disk_f.ttf",
+            "font/new_extra.ttf",
+            "setup/font/new_extra.ttf",
+        }.issubset(consumed_fonts), consumed_fonts
+        assert "font/missing_subset.ttf" not in consumed_fonts
+        assert "setup/font/missing_subset.ttf" not in consumed_fonts
+
+        font_arc_art = next(
+            (a for a in font_manifest["artifacts"] if a["install_rel"] == "setup/font.int"),
+            None,
+        )
+        assert font_arc_art is not None, font_manifest["artifacts"]
+        assert font_arc_art["kind"] == "replace_archive"
+        assert font_arc_art["action"] == "replace"
+        assert font_arc_art.get("patched_fonts") == 1, font_arc_art
+
+        repacked_font_arc = kif_codec.KifArchive(
+            os.path.join(font_patch_dir, *font_arc_art["patch_rel"].split("/")),
+            vcode=synthetic_vcode,
+        )
+        assert repacked_font_arc.read_entry("ui_main.ttf") == patched_ui_font
+        assert repacked_font_arc.read_entry("proxy_f.ttf") == orig_proxy_font
+        assert repacked_font_arc.read_entry("disk_f.ttf") == orig_disk_font
+
+        loose_font_arts = {a["install_rel"]: a for a in font_manifest["artifacts"] if a["kind"] == "font"}
+        assert set(loose_font_arts.keys()) == {
+            "setup/font/proxy_f.ttf",
+            "setup/font/disk_f.ttf",
+            "setup/font/new_extra.ttf",
+        }, loose_font_arts
+        assert loose_font_arts["setup/font/proxy_f.ttf"]["action"] == "add"
+        assert open(os.path.join(font_patch_dir, *loose_font_arts["setup/font/proxy_f.ttf"]["patch_rel"].split("/")), "rb").read() == patched_proxy_font
+        assert loose_font_arts["setup/font/disk_f.ttf"]["action"] == "replace"
+        assert open(os.path.join(font_patch_dir, *loose_font_arts["setup/font/disk_f.ttf"]["patch_rel"].split("/")), "rb").read() == patched_disk_font
+        assert loose_font_arts["setup/font/new_extra.ttf"]["action"] == "add"
+        assert open(os.path.join(font_patch_dir, *loose_font_arts["setup/font/new_extra.ttf"]["patch_rel"].split("/")), "rb").read() == patched_extra_font
+
+    print("[test_fixture] catsystem2-kif PASS (PE V_CODE2 + KIF enc/plain + CST + FES + multi-frame HG-3 + Path B font + scene-jump + 4-way fonts)")
 
 
 if __name__ == "__main__":

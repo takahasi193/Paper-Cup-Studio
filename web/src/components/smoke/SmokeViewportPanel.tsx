@@ -13,12 +13,15 @@ import {
   ShieldCheck,
   Space,
   Square,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { PixelCupLoader } from '@/components/brand/PixelCupLoader.js';
 import type { ToastItem } from '@/components/ui/ToastRegion.js';
 import {
   ChatImageAttachment,
+  LiveSmokeInputAction,
   LiveSmokeKeyName,
   LiveSmokeSourceMode,
   LiveSmokeState,
@@ -26,6 +29,7 @@ import {
   fetchLiveSmokeState,
   getLiveSmokeStreamUrl,
   sendLiveSmokeInput,
+  setLiveSmokeMuted,
   startLiveSmoke,
   stopLiveSmoke,
 } from '@/lib/api.js';
@@ -55,6 +59,33 @@ const QUICK_KEYS: ReadonlyArray<{ key: LiveSmokeKeyName; label: string; title: s
   { key: 'ctrl', label: 'Ctrl', title: '快进 (Ctrl)' },
 ];
 
+const ARROW_KEYS = [
+  { key: 'up', Icon: ArrowUp, label: '上' },
+  { key: 'down', Icon: ArrowDown, label: '下' },
+  { key: 'left', Icon: ArrowLeft, label: '左' },
+  { key: 'right', Icon: ArrowRight, label: '右' },
+] as const;
+
+const KEYBOARD_MAP: Record<string, LiveSmokeKeyName> = {
+  Enter: 'enter',
+  ' ': 'space',
+  Escape: 'escape',
+  ArrowUp: 'up',
+  ArrowDown: 'down',
+  ArrowLeft: 'left',
+  ArrowRight: 'right',
+  Tab: 'tab',
+  Backspace: 'backspace',
+};
+
+const STATUS_PILLS = {
+  running: { label: '运行中', className: 'border-ok/35 bg-ok-soft text-ok' },
+  starting: { label: '启动中', className: 'border-string/35 bg-string-soft text-string-ink' },
+  error: { label: '异常', className: 'border-danger/35 bg-danger-soft text-danger' },
+  exited: { label: '已退出', className: 'border-warn/35 bg-warn-soft text-warn' },
+  idle: { label: '未启动', className: 'border-line bg-well text-ink-3' },
+} as const;
+
 export function SmokeViewportPanel({
   activeWorkspace,
   liveState,
@@ -67,26 +98,21 @@ export function SmokeViewportPanel({
 }: SmokeViewportPanelProps) {
   const [sourceMode, setSourceMode] = React.useState<LiveSmokeSourceMode>('auto');
   const [foregroundInput, setForegroundInput] = React.useState(false);
-  const [busyAction, setBusyAction] = React.useState<'start' | 'stop' | 'snap' | null>(null);
+  const [busyAction, setBusyAction] = React.useState<'start' | 'stop' | 'snap' | 'mute' | null>(null);
   const [localError, setLocalError] = React.useState<string | null>(null);
   const [streamNonce, setStreamNonce] = React.useState(0);
   const [clickRipple, setClickRipple] = React.useState<{ id: number; xPct: number; yPct: number } | null>(null);
   const imgRef = React.useRef<HTMLImageElement>(null);
   const rippleSeqRef = React.useRef(0);
 
-  // Sync live state on mount or workspace switch
   React.useEffect(() => {
     let cancelled = false;
     setLocalError(null);
     void fetchLiveSmokeState()
       .then((res) => {
-        if (!cancelled && res.state) {
-          onStateChange(res.state);
-        }
+        if (!cancelled && res.state) onStateChange(res.state);
       })
-      .catch(() => {
-        // Ignore initial probe error
-      });
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
@@ -95,47 +121,72 @@ export function SmokeViewportPanel({
   const status = liveState?.status ?? 'idle';
   const isRunning = status === 'running';
   const isStarting = status === 'starting' || busyAction === 'start';
+  const isMuted = liveState?.muted ?? true;
 
-  // Re-establish MJPEG img stream whenever sessionId changes or user clicks refresh
-  const streamUrl = React.useMemo(() => {
-    if (!isRunning || !liveState?.sessionId) return '';
-    return getLiveSmokeStreamUrl(activeWorkspace, `${liveState.sessionId}-${streamNonce}`);
-  }, [activeWorkspace, isRunning, liveState?.sessionId, streamNonce]);
+  const streamUrl = React.useMemo(
+    () => (isRunning && liveState?.sessionId ? getLiveSmokeStreamUrl(activeWorkspace, `${liveState.sessionId}-${streamNonce}`) : ''),
+    [activeWorkspace, isRunning, liveState?.sessionId, streamNonce]
+  );
 
-  const handleStart = async () => {
-    setLocalError(null);
-    setBusyAction('start');
-    try {
-      const res = await startLiveSmoke({ mode: sourceMode });
-      onStateChange(res.state);
-      setStreamNonce((n) => n + 1);
-    } catch (err: any) {
-      const msg = String(err?.message || '启动实时游戏窗口失败');
-      setLocalError(msg);
-      onShowToast?.({ tone: 'error', title: '无法启动游戏视口', message: msg });
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const handleStop = async () => {
-    setLocalError(null);
-    setBusyAction('stop');
-    try {
-      const res = await stopLiveSmoke();
-      onStateChange(res.state);
-    } catch (err: any) {
-      const msg = String(err?.message || '停止游戏窗口失败');
-      setLocalError(msg);
-    } finally {
-      setBusyAction(null);
-    }
-  };
-
-  const dispatchPointerClick = async (
-    e: React.MouseEvent<HTMLImageElement>,
-    button: 'left' | 'right'
+  const runBusyAction = async (
+    action: 'start' | 'stop' | 'snap' | 'mute',
+    fallbackError: string,
+    fn: () => Promise<void>,
+    toastTitle?: string
   ) => {
+    setLocalError(null);
+    setBusyAction(action);
+    try {
+      await fn();
+    } catch (err: any) {
+      const msg = String(err?.message || fallbackError);
+      setLocalError(msg);
+      if (toastTitle) onShowToast?.({ tone: 'error', title: toastTitle, message: msg });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const dispatchInput = async (payload: LiveSmokeInputAction, fallbackError: string) => {
+    try {
+      const res = await sendLiveSmokeInput(payload);
+      onStateChange(res.state);
+    } catch (err: any) {
+      setLocalError(String(err?.message || fallbackError));
+    }
+  };
+
+  const handleStart = () =>
+    runBusyAction(
+      'start',
+      '启动实时游戏窗口失败',
+      async () => {
+        const res = await startLiveSmoke({ mode: sourceMode });
+        onStateChange(res.state);
+        setStreamNonce((n) => n + 1);
+      },
+      '无法启动游戏视口'
+    );
+
+  const handleStop = () =>
+    runBusyAction('stop', '停止游戏窗口失败', async () => {
+      onStateChange((await stopLiveSmoke()).state);
+    });
+
+  const handleToggleMute = async () => {
+    if (!isRunning || busyAction !== null) return;
+    const nextMuted = !isMuted;
+    await runBusyAction(
+      'mute',
+      nextMuted ? '静音游戏窗口失败' : '取消静音游戏窗口失败',
+      async () => {
+        onStateChange((await setLiveSmokeMuted(nextMuted, activeWorkspace)).state);
+      },
+      nextMuted ? '静音失败' : '取消静音失败'
+    );
+  };
+
+  const dispatchPointerClick = async (e: React.MouseEvent<HTMLImageElement>, button: 'left' | 'right') => {
     if (!isRunning || !imgRef.current) return;
     const rect = imgRef.current.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
@@ -143,91 +194,43 @@ export function SmokeViewportPanel({
     const yNorm = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
     const id = ++rippleSeqRef.current;
     setClickRipple({ id, xPct: xNorm * 100, yPct: yNorm * 100 });
-    window.setTimeout(() => {
-      setClickRipple((cur) => (cur && cur.id === id ? null : cur));
-    }, 420);
-    try {
-      const res = await sendLiveSmokeInput({
-        type: 'click',
-        xNorm,
-        yNorm,
-        button,
-        foreground: foregroundInput,
-      });
-      onStateChange(res.state);
-    } catch (err: any) {
-      setLocalError(String(err?.message || '发送点击失败'));
-    }
+    window.setTimeout(() => setClickRipple((cur) => (cur && cur.id === id ? null : cur)), 420);
+    await dispatchInput({ type: 'click', xNorm, yNorm, button, foreground: foregroundInput }, '发送点击失败');
   };
 
   const handleSendKey = async (key: LiveSmokeKeyName) => {
     if (!isRunning) return;
     setLocalError(null);
-    try {
-      const res = await sendLiveSmokeInput({
-        type: 'key',
-        key,
-        foreground: foregroundInput,
-      });
-      onStateChange(res.state);
-    } catch (err: any) {
-      setLocalError(String(err?.message || '发送按键失败'));
-    }
+    await dispatchInput({ type: 'key', key, foreground: foregroundInput }, '发送按键失败');
   };
 
   const handleViewportKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!isRunning) return;
-    const map: Record<string, LiveSmokeKeyName | undefined> = {
-      Enter: 'enter',
-      ' ': 'space',
-      Escape: 'escape',
-      ArrowUp: 'up',
-      ArrowDown: 'down',
-      ArrowLeft: 'left',
-      ArrowRight: 'right',
-      Tab: 'tab',
-      Backspace: 'backspace',
-    };
-    const mapped = map[e.key];
+    const mapped = isRunning ? KEYBOARD_MAP[e.key] : undefined;
     if (!mapped) return;
     e.preventDefault();
     void handleSendKey(mapped);
   };
 
-  const handleAttachToAgent = async () => {
+  const handleAttachToAgent = () => {
     if (!isRunning || !onAttachScreenshot) return;
-    setLocalError(null);
-    setBusyAction('snap');
-    try {
-      const snap = await captureLiveSmokeImageAttachment();
-      onAttachScreenshot(
-        snap.attachment,
-        '请查看这张实时游戏窗口截图，帮我检查文字显示、字体和排版是否正常：'
-      );
-      onShowToast?.({
-        tone: 'success',
-        title: '已抓取实时画面',
-        message: `${snap.width}×${snap.height} (${snap.captureMethod}) 已附加到输入框`,
-      });
-    } catch (err: any) {
-      const msg = String(err?.message || '抓取游戏截图失败');
-      setLocalError(msg);
-      onShowToast?.({ tone: 'error', title: '抓图失败', message: msg });
-    } finally {
-      setBusyAction(null);
-    }
+    return runBusyAction(
+      'snap',
+      '抓取游戏截图失败',
+      async () => {
+        const snap = await captureLiveSmokeImageAttachment();
+        onAttachScreenshot(snap.attachment, '请查看这张实时游戏窗口截图，帮我检查文字显示、字体和排版是否正常：');
+        onShowToast?.({
+          tone: 'success',
+          title: '已抓取实时画面',
+          message: `${snap.width}×${snap.height} (${snap.captureMethod}) 已附加到输入框`,
+        });
+      },
+      '抓图失败'
+    );
   };
 
   const displayError = localError || liveState?.error || null;
-  const statusPill = isRunning
-    ? { label: '运行中', className: 'border-ok/35 bg-ok-soft text-ok' }
-    : isStarting
-      ? { label: '启动中', className: 'border-string/35 bg-string-soft text-string-ink' }
-      : status === 'error'
-        ? { label: '异常', className: 'border-danger/35 bg-danger-soft text-danger' }
-        : status === 'exited'
-          ? { label: '已退出', className: 'border-warn/35 bg-warn-soft text-warn' }
-          : { label: '未启动', className: 'border-line bg-well text-ink-3' };
+  const statusPill = isRunning ? STATUS_PILLS.running : isStarting ? STATUS_PILLS.starting : STATUS_PILLS[status] ?? STATUS_PILLS.idle;
 
   return (
     <div className={cn('flex h-full min-h-0 flex-col bg-sheet text-ink', inDrawer ? 'w-full' : '')}>
@@ -235,12 +238,7 @@ export function SmokeViewportPanel({
         <div className="flex min-w-0 items-center gap-2">
           <MonitorPlay className="size-4 shrink-0 text-string" aria-hidden="true" />
           <h2 className="truncate text-sm font-semibold text-ink">实时游戏视口</h2>
-          <span
-            className={cn(
-              'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium',
-              statusPill.className
-            )}
-          >
+          <span className={cn('inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10.5px] font-medium', statusPill.className)}>
             {isRunning && <span className="size-1.5 rounded-full bg-ok animate-pulse" aria-hidden="true" />}
             <span>{statusPill.label}</span>
           </span>
@@ -272,7 +270,6 @@ export function SmokeViewportPanel({
       </header>
 
       <div className="pc-scroller flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
-        {/* Launch / Mode Controls */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="flex min-w-0 items-center gap-1.5 text-xs text-ink-2">
             <span className="sr-only">启动模式</span>
@@ -283,9 +280,7 @@ export function SmokeViewportPanel({
               className="pc-select rounded-lg border border-line bg-surface-raised px-2 py-1 text-xs font-medium text-ink disabled:opacity-50 cursor-pointer"
             >
               {(['auto', 'patched', 'raw'] as const).map((m) => (
-                <option key={m} value={m}>
-                  {MODE_LABELS[m]}
-                </option>
+                <option key={m} value={m}>{MODE_LABELS[m]}</option>
               ))}
             </select>
           </label>
@@ -293,6 +288,27 @@ export function SmokeViewportPanel({
           <div className="flex items-center gap-1.5">
             {isRunning ? (
               <>
+                <button
+                  type="button"
+                  disabled={busyAction !== null}
+                  aria-pressed={isMuted}
+                  aria-label={isMuted ? '取消静音' : '静音'}
+                  title={
+                    isMuted
+                      ? '当前已静音（仅作用于当前游戏进程树），点击取消静音'
+                      : '点击静音当前游戏窗口（不影响系统其他应用）'
+                  }
+                  onClick={() => void handleToggleMute()}
+                  className={cn(
+                    'inline-flex h-7 items-center gap-1 rounded-lg border px-2.5 text-xs font-medium transition-colors disabled:opacity-50 cursor-pointer',
+                    isMuted
+                      ? 'border-line-strong bg-well text-ink-2 hover:border-string hover:text-ink'
+                      : 'border-ok/35 bg-ok-soft text-ok hover:bg-ok/15'
+                  )}
+                >
+                  {isMuted ? <VolumeX className="size-3.5" aria-hidden="true" /> : <Volume2 className="size-3.5" aria-hidden="true" />}
+                  <span>{busyAction === 'mute' ? '切换中…' : isMuted ? '取消静音' : '静音'}</span>
+                </button>
                 {onAttachScreenshot && (
                   <button
                     type="button"
@@ -321,18 +337,13 @@ export function SmokeViewportPanel({
                 onClick={() => void handleStart()}
                 className="inline-flex h-7 items-center gap-1.5 rounded-lg bg-string px-3 text-xs font-medium text-on-string shadow-xs transition-opacity hover:opacity-90 disabled:opacity-55 cursor-pointer"
               >
-                {isStarting ? (
-                  <PixelCupLoader className="text-on-string" />
-                ) : (
-                  <Play className="size-3 fill-current" aria-hidden="true" />
-                )}
+                {isStarting ? <PixelCupLoader className="text-on-string" /> : <Play className="size-3 fill-current" aria-hidden="true" />}
                 <span>{isStarting ? '启动沙箱中…' : '启动游戏窗口'}</span>
               </button>
             )}
           </div>
         </div>
 
-        {/* Viewport Screen */}
         <div
           tabIndex={isRunning ? 0 : -1}
           onKeyDown={handleViewportKeyDown}
@@ -379,7 +390,6 @@ export function SmokeViewportPanel({
           )}
         </div>
 
-        {/* Metadata bar */}
         {isRunning && liveState && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-well/55 px-2.5 py-1.5 text-[11px] text-ink-3">
             <span className="min-w-0 truncate font-medium text-ink-2" title={liveState.windowTitle || liveState.exeRel || ''}>
@@ -389,11 +399,11 @@ export function SmokeViewportPanel({
               {liveState.width > 0 && liveState.height > 0 ? `${liveState.width}×${liveState.height}` : ''}
               {liveState.captureMethod ? ` · ${liveState.captureMethod}` : ''}
               {liveState.mode ? ` · ${liveState.mode === 'patched' ? '补丁' : '原版'}` : ''}
+              {isMuted ? ' · 静音' : ''}
             </span>
           </div>
         )}
 
-        {/* Quick VN Controls */}
         {isRunning && (
           <div className="space-y-2 rounded-xl border border-line bg-well/40 p-2.5">
             <div className="flex flex-wrap items-center gap-1.5">
@@ -411,14 +421,7 @@ export function SmokeViewportPanel({
                 </button>
               ))}
               <div className="ml-auto flex items-center gap-1">
-                {(
-                  [
-                    { key: 'up', Icon: ArrowUp, label: '上' },
-                    { key: 'down', Icon: ArrowDown, label: '下' },
-                    { key: 'left', Icon: ArrowLeft, label: '左' },
-                    { key: 'right', Icon: ArrowRight, label: '右' },
-                  ] as const
-                ).map(({ key, Icon, label }) => (
+                {ARROW_KEYS.map(({ key, Icon, label }) => (
                   <button
                     key={key}
                     type="button"
@@ -449,10 +452,7 @@ export function SmokeViewportPanel({
         )}
 
         {displayError && (
-          <div
-            role="alert"
-            className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs leading-5 text-danger"
-          >
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-danger/35 bg-danger-soft px-3 py-2 text-xs leading-5 text-danger">
             <CircleAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             <span className="break-words">{displayError}</span>
           </div>

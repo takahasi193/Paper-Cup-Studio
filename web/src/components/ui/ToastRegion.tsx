@@ -62,7 +62,6 @@ function SingleToast({ toast, index, suppress, onShown, onDismiss }: SingleToast
   React.useEffect(() => {
     const el = elRef.current;
     if (!el) return undefined;
-
     if (suppress) {
       clearDismissTimer();
       return undefined;
@@ -70,39 +69,24 @@ function SingleToast({ toast, index, suppress, onShown, onDismiss }: SingleToast
 
     let observer: MutationObserver | null = null;
     const cleanupWaiters = () => {
-      if (observer) {
-        observer.disconnect();
-        observer = null;
-      }
+      observer?.disconnect();
+      observer = null;
       document.removeEventListener('close', handleDialogClosed, true);
     };
 
     const promotePopover = () => {
       if (suppress || !elRef.current) return;
-      // Wait for any closing modal <dialog> to finish its exit transition without timer polling
       if (document.querySelector('dialog[open]')) {
         if (!observer && typeof MutationObserver !== 'undefined' && document.body) {
-          observer = new MutationObserver(() => {
-            if (!document.querySelector('dialog[open]')) {
-              cleanupWaiters();
-              promotePopover();
-            }
-          });
-          observer.observe(document.body, {
-            attributes: true,
-            attributeFilter: ['open'],
-            childList: true,
-            subtree: true,
-          });
+          observer = new MutationObserver(handleDialogClosed);
+          observer.observe(document.body, { attributes: true, attributeFilter: ['open'], childList: true, subtree: true });
           document.addEventListener('close', handleDialogClosed, true);
         }
         return;
       }
       cleanupWaiters();
       try {
-        if (!elRef.current.matches(':popover-open')) {
-          elRef.current.showPopover?.();
-        }
+        if (!elRef.current.matches(':popover-open')) elRef.current.showPopover?.();
       } catch {
         // Ignore browsers without Popover API
       }
@@ -121,7 +105,6 @@ function SingleToast({ toast, index, suppress, onShown, onDismiss }: SingleToast
     }
 
     promotePopover();
-
     return () => {
       cleanupWaiters();
       clearDismissTimer();
@@ -131,31 +114,31 @@ function SingleToast({ toast, index, suppress, onShown, onDismiss }: SingleToast
   React.useEffect(() => {
     const el = elRef.current;
     if (!el) return undefined;
-
     const handleNativeToggle = (event: Event) => {
-      const toggleEv = event as ToggleEvent;
-      if (toggleEv.newState === 'closed') {
-        clearDismissTimer();
-        if (isClosingByEffectRef.current) {
-          isClosingByEffectRef.current = false;
-          return;
-        }
-        onDismiss(toast.id, true);
+      if ((event as ToggleEvent).newState !== 'closed') return;
+      clearDismissTimer();
+      if (isClosingByEffectRef.current) {
+        isClosingByEffectRef.current = false;
+        return;
       }
+      onDismiss(toast.id, true);
     };
-
     el.addEventListener('toggle', handleNativeToggle);
-    return () => {
-      el.removeEventListener('toggle', handleNativeToggle);
-    };
+    return () => el.removeEventListener('toggle', handleNativeToggle);
   }, [clearDismissTimer, onDismiss, toast.id]);
 
-  const Icon =
-    toast.tone === 'success'
-      ? CheckCircle2
-      : toast.tone === 'warning' || toast.tone === 'error'
-        ? CircleAlert
-        : Info;
+  const pauseTimer = () => {
+    pausedRef.current = true;
+    clearDismissTimer();
+  };
+  const resumeTimerIfUnfocused = (nextNode: Node | null) => {
+    if (!nextNode || !elRef.current?.contains(nextNode)) {
+      pausedRef.current = false;
+      scheduleDismiss();
+    }
+  };
+
+  const Icon = toast.tone === 'success' ? CheckCircle2 : toast.tone === 'warning' || toast.tone === 'error' ? CircleAlert : Info;
 
   return (
     <div
@@ -164,27 +147,10 @@ function SingleToast({ toast, index, suppress, onShown, onDismiss }: SingleToast
       popover="manual"
       data-tone={toast.tone}
       style={{ '--toast-index': index } as React.CSSProperties}
-      onMouseEnter={() => {
-        pausedRef.current = true;
-        clearDismissTimer();
-      }}
-      onMouseLeave={() => {
-        if (!elRef.current?.contains(document.activeElement)) {
-          pausedRef.current = false;
-          scheduleDismiss();
-        }
-      }}
-      onFocus={() => {
-        pausedRef.current = true;
-        clearDismissTimer();
-      }}
-      onBlur={(e) => {
-        const nextFocused = e.relatedTarget as Node | null;
-        if (!nextFocused || !elRef.current?.contains(nextFocused)) {
-          pausedRef.current = false;
-          scheduleDismiss();
-        }
-      }}
+      onMouseEnter={pauseTimer}
+      onMouseLeave={() => resumeTimerIfUnfocused(document.activeElement)}
+      onFocus={pauseTimer}
+      onBlur={(e) => resumeTimerIfUnfocused(e.relatedTarget as Node | null)}
       className="pc-toast p-3.5 text-xs"
     >
       <div className="flex items-start gap-2.5">
@@ -218,9 +184,7 @@ export function ToastRegion({ toasts, onDismiss, suppress = false }: ToastRegion
       if (!target) return;
       if (regionRef.current?.contains(target)) {
         const related = e.relatedTarget as HTMLElement | null;
-        if (related && !regionRef.current.contains(related)) {
-          priorFocusRef.current = related;
-        }
+        if (related && !regionRef.current.contains(related)) priorFocusRef.current = related;
       } else if (!target.closest?.('.pc-toast')) {
         priorFocusRef.current = target;
       }
@@ -249,11 +213,8 @@ export function ToastRegion({ toasts, onDismiss, suppress = false }: ToastRegion
         const remainingCloseBtn = regionRef.current?.querySelector<HTMLElement>(
           '.pc-toast:popover-open button[popovertargetaction="hide"]'
         );
-        if (remainingCloseBtn) {
-          remainingCloseBtn.focus();
-        } else if (priorFocusRef.current && priorFocusRef.current.isConnected) {
-          priorFocusRef.current.focus();
-        }
+        if (remainingCloseBtn) remainingCloseBtn.focus();
+        else if (priorFocusRef.current?.isConnected) priorFocusRef.current.focus();
       }
       onDismiss(id);
     },
@@ -263,10 +224,7 @@ export function ToastRegion({ toasts, onDismiss, suppress = false }: ToastRegion
   return (
     <div ref={regionRef} role="region" aria-label="系统通知" className="pc-toast-region">
       <p className="visually-hidden">屏幕阅读器通知</p>
-      <div aria-live="polite" className="visually-hidden">
-        {liveAnnouncement}
-      </div>
-
+      <div aria-live="polite" className="visually-hidden">{liveAnnouncement}</div>
       {toasts.map((toast, idx) => (
         <SingleToast
           key={toast.id}

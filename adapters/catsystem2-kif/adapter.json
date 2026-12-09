@@ -10,6 +10,8 @@
     "encrypted_archive",
     "ui_image_codec"
   ],
+  "script_overlay_mode": "replace_archive",
+  "ui_asset_mode": "adapter_packed",
   "description": "CatSystem2 (.int KIF plain/Blowfish+MT archives, .cst CatScene bytecode, .fes UI scripts, and multi-frame HG-3 codec) streaming extractor and delta patch builder.",
   "match": {
     "extensions": [
@@ -38,13 +40,13 @@
   },
   "notes": "Auto-discovers PE .rsrc V_CODE2/KEY_CODE (or startup.xml <v_code>), streams only script-bearing KIF .int archives (.cst/.fes) without unpacking multi-hundred-MB media archives, emits delta .int replacements with fast raw-copy repack, automatically re-encodes staged localized UI PNGs into multi-frame .hg3 entries inside owning *.int archives, supports Path A GB18030 + Win32 proxy config (or automatic Path B CP932 slot remapping), and ships a lossless HG-3 multi-frame PNG codec.",
   "sha256_files": {
-    "build_patch.py": "c3e6c4cfc0e3b8d05b4cf16ee29ccbbd04c1a86298516a386fd66afc370dfb6f",
-    "cst_codec.py": "1f5d8d84426860105be03be23d3954ed9eb8580fe4ea57f57855fe865788b93a",
-    "extract.py": "6aa9d5a578bcb6b19af80be0e1197419e2a0fcc3c47f6cf55b1b7d0596913099",
+    "build_patch.py": "2ba471b61d1f0106e5b669ac61d071559465058be5a10ddfc0bf8300284ede66",
+    "cst_codec.py": "621703f2c0831b922523c829600beaeb2e250cecd6318dfb30107d89e580616e",
+    "extract.py": "3c907794d7665c8d0e2f8bad614d79c64d0bbae1efe7e3f96f275818a4116f47",
     "fes_codec.py": "586ad06e2867fde153a535e9aba1370fc072582e08000f7c5592eb02f9d6de4f",
     "hg3_codec.py": "57684dc0ce1f576ec6b66a1452d4115af095c2cf4bf34c8ac2529bd31534298d",
-    "kif_codec.py": "1d705fe29e606b679efaca8c53a59916ca351e0621cac8812b15356a1e32f7d1",
-    "SKILL.md": "6b454e2c6ff4f8d9cfd13426bba7562e5d7497a4a2ad4a49e33f472753c173e0",
-    "test_fixture.py": "8c027bf81104394c425fd38d39f229c1b836796db10783e7d6a5392f7e5c04e0"
+    "kif_codec.py": "07764aebfe598a6b041878749a15195df801744b796be7fe4f8b2f3a44cdaf1f",
+    "SKILL.md": "f387b07488d5d95faa23f7d9b1fcfdf18c57807febcd35db911819a9d28bafc8",
+    "test_fixture.py": "8f1b8d9617990a43a6f3a20b5035dde10ec64565052f185c3b99a49ad25a28f4"
   }
 }

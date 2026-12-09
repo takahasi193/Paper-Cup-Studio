@@ -2,14 +2,14 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Hono } from 'hono';
-import { AppError, type AgentService } from '../agent/agent-service.js';
+import { AppError, type AgentService, type WorkspaceAgentRuntime } from '../agent/agent-service.js';
 import {
   type LiveSmokeInputAction,
   type LiveSmokeSourceMode,
   clampNormCoord,
   normalizeLiveSmokeKey,
 } from '../vn/smoke-live.js';
-import { resolveRequestRuntime } from './routes.js';
+import { readJsonBody, resolveRequestRuntime } from './http-helpers.js';
 import {
   WorkbenchError,
   bindWorkbenchLocalToolDir,
@@ -25,13 +25,6 @@ import {
   unbindWorkbenchLocalToolDir,
   updateWorkbenchCorpusRow,
 } from '../vn/workbench.js';
-
-async function readJsonBody(c: any): Promise<Record<string, any> | null> {
-  const raw = await c.req.json().catch(() => null);
-  return raw && typeof raw === 'object' && !Array.isArray(raw)
-    ? (raw as Record<string, any>)
-    : null;
-}
 
 function sendWorkbenchError(c: any, err: unknown, fallback = 'Workbench request failed') {
   if (err instanceof WorkbenchError) {
@@ -52,243 +45,181 @@ function contentTypeForImage(filePath: string): string {
 }
 
 export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): void {
-  app.get('/api/workbench/state', async (c) => {
-    const refreshParam = c.req.query('refresh') ?? c.req.query('force');
-    const forceRefresh = refreshParam === '1' || refreshParam === 'true';
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const state = await runtime.getWorkbenchState({ forceRefresh });
-      return c.json(state);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to read workbench state');
-    }
-  });
+  const wb =
+    (fallback: string, fn: (c: any, rt: WorkspaceAgentRuntime) => any | Promise<any>) =>
+    async (c: any) => {
+      try {
+        return await fn(c, resolveRequestRuntime(c, agentService));
+      } catch (err: any) {
+        return sendWorkbenchError(c, err, fallback);
+      }
+    };
 
-  app.post('/api/workbench/detect', async (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const workspace = runtime.getActiveWorkspace();
-      const homeDir = runtime.getGlobalHomeDir();
-      const detection = detectWorkbenchPipeline(workspace, { homeDir });
-      runtime.invalidateWorkbenchCache();
+  app.get(
+    '/api/workbench/state',
+    wb('Failed to read workbench state', async (c, rt) => {
+      const refreshParam = c.req.query('refresh') ?? c.req.query('force');
+      return c.json(await rt.getWorkbenchState({ forceRefresh: refreshParam === '1' || refreshParam === 'true' }));
+    })
+  );
+
+  app.post(
+    '/api/workbench/detect',
+    wb('Failed to run two-stage detection', (c, rt) => {
+      const detection = detectWorkbenchPipeline(rt.getActiveWorkspace(), { homeDir: rt.getGlobalHomeDir() });
+      rt.invalidateWorkbenchCache();
       return c.json({ ok: true, detection });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to run two-stage detection');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/tools/pick-dir', async (c) => {
-    const body = await readJsonBody(c);
-    const initialDir = typeof body?.initialDir === 'string' ? body.initialDir : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const picked = await runtime.pickWorkbenchToolFolder(initialDir);
+  app.post(
+    '/api/workbench/tools/pick-dir',
+    wb('Failed to pick local tool directory', async (c, rt) => {
+      const body = await readJsonBody(c);
+      const picked = await rt.pickWorkbenchToolFolder(typeof body?.initialDir === 'string' ? body.initialDir : undefined);
       return c.json({ ok: true, canceled: picked.canceled, path: picked.path });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to pick local tool directory');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/tools/:toolId/bind-local', async (c) => {
-    const toolId = String(c.req.param('toolId') || '').trim();
-    const body = await readJsonBody(c);
-    const dirPath =
-      typeof body?.dirPath === 'string'
-        ? body.dirPath
-        : typeof body?.path === 'string'
-          ? body.path
-          : '';
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const homeDir = runtime.getGlobalHomeDir();
-      const result = bindWorkbenchLocalToolDir({ toolId, dirPath, homeDir });
-      runtime.invalidateWorkbenchCache();
+  app.post(
+    '/api/workbench/tools/:toolId/bind-local',
+    wb('Failed to bind local tool directory', async (c, rt) => {
+      const toolId = String(c.req.param('toolId') || '').trim();
+      const body = await readJsonBody(c);
+      const dirPath = typeof body?.dirPath === 'string' ? body.dirPath : typeof body?.path === 'string' ? body.path : '';
+      const result = bindWorkbenchLocalToolDir({ toolId, dirPath, homeDir: rt.getGlobalHomeDir() });
+      rt.invalidateWorkbenchCache();
       return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to bind local tool directory');
-    }
-  });
+    })
+  );
 
-  app.delete('/api/workbench/tools/:toolId/bind-local', async (c) => {
-    const toolId = String(c.req.param('toolId') || '').trim();
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const homeDir = runtime.getGlobalHomeDir();
-      const result = unbindWorkbenchLocalToolDir({ toolId, homeDir });
-      runtime.invalidateWorkbenchCache();
+  app.delete(
+    '/api/workbench/tools/:toolId/bind-local',
+    wb('Failed to unbind local tool directory', (c, rt) => {
+      const result = unbindWorkbenchLocalToolDir({
+        toolId: String(c.req.param('toolId') || '').trim(),
+        homeDir: rt.getGlobalHomeDir(),
+      });
+      rt.invalidateWorkbenchCache();
       return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to unbind local tool directory');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/tools/:toolId/install', async (c) => {
-    const toolId = String(c.req.param('toolId') || '').trim();
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const homeDir = runtime.getGlobalHomeDir();
-      const result = await installWorkbenchCuratedTool(toolId, { homeDir });
-      runtime.invalidateWorkbenchCache();
+  app.post(
+    '/api/workbench/tools/:toolId/install',
+    wb('Failed to install curated tool', async (c, rt) => {
+      const result = await installWorkbenchCuratedTool(String(c.req.param('toolId') || '').trim(), {
+        homeDir: rt.getGlobalHomeDir(),
+      });
+      rt.invalidateWorkbenchCache();
       return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to install curated tool');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/tools/:toolId/run', async (c) => {
-    const toolId = String(c.req.param('toolId') || '').trim();
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const workspace = runtime.getActiveWorkspace();
-      const homeDir = runtime.getGlobalHomeDir();
+  app.post(
+    '/api/workbench/tools/:toolId/run',
+    wb('Failed to run tool', async (c, rt) => {
       const result = await runWorkbenchHeadlessTool({
-        workspace,
-        toolId,
-        homeDir,
+        workspace: rt.getActiveWorkspace(),
+        toolId: String(c.req.param('toolId') || '').trim(),
+        homeDir: rt.getGlobalHomeDir(),
       });
-      runtime.invalidateWorkbenchCache();
+      rt.invalidateWorkbenchCache();
       return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to run tool');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/tools/:toolId/launch', async (c) => {
-    const toolId = String(c.req.param('toolId') || '').trim();
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const workspace = runtime.getActiveWorkspace();
-      const homeDir = runtime.getGlobalHomeDir();
-      const result = launchWorkbenchAssistedGuiTool({
-        workspace,
-        toolId,
-        homeDir,
-      });
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to launch GUI tool');
-    }
-  });
+  app.post(
+    '/api/workbench/tools/:toolId/launch',
+    wb('Failed to launch GUI tool', (c, rt) =>
+      c.json({
+        ok: true,
+        ...launchWorkbenchAssistedGuiTool({
+          workspace: rt.getActiveWorkspace(),
+          toolId: String(c.req.param('toolId') || '').trim(),
+          homeDir: rt.getGlobalHomeDir(),
+        }),
+      })
+    )
+  );
 
-  app.post('/api/workbench/unpack/pick-import', async (c) => {
-    const body = await readJsonBody(c);
-    const initialDir = typeof body?.initialDir === 'string' ? body.initialDir : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const picked = await runtime.pickWorkbenchImportFolder(initialDir);
+  app.post(
+    '/api/workbench/unpack/pick-import',
+    wb('Failed to pick import directory', async (c, rt) => {
+      const body = await readJsonBody(c);
+      const picked = await rt.pickWorkbenchImportFolder(typeof body?.initialDir === 'string' ? body.initialDir : undefined);
       return c.json({ ok: true, canceled: picked.canceled, path: picked.path });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to pick import directory');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/unpack/import', async (c) => {
-    const body = await readJsonBody(c);
-    const sourceDir = typeof body?.sourceDir === 'string' ? body.sourceDir : '';
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const workspace = runtime.getActiveWorkspace();
-      const result = importExternalUnpackedDir(workspace, sourceDir);
-      runtime.invalidateWorkbenchCache();
+  app.post(
+    '/api/workbench/unpack/import',
+    wb('Failed to import unpacked directory', async (c, rt) => {
+      const body = await readJsonBody(c);
+      const result = importExternalUnpackedDir(rt.getActiveWorkspace(), typeof body?.sourceDir === 'string' ? body.sourceDir : '');
+      rt.invalidateWorkbenchCache();
       return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to import unpacked directory');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/extract', async (c) => {
-    const body = await readJsonBody(c);
-    const engine = typeof body?.engine === 'string' ? body.engine.trim() : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = await runtime.runWorkbenchExtract({ engine });
-      return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to extract scripts');
-    }
-  });
+  app.post(
+    '/api/workbench/extract',
+    wb('Failed to extract scripts', async (c, rt) => {
+      const body = await readJsonBody(c);
+      return c.json(await rt.runWorkbenchExtract({ engine: typeof body?.engine === 'string' ? body.engine.trim() : undefined }));
+    })
+  );
 
-  app.post('/api/workbench/roster/prepare', async (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = runtime.prepareWorkbenchRoster();
-      return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to prepare character roster form');
-    }
-  });
+  app.post(
+    '/api/workbench/roster/prepare',
+    wb('Failed to prepare character roster form', (c, rt) => c.json({ ok: true, ...rt.prepareWorkbenchRoster() }))
+  );
 
-  app.post('/api/workbench/plan', async (c) => {
-    const body = await readJsonBody(c);
-    const force = Boolean(body?.force);
-    const generateBatches = body?.generateBatches !== false;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = runtime.runWorkbenchPlan({ force, generateBatches });
-      return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to build batch plan');
-    }
-  });
+  app.post(
+    '/api/workbench/plan',
+    wb('Failed to build batch plan', async (c, rt) => {
+      const body = await readJsonBody(c);
+      return c.json(rt.runWorkbenchPlan({ force: Boolean(body?.force), generateBatches: body?.generateBatches !== false }));
+    })
+  );
 
-  app.post('/api/workbench/translate/start', async (c) => {
-    const body = (await readJsonBody(c)) ?? {};
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = runtime.startWorkbenchBatchTranslation(body);
-      return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to start batch translation');
-    }
-  });
+  app.post(
+    '/api/workbench/translate/start',
+    wb('Failed to start batch translation', async (c, rt) => c.json(rt.startWorkbenchBatchTranslation((await readJsonBody(c)) ?? {})))
+  );
 
-  app.post('/api/workbench/translate/abort', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = runtime.abortWorkbenchBatchTranslation();
-      return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to abort batch translation');
-    }
-  });
+  app.post(
+    '/api/workbench/translate/abort',
+    wb('Failed to abort batch translation', (c, rt) => c.json(rt.abortWorkbenchBatchTranslation()))
+  );
 
-  app.get('/api/workbench/translate/status', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json({ ok: true, job: runtime.getWorkbenchTranslateJobState() });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to read translation job status');
-    }
-  });
+  app.get(
+    '/api/workbench/translate/status',
+    wb('Failed to read translation job status', (c, rt) => c.json({ ok: true, job: rt.getWorkbenchTranslateJobState() }))
+  );
 
-  app.get('/api/workbench/corpus', (c) => {
-    const rawTrack = (c.req.query('track') || 'all').trim();
-    const rawFilter = (c.req.query('filter') || 'all').trim();
-    const search = c.req.query('search') || '';
-    const page = Number(c.req.query('page') || 1);
-    const pageSize = Number(c.req.query('pageSize') || 50);
-
-    const track = rawTrack === 'scenario' || rawTrack === 'ui' ? rawTrack : 'all';
-    const filter =
-      rawFilter === 'translated' || rawFilter === 'untranslated' || rawFilter === 'qa_issue'
-        ? rawFilter
-        : 'all';
-
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = queryWorkbenchCorpus(runtime.getActiveWorkspace(), {
-        track,
-        filter,
-        search,
-        page: Number.isFinite(page) ? page : 1,
-        pageSize: Number.isFinite(pageSize) ? pageSize : 50,
-        homeDir: runtime.getGlobalHomeDir(),
-      });
-      return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to query bilingual corpus');
-    }
-  });
+  app.get(
+    '/api/workbench/corpus',
+    wb('Failed to query bilingual corpus', (c, rt) => {
+      const rawTrack = (c.req.query('track') || 'all').trim();
+      const rawFilter = (c.req.query('filter') || 'all').trim();
+      const page = Number(c.req.query('page') || 1);
+      const pageSize = Number(c.req.query('pageSize') || 50);
+      return c.json(
+        queryWorkbenchCorpus(rt.getActiveWorkspace(), {
+          track: rawTrack === 'scenario' || rawTrack === 'ui' ? rawTrack : 'all',
+          filter:
+            rawFilter === 'translated' || rawFilter === 'untranslated' || rawFilter === 'qa_issue'
+              ? rawFilter
+              : 'all',
+          search: c.req.query('search') || '',
+          page: Number.isFinite(page) ? page : 1,
+          pageSize: Number.isFinite(pageSize) ? pageSize : 50,
+          homeDir: rt.getGlobalHomeDir(),
+        })
+      );
+    })
+  );
 
   app.patch('/api/workbench/corpus/row', async (c) => {
     const body = await readJsonBody(c);
@@ -296,9 +227,7 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
       return c.json({ error: 'Missing required fields: id, track, target' }, 400);
     }
     const track = body.track === 'ui' ? 'ui' : body.track === 'scenario' ? 'scenario' : null;
-    if (!track) {
-      return c.json({ error: 'Invalid track: must be scenario or ui' }, 400);
-    }
+    if (!track) return c.json({ error: 'Invalid track: must be scenario or ui' }, 400);
     try {
       const runtime = resolveRequestRuntime(c, agentService);
       const result = updateWorkbenchCorpusRow(runtime.getActiveWorkspace(), {
@@ -314,83 +243,76 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
     }
   });
 
-  app.post('/api/workbench/qa', async (c) => {
-    const body = await readJsonBody(c);
-    const track = typeof body?.track === 'string' ? body.track.trim() : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = runtime.runWorkbenchQa({ track });
-      return c.json(result);
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to run deterministic QA');
-    }
-  });
+  app.post(
+    '/api/workbench/qa',
+    wb('Failed to run deterministic QA', async (c, rt) => {
+      const body = await readJsonBody(c);
+      return c.json(rt.runWorkbenchQa({ track: typeof body?.track === 'string' ? body.track.trim() : undefined }));
+    })
+  );
 
-  app.post('/api/workbench/smoke/run', async (c) => {
-    const body = await readJsonBody(c);
-    const smokeMode =
-      body?.smokeMode === 'boot' || body?.smokeMode === 'direct_scene' || body?.smokeMode === 'auto'
-        ? body.smokeMode
-        : undefined;
-    const skipVision = typeof body?.skipVision === 'boolean' ? body.skipVision : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const report = await runtime.runWorkbenchSmoke({ smokeMode, skipVision });
-      return c.json({ ok: true, report });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to run runtime smoke test');
-    }
-  });
+  app.post(
+    '/api/workbench/smoke/run',
+    wb('Failed to run runtime smoke test', async (c, rt) => {
+      const body = await readJsonBody(c);
+      const smokeMode =
+        body?.smokeMode === 'boot' || body?.smokeMode === 'direct_scene' || body?.smokeMode === 'auto'
+          ? body.smokeMode
+          : undefined;
+      const skipVision = typeof body?.skipVision === 'boolean' ? body.skipVision : undefined;
+      return c.json({ ok: true, report: await rt.runWorkbenchSmoke({ smokeMode, skipVision }) });
+    })
+  );
 
-  app.get('/api/workbench/smoke/frame/:kind/:filename', (c) => {
-    const kind = String(c.req.param('kind') || '').trim();
-    const filename = String(c.req.param('filename') || '').trim();
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const filePath = resolveSafeSmokeFramePath(runtime.getActiveWorkspace(), kind, filename);
-      const data = fs.readFileSync(filePath);
-      return new Response(data, {
+  app.get(
+    '/api/workbench/smoke/frame/:kind/:filename',
+    wb('Failed to read smoke screenshot', (c, rt) => {
+      const filePath = resolveSafeSmokeFramePath(
+        rt.getActiveWorkspace(),
+        String(c.req.param('kind') || '').trim(),
+        String(c.req.param('filename') || '').trim()
+      );
+      return new Response(fs.readFileSync(filePath), {
         status: 200,
-        headers: {
-          'Content-Type': contentTypeForImage(filePath),
-          'Cache-Control': 'no-store',
-        },
+        headers: { 'Content-Type': contentTypeForImage(filePath), 'Cache-Control': 'no-store' },
       });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to read smoke screenshot');
-    }
-  });
+    })
+  );
 
-  app.get('/api/workbench/smoke/live/state', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      return c.json({ ok: true, state: runtime.getLiveSmokeState() });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to read live smoke viewport state');
-    }
-  });
+  app.get(
+    '/api/workbench/smoke/live/state',
+    wb('Failed to read live smoke viewport state', (c, rt) => c.json({ ok: true, state: rt.getLiveSmokeState() }))
+  );
 
-  app.post('/api/workbench/smoke/live/start', async (c) => {
+  app.post(
+    '/api/workbench/smoke/live/start',
+    wb('Failed to start live smoke viewport', async (c, rt) => {
+      const body = await readJsonBody(c);
+      const mode: LiveSmokeSourceMode | undefined =
+        body?.mode === 'auto' || body?.mode === 'patched' || body?.mode === 'raw' ? body.mode : undefined;
+      const exe = typeof body?.exe === 'string' && body.exe.trim() ? body.exe.trim() : undefined;
+      const muteAudio = typeof body?.muteAudio === 'boolean' ? body.muteAudio : undefined;
+      return c.json({
+        ok: true,
+        state: await rt.startLiveSmoke({ mode, exe, ...(muteAudio !== undefined ? { muteAudio } : {}) }),
+      });
+    })
+  );
+
+  app.post(
+    '/api/workbench/smoke/live/stop',
+    wb('Failed to stop live smoke viewport', async (c, rt) => c.json({ ok: true, state: await rt.stopLiveSmoke() }))
+  );
+
+  app.post('/api/workbench/smoke/live/mute', async (c) => {
     const body = await readJsonBody(c);
-    const mode: LiveSmokeSourceMode | undefined =
-      body?.mode === 'auto' || body?.mode === 'patched' || body?.mode === 'raw' ? body.mode : undefined;
-    const exe = typeof body?.exe === 'string' && body.exe.trim() ? body.exe.trim() : undefined;
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const state = await runtime.startLiveSmoke({ mode, exe });
-      return c.json({ ok: true, state });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to start live smoke viewport');
+    if (!body || typeof body.muted !== 'boolean') {
+      return c.json({ error: 'Missing required boolean field: muted' }, 400);
     }
-  });
-
-  app.post('/api/workbench/smoke/live/stop', async (c) => {
     try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const state = await runtime.stopLiveSmoke();
-      return c.json({ ok: true, state });
+      return c.json({ ok: true, state: await resolveRequestRuntime(c, agentService).setLiveSmokeMuted(body.muted) });
     } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to stop live smoke viewport');
+      return sendWorkbenchError(c, err, 'Failed to update live smoke mute state');
     }
   });
 
@@ -418,9 +340,7 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
       };
     } else if (body.type === 'key') {
       const key = normalizeLiveSmokeKey(body.key);
-      if (!key) {
-        return c.json({ error: `Unsupported key: ${String(body.key)}` }, 400);
-      }
+      if (!key) return c.json({ error: `Unsupported key: ${String(body.key)}` }, 400);
       action = {
         type: 'key',
         key,
@@ -431,26 +351,22 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
       return c.json({ error: `Unsupported live smoke input type: ${body.type}` }, 400);
     }
     try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const state = await runtime.sendLiveSmokeInput(action);
-      return c.json({ ok: true, state });
+      return c.json({ ok: true, state: await resolveRequestRuntime(c, agentService).sendLiveSmokeInput(action) });
     } catch (err: any) {
       return sendWorkbenchError(c, err, 'Failed to send input to live smoke viewport');
     }
   });
 
-  app.get('/api/workbench/smoke/live/frame', async (c) => {
-    const fresh = c.req.query('fresh') === '1' || c.req.query('fresh') === 'true';
-    const format = c.req.query('format') === 'jpeg' ? 'jpeg' : 'png';
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      let frame = fresh ? null : runtime.getLatestLiveSmokeFrame();
+  app.get(
+    '/api/workbench/smoke/live/frame',
+    wb('Failed to capture live smoke frame', async (c, rt) => {
+      const fresh = c.req.query('fresh') === '1' || c.req.query('fresh') === 'true';
+      const format = c.req.query('format') === 'jpeg' ? 'jpeg' : 'png';
+      let frame = fresh ? null : rt.getLatestLiveSmokeFrame();
       if (!frame || (format === 'png' && frame.mimeType !== 'image/png' && fresh)) {
-        frame = await runtime.captureLiveSmokeFrame({ format, saveToDisk: false });
+        frame = await rt.captureLiveSmokeFrame({ format, saveToDisk: false });
       }
-      if (!frame) {
-        return c.json({ error: 'No live smoke frame available yet.' }, 404);
-      }
+      if (!frame) return c.json({ error: 'No live smoke frame available yet.' }, 404);
       return new Response(new Uint8Array(frame.buffer), {
         status: 200,
         headers: {
@@ -463,76 +379,60 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
           'X-Frame-Uniform': frame.uniform ? '1' : '0',
         },
       });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to capture live smoke frame');
-    }
-  });
+    })
+  );
 
-  app.get('/api/workbench/smoke/live/stream', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
+  app.get(
+    '/api/workbench/smoke/live/stream',
+    wb('Failed to open live smoke stream', (c, rt) => {
       const boundary = 'papercupframe';
       const encoder = new TextEncoder();
       let unsubscribe: (() => void) | null = null;
       let closed = false;
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (unsubscribe) {
+          const fn = unsubscribe;
+          unsubscribe = null;
+          fn();
+        }
+      };
 
       const body = new ReadableStream<Uint8Array>({
         start(controller) {
-          const cleanup = () => {
-            if (closed) return;
-            closed = true;
-            if (unsubscribe) {
-              const fn = unsubscribe;
-              unsubscribe = null;
-              fn();
+          const onAbort = () => {
+            cleanup();
+            try {
+              controller.close();
+            } catch {
+              // ignore
             }
           };
-
           const abortSignal = c.req.raw?.signal;
           if (abortSignal) {
             if (abortSignal.aborted) {
-              cleanup();
-              try {
-                controller.close();
-              } catch {
-                // ignore
-              }
+              onAbort();
               return;
             }
-            abortSignal.addEventListener('abort', () => {
-              cleanup();
-              try {
-                controller.close();
-              } catch {
-                // ignore
-              }
-            }, { once: true });
+            abortSignal.addEventListener('abort', onAbort, { once: true });
           }
 
-          unsubscribe = runtime.subscribeLiveSmokeStream((frame) => {
+          unsubscribe = rt.subscribeLiveSmokeStream((frame) => {
             if (closed) return;
             try {
               const header = encoder.encode(
                 `--${boundary}\r\nContent-Type: ${frame.mimeType}\r\nContent-Length: ${frame.buffer.length}\r\nX-Frame-Seq: ${frame.seq}\r\n\r\n`
               );
-              const footer = encoder.encode('\r\n');
               controller.enqueue(header);
               controller.enqueue(new Uint8Array(frame.buffer));
-              controller.enqueue(footer);
+              controller.enqueue(encoder.encode('\r\n'));
             } catch {
               cleanup();
             }
           });
         },
-        cancel() {
-          if (closed) return;
-          closed = true;
-          if (unsubscribe) {
-            const fn = unsubscribe;
-            unsubscribe = null;
-            fn();
-          }
-        },
+        cancel: cleanup,
       });
 
       return new Response(body, {
@@ -544,41 +444,29 @@ export function registerWorkbenchRoutes(app: Hono, agentService: AgentService): 
           Connection: 'keep-alive',
         },
       });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to open live smoke stream');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/release/zip', (c) => {
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const result = buildReleaseZip(runtime.getActiveWorkspace());
-      runtime.invalidateWorkbenchCache();
+  app.post(
+    '/api/workbench/release/zip',
+    wb('Failed to build release ZIP', (c, rt) => {
+      const result = buildReleaseZip(rt.getActiveWorkspace());
+      rt.invalidateWorkbenchCache();
       return c.json({ ok: true, ...result });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to build release ZIP');
-    }
-  });
+    })
+  );
 
-  app.post('/api/workbench/open-folder', async (c) => {
-    const body = await readJsonBody(c);
-    const target = typeof body?.target === 'string' ? body.target : 'workspace';
-    try {
-      const runtime = resolveRequestRuntime(c, agentService);
-      const dirPath = resolveSafeWorkbenchFolder(runtime.getActiveWorkspace(), target);
-      if (process.platform === 'win32') {
-        const child = spawn('explorer.exe', [dirPath], { detached: true, stdio: 'ignore' });
-        child.unref();
-      } else if (process.platform === 'darwin') {
-        const child = spawn('open', [dirPath], { detached: true, stdio: 'ignore' });
-        child.unref();
-      } else {
-        const child = spawn('xdg-open', [dirPath], { detached: true, stdio: 'ignore' });
-        child.unref();
-      }
+  app.post(
+    '/api/workbench/open-folder',
+    wb('Failed to open folder', async (c, rt) => {
+      const body = await readJsonBody(c);
+      const dirPath = resolveSafeWorkbenchFolder(
+        rt.getActiveWorkspace(),
+        typeof body?.target === 'string' ? body.target : 'workspace'
+      );
+      const opener = process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+      spawn(opener, [dirPath], { detached: true, stdio: 'ignore' }).unref();
       return c.json({ ok: true, path: dirPath });
-    } catch (err: any) {
-      return sendWorkbenchError(c, err, 'Failed to open folder');
-    }
-  });
+    })
+  );
 }

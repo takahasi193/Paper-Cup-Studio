@@ -87,18 +87,13 @@ export function Dialog({
 
   const isOutsideRect = (e: { clientX: number; clientY: number }, dialog: HTMLDialogElement) => {
     const r = dialog.getBoundingClientRect();
-    return (
-      e.clientX < r.left ||
-      e.clientX > r.right ||
-      e.clientY < r.top ||
-      e.clientY > r.bottom
-    );
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
   };
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDialogElement>) => {
     if (supportsClosedBy()) return;
     const dialog = dialogRef.current;
-    pointerDownOutsideRef.current = !!dialog && e.target === dialog && isOutsideRect(e, dialog);
+    pointerDownOutsideRef.current = Boolean(dialog && e.target === dialog && isOutsideRect(e, dialog));
   };
 
   const handleClick = (e: React.MouseEvent<HTMLDialogElement>) => {
@@ -106,8 +101,7 @@ export function Dialog({
     const dialog = dialogRef.current;
     const startedOutside = pointerDownOutsideRef.current;
     pointerDownOutsideRef.current = false;
-    if (!dialog || e.target !== dialog || !startedOutside) return;
-    if (isOutsideRect(e, dialog)) onClose();
+    if (dialog && e.target === dialog && startedOutside && isOutsideRect(e, dialog)) onClose();
   };
 
   const handleCancel = (e: React.SyntheticEvent<HTMLDialogElement>) => {

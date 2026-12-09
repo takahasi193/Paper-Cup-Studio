@@ -13,27 +13,18 @@ interface ToolCallGroupProps {
   onOpenSubagentTask?: (taskId: string, role?: string) => void;
 }
 
-function isToolFinished(t: ToolCallItem): boolean {
-  return t.result !== undefined && t.result !== null;
-}
+const isToolFinished = (t: ToolCallItem): boolean => t.result !== undefined && t.result !== null;
 
 function isToolFailed(t: ToolCallItem): boolean {
   if (t.isError) return true;
-  if (t.result && typeof t.result === 'object') {
-    const r = t.result as Record<string, any>;
-    return Boolean(r.isError || r.details?.status === 'interrupted' || r.details?.status === 'aborted');
-  }
-  return false;
+  if (!t.result || typeof t.result !== 'object') return false;
+  const r = t.result as Record<string, any>;
+  return Boolean(r.isError || r.details?.status === 'interrupted' || r.details?.status === 'aborted');
 }
 
 function getToolDurationMs(t: ToolCallItem): number {
-  if (t.result && typeof t.result === 'object') {
-    const ms = (t.result as Record<string, any>)?.details?.metrics?.durationMs;
-    if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
-      return ms;
-    }
-  }
-  return 0;
+  const ms = t.result && typeof t.result === 'object' ? (t.result as Record<string, any>)?.details?.metrics?.durationMs : undefined;
+  return typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : 0;
 }
 
 function findLinkedTask(
@@ -41,25 +32,20 @@ function findLinkedTask(
   subagentTasks: SubagentTaskSummary[]
 ): SubagentTaskSummary | undefined {
   if (subagentTasks.length === 0) return undefined;
-  if (tool.subagentTaskId) {
-    const exact = subagentTasks.find((s) => s.taskId === tool.subagentTaskId);
+  const targetId =
+    tool.subagentTaskId ||
+    (tool.subagentTaskIds && tool.subagentTaskIds.length > 0
+      ? tool.subagentTaskIds[tool.subagentTaskIds.length - 1]
+      : undefined);
+  if (targetId) {
+    const exact = subagentTasks.find((s) => s.taskId === targetId);
     if (exact) return exact;
   }
-  if (tool.subagentTaskIds && tool.subagentTaskIds.length > 0) {
-    const lastId = tool.subagentTaskIds[tool.subagentTaskIds.length - 1];
-    const match = subagentTasks.find((s) => s.taskId === lastId);
-    if (match) return match;
-  }
-  if (tool.callId) {
-    return subagentTasks.find((s) => s.parentCallId === tool.callId);
-  }
-  return undefined;
+  return tool.callId ? subagentTasks.find((s) => s.parentCallId === tool.callId) : undefined;
 }
 
 /**
- * 工具调用分组：参考 Claude Code Desktop，以一行可折叠摘要呈现
- * （「运行了 N 条命令 · 失败 1 · 12.3s」），展开后为无边框紧凑行列表；
- * 折叠时仍实时露出正在执行的调用，保证过程可见。
+ * 工具调用分组：一行可折叠摘要，展开后为无边框紧凑行列表；折叠时仍实时露出正在执行的调用。
  */
 export const ToolCallGroup = React.memo(function ToolCallGroup({
   tools,
@@ -67,17 +53,8 @@ export const ToolCallGroup = React.memo(function ToolCallGroup({
   onOpenSubagentTask,
 }: ToolCallGroupProps) {
   const [open, setOpen] = React.useState(false);
-  const {
-    detailsRef,
-    bodyRef,
-    chevronRef,
-    handleSummaryClick,
-    handleToggle,
-    isContentMounted,
-  } = useGsapDetails({
-    lazy: true,
-    onOpenChange: setOpen,
-  });
+  const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle, isContentMounted } =
+    useGsapDetails({ lazy: true, onOpenChange: setOpen });
 
   if (tools.length === 0) return null;
 
@@ -102,28 +79,25 @@ export const ToolCallGroup = React.memo(function ToolCallGroup({
   }
 
   let completedCount = 0;
-  let runningCount = 0;
   let errorCount = 0;
   let totalDurationMs = 0;
-  tools.forEach((t) => {
-    if (!isToolFinished(t)) runningCount += 1;
-    else if (isToolFailed(t)) errorCount += 1;
+  let allBash = true;
+  const runningEntries: Array<{ tool: ToolCallItem; index: number }> = [];
+  tools.forEach((tool, index) => {
+    if (tool.tool !== 'bash') allBash = false;
+    if (!isToolFinished(tool)) runningEntries.push({ tool, index });
+    else if (isToolFailed(tool)) errorCount += 1;
     else completedCount += 1;
-    totalDurationMs += getToolDurationMs(t);
+    totalDurationMs += getToolDurationMs(tool);
   });
 
-  const allBash = tools.every((t) => t.tool === 'bash');
-  const isRunning = runningCount > 0;
+  const isRunning = runningEntries.length > 0;
   const title = isRunning
-    ? `正在执行 · ${tools.length - runningCount}/${tools.length}`
+    ? `正在执行 · ${tools.length - runningEntries.length}/${tools.length}`
     : allBash
       ? `运行了 ${tools.length} 条命令`
       : `调用了 ${tools.length} 个工具`;
   const SummaryIcon = allBash ? SquareTerminal : Wrench;
-
-  const runningEntries = tools
-    .map((tool, index) => ({ tool, index }))
-    .filter(({ tool }) => !isToolFinished(tool));
 
   return (
     <div>
@@ -156,7 +130,7 @@ export const ToolCallGroup = React.memo(function ToolCallGroup({
           />
         </summary>
         <div ref={bodyRef} className="relative mt-0.5 ml-[5px] border-l border-line pl-2.5">
-          {isContentMounted ? tools.map((t, index) => renderRow(t, index)) : null}
+          {isContentMounted ? tools.map(renderRow) : null}
         </div>
       </details>
 

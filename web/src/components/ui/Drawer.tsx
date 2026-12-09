@@ -9,6 +9,9 @@ interface DrawerProps {
   children: React.ReactNode;
 }
 
+const supportsCss = (cond: string, value?: string) =>
+  typeof CSS !== 'undefined' && (value !== undefined ? CSS.supports(cond, value) : CSS.supports(cond));
+
 export function Drawer({ isOpen, onClose, side, ariaLabel, id, children }: DrawerProps) {
   const dialogRef = React.useRef<HTMLDialogElement>(null);
   const scrollerRef = React.useRef<HTMLDivElement>(null);
@@ -33,12 +36,8 @@ export function Drawer({ isOpen, onClose, side, ariaLabel, id, children }: Drawe
     clearFallbackTimer();
     const dialog = dialogRef.current;
     phaseRef.current = 'idle';
-    if (dialog?.open) {
-      dialog.close();
-    }
-    if (isOpenRef.current) {
-      onCloseRef.current();
-    }
+    if (dialog?.open) dialog.close();
+    if (isOpenRef.current) onCloseRef.current();
   }, []);
 
   const requestAnimatedClose = React.useCallback(() => {
@@ -53,30 +52,22 @@ export function Drawer({ isOpen, onClose, side, ariaLabel, id, children }: Drawe
     const closedLeft = side === 'start' ? sheet.offsetWidth : 0;
 
     const handleCloseScrollEnd = () => {
-      if (phaseRef.current === 'closing' && Math.abs(scroller.scrollLeft - closedLeft) <= 2) {
-        finalizeClosed();
-      }
+      if (phaseRef.current === 'closing' && Math.abs(scroller.scrollLeft - closedLeft) <= 2) finalizeClosed();
     };
-    if ('onscrollend' in window) {
-      scroller.addEventListener('scrollend', handleCloseScrollEnd, { once: true });
-    }
+    if ('onscrollend' in window) scroller.addEventListener('scrollend', handleCloseScrollEnd, { once: true });
     scroller.scrollTo({ left: closedLeft, behavior: 'auto' });
 
     clearFallbackTimer();
     closeFallbackTimerRef.current = window.setTimeout(() => {
       scroller.removeEventListener('scrollend', handleCloseScrollEnd);
-      if (phaseRef.current === 'closing' && dialog.open) {
-        finalizeClosed();
-      }
+      if (phaseRef.current === 'closing' && dialog.open) finalizeClosed();
     }, 650);
   }, [finalizeClosed, side]);
 
-  // IntersectionObserver monitors sheet visibility inside the dialog viewport
   React.useEffect(() => {
     const dialog = dialogRef.current;
     const sheet = sheetRef.current;
     if (!dialog || !sheet) return;
-
     const visibleThreshold = Math.min(0.05, 1 / Math.max(320, window.innerWidth));
     const observer = new IntersectionObserver(
       (entries) => {
@@ -93,35 +84,24 @@ export function Drawer({ isOpen, onClose, side, ariaLabel, id, children }: Drawe
       },
       { root: dialog, threshold: [visibleThreshold, 1] }
     );
-
     observer.observe(sheet);
     return () => observer.disconnect();
   }, [finalizeClosed]);
 
-  // Backdrop opacity scroll fallback when animation-timeline: scroll() is unsupported
   React.useEffect(() => {
     const dialog = dialogRef.current;
     const scroller = scrollerRef.current;
     const sheet = sheetRef.current;
-    if (!dialog || !scroller || !sheet) return;
-    if (typeof CSS !== 'undefined' && CSS.supports('animation-timeline: scroll()')) {
-      return;
-    }
-
+    if (!dialog || !scroller || !sheet || supportsCss('animation-timeline: scroll()')) return;
     const handleScroll = () => {
       const width = Math.max(1, sheet.offsetWidth);
-      const ratio =
-        side === 'start'
-          ? 1 - scroller.scrollLeft / width
-          : scroller.scrollLeft / width;
+      const ratio = side === 'start' ? 1 - scroller.scrollLeft / width : scroller.scrollLeft / width;
       dialog.style.setProperty('--drawer-backdrop', String(Math.max(0, Math.min(1, ratio))));
     };
-
     scroller.addEventListener('scroll', handleScroll, { passive: true });
     return () => scroller.removeEventListener('scroll', handleScroll);
   }, [side]);
 
-  // Synchronize React `isOpen` prop with native top-layer <dialog>
   React.useEffect(() => {
     const dialog = dialogRef.current;
     const scroller = scrollerRef.current;
@@ -134,44 +114,31 @@ export function Drawer({ isOpen, onClose, side, ariaLabel, id, children }: Drawe
     if (isOpen) {
       clearFallbackTimer();
       phaseRef.current = 'opening';
-      if (!dialog.open) {
-        dialog.showModal();
-      }
+      if (!dialog.open) dialog.showModal();
 
       const openLeft = side === 'start' ? 0 : sheet.offsetWidth;
       const closedLeft = side === 'start' ? sheet.offsetWidth : 0;
-      const supportsInitialTarget =
-        typeof CSS !== 'undefined' && CSS.supports('scroll-initial-target', 'nearest');
 
       const startOpenScroll = async () => {
-        if (!supportsInitialTarget) {
+        if (!supportsCss('scroll-initial-target', 'nearest')) {
           scroller.scrollTo({ left: closedLeft, behavior: 'instant' });
-          await new Promise<void>((resolve) => {
-            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
-          });
+          await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
         }
         if (cancelled || !dialog.open) return;
 
         const markOpenIfSettled = () => {
-          if (cancelled || !dialog.open || phaseRef.current !== 'opening') return;
-          if (Math.abs(scroller.scrollLeft - openLeft) <= 2) {
+          if (!cancelled && dialog.open && phaseRef.current === 'opening' && Math.abs(scroller.scrollLeft - openLeft) <= 2) {
             phaseRef.current = 'open';
           }
         };
-
         if ('onscrollend' in window) {
           scroller.addEventListener('scrollend', markOpenIfSettled, { once: true });
           openScrollEndCleanup = () => scroller.removeEventListener('scrollend', markOpenIfSettled);
         }
 
         scroller.scrollTo({ left: openLeft, behavior: 'auto' });
-        const target = sheet.querySelector<HTMLElement>('[data-autofocus]');
-        target?.focus({ preventScroll: true });
-
-        // Instant scroll (e.g., prefers-reduced-motion) may already be at openLeft on next frame
-        requestAnimationFrame(() => {
-          markOpenIfSettled();
-        });
+        sheet.querySelector<HTMLElement>('[data-autofocus]')?.focus({ preventScroll: true });
+        requestAnimationFrame(markOpenIfSettled);
       };
 
       void startOpenScroll();
@@ -185,7 +152,7 @@ export function Drawer({ isOpen, onClose, side, ariaLabel, id, children }: Drawe
     };
   }, [isOpen, requestAnimatedClose, side]);
 
-  React.useEffect(() => () => clearFallbackTimer(), []);
+  React.useEffect(() => clearFallbackTimer, []);
 
   return (
     <dialog

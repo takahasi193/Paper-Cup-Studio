@@ -10,7 +10,6 @@
  */
 
 import { execFile, spawn } from 'node:child_process';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -23,7 +22,8 @@ import {
   type EngineFingerprintHint,
 } from './archives.js';
 import { TRACKS, manifestTrackCount, writeClassification, type TrackName } from './classify.js';
-import { classifyVnScripts, extractVnRoster, unpackVnArchives } from './core.js';
+import { ENGINE_DISPLAY_NAMES, classifyVnScripts, extractVnRoster, unpackVnArchives } from './core.js';
+import { atomicWriteFile, readJsonObjectSafe, readJsonlRecords, renderJsonl, safeIsDir, safeIsFile } from './fs-safe.js';
 import { inspectPrimaryGameExe } from './patch.js';
 import {
   insideWorkspace,
@@ -60,14 +60,11 @@ import {
   VNTEXTPATCH_SCRIPT_EXTS,
   collectTargetArchivePaths,
   detectStage2Payload,
-  findExecutableInRoot,
-  formatHumanBytes,
   hasOnlyInstallerInCache,
   installToolFromUrl,
   isInstallerFileName,
   listAllowedExecutablesInDir,
   listCandidateArchivesForGarbro as listCandidateArchivesForGarbroShared,
-  listInstalledTools,
   locateTool,
   probeHostTooling,
   readCustomToolBindingDirs,
@@ -86,7 +83,6 @@ import {
   type PayloadFormatCounts,
 } from './toolbox.js';
 import {
-  WORKSPACE_ACCEPTANCE_REL,
   WORKSPACE_BATCHES_MANIFEST_REL,
   WORKSPACE_BUILD_REL,
   WORKSPACE_DEFAULT_RELEASE_REL,
@@ -100,7 +96,6 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const MAX_STAGE2_FILES = 8192;
 const MAX_STAGE2_DEPTH = 16;
 const MAX_IMPORT_FILES = 8192;
 const MAX_IMPORT_BYTES = 512 * 1024 * 1024;
@@ -246,89 +241,63 @@ function defaultFallbackProfile(): LocalizationProfile {
   };
 }
 
-function readJsonSafe<T>(filePath: string): T | null {
+const WORKBENCH_WRITE_OPTS = {
+  onSymlink: (p: string) => new WorkbenchError(`拒绝写入符号链接：${path.basename(p)}`, 403),
+};
+
+function tryOrNull<T>(fn: () => T): T | null {
   try {
-    if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return null;
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > 8 * 1024 * 1024) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as T) : null;
+    return fn();
   } catch {
     return null;
   }
 }
 
-function atomicWriteText(targetPath: string, content: string): void {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  if (isSymlinkPath(targetPath)) {
-    throw new WorkbenchError(`拒绝写入符号链接：${path.basename(targetPath)}`, 403);
-  }
-  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  try {
-    fs.writeFileSync(tmp, content, 'utf8');
-    fs.renameSync(tmp, targetPath);
-  } catch (err) {
-    if (fs.existsSync(tmp)) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-    throw err;
-  }
+function formatExecError(err: unknown, maxLen: number, includeStdout = false): string {
+  const e = err as { message?: string; stdout?: string; stderr?: string } | null;
+  const raw = includeStdout
+    ? [e?.stderr, e?.stdout, e?.message].filter(Boolean).join('\n') || String(err)
+    : e?.stderr || e?.message || String(err);
+  return String(raw).trim().slice(0, maxLen);
 }
 
-function atomicWriteBuffer(targetPath: string, buf: Buffer): void {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  if (isSymlinkPath(targetPath)) {
-    throw new WorkbenchError(`拒绝写入符号链接：${path.basename(targetPath)}`, 403);
-  }
-  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  try {
-    fs.writeFileSync(tmp, buf);
-    fs.renameSync(tmp, targetPath);
-  } catch (err) {
-    if (fs.existsSync(tmp)) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-    throw err;
-  }
+async function execTool(
+  command: string,
+  args: string[],
+  options: { cwd: string; maxBuffer?: number; signal?: AbortSignal; windowsHide?: boolean }
+): Promise<{ stdout: string; stderr: string }> {
+  return execFileAsync(command, args, {
+    cwd: options.cwd,
+    timeout: MAX_TOOL_RUN_TIMEOUT_MS,
+    maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
+    signal: options.signal,
+    ...(options.windowsHide ? { windowsHide: true } : {}),
+  });
 }
+
+function assertUnpackedDirExists(unpackedDir: string, message: string): void {
+  if (!fs.existsSync(unpackedDir)) throw new WorkbenchError(message, 400);
+}
+
+function summarizeWithLimit(text: string, limit = 2000): string {
+  const trimmed = text.trim();
+  return trimmed.length > limit ? `${trimmed.slice(0, limit - 3)}...` : trimmed;
+}
+
+const WORKBENCH_ENGINE_DISPLAY_OVERRIDES: Record<string, string> = {
+  kirikiri: 'KiriKiri / KAG',
+  'pe-zip': 'PE+ZIP Bundle',
+  'rpgmaker-xp': 'RPG Maker XP (RGSS)',
+  'rpgmaker-vx': 'RPG Maker VX (RGSS2)',
+  'rpgmaker-vxace': 'RPG Maker VX Ace (RGSS3)',
+};
 
 function resolveEngineDisplayName(engineId: string | null, hints: EngineFingerprintHint[]): string | null {
   if (!engineId) return null;
-  const matchedHint = hints.find((h) => h.engine.toLowerCase() === engineId.toLowerCase());
+  const low = engineId.toLowerCase();
+  const matchedHint = hints.find((h) => h.engine.toLowerCase() === low);
   if (matchedHint) return matchedHint.displayName;
-  const names: Record<string, string> = {
-    kirikiri: 'KiriKiri / KAG',
-    renpy: "Ren'Py",
-    nscripter: 'NScripter',
-    'pe-zip': 'PE+ZIP Bundle',
-    'rpgmaker-mv': 'RPG Maker MV',
-    'rpgmaker-mz': 'RPG Maker MZ',
-    'rpgmaker-xp': 'RPG Maker XP (RGSS)',
-    'rpgmaker-vx': 'RPG Maker VX (RGSS2)',
-    'rpgmaker-vxace': 'RPG Maker VX Ace (RGSS3)',
-    unity: 'Unity',
-    siglus: 'SiglusEngine',
-    reallive: 'RealLive',
-    artemis: 'Artemis Engine',
-    bgi: 'BGI / Ethornell',
-    majiro: 'Majiro',
-    yuris: 'YU-RIS',
-    qlie: 'QLIE',
-    alicesoft: 'AliceSoft System 4',
-    catsystem2: 'CatSystem2',
-  };
-  return names[engineId.toLowerCase()] ?? engineId;
+  return WORKBENCH_ENGINE_DISPLAY_OVERRIDES[low] ?? ENGINE_DISPLAY_NAMES[low] ?? engineId;
 }
 
 function summarizeUnpackedDir(workspace: string): ContainerDetectionReport['unpackedSummary'] {
@@ -350,7 +319,7 @@ function summarizeUnpackedDir(workspace: string): ContainerDetectionReport['unpa
     fileCount++;
     totalBytes += f.size;
   }
-  const importMeta = readJsonSafe<{ sourceDir?: string }>(path.join(unpackedDir, 'imported', '_papercup_import.json'));
+  const importMeta = readJsonObjectSafe<{ sourceDir?: string }>(path.join(unpackedDir, 'imported', '_papercup_import.json'));
   return {
     exists: true,
     fileCount,
@@ -372,64 +341,24 @@ export function detectWorkbenchPipeline(
   const scan = scanWorkspace(workspace, effectiveHome);
   const fingerprintHints = detectEngineFingerprintHints(scan);
   const exeInfo = inspectPrimaryGameExe(workspace, { homeDir: effectiveHome });
-  let exeSize = 0;
-  if (exeInfo.exeRel) {
-    try {
-      exeSize = fs.statSync(path.join(workspace, exeInfo.exeRel)).size;
-    } catch {
-      exeSize = 0;
-    }
-  }
+  const exeSize = exeInfo.exeRel ? (tryOrNull(() => fs.statSync(path.join(workspace, exeInfo.exeRel!)).size) ?? 0) : 0;
 
-  let engineId: string | null = null;
-  let engineKnown = false;
-  let confidence: 'high' | 'medium' | 'low' = 'low';
+  const detectedDirect =
+    scan.hits[0]?.engine ??
+    tryOrNull(() => detectRpgMakerProject(workspace, { scanPluginClues: false }))?.engine ??
+    tryOrNull(() => detectRgssProject(workspace))?.engine ??
+    tryOrNull(() => detectUnityProject(workspace))?.engine ??
+    null;
 
-  if (scan.hits.length > 0) {
-    engineId = scan.hits[0].engine.toLowerCase();
-    engineKnown = true;
-    confidence = 'high';
-  } else {
-    let rpgmDet: ReturnType<typeof detectRpgMakerProject> = null;
-    try {
-      rpgmDet = detectRpgMakerProject(workspace, { scanPluginClues: false });
-    } catch {
-      rpgmDet = null;
-    }
-    if (rpgmDet) {
-      engineId = rpgmDet.engine.toLowerCase();
-      engineKnown = true;
-      confidence = 'high';
-    } else {
-      let rgssDet: ReturnType<typeof detectRgssProject> = null;
-      try {
-        rgssDet = detectRgssProject(workspace);
-      } catch {
-        rgssDet = null;
-      }
-      if (rgssDet) {
-        engineId = rgssDet.engine.toLowerCase();
-        engineKnown = true;
-        confidence = 'high';
-      } else {
-        let unityDet: ReturnType<typeof detectUnityProject> = null;
-        try {
-          unityDet = detectUnityProject(workspace);
-        } catch {
-          unityDet = null;
-        }
-        if (unityDet) {
-          engineId = unityDet.engine.toLowerCase();
-          engineKnown = true;
-          confidence = 'high';
-        } else if (fingerprintHints.length > 0) {
-          engineId = fingerprintHints[0].engine.toLowerCase();
-          engineKnown = true;
-          confidence = fingerprintHints[0].confidence;
-        }
-      }
-    }
-  }
+  const engineId = detectedDirect
+    ? detectedDirect.toLowerCase()
+    : fingerprintHints[0]
+      ? fingerprintHints[0].engine.toLowerCase()
+      : null;
+  const engineKnown = engineId !== null;
+  const confidence: 'high' | 'medium' | 'low' = detectedDirect
+    ? 'high'
+    : (fingerprintHints[0]?.confidence ?? 'low');
 
   const container: ContainerDetectionReport = {
     engineId,
@@ -505,12 +434,7 @@ export function resolveBoundToolExecutables(
     const allowed = GROUP_REQUIRED_EXECUTABLES[groupKey];
     if (!allowed) continue;
     const absDir = path.resolve(entry.dir);
-    if (isSymlinkPath(absDir) || !fs.existsSync(absDir)) continue;
-    try {
-      if (!fs.statSync(absDir).isDirectory()) continue;
-    } catch {
-      continue;
-    }
+    if (!safeIsDir(absDir)) continue;
     const realDir = realpathSafe(absDir);
     const executables = listAllowedExecutablesInDir(realDir, allowed);
     out[groupKey] = {
@@ -528,15 +452,10 @@ function writeWorkbenchCustomBindings(homeDir: string | null, bindings: Record<s
   if (isSymlinkPath(toolsDir)) {
     throw new WorkbenchError('开源工具缓存目录包含符号链接，拒绝写入绑定配置。', 403);
   }
-  fs.mkdirSync(toolsDir, { recursive: true });
-  const targetPath = resolveCustomBindingsPath(homeDir);
-  if (isSymlinkPath(targetPath)) {
-    throw new WorkbenchError('自定义工具绑定配置为符号链接，拒绝写入。', 403);
-  }
   const payload: CustomBindingsStore = { schema: 1, bindings };
-  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
-  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, targetPath);
+  atomicWriteFile(resolveCustomBindingsPath(homeDir), JSON.stringify(payload, null, 2) + '\n', {
+    onSymlink: () => new WorkbenchError('自定义工具绑定配置为符号链接，拒绝写入。', 403),
+  });
 }
 
 export function bindWorkbenchLocalToolDir(params: {
@@ -657,65 +576,34 @@ export function listWorkbenchToolProviders(
   const isBuiltinDirectRpgMaker = engine === 'rpgmaker-mv' || engine === 'rpgmaker-mz';
   const customBindings = readCustomToolBindingDirs(effectiveHome);
 
-  const resolveExecutableWithBinding = (
-    groupKey: string,
-    cacheLocs: Array<InstalledToolLocation | null>,
-    wantedNames: string[]
-  ) => resolveOssToolExecutableWithBinding(groupKey, cacheLocs, wantedNames, customBindings);
+  const resolveProvider = (groupKey: string, toolIds: string[], exeKey: string) =>
+    resolveOssToolExecutableWithBinding(
+      groupKey,
+      toolIds.map((id) => locateTool(id, effectiveHome)),
+      TOOL_PROVIDER_EXECUTABLES[exeKey],
+      customBindings
+    );
 
-  const garbroModLoc = locateTool('garbro-mod', effectiveHome);
-  const garbroCliLoc = locateTool('garbro-cli', effectiveHome);
-  const garbroConsoleRes = resolveExecutableWithBinding(
-    'garbro',
-    [garbroModLoc, garbroCliLoc],
-    TOOL_PROVIDER_EXECUTABLES['garbro-cli']
-  );
-  const garbroGuiRes = resolveExecutableWithBinding(
-    'garbro',
-    [garbroModLoc, garbroCliLoc],
-    TOOL_PROVIDER_EXECUTABLES['garbro-gui']
-  );
-
-  const freemoteLoc = locateTool('freemote', effectiveHome);
-  const freemoteRes = resolveExecutableWithBinding(
-    'freemote',
-    [freemoteLoc],
-    TOOL_PROVIDER_EXECUTABLES['freemote-psb']
-  );
-
-  const vntextpatchLoc = locateTool('vntextpatch', effectiveHome);
-  const vntextpatchRes = resolveExecutableWithBinding(
-    'vntextpatch',
-    [vntextpatchLoc],
-    TOOL_PROVIDER_EXECUTABLES.vntextpatch
-  );
-
-  const unrpycLoc = locateTool('unrpyc', effectiveHome);
-  const unrpycRes = resolveExecutableWithBinding(
-    'unrpyc',
-    [unrpycLoc],
-    TOOL_PROVIDER_EXECUTABLES.unrpyc
-  );
-  const rvpackerLoc = locateTool('rvpacker-txt-rs', effectiveHome);
-  const rvpackerRes = resolveExecutableWithBinding(
-    'rvpacker-txt-rs',
-    [rvpackerLoc],
-    TOOL_PROVIDER_EXECUTABLES['rvpacker-txt-rs']
-  );
+  const garbroLocs = [locateTool('garbro-mod', effectiveHome), locateTool('garbro-cli', effectiveHome)];
+  const garbroConsoleRes = resolveOssToolExecutableWithBinding('garbro', garbroLocs, TOOL_PROVIDER_EXECUTABLES['garbro-cli'], customBindings);
+  const garbroGuiRes = resolveOssToolExecutableWithBinding('garbro', garbroLocs, TOOL_PROVIDER_EXECUTABLES['garbro-gui'], customBindings);
+  const freemoteRes = resolveProvider('freemote', ['freemote'], 'freemote-psb');
+  const vntextpatchRes = resolveProvider('vntextpatch', ['vntextpatch'], 'vntextpatch');
+  const unrpycRes = resolveProvider('unrpyc', ['unrpyc'], 'unrpyc');
+  const rvpackerRes = resolveProvider('rvpacker-txt-rs', ['rvpacker-txt-rs'], 'rvpacker-txt-rs');
   const pythonReady = detection.hostTooling.probes.some((p) => p.id === 'python' && p.available);
-
   const garbroConsoleExe = garbroConsoleRes.exe;
-  const garbroGuiExe = garbroGuiRes.exe;
-  const freemoteExe = freemoteRes.exe;
-  const vntextpatchExe = vntextpatchRes.exe;
-  const unrpycScript = unrpycRes.exe;
-  const rvpackerExe = rvpackerRes.exe;
-  let rgssLooseDetected = false;
-  try {
-    rgssLooseDetected = Boolean(detectRgssProject(workspace));
-  } catch {
-    rgssLooseDetected = false;
-  }
+  const rgssLooseDetected = Boolean(tryOrNull(() => detectRgssProject(workspace)));
+
+  const resolvedMeta = (res: ReturnType<typeof resolveOssToolExecutableWithBinding>) => ({
+    installed: Boolean(res.exe),
+    installable: true,
+    bindable: true,
+    ...(res.source ? { source: res.source } : {}),
+    ...(res.customBoundDir ? { customBoundDir: res.customBoundDir } : {}),
+    ...(res.installWarning ? { installWarning: res.installWarning } : {}),
+    ...(res.exe ? { executablePath: res.exe } : {}),
+  });
 
   const providers: WorkbenchToolProvider[] = [
     {
@@ -750,13 +638,7 @@ export function listWorkbenchToolProviders(
           }
         : {}),
       curatedToolId: 'garbro-mod',
-      installed: Boolean(garbroConsoleExe),
-      installable: true,
-      bindable: true,
-      ...(garbroConsoleRes.source ? { source: garbroConsoleRes.source } : {}),
-      ...(garbroConsoleRes.customBoundDir ? { customBoundDir: garbroConsoleRes.customBoundDir } : {}),
-      ...(garbroConsoleRes.installWarning ? { installWarning: garbroConsoleRes.installWarning } : {}),
-      ...(garbroConsoleExe ? { executablePath: garbroConsoleExe } : {}),
+      ...resolvedMeta(garbroConsoleRes),
     },
     {
       id: 'garbro-gui',
@@ -768,13 +650,7 @@ export function listWorkbenchToolProviders(
       priority: !hasBuiltinArchiveHit && !garbroConsoleExe ? 85 : 60,
       recommended: false,
       curatedToolId: 'garbro-mod',
-      installed: Boolean(garbroGuiExe),
-      installable: true,
-      bindable: true,
-      ...(garbroGuiRes.source ? { source: garbroGuiRes.source } : {}),
-      ...(garbroGuiRes.customBoundDir ? { customBoundDir: garbroGuiRes.customBoundDir } : {}),
-      ...(garbroGuiRes.installWarning ? { installWarning: garbroGuiRes.installWarning } : {}),
-      ...(garbroGuiExe ? { executablePath: garbroGuiExe } : {}),
+      ...resolvedMeta(garbroGuiRes),
       guideSteps: [
         '点击「拉起工具」打开 GARbro 窗口，拖入或打开游戏封包文件。',
         `在提取对话中将输出路径设置为工作台隔离解包区：${unpackedDisplay}`,
@@ -807,13 +683,7 @@ export function listWorkbenchToolProviders(
         ? { recommendedReason: `检测到 ${detection.payload.counts.psb_scn} 个 PSB/.scn 脚本，需二次解码为 JSON` }
         : {}),
       curatedToolId: 'freemote',
-      installed: Boolean(freemoteExe),
-      installable: true,
-      bindable: true,
-      ...(freemoteRes.source ? { source: freemoteRes.source } : {}),
-      ...(freemoteRes.customBoundDir ? { customBoundDir: freemoteRes.customBoundDir } : {}),
-      ...(freemoteRes.installWarning ? { installWarning: freemoteRes.installWarning } : {}),
-      ...(freemoteExe ? { executablePath: freemoteExe } : {}),
+      ...resolvedMeta(freemoteRes),
     },
     {
       id: 'vntextpatch',
@@ -839,13 +709,7 @@ export function listWorkbenchToolProviders(
           }
         : {}),
       curatedToolId: 'vntextpatch',
-      installed: Boolean(vntextpatchExe),
-      installable: true,
-      bindable: true,
-      ...(vntextpatchRes.source ? { source: vntextpatchRes.source } : {}),
-      ...(vntextpatchRes.customBoundDir ? { customBoundDir: vntextpatchRes.customBoundDir } : {}),
-      ...(vntextpatchRes.installWarning ? { installWarning: vntextpatchRes.installWarning } : {}),
-      ...(vntextpatchExe ? { executablePath: vntextpatchExe } : {}),
+      ...resolvedMeta(vntextpatchRes),
     },
     {
       id: 'unrpyc',
@@ -864,13 +728,7 @@ export function listWorkbenchToolProviders(
           }
         : {}),
       curatedToolId: 'unrpyc',
-      installed: Boolean(unrpycScript),
-      installable: true,
-      bindable: true,
-      ...(unrpycRes.source ? { source: unrpycRes.source } : {}),
-      ...(unrpycRes.customBoundDir ? { customBoundDir: unrpycRes.customBoundDir } : {}),
-      ...(unrpycRes.installWarning ? { installWarning: unrpycRes.installWarning } : {}),
-      ...(unrpycScript ? { executablePath: unrpycScript } : {}),
+      ...resolvedMeta(unrpycRes),
     },
     {
       id: 'rvpacker-txt-rs',
@@ -899,18 +757,9 @@ export function listWorkbenchToolProviders(
           }
         : {}),
       curatedToolId: 'rvpacker-txt-rs',
-      installed: Boolean(rvpackerExe),
-      installable: true,
-      bindable: true,
-      ...(rvpackerRes.source ? { source: rvpackerRes.source } : {}),
-      ...(rvpackerRes.customBoundDir ? { customBoundDir: rvpackerRes.customBoundDir } : {}),
-      ...(rvpackerRes.installWarning ? { installWarning: rvpackerRes.installWarning } : {}),
-      ...(rvpackerExe ? { executablePath: rvpackerExe } : {}),
+      ...resolvedMeta(rvpackerRes),
     },
   ];
-
-  // Keep listInstalledTools referenced cleanly for future extensibility checks
-  void listInstalledTools;
 
   const stageOrder: Record<ToolStage, number> = { unpack_archive: 0, decode_script: 1 };
   return providers.sort((a, b) => {
@@ -1040,17 +889,8 @@ function assertToolExecutableAllowed(
     }
   }
 
-  if (customBoundDir && !isSymlinkPath(customBoundDir) && fs.existsSync(customBoundDir)) {
-    try {
-      if (fs.statSync(customBoundDir).isDirectory()) {
-        const boundReal = realpathSafe(customBoundDir);
-        if (isPathInsideOrEqual(boundReal, exeReal)) {
-          return exeReal;
-        }
-      }
-    } catch {
-      // fall through to rejection
-    }
+  if (customBoundDir && safeIsDir(customBoundDir) && isPathInsideOrEqual(realpathSafe(customBoundDir), exeReal)) {
+    return exeReal;
   }
 
   throw new WorkbenchError('拒绝执行缓存或已绑定本机目录之外的工具路径。', 403);
@@ -1089,15 +929,22 @@ export async function runWorkbenchHeadlessTool(params: {
     throw new WorkbenchError(`工具 ${params.toolId} 不是静默自动化模式（当前模式：${provider.executionMode}）。`, 400);
   }
 
+  const returnToolResult = (
+    summary: string,
+    outputDir: string,
+    extra?: { extractedArchives?: string[]; skippedMediaCount?: number }
+  ) => ({
+    ok: true,
+    toolId: params.toolId,
+    summary,
+    outputDir,
+    payload: detectStage2Payload(params.workspace),
+    ...extra,
+  });
+
   if (params.toolId === 'builtin-node-unpack') {
     const summary = await unpackVnArchives(params.workspace, { homeDir: effectiveHome }, params.signal);
-    return {
-      ok: true,
-      toolId: params.toolId,
-      summary,
-      outputDir: wsPaths.unpackedDir,
-      payload: detectStage2Payload(params.workspace),
-    };
+    return returnToolResult(summary, wsPaths.unpackedDir);
   }
 
   if (!provider.installed || !provider.executablePath) {
@@ -1168,19 +1015,17 @@ export async function runWorkbenchHeadlessTool(params: {
       const arcOut = path.join(outDir, safeRelNoExt || path.basename(arc, path.extname(arc)));
       fs.mkdirSync(arcOut, { recursive: true });
       try {
-        const { stdout, stderr } = await execFileAsync(exeReal, ['x', '-y', '-o', arcOut, arc], {
+        const { stdout, stderr } = await execTool(exeReal, ['x', '-y', '-o', arcOut, arc], {
           cwd: path.dirname(exeReal),
-          timeout: MAX_TOOL_RUN_TIMEOUT_MS,
-          maxBuffer: 4 * 1024 * 1024,
           signal: params.signal,
         });
         succeededCount++;
         extractedArchives.push(relArc);
         logs.push(`${relArc}: ${(stdout || stderr || 'ok').trim().slice(0, 200)}`);
-      } catch (err: any) {
-        const msg = err?.stderr || err?.message || String(err);
-        if (!firstErrorMessage) firstErrorMessage = `${relArc}: ${String(msg).trim().slice(0, 240)}`;
-        logs.push(`${relArc} [跳过/失败]: ${String(msg).trim().slice(0, 160)}`);
+      } catch (err) {
+        const msg = formatExecError(err, 240);
+        if (!firstErrorMessage) firstErrorMessage = `${relArc}: ${msg}`;
+        logs.push(`${relArc} [跳过/失败]: ${msg.slice(0, 160)}`);
       }
     }
     if (succeededCount === 0) {
@@ -1189,21 +1034,15 @@ export async function runWorkbenchHeadlessTool(params: {
     const skippedNote =
       skippedMediaCount > 0 ? `（已跳过 ${skippedMediaCount} 个语音/BGM/CG 等媒体大包）` : '';
     const extractedNote = `已提取列表：${extractedArchives.join(', ')}`;
-    return {
-      ok: true,
-      toolId: params.toolId,
-      summary: `GARbro CLI 已提取 ${succeededCount}/${targets.length} 个封包到 ${WORKSPACE_UNPACKED_REL}/garbro${skippedNote}。\n${extractedNote}\n${logs.join('\n')}`,
-      outputDir: outDir,
-      payload: detectStage2Payload(params.workspace),
-      extractedArchives,
-      skippedMediaCount,
-    };
+    return returnToolResult(
+      `GARbro CLI 已提取 ${succeededCount}/${targets.length} 个封包到 ${WORKSPACE_UNPACKED_REL}/garbro${skippedNote}。\n${extractedNote}\n${logs.join('\n')}`,
+      outDir,
+      { extractedArchives, skippedMediaCount }
+    );
   }
 
   if (params.toolId === 'freemote-psb') {
-    if (!fs.existsSync(wsPaths.unpackedDir)) {
-      throw new WorkbenchError('尚未生成解包目录，请先完成容器解包或导入已解包目录。', 400);
-    }
+    assertUnpackedDirExists(wsPaths.unpackedDir, '尚未生成解包目录，请先完成容器解包或导入已解包目录。');
     const files = walkBoundedFiles(wsPaths.unpackedDir, {
       skipNames: new Set(['.git', 'psb_json']),
       skipMedia: true,
@@ -1240,60 +1079,36 @@ export async function runWorkbenchHeadlessTool(params: {
         fs.copyFileSync(item.abs, stagedInput);
       }
       try {
-        await execFileAsync(exeReal, [needsStage ? stagedInput : item.abs], {
+        await execTool(exeReal, [needsStage ? stagedInput : item.abs], {
           cwd: destSubdir,
-          timeout: MAX_TOOL_RUN_TIMEOUT_MS,
           maxBuffer: 2 * 1024 * 1024,
           signal: params.signal,
         });
       } finally {
         if (needsStage && !isSymlinkPath(stagedInput) && fs.existsSync(stagedInput)) {
-          try {
-            fs.rmSync(stagedInput, { force: true });
-          } catch {
-            // ignore cleanup error
-          }
+          tryOrNull(() => fs.rmSync(stagedInput, { force: true }));
         }
       }
       converted++;
     }
-    return {
-      ok: true,
-      toolId: params.toolId,
-      summary: `FreeMote 已尝试反编译 ${converted} 个 PSB/.scn 脚本到 ${WORKSPACE_UNPACKED_REL}/psb_json。`,
-      outputDir: outDir,
-      payload: detectStage2Payload(params.workspace),
-    };
+    return returnToolResult(`FreeMote 已尝试反编译 ${converted} 个 PSB/.scn 脚本到 ${WORKSPACE_UNPACKED_REL}/psb_json。`, outDir);
   }
 
   if (params.toolId === 'unrpyc') {
-    if (!fs.existsSync(wsPaths.unpackedDir)) {
-      throw new WorkbenchError('尚未生成解包目录，请先解包 RPA 或导入目录。', 400);
-    }
-    const host = probeHostTooling({ pythonPath: params.pythonPath });
-    const pyProbe = host.probes.find((p) => p.id === 'python');
+    assertUnpackedDirExists(wsPaths.unpackedDir, '尚未生成解包目录，请先解包 RPA 或导入目录。');
+    const pyProbe = probeHostTooling({ pythonPath: params.pythonPath }).probes.find((p) => p.id === 'python');
     if (!pyProbe?.available || !pyProbe.path) {
       throw new WorkbenchError('未检测到本机 Python 3，无法运行 unrpyc。请在设置或 PATH 中配置 Python。', 400);
     }
-    const { stdout, stderr } = await execFileAsync(pyProbe.path, [exeReal, wsPaths.unpackedDir], {
+    const { stdout, stderr } = await execTool(pyProbe.path, [exeReal, wsPaths.unpackedDir], {
       cwd: path.dirname(exeReal),
-      timeout: MAX_TOOL_RUN_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024,
       signal: params.signal,
     });
-    return {
-      ok: true,
-      toolId: params.toolId,
-      summary: (`unrpyc 反编译完成。\n${stdout || stderr || ''}`).trim(),
-      outputDir: wsPaths.unpackedDir,
-      payload: detectStage2Payload(params.workspace),
-    };
+    return returnToolResult(`unrpyc 反编译完成。\n${stdout || stderr || ''}`.trim(), wsPaths.unpackedDir);
   }
 
   if (params.toolId === 'vntextpatch') {
-    if (!fs.existsSync(wsPaths.unpackedDir)) {
-      throw new WorkbenchError('尚未生成解包目录，请先完成容器解包或导入已解包目录。', 400);
-    }
+    assertUnpackedDirExists(wsPaths.unpackedDir, '尚未生成解包目录，请先完成容器解包或导入已解包目录。');
     const files = walkBoundedFiles(wsPaths.unpackedDir, {
       skipNames: new Set(['.git', 'node_modules', 'vntextpatch_json', 'psb_json']),
       skipMedia: true,
@@ -1354,35 +1169,29 @@ export async function runWorkbenchHeadlessTool(params: {
 
       if (dirExtensions.size === 1) {
         try {
-          const { stdout, stderr } = await execFileAsync(exeReal, ['extractlocal', group.srcDir, destSubdir], {
+          const { stdout, stderr } = await execTool(exeReal, ['extractlocal', group.srcDir, destSubdir], {
             cwd: destSubdir,
-            timeout: MAX_TOOL_RUN_TIMEOUT_MS,
-            maxBuffer: 4 * 1024 * 1024,
             signal: params.signal,
           });
           logs.push(
             `${group.relDir || '.'} (${group.items.length} files): ${(stdout || stderr || 'ok').trim().slice(0, 200)}`
           );
-        } catch (err: any) {
-          const msg = err?.stderr || err?.stdout || err?.message || String(err);
-          logs.push(`${group.relDir || '.'} [警告]: ${String(msg).trim().slice(0, 180)}`);
+        } catch (err) {
+          logs.push(`${group.relDir || '.'} [警告]: ${formatExecError(err, 180, true)}`);
         }
       } else {
         let converted = 0;
         for (const item of group.items.slice(0, 200)) {
-          const baseNoExt = path.basename(item.abs, path.extname(item.abs));
-          const outJsonFile = path.join(destSubdir, `${baseNoExt}.json`);
+          const outJsonFile = path.join(destSubdir, `${path.basename(item.abs, path.extname(item.abs))}.json`);
           try {
-            await execFileAsync(exeReal, ['extractlocal', item.abs, outJsonFile], {
+            await execTool(exeReal, ['extractlocal', item.abs, outJsonFile], {
               cwd: destSubdir,
-              timeout: MAX_TOOL_RUN_TIMEOUT_MS,
               maxBuffer: 2 * 1024 * 1024,
               signal: params.signal,
             });
             converted++;
-          } catch (err: any) {
-            const msg = err?.stderr || err?.message || String(err);
-            logs.push(`${item.rel} [跳过]: ${String(msg).trim().slice(0, 120)}`);
+          } catch (err) {
+            logs.push(`${item.rel} [跳过]: ${formatExecError(err, 120)}`);
           }
         }
         logs.push(`${group.relDir || '.'}: 按单文件提取完成 ${converted}/${group.items.length} 个`);
@@ -1399,13 +1208,10 @@ export async function runWorkbenchHeadlessTool(params: {
       );
     }
 
-    return {
-      ok: true,
-      toolId: params.toolId,
-      summary: `VNTextPatch 已提取 ${jsonFiles.length} 个 JSON 文本文件到 ${WORKSPACE_UNPACKED_REL}/vntextpatch_json。\n${logs.join('\n')}`,
-      outputDir: outDir,
-      payload: detectStage2Payload(params.workspace),
-    };
+    return returnToolResult(
+      `VNTextPatch 已提取 ${jsonFiles.length} 个 JSON 文本文件到 ${WORKSPACE_UNPACKED_REL}/vntextpatch_json。\n${logs.join('\n')}`,
+      outDir
+    );
   }
 
   if (params.toolId === 'rvpacker-txt-rs') {
@@ -1452,19 +1258,15 @@ export async function runWorkbenchHeadlessTool(params: {
 
     const logs: string[] = [];
     try {
-      const { stdout, stderr } = await execFileAsync(exeReal, args, {
+      const { stdout, stderr } = await execTool(exeReal, args, {
         cwd: path.dirname(exeReal),
-        timeout: MAX_TOOL_RUN_TIMEOUT_MS,
         signal: params.signal,
         windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
       });
       const outText = `${stdout || ''}\n${stderr || ''}`.trim();
       if (outText) logs.push(outText.slice(0, 1200));
     } catch (err) {
-      const e = err as { message?: string; stdout?: string; stderr?: string };
-      const detail = `${e.stderr || ''}\n${e.stdout || ''}\n${e.message || ''}`.trim().slice(0, 1200);
-      throw new WorkbenchError(`rvpacker-txt-rs read 执行失败：${detail}`, 500);
+      throw new WorkbenchError(`rvpacker-txt-rs read 执行失败：${formatExecError(err, 1200, true)}`, 500);
     }
 
     const txtFiles = walkBoundedFiles(outDir, { skipNames: new Set(['.git']) }).filter((f) =>
@@ -1477,13 +1279,10 @@ export async function runWorkbenchHeadlessTool(params: {
       );
     }
 
-    return {
-      ok: true,
-      toolId: params.toolId,
-      summary: `rvpacker-txt-rs 已提取 ${txtFiles.length} 个 .txt 文本文件到 ${WORKSPACE_UNPACKED_REL}/rvpacker_txt（${params.includeScripts ? '含 Scripts' : '已安全跳过 Scripts'}）。\n${logs.join('\n')}`.trim(),
-      outputDir: outDir,
-      payload: detectStage2Payload(params.workspace),
-    };
+    return returnToolResult(
+      `rvpacker-txt-rs 已提取 ${txtFiles.length} 个 .txt 文本文件到 ${WORKSPACE_UNPACKED_REL}/rvpacker_txt（${params.includeScripts ? '含 Scripts' : '已安全跳过 Scripts'}）。\n${logs.join('\n')}`.trim(),
+      outDir
+    );
   }
 
   throw new WorkbenchError(`暂不支持直接执行工具 ${params.toolId}。`, 400);
@@ -1606,6 +1405,48 @@ function assertSafeWorkspaceDirForInsert(
   return resolved;
 }
 
+function prepareInsertToolContext(params: {
+  workspace: string;
+  toolId: string;
+  notInstalledMsg: string;
+  sourceDir: string;
+  secondaryDir: string;
+  secondaryLabel: string;
+  outDir?: string;
+  defaultOutDir: string;
+  homeDir?: string | null;
+}): {
+  exeReal: string;
+  sourceDirResolved: string;
+  secondaryDirResolved: string;
+  outDirResolved: string;
+} {
+  const effectiveHome = params.homeDir === undefined ? resolveHomeDir() : params.homeDir;
+  const provider = listWorkbenchToolProviders(params.workspace, { homeDir: effectiveHome }).find((p) => p.id === params.toolId);
+  if (!provider || !provider.installed || !provider.executablePath) {
+    throw new WorkbenchError(params.notInstalledMsg, 400);
+  }
+  const exeReal = assertToolExecutableAllowed(params.toolId, provider.executablePath, effectiveHome, provider.customBoundDir);
+  const wsPaths = resolveWorkspacePaths(params.workspace);
+  if (isSymlinkPath(wsPaths.papercupDir) || isSymlinkPath(wsPaths.tmpDir)) {
+    throw new WorkbenchError('安全拦截：.papercup/tmp 目录包含符号链接，拒绝写入。', 403);
+  }
+  const sourceDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.sourceDir, 'sourceDir', { mustExist: true });
+  const secondaryDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.secondaryDir, params.secondaryLabel, { mustExist: true });
+  const rawOutDir = (params.outDir ?? '').trim() || params.defaultOutDir;
+  const outDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, rawOutDir, 'outDir', { mustExist: false });
+  const tmpBaseResolved = insideWorkspace(params.workspace, '.papercup/tmp') ?? path.resolve(wsPaths.tmpDir);
+  const relToTmp = path.relative(tmpBaseResolved, outDirResolved);
+  if (!relToTmp || relToTmp.startsWith('..') || path.isAbsolute(relToTmp)) {
+    throw new WorkbenchError(
+      `安全拦截：outDir 必须严格位于 .papercup/tmp/ 子目录下，禁止写入原游戏目录或 .papercup/data/results/（收到：${rawOutDir}）。`,
+      403
+    );
+  }
+  fs.mkdirSync(outDirResolved, { recursive: true });
+  return { exeReal, sourceDirResolved, secondaryDirResolved, outDirResolved };
+}
+
 /**
  * Run `VNTextPatch.exe insertlocal` safely against workspace directories, writing ONLY inside `.papercup/tmp/`.
  */
@@ -1623,46 +1464,17 @@ export async function runVnTextPatchInsert(params: {
   insertedFiles: number;
   summary: string;
 }> {
-  const effectiveHome = params.homeDir === undefined ? resolveHomeDir() : params.homeDir;
-  const providers = listWorkbenchToolProviders(params.workspace, { homeDir: effectiveHome });
-  const provider = providers.find((p) => p.id === 'vntextpatch');
-  if (!provider || !provider.installed || !provider.executablePath) {
-    throw new WorkbenchError(
-      '工具 VNTextPatch 尚未安装或未绑定本机目录，请先点击「一键安装」或「绑定本机目录」配置 VNTextPatch.exe。',
-      400
-    );
-  }
-  const exeReal = assertToolExecutableAllowed(
-    'vntextpatch',
-    provider.executablePath,
-    effectiveHome,
-    provider.customBoundDir
-  );
-
-  const wsPaths = resolveWorkspacePaths(params.workspace);
-  if (isSymlinkPath(wsPaths.papercupDir) || isSymlinkPath(wsPaths.tmpDir)) {
-    throw new WorkbenchError('安全拦截：.papercup/tmp 目录包含符号链接，拒绝写入。', 403);
-  }
-
-  const sourceDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.sourceDir, 'sourceDir', {
-    mustExist: true,
+  const { exeReal, sourceDirResolved, secondaryDirResolved: jsonDirResolved, outDirResolved } = prepareInsertToolContext({
+    workspace: params.workspace,
+    toolId: 'vntextpatch',
+    notInstalledMsg: '工具 VNTextPatch 尚未安装或未绑定本机目录，请先点击「一键安装」或「绑定本机目录」配置 VNTextPatch.exe。',
+    sourceDir: params.sourceDir,
+    secondaryDir: params.jsonDir,
+    secondaryLabel: 'jsonDir',
+    outDir: params.outDir,
+    defaultOutDir: '.papercup/tmp/vntextpatch_rebuilt',
+    homeDir: params.homeDir,
   });
-  const jsonDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.jsonDir, 'jsonDir', {
-    mustExist: true,
-  });
-  const rawOutDir = (params.outDir ?? '').trim() || '.papercup/tmp/vntextpatch_rebuilt';
-  const outDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, rawOutDir, 'outDir', {
-    mustExist: false,
-  });
-
-  const tmpBaseResolved = insideWorkspace(params.workspace, '.papercup/tmp') ?? path.resolve(wsPaths.tmpDir);
-  const relToTmp = path.relative(tmpBaseResolved, outDirResolved);
-  if (!relToTmp || relToTmp.startsWith('..') || path.isAbsolute(relToTmp)) {
-    throw new WorkbenchError(
-      `安全拦截：outDir 必须严格位于 .papercup/tmp/ 子目录下，禁止写入原游戏目录或 .papercup/data/results/（收到：${rawOutDir}）。`,
-      403
-    );
-  }
 
   const sourceFiles = walkBoundedFiles(sourceDirResolved, {
     maxFiles: 4096,
@@ -1682,27 +1494,19 @@ export async function runVnTextPatchInsert(params: {
     throw new WorkbenchError('jsonDir 中未找到任何 .json 译文脚本文件。', 400);
   }
 
-  fs.mkdirSync(outDirResolved, { recursive: true });
-
   const dirExtensions = new Set(sourceFiles.map((f) => path.posix.extname(f.rel).toLowerCase()));
   const logs: string[] = [];
 
   if (dirExtensions.size === 1) {
     try {
-      const { stdout, stderr } = await execFileAsync(
+      const { stdout, stderr } = await execTool(
         exeReal,
         ['insertlocal', sourceDirResolved, jsonDirResolved, outDirResolved],
-        {
-          cwd: outDirResolved,
-          timeout: MAX_TOOL_RUN_TIMEOUT_MS,
-          maxBuffer: 4 * 1024 * 1024,
-          signal: params.signal,
-        }
+        { cwd: outDirResolved, signal: params.signal }
       );
       logs.push(`insertlocal dir (${sourceFiles.length} files): ${(stdout || stderr || 'ok').trim().slice(0, 240)}`);
-    } catch (err: any) {
-      const msg = err?.stderr || err?.stdout || err?.message || String(err);
-      logs.push(`insertlocal dir [警告]: ${String(msg).trim().slice(0, 240)}`);
+    } catch (err) {
+      logs.push(`insertlocal dir [警告]: ${formatExecError(err, 240, true)}`);
     }
   } else {
     const jsonByRelNoExt = new Map<string, string>();
@@ -1729,16 +1533,14 @@ export async function runVnTextPatchInsert(params: {
       }
       fs.mkdirSync(path.dirname(outFile), { recursive: true });
       try {
-        await execFileAsync(exeReal, ['insertlocal', srcItem.abs, matchedJson, outFile], {
+        await execTool(exeReal, ['insertlocal', srcItem.abs, matchedJson, outFile], {
           cwd: path.dirname(outFile),
-          timeout: MAX_TOOL_RUN_TIMEOUT_MS,
           maxBuffer: 2 * 1024 * 1024,
           signal: params.signal,
         });
         converted++;
-      } catch (err: any) {
-        const msg = err?.stderr || err?.message || String(err);
-        logs.push(`${srcItem.rel} [跳过]: ${String(msg).trim().slice(0, 140)}`);
+      } catch (err) {
+        logs.push(`${srcItem.rel} [跳过]: ${formatExecError(err, 140)}`);
       }
     }
     logs.push(`混合扩展名按单文件回写完成：${converted}/${sourceFiles.length} 个`);
@@ -1757,17 +1559,13 @@ export async function runVnTextPatchInsert(params: {
     );
   }
 
-  const wsReal = realpathSafe(params.workspace);
-  const outputRel = path.relative(wsReal, outDirResolved).replace(/\\/g, '/');
-  const rawSummary = `VNTextPatch insertlocal 已写出 ${writtenFiles.length} 个回写脚本到 ${outputRel}。\n${logs.slice(0, 12).join('\n')}`.trim();
-  const summary = rawSummary.length > 2000 ? `${rawSummary.slice(0, 1997)}...` : rawSummary;
-
+  const outputRel = path.relative(realpathSafe(params.workspace), outDirResolved).replace(/\\/g, '/');
   return {
     ok: true,
     outputDir: outDirResolved,
     outputRel,
     insertedFiles: writtenFiles.length,
-    summary,
+    summary: summarizeWithLimit(`VNTextPatch insertlocal 已写出 ${writtenFiles.length} 个回写脚本到 ${outputRel}。\n${logs.slice(0, 12).join('\n')}`),
   };
 }
 
@@ -1791,56 +1589,21 @@ export async function runRvpackerTxtInsert(params: {
   insertedFiles: number;
   summary: string;
 }> {
-  const effectiveHome = params.homeDir === undefined ? resolveHomeDir() : params.homeDir;
-  const providers = listWorkbenchToolProviders(params.workspace, { homeDir: effectiveHome });
-  const provider = providers.find((p) => p.id === 'rvpacker-txt-rs');
-  if (!provider || !provider.installed || !provider.executablePath) {
-    throw new WorkbenchError(
-      '工具 rvpacker-txt-rs 尚未安装或未绑定本机目录，请先安装或绑定 rvpacker-txt-rs.exe。',
-      400
-    );
-  }
-  const exeReal = assertToolExecutableAllowed(
-    'rvpacker-txt-rs',
-    provider.executablePath,
-    effectiveHome,
-    provider.customBoundDir
-  );
-
-  const wsPaths = resolveWorkspacePaths(params.workspace);
-  if (isSymlinkPath(wsPaths.papercupDir) || isSymlinkPath(wsPaths.tmpDir)) {
-    throw new WorkbenchError('安全拦截：.papercup/tmp 目录包含符号链接，拒绝写入。', 403);
-  }
-
-  const sourceDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.sourceDir, 'sourceDir', {
-    mustExist: true,
-  });
-  const txtDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, params.txtDir, 'txtDir', {
-    mustExist: true,
-  });
-  const rawOutDir = (params.outDir ?? '').trim() || '.papercup/tmp/rvpacker_rebuilt';
-  const outDirResolved = assertSafeWorkspaceDirForInsert(params.workspace, rawOutDir, 'outDir', {
-    mustExist: false,
+  const { exeReal, sourceDirResolved, secondaryDirResolved: txtDirResolved, outDirResolved } = prepareInsertToolContext({
+    workspace: params.workspace,
+    toolId: 'rvpacker-txt-rs',
+    notInstalledMsg: '工具 rvpacker-txt-rs 尚未安装或未绑定本机目录，请先安装或绑定 rvpacker-txt-rs.exe。',
+    sourceDir: params.sourceDir,
+    secondaryDir: params.txtDir,
+    secondaryLabel: 'txtDir',
+    outDir: params.outDir,
+    defaultOutDir: '.papercup/tmp/rvpacker_rebuilt',
+    homeDir: params.homeDir,
   });
 
-  const tmpBaseResolved = insideWorkspace(params.workspace, '.papercup/tmp') ?? path.resolve(wsPaths.tmpDir);
-  const relToTmp = path.relative(tmpBaseResolved, outDirResolved);
-  if (!relToTmp || relToTmp.startsWith('..') || path.isAbsolute(relToTmp)) {
-    throw new WorkbenchError(
-      `安全拦截：outDir 必须严格位于 .papercup/tmp/ 子目录下，禁止写入原游戏目录或 .papercup/data/results/（收到：${rawOutDir}）。`,
-      403
-    );
-  }
-
-  fs.mkdirSync(outDirResolved, { recursive: true });
   const translationStageDir = path.join(outDirResolved, 'translation');
   const srcTranslationSubdir = path.join(txtDirResolved, 'translation');
-  const effectiveSrcTxtDir =
-    !isSymlinkPath(srcTranslationSubdir) &&
-    fs.existsSync(srcTranslationSubdir) &&
-    fs.statSync(srcTranslationSubdir).isDirectory()
-      ? srcTranslationSubdir
-      : txtDirResolved;
+  const effectiveSrcTxtDir = safeIsDir(srcTranslationSubdir) ? srcTranslationSubdir : txtDirResolved;
 
   stageTranslatedRvpackerTxtDir(
     effectiveSrcTxtDir,
@@ -1855,26 +1618,19 @@ export async function runRvpackerTxtInsert(params: {
 
   const logs: string[] = [];
   try {
-    const { stdout, stderr } = await execFileAsync(exeReal, args, {
+    const { stdout, stderr } = await execTool(exeReal, args, {
       cwd: path.dirname(exeReal),
-      timeout: MAX_TOOL_RUN_TIMEOUT_MS,
       signal: params.signal,
       windowsHide: true,
-      maxBuffer: 4 * 1024 * 1024,
     });
     const outText = `${stdout || ''}\n${stderr || ''}`.trim();
     if (outText) logs.push(outText.slice(0, 1200));
   } catch (err) {
-    const e = err as { message?: string; stdout?: string; stderr?: string };
-    const detail = `${e.stderr || ''}\n${e.stdout || ''}\n${e.message || ''}`.trim().slice(0, 1200);
-    throw new WorkbenchError(`rvpacker-txt-rs write 执行失败：${detail}`, 500);
+    throw new WorkbenchError(`rvpacker-txt-rs write 执行失败：${formatExecError(err, 1200, true)}`, 500);
   }
 
   const compiledOutDir = path.join(outDirResolved, 'output');
-  const scanDir =
-    !isSymlinkPath(compiledOutDir) && fs.existsSync(compiledOutDir) && fs.statSync(compiledOutDir).isDirectory()
-      ? compiledOutDir
-      : outDirResolved;
+  const scanDir = safeIsDir(compiledOutDir) ? compiledOutDir : outDirResolved;
   const writtenFiles = walkBoundedFiles(scanDir, { skipNames: new Set(['.git', 'translation']) });
   if (writtenFiles.length === 0) {
     throw new WorkbenchError(
@@ -1883,15 +1639,13 @@ export async function runRvpackerTxtInsert(params: {
     );
   }
 
-  const wsReal = realpathSafe(params.workspace);
-  const outputRel = path.relative(wsReal, scanDir).replace(/\\/g, '/');
-  const summary = `rvpacker-txt-rs write 已写出 ${writtenFiles.length} 个编译数据文件到 ${outputRel}。\n${logs.join('\n')}`.trim();
+  const outputRel = path.relative(realpathSafe(params.workspace), scanDir).replace(/\\/g, '/');
   return {
     ok: true,
     outputDir: scanDir,
     outputRel,
     insertedFiles: writtenFiles.length,
-    summary: summary.length > 2000 ? `${summary.slice(0, 1997)}...` : summary,
+    summary: summarizeWithLimit(`rvpacker-txt-rs write 已写出 ${writtenFiles.length} 个编译数据文件到 ${outputRel}。\n${logs.join('\n')}`),
   };
 }
 
@@ -2143,31 +1897,6 @@ export function prepareWorkbenchRosterForm(workspace: string): {
   };
 }
 
-function readJsonlRowsSafe(filePath: string): Array<Record<string, unknown>> {
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return [];
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > 64 * 1024 * 1024) return [];
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const out: Array<Record<string, unknown>> = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t) continue;
-      try {
-        const parsed = JSON.parse(t);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          out.push(parsed as Record<string, unknown>);
-        }
-      } catch {
-        // skip malformed line
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
 function loadCorpusQaContext(workspace: string, homeDir: string | null) {
   const loaded = loadProfile(workspace);
   const profile = loaded.profile ?? defaultFallbackProfile();
@@ -2193,7 +1922,7 @@ function collectTargetOverlayMap(workspace: string): Map<string, string> {
         .filter((f) => f.endsWith('.jsonl'))
         .sort();
       for (const file of files) {
-        for (const rec of readJsonlRowsSafe(path.join(wsPaths.workOutDir, file))) {
+        for (const rec of readJsonlRecords(path.join(wsPaths.workOutDir, file))) {
           if (typeof rec.id === 'string' && typeof rec.target === 'string') {
             map.set(rec.id, rec.target);
           }
@@ -2207,7 +1936,7 @@ function collectTargetOverlayMap(workspace: string): Map<string, string> {
   // 2) Merged results (.papercup/data/results/*.jsonl) take precedence
   for (const track of TRACKS) {
     const resPath = wsPaths.resultsTrackFile(track);
-    for (const rec of readJsonlRowsSafe(resPath)) {
+    for (const rec of readJsonlRecords(resPath)) {
       if (typeof rec.id === 'string' && typeof rec.target === 'string') {
         map.set(rec.id, rec.target);
       }
@@ -2215,6 +1944,29 @@ function collectTargetOverlayMap(workspace: string): Map<string, string> {
   }
 
   return map;
+}
+
+function buildWorkbenchCorpusRow(
+  rec: Record<string, unknown>,
+  track: TrackName,
+  target: string,
+  qaCtx: ReturnType<typeof loadCorpusQaContext>
+): WorkbenchCorpusRow {
+  const source = String(rec.source ?? '');
+  const translated = target.trim().length > 0;
+  return {
+    id: String(rec.id ?? ''),
+    track,
+    file: String(rec.file ?? ''),
+    line: Number(rec.line ?? 0),
+    scene: String(rec.scene ?? ''),
+    speaker: String(rec.speaker ?? ''),
+    kind: String(rec.kind ?? 'say'),
+    source,
+    target,
+    translated,
+    qaIssues: translated ? qaReport(source, target, qaCtx.profile, qaCtx.glossary, { controlPattern: qaCtx.controlPattern }).findings : [],
+  };
 }
 
 /**
@@ -2234,44 +1986,29 @@ export function queryWorkbenchCorpus(
   const effectiveHome = options.homeDir === undefined ? resolveHomeDir() : options.homeDir;
   const wsPaths = resolveWorkspacePaths(workspace);
   const targetMap = collectTargetOverlayMap(workspace);
-  const { profile, glossary, controlPattern } = loadCorpusQaContext(workspace, effectiveHome);
+  const qaCtx = loadCorpusQaContext(workspace, effectiveHome);
 
   const trackWanted = options.track && options.track !== 'all' ? [options.track] : [...TRACKS];
   const allRows: WorkbenchCorpusRow[] = [];
+  let translatedCount = 0;
+  let qaIssueCount = 0;
 
   for (const track of trackWanted) {
-    const buildFile = wsPaths.buildTrackFile(track);
-    const records = readJsonlRowsSafe(buildFile);
-    for (const rec of records) {
+    for (const rec of readJsonlRecords(wsPaths.buildTrackFile(track))) {
       const id = String(rec.id ?? '');
       if (!id) continue;
-      const source = String(rec.source ?? '');
-      const target = targetMap.get(id) ?? '';
-      const translated = target.trim().length > 0;
-      const qaIssues = translated
-        ? qaReport(source, target, profile, glossary, { controlPattern }).findings
-        : [];
-      allRows.push({
-        id,
-        track,
-        file: String(rec.file ?? ''),
-        line: Number(rec.line ?? 0),
-        scene: String(rec.scene ?? ''),
-        speaker: String(rec.speaker ?? ''),
-        kind: String(rec.kind ?? 'say'),
-        source,
-        target,
-        translated,
-        qaIssues,
-      });
+      const row = buildWorkbenchCorpusRow(rec, track, targetMap.get(id) ?? '', qaCtx);
+      if (row.translated) translatedCount++;
+      if (row.qaIssues.length > 0) qaIssueCount++;
+      allRows.push(row);
     }
   }
 
   const stats = {
     total: allRows.length,
-    translated: allRows.filter((r) => r.translated).length,
-    untranslated: allRows.filter((r) => !r.translated).length,
-    qaIssues: allRows.filter((r) => r.qaIssues.length > 0).length,
+    translated: translatedCount,
+    untranslated: allRows.length - translatedCount,
+    qaIssues: qaIssueCount,
   };
 
   const filterMode = options.filter ?? 'all';
@@ -2307,7 +2044,7 @@ export function queryWorkbenchCorpus(
 }
 
 function upsertJsonlRowTarget(filePath: string, row: Record<string, unknown>, target: string): void {
-  const existing = readJsonlRowsSafe(filePath);
+  const existing = readJsonlRecords(filePath);
   const id = String(row.id ?? '');
   let found = false;
   const updated = existing.map((rec) => {
@@ -2317,11 +2054,8 @@ function upsertJsonlRowTarget(filePath: string, row: Record<string, unknown>, ta
     }
     return rec;
   });
-  if (!found) {
-    updated.push({ ...row, target });
-  }
-  const serialized = updated.map((r) => JSON.stringify(r)).join('\n') + (updated.length ? '\n' : '');
-  atomicWriteText(filePath, serialized);
+  if (!found) updated.push({ ...row, target });
+  atomicWriteFile(filePath, renderJsonl(updated), WORKBENCH_WRITE_OPTS);
 }
 
 /**
@@ -2341,54 +2075,30 @@ export function updateWorkbenchCorpusRow(
   }
   const cleanTarget = String(params.target ?? '').replace(/\r?\n/g, ' ').trim();
   const wsPaths = resolveWorkspacePaths(workspace);
-  const buildFile = wsPaths.buildTrackFile(params.track);
-  const buildRows = readJsonlRowsSafe(buildFile);
-  const baseRow = buildRows.find((r) => String(r.id ?? '') === id);
+  const baseRow = readJsonlRecords(wsPaths.buildTrackFile(params.track)).find((r) => String(r.id ?? '') === id);
   if (!baseRow) {
     throw new WorkbenchError(`在 ${params.track} 轨道中未找到语料行 ${id}。`, 404);
   }
 
   // Update results/<track>.jsonl (creating/upserting cleanly)
-  const resultsFile = wsPaths.resultsTrackFile(params.track);
-  upsertJsonlRowTarget(resultsFile, baseRow, cleanTarget);
+  upsertJsonlRowTarget(wsPaths.resultsTrackFile(params.track), baseRow, cleanTarget);
 
   // Also keep matching batch out file in sync if present
-  const batchManifest = readJsonSafe<{ batches?: Array<{ batch_id: string; ids?: string[] }> }>(
+  const batchManifest = readJsonObjectSafe<{ batches?: Array<{ batch_id: string; ids?: string[] }> }>(
     wsPaths.batchesManifestFile
   );
-  if (batchManifest?.batches) {
-    const matchedBatch = batchManifest.batches.find((b) => Array.isArray(b.ids) && b.ids.includes(id));
-    if (matchedBatch) {
-      const batchOutPath = wsPaths.batchOutFile(matchedBatch.batch_id);
-      if (fs.existsSync(batchOutPath) && !isSymlinkPath(batchOutPath)) {
-        upsertJsonlRowTarget(batchOutPath, baseRow, cleanTarget);
-      }
+  const matchedBatch = batchManifest?.batches?.find((b) => Array.isArray(b.ids) && b.ids.includes(id));
+  if (matchedBatch) {
+    const batchOutPath = wsPaths.batchOutFile(matchedBatch.batch_id);
+    if (fs.existsSync(batchOutPath) && !isSymlinkPath(batchOutPath)) {
+      upsertJsonlRowTarget(batchOutPath, baseRow, cleanTarget);
     }
   }
 
   const effectiveHome = params.homeDir === undefined ? resolveHomeDir() : params.homeDir;
-  const { profile, glossary, controlPattern } = loadCorpusQaContext(workspace, effectiveHome);
-  const source = String(baseRow.source ?? '');
-  const translated = cleanTarget.length > 0;
-  const qaIssues = translated
-    ? qaReport(source, cleanTarget, profile, glossary, { controlPattern }).findings
-    : [];
-
   return {
     ok: true,
-    row: {
-      id,
-      track: params.track,
-      file: String(baseRow.file ?? ''),
-      line: Number(baseRow.line ?? 0),
-      scene: String(baseRow.scene ?? ''),
-      speaker: String(baseRow.speaker ?? ''),
-      kind: String(baseRow.kind ?? 'say'),
-      source,
-      target: cleanTarget,
-      translated,
-      qaIssues,
-    },
+    row: buildWorkbenchCorpusRow(baseRow, params.track, cleanTarget, loadCorpusQaContext(workspace, effectiveHome)),
   };
 }
 
@@ -2480,20 +2190,10 @@ export function buildReleaseZip(workspace: string): {
     });
   }
 
-  if (!isSymlinkPath(wsPaths.patchGuideFile) && fs.existsSync(wsPaths.patchGuideFile) && fs.statSync(wsPaths.patchGuideFile).isFile()) {
-    entries.push({
-      zipName: '补丁说明.md',
-      data: fs.readFileSync(wsPaths.patchGuideFile),
-    });
-  } else if (
-    !isSymlinkPath(wsPaths.defaultReleaseFile) &&
-    fs.existsSync(wsPaths.defaultReleaseFile) &&
-    fs.statSync(wsPaths.defaultReleaseFile).isFile()
-  ) {
-    entries.push({
-      zipName: 'README.md',
-      data: fs.readFileSync(wsPaths.defaultReleaseFile),
-    });
+  if (safeIsFile(wsPaths.patchGuideFile)) {
+    entries.push({ zipName: '补丁说明.md', data: fs.readFileSync(wsPaths.patchGuideFile) });
+  } else if (safeIsFile(wsPaths.defaultReleaseFile)) {
+    entries.push({ zipName: 'README.md', data: fs.readFileSync(wsPaths.defaultReleaseFile) });
   }
 
   if (entries.length === 0) {
@@ -2510,18 +2210,17 @@ export function buildReleaseZip(workspace: string): {
     const nameBuf = Buffer.from(item.zipName, 'utf8');
     const flagBits = 0x800; // UTF-8 filename
 
+    // Zero-initialized ZIP Local File Header (30B) and Central Directory Header (46B)
     const lfh = Buffer.alloc(30);
     lfh.writeUInt32LE(0x04034b50, 0);
     lfh.writeUInt16LE(20, 4);
     lfh.writeUInt16LE(flagBits, 6);
     lfh.writeUInt16LE(8, 8); // DEFLATE
-    lfh.writeUInt16LE(0, 10);
     lfh.writeUInt16LE(0x0021, 12);
     lfh.writeUInt32LE(crc, 14);
     lfh.writeUInt32LE(compressed.length, 18);
     lfh.writeUInt32LE(item.data.length, 22);
     lfh.writeUInt16LE(nameBuf.length, 26);
-    lfh.writeUInt16LE(0, 28);
     lfhChunks.push(lfh, nameBuf, compressed);
 
     const cd = Buffer.alloc(46);
@@ -2530,17 +2229,11 @@ export function buildReleaseZip(workspace: string): {
     cd.writeUInt16LE(20, 6);
     cd.writeUInt16LE(flagBits, 8);
     cd.writeUInt16LE(8, 10);
-    cd.writeUInt16LE(0, 12);
     cd.writeUInt16LE(0x0021, 14);
     cd.writeUInt32LE(crc, 16);
     cd.writeUInt32LE(compressed.length, 20);
     cd.writeUInt32LE(item.data.length, 24);
     cd.writeUInt16LE(nameBuf.length, 28);
-    cd.writeUInt16LE(0, 30);
-    cd.writeUInt16LE(0, 32);
-    cd.writeUInt16LE(0, 34);
-    cd.writeUInt16LE(0, 36);
-    cd.writeUInt32LE(0, 38);
     cd.writeUInt32LE(localOffset >>> 0, 42);
     cdChunks.push(cd, nameBuf);
 
@@ -2548,21 +2241,18 @@ export function buildReleaseZip(workspace: string): {
   }
 
   const cdBlob = Buffer.concat(cdChunks);
-  const eocd = Buffer.alloc(22);
+  const eocd = Buffer.alloc(22); // Zero-initialized End of Central Directory (22B)
   eocd.writeUInt32LE(0x06054b50, 0);
-  eocd.writeUInt16LE(0, 4);
-  eocd.writeUInt16LE(0, 6);
   eocd.writeUInt16LE(entries.length, 8);
   eocd.writeUInt16LE(entries.length, 10);
   eocd.writeUInt32LE(cdBlob.length, 12);
   eocd.writeUInt32LE(localOffset >>> 0, 16);
-  eocd.writeUInt16LE(0, 20);
 
   const zipBuf = Buffer.concat([...lfhChunks, cdBlob, eocd]);
   const baseName = (path.basename(realpathSafe(workspace)) || 'papercup').replace(/[^A-Za-z0-9._-]+/g, '-');
   const zipFileName = `${baseName}-patch.zip`;
   const zipPath = path.join(wsPaths.releaseDir, zipFileName);
-  atomicWriteBuffer(zipPath, zipBuf);
+  atomicWriteFile(zipPath, zipBuf, WORKBENCH_WRITE_OPTS);
 
   return {
     zipPath,
@@ -2577,7 +2267,7 @@ export function buildReleaseZip(workspace: string): {
  */
 export function readWorkbenchReleaseSummary(workspace: string): WorkbenchReleaseSummary {
   const wsPaths = resolveWorkspacePaths(workspace);
-  const patchManifest = readJsonSafe<{
+  const patchManifest = readJsonObjectSafe<{
     artifacts?: Array<{ target?: string; kind?: string; bytes?: number }>;
   }>(wsPaths.patchManifestFile);
 
@@ -2589,7 +2279,7 @@ export function readWorkbenchReleaseSummary(workspace: string): WorkbenchRelease
       }))
     : [];
 
-  const acceptance = readJsonSafe<{ ok?: boolean; summary?: string }>(wsPaths.acceptanceFile);
+  const acceptance = readJsonObjectSafe<{ ok?: boolean; summary?: string }>(wsPaths.acceptanceFile);
 
   let guideMarkdown = '';
   let guideSource: string | null = null;
@@ -2597,14 +2287,12 @@ export function readWorkbenchReleaseSummary(workspace: string): WorkbenchRelease
     [wsPaths.patchGuideFile, WORKSPACE_PATCH_GUIDE_REL],
     [wsPaths.defaultReleaseFile, WORKSPACE_DEFAULT_RELEASE_REL],
   ] as const) {
-    if (!isSymlinkPath(abs) && fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-      try {
-        guideMarkdown = fs.readFileSync(abs, 'utf8');
-        guideSource = rel;
-        break;
-      } catch {
-        // try next guide candidate
-      }
+    if (!safeIsFile(abs)) continue;
+    const text = tryOrNull(() => fs.readFileSync(abs, 'utf8'));
+    if (text !== null) {
+      guideMarkdown = text;
+      guideSource = rel;
+      break;
     }
   }
 
@@ -2701,7 +2389,7 @@ export function extractWorkbenchSummaryCounts(workspace: string): {
 } {
   const scenarioTotal = manifestTrackCount(workspace, 'scenario') ?? 0;
   const uiTotal = manifestTrackCount(workspace, 'ui') ?? 0;
-  const batchesManifest = readJsonSafe<{ batches?: unknown[] }>(
+  const batchesManifest = readJsonObjectSafe<{ batches?: unknown[] }>(
     path.join(workspace, WORKSPACE_BATCHES_MANIFEST_REL)
   );
   const batchesTotal = Array.isArray(batchesManifest?.batches) ? batchesManifest!.batches.length : 0;
@@ -2722,12 +2410,5 @@ export function ensureDefaultWorkbenchProfile(workspace: string): void {
     'require_character_confirmation = true',
     '',
   ].join('\n');
-  atomicWriteText(wsPaths.profileTomlFile, content);
+  atomicWriteFile(wsPaths.profileTomlFile, content, WORKBENCH_WRITE_OPTS);
 }
-
-export const WORKBENCH_CONSTANTS = {
-  WORKSPACE_ACCEPTANCE_REL,
-  WORKSPACE_PATCH_MANIFEST_REL,
-  WORKSPACE_RELEASE_REL,
-  WORKSPACE_UNPACKED_REL,
-};

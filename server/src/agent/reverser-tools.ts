@@ -328,6 +328,12 @@ function formatTraceRegs(regs: any): string {
     .join(' ');
 }
 
+const pickTraceCallers = (item: any): string[] =>
+  (item?.callers_static_va?.length ? item.callers_static_va : item?.callers_va) || [];
+
+const isOpenedOverlayEntry = (e: any): boolean =>
+  (e?.opened ?? 0) > 0 || (e?.read_bytes ?? 0) > 0 || Boolean(e?.dll_loaded);
+
 const VA_SPEC_INPUT_RE = /^(?:rva:\s*|\+\s*)?(?:0x)?[0-9a-fA-F]{1,16}$/i;
 const MEM_EXPR_INPUT_RE =
   /^\s*(?:\[\s*(?:rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|rip|r8|r9|r10|r11|r12|r13|r14|r15|eax|ebx|ecx|edx|esi|edi|ebp|esp|eip)\s*(?:[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?\s*\](?:\s*[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?|(?:rax|rbx|rcx|rdx|rsi|rdi|rbp|rsp|rip|r8|r9|r10|r11|r12|r13|r14|r15|eax|ebx|ecx|edx|esi|edi|ebp|esp|eip)\s*(?:[+-]\s*(?:0x[0-9a-fA-F]+|\d+))?)\s*$/i;
@@ -357,9 +363,7 @@ export function formatTraceOutput(
   ];
   const overlayAccess = Array.isArray(data.overlay_access) ? data.overlay_access : [];
   if (overlayAccess.length > 0) {
-    const openedTotal = overlayAccess.filter(
-      (e: any) => (e?.opened ?? 0) > 0 || (e?.read_bytes ?? 0) > 0 || Boolean(e?.dll_loaded)
-    ).length;
+    const openedTotal = overlayAccess.filter(isOpenedOverlayEntry).length;
     lines.push(`overlay_access(opened=${openedTotal}/${overlayAccess.length}):`);
     for (const e of overlayAccess) {
       const callers = Array.isArray(e?.callers_static_va) && e.callers_static_va.length
@@ -390,10 +394,7 @@ export function formatTraceOutput(
         : '';
     lines.push(
       `loose_file_probes(${looseProbes.length}${totalLoose}):`,
-      ...looseProbes.map((p: any) => {
-        const callers = (p.callers_static_va?.length ? p.callers_static_va : p.callers_va) || [];
-        return `  ${p.api} "${p.path}" callers=[${callers.join(', ')}]`;
-      }),
+      ...looseProbes.map((p: any) => `  ${p.api} "${p.path}" callers=[${pickTraceCallers(p).join(', ')}]`),
       ...(data.mode === 'io_trace' && overlayAccess.length === 0 && looseProbes.length === 0
         ? [
             'loose_probe_caveat: baseline io_trace without overlayPath saw 0 loose-file probes. This does NOT prove loose-file override is unsupported (many engines skip per-file probes when loose subdirectories do not exist yet, or resolve overrides via internal paths). Before choosing full archive repack, stage 1 harmless extracted file via vn_re_trace(mode="io_trace", overlayPath=..., overlayTarget=...) to verify overlay_access.',
@@ -406,8 +407,7 @@ export function formatTraceOutput(
             ? ` off=${e.file_offset} read=${e.actual_read}/${e.requested} buf=${e.buf_addr} head=${e.head_hex}`
             : '';
         const openExtra = typeof e.opened === 'boolean' ? ` opened=${e.opened}` : '';
-        const callers = (e.callers_static_va?.length ? e.callers_static_va : e.callers_va) || [];
-        return `  ${e.api} "${e.path}"${openExtra}${readExtra} callers=[${callers.join(', ')}]`;
+        return `  ${e.api} "${e.path}"${openExtra}${readExtra} callers=[${pickTraceCallers(e).join(', ')}]`;
       })
     );
   }
@@ -421,11 +421,10 @@ export function formatTraceOutput(
       'timing_note: DR0 fires right after the touching instruction completes; prev16 shows bytes already modified by earlier loop iterations while bytes after watch_addr+1 may still be unmodified.',
       `watch_hits(${(rw.hits || []).length}):`,
       ...(rw.hits || []).map((h: any) => {
-        const callers = (h.callers_static_va?.length ? h.callers_static_va : h.callers_va) || [];
         const regsStr = formatTraceRegs(h.regs);
         const prevPart = h.prev16_hex ? ` prev16=${h.prev16_hex}` : '';
         const regsPart = regsStr ? ` regs={${regsStr}}` : '';
-        return `  staticVA=${h.static_va || '?'} VA=${h.insn_va} mod=${h.module || '?'} rva=${h.rva || '?'} main=${h.in_main_exe} changed=${h.changed_from_read}${regsPart} callers=[${callers.join(', ')}]${prevPart} after=${h.after_hex}`;
+        return `  staticVA=${h.static_va || '?'} VA=${h.insn_va} mod=${h.module || '?'} rva=${h.rva || '?'} main=${h.in_main_exe} changed=${h.changed_from_read}${regsPart} callers=[${pickTraceCallers(h).join(', ')}]${prevPart} after=${h.after_hex}`;
       })
     );
   } else if (data.mode === 'va_snapshot') {
@@ -445,13 +444,12 @@ export function formatTraceOutput(
       );
     }
     for (const h of hits) {
-      const callers = (h.callers_static_va?.length ? h.callers_static_va : h.callers_va) || [];
       const regsStr = formatTraceRegs(h.regs);
       const stackParts = Array.isArray(h.stack_top)
         ? h.stack_top.map((s: any) => `${s.offset}:${s.value}${s.static_va ? `(${s.static_va})` : ''}`)
         : [];
       lines.push(
-        `  hit #${h.hit_index ?? '?'} staticVA=${h.static_va || '?'} VA=${h.va} tid=${h.tid ?? '?'} callers=[${callers.join(', ')}]`
+        `  hit #${h.hit_index ?? '?'} staticVA=${h.static_va || '?'} VA=${h.va} tid=${h.tid ?? '?'} callers=[${pickTraceCallers(h).join(', ')}]`
       );
       if (regsStr) lines.push(`    regs: ${regsStr}`);
       if (stackParts.length > 0) lines.push(`    stack_top: ${stackParts.join(' ')}`);
@@ -469,6 +467,17 @@ export function formatTraceOutput(
   return { text: lines.join('\n'), isError: false };
 }
 
+const REPO_SPEC_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const PYTHON_UTF8_ENV = () => ({ ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' });
+
+function toolResult(text: string, isError = false, extraDetails?: Record<string, unknown>) {
+  return {
+    content: [{ type: 'text' as const, text }],
+    details: { exitCode: isError ? 1 : 0, ...extraDetails },
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
 export function createReverserTools(
   getWorkspace: () => string,
   options: ReverserToolOptions = {}
@@ -476,6 +485,8 @@ export function createReverserTools(
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const pythonExec = options.pythonPath || config.pythonPath;
   const sanitize = (text: string) => redactSecrets(text, options.getKnownSecrets?.());
+  const okRes = (text: string, details?: Record<string, unknown>) => toolResult(sanitize(text), false, details);
+  const errRes = (text: string, details?: Record<string, unknown>) => toolResult(sanitize(text), true, details);
 
   const vnReInspect = defineTool({
     name: 'vn_re_inspect',
@@ -513,11 +524,7 @@ export function createReverserTools(
           if (typeof params.maxHits === 'number') args.push('--max-hits', String(Math.max(1, Math.min(80, Math.floor(params.maxHits)))));
         } else if (params.action === 'disasm') {
           if (!params.va?.trim()) {
-            return {
-              content: [{ type: 'text' as const, text: 'vn_re_inspect(disasm) requires va parameter (e.g. "0x6409d7").' }],
-              details: { exitCode: 1 },
-              isError: true,
-            };
+            return errRes('vn_re_inspect(disasm) requires va parameter (e.g. "0x6409d7").');
           }
           args.push('--va', params.va.trim());
           if (typeof params.maxInsns === 'number') {
@@ -527,39 +534,29 @@ export function createReverserTools(
         }
         const { stdout } = await execFileAsync(pythonExec, args, {
           cwd: ws,
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+          env: PYTHON_UTF8_ENV(),
           timeout: INSPECT_TIMEOUT_MS,
           maxBuffer: 2 * 1024 * 1024,
           signal,
         });
         const formatted = formatInspectOutput(stdout.trim());
-        return {
-          content: [{ type: 'text' as const, text: sanitize(formatted.text) }],
-          details: { exitCode: formatted.isError ? 1 : 0 },
-          ...(formatted.isError ? { isError: true } : {}),
-        };
+        return toolResult(sanitize(formatted.text), formatted.isError);
       } catch (err: any) {
         const rawOut = typeof err?.stdout === 'string' && err.stdout.trim() ? err.stdout.trim() : '';
         if (rawOut.startsWith('{')) {
           try {
-            const parsed = formatInspectOutput(rawOut);
-            return {
-              content: [{ type: 'text' as const, text: sanitize(parsed.text) }],
-              details: { exitCode: 1 },
-              isError: true,
-            };
+            return errRes(formatInspectOutput(rawOut).text);
           } catch {
             // fall through
           }
         }
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`vn_re_inspect error: ${err?.message || err}`) }],
-          details: { exitCode: 1 },
-          isError: true,
-        };
+        return errRes(`vn_re_inspect error: ${err?.message || err}`);
       }
     },
   });
+
+  const fetchGitHubApi = (apiUrl: string, maxBytes: number, signal?: AbortSignal) =>
+    fetchBoundedText(apiUrl, fetchFn, { Accept: 'application/vnd.github+json' }, signal, maxBytes);
 
   const lookupRepoTree = async (
     repo: string,
@@ -570,35 +567,23 @@ export function createReverserTools(
     const explicitBranch = branchHint.trim();
     let branch = explicitBranch;
     if (!branch) {
-      const metaRes = await fetchBoundedText(
-        `https://api.github.com/repos/${repo}`,
-        fetchFn,
-        { Accept: 'application/vnd.github+json' },
-        signal,
-        MAX_SEARCH_JSON_BYTES
-      );
-      if (metaRes.status >= 200 && metaRes.status < 300) {
-        const meta = JSON.parse(metaRes.text);
-        branch = String(meta?.default_branch || 'master');
-      } else {
-        branch = 'master';
-      }
+      const metaRes = await fetchGitHubApi(`https://api.github.com/repos/${repo}`, MAX_SEARCH_JSON_BYTES, signal);
+      branch =
+        metaRes.status >= 200 && metaRes.status < 300
+          ? String(JSON.parse(metaRes.text)?.default_branch || 'master')
+          : 'master';
     }
 
-    let treeRes = await fetchBoundedText(
+    let treeRes = await fetchGitHubApi(
       `https://api.github.com/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
-      fetchFn,
-      { Accept: 'application/vnd.github+json' },
-      signal,
-      MAX_TREE_JSON_BYTES
+      MAX_TREE_JSON_BYTES,
+      signal
     );
     if (!explicitBranch && branch === 'master' && treeRes.status === 404) {
-      const mainRes = await fetchBoundedText(
+      const mainRes = await fetchGitHubApi(
         `https://api.github.com/repos/${repo}/git/trees/main?recursive=1`,
-        fetchFn,
-        { Accept: 'application/vnd.github+json' },
-        signal,
-        MAX_TREE_JSON_BYTES
+        MAX_TREE_JSON_BYTES,
+        signal
       );
       if (mainRes.status >= 200 && mainRes.status < 300) {
         branch = 'main';
@@ -663,17 +648,11 @@ export function createReverserTools(
     async execute(_toolCallId, params, signal) {
       try {
         const ws = getWorkspace();
-        const cfg = readVnResearchConfig(ws);
-        if (!cfg.allowReLookup) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'vn_re_lookup is disabled by configuration ([vn.research] allow_re_lookup = false or PAPERCUP_RE_LOOKUP_ENABLED=false). Use local vn_re_inspect and vn_re_trace instead.',
-              },
-            ],
-            details: { exitCode: 0, disabled: true } as { exitCode: number; disabled?: boolean },
-          };
+        if (!readVnResearchConfig(ws).allowReLookup) {
+          return okRes(
+            'vn_re_lookup is disabled by configuration ([vn.research] allow_re_lookup = false or PAPERCUP_RE_LOOKUP_ENABLED=false). Use local vn_re_inspect and vn_re_trace instead.',
+            { disabled: true }
+          );
         }
         options.onKnowledgeLookup?.();
 
@@ -682,13 +661,7 @@ export function createReverserTools(
           const explicitRepo = (params.repo || '').trim();
           const embeddedRepoMatch = !explicitRepo ? /\brepo:([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)/i.exec(q) : null;
           const targetRepo = explicitRepo || embeddedRepoMatch?.[1] || '';
-          if (!q && !targetRepo) {
-            return {
-              content: [{ type: 'text' as const, text: 'vn_re_lookup(search) requires query (or repo).' }],
-              details: { exitCode: 1 },
-              isError: true,
-            };
-          }
+          if (!q && !targetRepo) return errRes('vn_re_lookup(search) requires query (or repo).');
 
           const cleanedQuery = q
             .replace(/\brepo:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+/gi, ' ')
@@ -699,72 +672,41 @@ export function createReverserTools(
           const qTokens = (cleanedQuery || q).toLowerCase().split(/\s+/).filter(Boolean);
           const curatedHits = CURATED_VN_RE_REPOS.filter((r) => {
             const hay = `${r.repo} ${r.description} ${r.tags.join(' ')}`.toLowerCase();
-            return (
-              r.repo.toLowerCase() === targetRepo.toLowerCase() ||
-              qTokens.some((tok) => hay.includes(tok))
-            );
+            return r.repo.toLowerCase() === targetRepo.toLowerCase() || qTokens.some((tok) => hay.includes(tok));
           });
 
           const lines: string[] = [];
           if (curatedHits.length > 0) {
-            lines.push('Curated VN RE repositories:');
-            for (const c of curatedHits) {
-              lines.push(`  - ${c.repo}: ${c.description}`);
-            }
+            lines.push('Curated VN RE repositories:', ...curatedHits.map((c) => `  - ${c.repo}: ${c.description}`));
           }
 
           if (targetRepo) {
-            if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(targetRepo)) {
-              return {
-                content: [{ type: 'text' as const, text: 'vn_re_lookup(search) repo must be in "owner/name" format.' }],
-                details: { exitCode: 1 },
-                isError: true,
-              };
+            if (!REPO_SPEC_RE.test(targetRepo)) {
+              return errRes('vn_re_lookup(search) repo must be in "owner/name" format.');
             }
-            const treeOutcome = await lookupRepoTree(
-              targetRepo,
-              params.branch || '',
-              cleanedQuery || q,
-              signal
-            );
-            if (treeOutcome.errorText) {
-              return {
-                content: [{ type: 'text' as const, text: sanitize(treeOutcome.errorText) }],
-                details: { exitCode: 1 },
-                isError: true,
-              };
-            }
-            lines.push(treeOutcome.header!);
-            lines.push(...(treeOutcome.paths || []).map((p) => `  ${p}`));
-            lines.push(RE_LOOKUP_CONSTRAINT_FOOTER.trim());
-            return {
-              content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-              details: { exitCode: 0 },
-            };
+            const treeOutcome = await lookupRepoTree(targetRepo, params.branch || '', cleanedQuery || q, signal);
+            if (treeOutcome.errorText) return errRes(treeOutcome.errorText);
+            lines.push(treeOutcome.header!, ...(treeOutcome.paths || []).map((p) => `  ${p}`), RE_LOOKUP_CONSTRAINT_FOOTER.trim());
+            return okRes(lines.join('\n'));
           }
 
           const searchQuery = cleanedQuery || q;
           try {
-            const runGhRepoSearch = async (queryText: string) => {
-              const ghUrl = `https://api.github.com/search/repositories?q=${encodeURIComponent(queryText)}&per_page=8`;
-              return await fetchBoundedText(
-                ghUrl,
-                fetchFn,
-                { Accept: 'application/vnd.github+json' },
-                signal,
-                MAX_SEARCH_JSON_BYTES
+            const runGhRepoSearch = (queryText: string) =>
+              fetchGitHubApi(
+                `https://api.github.com/search/repositories?q=${encodeURIComponent(queryText)}&per_page=8`,
+                MAX_SEARCH_JSON_BYTES,
+                signal
               );
-            };
 
             let res = await runGhRepoSearch(searchQuery);
             let items: any[] = [];
             if (res.status >= 200 && res.status < 300) {
-              const body = JSON.parse(res.text);
-              items = Array.isArray(body?.items) ? body.items : [];
+              const parsedBody = JSON.parse(res.text);
+              items = Array.isArray(parsedBody?.items) ? parsedBody.items : [];
               const words = searchQuery.split(/\s+/).filter(Boolean);
               if (items.length === 0 && words.length > 2) {
-                const simpler = words.slice(0, 2).join(' ');
-                const retryRes = await runGhRepoSearch(simpler);
+                const retryRes = await runGhRepoSearch(words.slice(0, 2).join(' '));
                 if (retryRes.status >= 200 && retryRes.status < 300) {
                   const retryBody = JSON.parse(retryRes.text);
                   items = Array.isArray(retryBody?.items) ? retryBody.items : [];
@@ -789,38 +731,19 @@ export function createReverserTools(
             lines.push(`GitHub search request failed (${err?.message || err}); curated repositories remain available.`);
           }
           lines.push(RE_LOOKUP_CONSTRAINT_FOOTER.trim());
-          return {
-            content: [{ type: 'text' as const, text: sanitize(lines.join('\n')) }],
-            details: { exitCode: 0 },
-          };
+          return okRes(lines.join('\n'));
         }
 
         if (params.action === 'tree') {
           const repo = (params.repo || '').trim();
-          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
-            return {
-              content: [{ type: 'text' as const, text: 'vn_re_lookup(tree) requires repo in "owner/name" format.' }],
-              details: { exitCode: 1 },
-              isError: true,
-            };
+          if (!REPO_SPEC_RE.test(repo)) {
+            return errRes('vn_re_lookup(tree) requires repo in "owner/name" format.');
           }
           const treeOutcome = await lookupRepoTree(repo, params.branch || '', params.query || '', signal);
-          if (treeOutcome.errorText) {
-            return {
-              content: [{ type: 'text' as const, text: sanitize(treeOutcome.errorText) }],
-              details: { exitCode: 1 },
-              isError: true,
-            };
-          }
-          const out = [
-            treeOutcome.header!,
-            ...(treeOutcome.paths || []).map((p: string) => `  ${p}`),
-            RE_LOOKUP_CONSTRAINT_FOOTER.trim(),
-          ].join('\n');
-          return {
-            content: [{ type: 'text' as const, text: sanitize(out) }],
-            details: { exitCode: 0 },
-          };
+          if (treeOutcome.errorText) return errRes(treeOutcome.errorText);
+          return okRes(
+            [treeOutcome.header!, ...(treeOutcome.paths || []).map((p: string) => `  ${p}`), RE_LOOKUP_CONSTRAINT_FOOTER.trim()].join('\n')
+          );
         }
 
         // fetch
@@ -829,24 +752,13 @@ export function createReverserTools(
         if (!targetUrl) {
           const repo = (params.repo || '').trim();
           const relPath = (params.path || '').trim().replace(/^\/+/, '');
-          if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo) || !relPath || relPath.includes('..')) {
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: 'vn_re_lookup(fetch) requires either a public https:// url or repo + path.',
-                },
-              ],
-              details: { exitCode: 1 },
-              isError: true,
-            };
+          if (!REPO_SPEC_RE.test(repo) || !relPath || relPath.includes('..')) {
+            return errRes('vn_re_lookup(fetch) requires either a public https:// url or repo + path.');
           }
           const explicitBranch = (params.branch || '').trim();
           const branch = explicitBranch || 'master';
           targetUrl = `https://raw.githubusercontent.com/${repo}/${encodeURIComponent(branch)}/${relPath}`;
-          if (!explicitBranch) {
-            fallbackUrl = `https://raw.githubusercontent.com/${repo}/main/${relPath}`;
-          }
+          if (!explicitBranch) fallbackUrl = `https://raw.githubusercontent.com/${repo}/main/${relPath}`;
         }
 
         let fetched = await fetchBoundedText(targetUrl, fetchFn, {}, signal, MAX_FETCH_BYTES);
@@ -858,31 +770,15 @@ export function createReverserTools(
           }
         }
         if (fetched.status < 200 || fetched.status >= 300) {
-          return {
-            content: [{ type: 'text' as const, text: `vn_re_lookup(fetch) HTTP ${fetched.status} for ${targetUrl}` }],
-            details: { exitCode: 1 },
-            isError: true,
-          };
+          return errRes(`vn_re_lookup(fetch) HTTP ${fetched.status} for ${targetUrl}`);
         }
-        const plainText = fetched.contentType.toLowerCase().includes('html')
-          ? stripHtmlToText(fetched.text)
-          : fetched.text;
+        const plainText = fetched.contentType.toLowerCase().includes('html') ? stripHtmlToText(fetched.text) : fetched.text;
         const sliced = sliceLines(plainText, params.startLine, params.maxLines);
-        const out = [
-          `[fetch] ${targetUrl} (lines ${sliced.start}..${sliced.end} of ${sliced.totalLines})`,
-          sliced.sliced,
-          RE_LOOKUP_CONSTRAINT_FOOTER.trim(),
-        ].join('\n');
-        return {
-          content: [{ type: 'text' as const, text: sanitize(out) }],
-          details: { exitCode: 0 },
-        };
+        return okRes(
+          [`[fetch] ${targetUrl} (lines ${sliced.start}..${sliced.end} of ${sliced.totalLines})`, sliced.sliced, RE_LOOKUP_CONSTRAINT_FOOTER.trim()].join('\n')
+        );
       } catch (err: any) {
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`vn_re_lookup error: ${err?.message || err}`) }],
-          details: { exitCode: 1 },
-          isError: true,
-        };
+        return errRes(`vn_re_lookup error: ${err?.message || err}`);
       }
     },
   });
@@ -929,73 +825,26 @@ export function createReverserTools(
       timeoutSec: Type.Optional(Type.Number({ description: 'Wall-clock limit in seconds (5..45, default 20)' })),
     }),
     async execute(_toolCallId, params, signal) {
+      const trimItems = (xs?: string[]) => (xs ?? []).map((v) => String(v ?? '').trim()).filter(Boolean);
+      const rawVas = params.mode === 'va_snapshot' ? trimItems(params.vas) : [];
+      const rawExprs = params.mode === 'va_snapshot' ? trimItems(params.memExprs) : [];
       if (params.mode === 'va_snapshot') {
-        const rawVas = (params.vas ?? []).map((v) => String(v ?? '').trim()).filter(Boolean);
         if (rawVas.length === 0) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'vn_re_trace(mode="va_snapshot") requires 1..16 `vas` entries (e.g. ["0x140012340"] or ["rva:0x12340"]).',
-              },
-            ],
-            details: { exitCode: 1 },
-            isError: true,
-          };
+          return errRes('vn_re_trace(mode="va_snapshot") requires 1..16 `vas` entries (e.g. ["0x140012340"] or ["rva:0x12340"]).');
         }
-        if (rawVas.length > 16) {
-          return {
-            content: [{ type: 'text' as const, text: 'vn_re_trace(mode="va_snapshot") supports at most 16 `vas` entries.' }],
-            details: { exitCode: 1 },
-            isError: true,
-          };
-        }
+        if (rawVas.length > 16) return errRes('vn_re_trace(mode="va_snapshot") supports at most 16 `vas` entries.');
         const invalidVa = rawVas.find((v) => !VA_SPEC_INPUT_RE.test(v));
-        if (invalidVa) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: `vn_re_trace(mode="va_snapshot") invalid VA/RVA syntax: ${invalidVa}`,
-              },
-            ],
-            details: { exitCode: 1 },
-            isError: true,
-          };
-        }
-        const rawExprs = (params.memExprs ?? []).map((e) => String(e ?? '').trim()).filter(Boolean);
-        if (rawExprs.length > 8) {
-          return {
-            content: [{ type: 'text' as const, text: 'vn_re_trace(mode="va_snapshot") supports at most 8 `memExprs`.' }],
-            details: { exitCode: 1 },
-            isError: true,
-          };
-        }
+        if (invalidVa) return errRes(`vn_re_trace(mode="va_snapshot") invalid VA/RVA syntax: ${invalidVa}`);
+        if (rawExprs.length > 8) return errRes('vn_re_trace(mode="va_snapshot") supports at most 8 `memExprs`.');
         const invalidExpr = rawExprs.find((e) => !MEM_EXPR_INPUT_RE.test(e));
-        if (invalidExpr) {
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: `vn_re_trace(mode="va_snapshot") invalid memExpr syntax: ${invalidExpr}`,
-              },
-            ],
-            details: { exitCode: 1 },
-            isError: true,
-          };
-        }
+        if (invalidExpr) return errRes(`vn_re_trace(mode="va_snapshot") invalid memExpr syntax: ${invalidExpr}`);
       }
 
       if (process.platform !== 'win32') {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'vn_re_trace is supported only on Windows hosts; fall back to vn_re_inspect static analysis.',
-            },
-          ],
-          details: { exitCode: 0, supported: false } as { exitCode: number; supported?: boolean },
-        };
+        return okRes(
+          'vn_re_trace is supported only on Windows hosts; fall back to vn_re_inspect static analysis.',
+          { supported: false }
+        );
       }
 
       let sandbox: ReturnType<typeof prepareReadOnlyTraceSandbox> | null = null;
@@ -1033,12 +882,8 @@ export function createReverserTools(
         if (typeof params.minSize === 'number') args.push('--min-size', String(Math.max(1, Math.floor(params.minSize))));
         if (typeof params.watchOffset === 'number') args.push('--watch-offset', String(Math.max(0, Math.floor(params.watchOffset))));
         if (params.mode === 'va_snapshot') {
-          for (const va of (params.vas ?? []).map((v) => String(v ?? '').trim()).filter(Boolean)) {
-            args.push('--va', va);
-          }
-          for (const expr of (params.memExprs ?? []).map((e) => String(e ?? '').trim()).filter(Boolean)) {
-            args.push('--mem-expr', expr);
-          }
+          for (const va of rawVas) args.push('--va', va);
+          for (const expr of rawExprs) args.push('--mem-expr', expr);
           if (typeof params.dumpBytes === 'number') {
             args.push('--dump-bytes', String(Math.max(16, Math.min(512, Math.floor(params.dumpBytes)))));
           }
@@ -1047,7 +892,7 @@ export function createReverserTools(
 
         const { stdout } = await execFileAsync(pythonExec, args, {
           cwd: path.dirname(sandbox.exePath),
-          env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+          env: PYTHON_UTF8_ENV(),
           timeout: (timeoutSec + 10) * 1000,
           maxBuffer: 2 * 1024 * 1024,
           signal,
@@ -1059,44 +904,26 @@ export function createReverserTools(
           const ovAccess = Array.isArray(parsed?.overlay_access) ? parsed.overlay_access : [];
           if (sandbox.overlayDigest && ovAccess.length > 0) {
             const openedFiles = ovAccess
-              .filter((e: any) => (e?.opened ?? 0) > 0 || (e?.read_bytes ?? 0) > 0 || Boolean(e?.dll_loaded))
+              .filter(isOpenedOverlayEntry)
               .map((e: any) => String(e?.rel || e?.path || '').trim())
               .filter(Boolean);
             if (openedFiles.length > 0) {
-              recordOverlayTraceUnlock(ws, {
-                overlayDigest: sandbox.overlayDigest,
-                openedFiles,
-              });
-              unlockMeta = {
-                attempted: true,
-                unlocked: true,
-                openedCount: openedFiles.length,
-                totalCount: ovAccess.length,
-              };
-            } else {
-              unlockMeta = {
-                attempted: true,
-                unlocked: false,
-                openedCount: 0,
-                totalCount: ovAccess.length,
-              };
+              recordOverlayTraceUnlock(ws, { overlayDigest: sandbox.overlayDigest, openedFiles });
             }
+            unlockMeta = {
+              attempted: true,
+              unlocked: openedFiles.length > 0,
+              openedCount: openedFiles.length,
+              totalCount: ovAccess.length,
+            };
           }
         } catch {
           // formatTraceOutput will surface invalid JSON if needed
         }
         const formatted = formatTraceOutput(rawOut, unlockMeta);
-        return {
-          content: [{ type: 'text' as const, text: sanitize(formatted.text) }],
-          details: { exitCode: formatted.isError ? 1 : 0 },
-          ...(formatted.isError ? { isError: true } : {}),
-        };
+        return toolResult(sanitize(formatted.text), formatted.isError);
       } catch (err: any) {
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`vn_re_trace error: ${err?.message || err}`) }],
-          details: { exitCode: 1 },
-          isError: true,
-        };
+        return errRes(`vn_re_trace error: ${err?.message || err}`);
       } finally {
         sandbox?.cleanup();
       }
@@ -1174,16 +1001,9 @@ export function createReverserTools(
                 remapMode: params.remapMode,
                 signal,
               });
-        return {
-          content: [{ type: 'text' as const, text: sanitize(text || 'Font patch completed.') }],
-          details: { exitCode: 0 },
-        };
+        return okRes(text || 'Font patch completed.');
       } catch (err: any) {
-        return {
-          content: [{ type: 'text' as const, text: sanitize(`vn_patch_font error: ${err?.message || err}`) }],
-          details: { exitCode: 1 },
-          isError: true,
-        };
+        return errRes(`vn_patch_font error: ${err?.message || err}`);
       }
     },
   });

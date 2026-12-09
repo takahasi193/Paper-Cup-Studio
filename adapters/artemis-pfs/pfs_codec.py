@@ -276,18 +276,6 @@ def resolve_artemis_engine_root(game_dir: Path) -> Tuple[Path, List[Path]]:
     return engine_root, [t[3] for t in found]
 
 
-def discover_pfs_archives(game_dir: Path) -> List[Path]:
-    """Discover Artemis .pfs and .pfs.NNN archives in load order (lowest -> highest priority).
-
-    Load order:
-      1. Non-root *.pfs (sorted) and their numeric overlays
-      2. root.pfs
-      3. root.pfs.000, root.pfs.001, ... (ascending numeric order)
-    """
-    _, archives = resolve_artemis_engine_root(game_dir)
-    return archives
-
-
 @dataclass(frozen=True)
 class VirtualAsset:
     rel_path: str

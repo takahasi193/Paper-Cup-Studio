@@ -11,8 +11,16 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { readJsonlRecords, safeIsDir } from './fs-safe.js';
 import type { CharacterRosterEntry, LocalizationProfile, PersonaCard } from './profile.js';
-import { buildControlPattern, isReflowableRpgMakerRowId, qaReport, stripControls, type QaFinding } from './qa.js';
+import {
+  buildControlPattern,
+  isReflowableRpgMakerRowId,
+  matchGlossaryTermsInPlainText,
+  qaReport,
+  stripControls,
+  type QaFinding,
+} from './qa.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
 export type TranslationRoute = 'pending' | 'tm_cache' | 'local_mt' | 'cloud_escalated';
@@ -304,30 +312,8 @@ export function sliceGlossaryForUnits(
       }
     }
     const plain = stripControls(unit.originalSource, controlPattern);
-    if (!plain) continue;
-    const occupied = new Uint8Array(plain.length);
-    for (const srcTerm of terms) {
-      let searchFrom = 0;
-      let hit = false;
-      while (searchFrom < plain.length) {
-        const pos = plain.indexOf(srcTerm, searchFrom);
-        if (pos < 0) break;
-        let overlap = false;
-        for (let i = pos; i < pos + srcTerm.length; i++) {
-          if (occupied[i]) {
-            overlap = true;
-            break;
-          }
-        }
-        if (!overlap) {
-          for (let i = pos; i < pos + srcTerm.length; i++) occupied[i] = 1;
-          hit = true;
-        }
-        searchFrom = pos + srcTerm.length;
-      }
-      if (hit && !matched.has(srcTerm)) {
-        matched.set(srcTerm, effectiveGlossary[srcTerm]);
-      }
+    for (const srcTerm of matchGlossaryTermsInPlainText(plain, terms)) {
+      if (!matched.has(srcTerm)) matched.set(srcTerm, effectiveGlossary[srcTerm]);
     }
   }
 
@@ -612,6 +598,32 @@ export function reassembleUnit(
   };
 }
 
+function createTranslationUnitFromRow(
+  row: Record<string, unknown>,
+  track: 'scenario' | 'ui',
+  originalSource: string,
+  route: TranslationRoute,
+  controlPattern?: string | null,
+  extra?: Partial<Pick<TranslationUnit, 'id' | 'finalTarget'>>
+): TranslationUnit {
+  const { envelope, cleanSource, inlineTokens } = extractEnvelopeAndMask(originalSource, controlPattern);
+  return {
+    id: extra?.id ?? String(row.id ?? ''),
+    track,
+    file: String(row.file ?? ''),
+    line: Number(row.line ?? 0),
+    scene: String(row.scene ?? ''),
+    speaker: String(row.speaker ?? ''),
+    kind: String(row.kind ?? (track === 'ui' ? 'button' : 'say')),
+    originalSource,
+    envelope,
+    cleanSource,
+    inlineTokens,
+    route,
+    ...(extra?.finalTarget !== undefined ? { finalTarget: extra.finalTarget } : {}),
+  };
+}
+
 /**
  * Collision-free in-memory Translation Memory cache.
  */
@@ -694,23 +706,8 @@ export class TranslationMemoryCache {
       const target = typeof row.target === 'string' ? row.target : '';
       if (!source || !target.trim()) continue;
       const track: 'scenario' | 'ui' = row.track === 'ui' ? 'ui' : row.track === 'scenario' ? 'scenario' : defaultTrack;
-      const { envelope, cleanSource, inlineTokens } = extractEnvelopeAndMask(source, controlPattern);
-      if (!cleanSource.trim()) continue;
-      const unit: TranslationUnit = {
-        id: String(row.id ?? ''),
-        track,
-        file: String(row.file ?? ''),
-        line: Number(row.line ?? 0),
-        scene: String(row.scene ?? ''),
-        speaker: String(row.speaker ?? ''),
-        kind: String(row.kind ?? (track === 'ui' ? 'button' : 'say')),
-        originalSource: source,
-        envelope,
-        cleanSource,
-        inlineTokens,
-        route: 'tm_cache',
-        finalTarget: target,
-      };
+      const unit = createTranslationUnitFromRow(row, track, source, 'tm_cache', controlPattern, { finalTarget: target });
+      if (!unit.cleanSource.trim()) continue;
       const rep = qaReport(source, target, profile, glossary, {
         controlPattern,
         allowLineReflow: isReflowableRpgMakerRowId(unit.id, controlPattern),
@@ -728,27 +725,16 @@ export class TranslationMemoryCache {
     controlPattern?: string | null
   ): void {
     const outDir = resolveWorkspacePaths(cwd).workOutDir;
-    if (!fs.existsSync(outDir)) return;
-    let files: string[] = [];
+    if (!safeIsDir(outDir)) return;
+    let files: string[];
     try {
       files = fs.readdirSync(outDir).filter((f) => f.endsWith('.jsonl')).sort();
     } catch {
       return;
     }
     for (const file of files) {
-      const full = path.join(outDir, file);
-      try {
-        if (fs.lstatSync(full).isSymbolicLink()) continue;
-        const raw = fs.readFileSync(full, 'utf8').replace(/^\uFEFF/, '');
-        const rows: Array<Record<string, unknown>> = [];
-        for (const line of raw.split(/\r?\n/)) {
-          if (!line.trim()) continue;
-          rows.push(JSON.parse(line) as Record<string, unknown>);
-        }
-        this.seedFromRows(rows, 'scenario', profile, glossary, controlPattern);
-      } catch {
-        // Ignore malformed batch output while warming TM
-      }
+      const rows = readJsonlRecords(path.join(outDir, file));
+      if (rows.length > 0) this.seedFromRows(rows, 'scenario', profile, glossary, controlPattern);
     }
   }
 }
@@ -766,27 +752,12 @@ export function buildTranslationUnits(
   const units: TranslationUnit[] = [];
   for (const row of sourceRows) {
     const originalSource = String(row.source ?? '');
-    const { envelope, cleanSource, inlineTokens } = extractEnvelopeAndMask(
-      originalSource,
-      options.controlPattern
-    );
-    const baseUnit: TranslationUnit = {
+    const baseUnit = createTranslationUnitFromRow(row, track, originalSource, 'pending', options.controlPattern, {
       id: String(row.id ?? `${row.file || ''}#${row.line || ''}`),
-      track,
-      file: String(row.file ?? ''),
-      line: Number(row.line ?? 0),
-      scene: String(row.scene ?? ''),
-      speaker: String(row.speaker ?? ''),
-      kind: String(row.kind ?? (track === 'ui' ? 'button' : 'say')),
-      originalSource,
-      envelope,
-      cleanSource,
-      inlineTokens,
-      route: 'pending',
-    };
+    });
 
     // Pure control-only / whitespace-only rows never require LLM translation
-    if (!cleanSource.trim()) {
+    if (!baseUnit.cleanSource.trim()) {
       units.push({
         ...baseUnit,
         route: 'tm_cache',

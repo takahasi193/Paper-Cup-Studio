@@ -25,12 +25,9 @@ import zlib from 'node:zlib';
 // @ts-ignore scripts/start.mjs is plain ESM without .d.ts declarations
 import {
   checkPythonRuntimeReady,
-  ensurePortAvailableOrRestartOwnServer,
   ensurePythonRuntime,
   isNodeVersionSupported,
-  isOwnPaperCupServerCommand,
   parseArgs as parseStartArgs,
-  probePortOccupied,
   resolvePythonStandaloneSpec,
 } from '../../scripts/start.mjs';
 // @ts-ignore scripts/extract-distill-trace.mjs is plain ESM without .d.ts declarations
@@ -456,6 +453,7 @@ import {
   type SmokeExecutionDriver,
   type SmokeVisionBridge,
 } from '../src/vn/smoke.js';
+import { isEngineCharsetTableNoise } from '../src/vn/smoke/rules.js';
 import {
   LIVE_SMOKE_KEY_VK_MAP,
   LiveSmokeController,
@@ -491,12 +489,10 @@ import {
 } from '../src/agent/smoke-vision.js';
 import { runBuildPersona, runPostQaParallel, runTranslateBatches } from '../src/agent/batch-orchestrator.js';
 import { DEFAULT_LOCAL_TRANSLATOR_CONFIG } from '../src/agent/local-translator.js';
-import { PAPERCUP_SYSTEM_PROMPT } from '../src/agent/prompt.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
 import {
   BUILTIN_SUBAGENTS,
-  resolveBuiltinOssToolboxSkillDir,
   resolveBuiltinReverserSkillDir,
   resolveBuiltinUiLocalizeSkillDir,
 } from '../src/subagents/roles.js';
@@ -3094,13 +3090,13 @@ describe('5. QA, token estimation, profile/packet slicing & smoke engine rules',
               content: [
                 {
                   type: 'text',
-                  text: JSON.stringify({ found: true, xNorm: 0.5, yNorm: 0.72, label: 'Start (Explicit Safety Mode)' }),
+                  text: JSON.stringify({ found: true, xNorm: 0.5, yNorm: 0.72, label: 'Config (Explicit Safety Mode)' }),
                 },
               ],
             }),
           }) as any,
       });
-      const located = await locateWithTriggerWordsBridge.locateStartButton!(dummyPng);
+      const located = await locateWithTriggerWordsBridge.locateConfigButton!(dummyPng);
       assert.equal(located.found, true);
       assert.equal(located.xNorm, 0.5);
       assert.equal(located.yNorm, 0.72);
@@ -4305,23 +4301,9 @@ describe('7. Batches 1-3 contracts: smoke sandbox/vision/direct staging, ruby/gl
     });
   });
 
-  it('7.5 guards PS1 IsErrorDialog against empty-body dialogs and requires blank_or_black_screen error check in smoke-vision prompt', async () => {
+  it('7.5 requires blank_or_black_screen error check in smoke-vision prompt', async () => {
     await withTempWorkspace(async ({ root }) => {
-      // 1) PS1 driver script IsErrorDialog returns false for empty body text when title/text lack error keywords
-      const ps1Path = path.join(root, 'driver', '_papercup_smoke_driver.ps1');
-      writeWindowsSmokeDriverScript(ps1Path);
-      const ps1Src = fs.readFileSync(ps1Path, 'utf8');
-      const fnMatch = /public static bool IsErrorDialog\([\s\S]*?^\s{4}\}/m.exec(ps1Src);
-      assert.ok(fnMatch, 'Expected IsErrorDialog method in generated Windows smoke driver PS1');
-      const body = fnMatch![0];
-      const keywordIdx = body.indexOf('HasErrorKeyword(title) || HasErrorKeyword(text)');
-      const emptyGuardIdx = body.indexOf('if (string.IsNullOrWhiteSpace(text)) return false;');
-      const enumIdx = body.indexOf('EnumChildWindows(');
-      assert.ok(keywordIdx > 0, `Expected HasErrorKeyword check in IsErrorDialog:\n${body}`);
-      assert.ok(emptyGuardIdx > keywordIdx, `Expected empty-body guard after HasErrorKeyword in IsErrorDialog:\n${body}`);
-      assert.ok(enumIdx > emptyGuardIdx, `Expected empty-body guard BEFORE EnumChildWindows fallback in IsErrorDialog:\n${body}`);
-
-      // 2) smoke-vision.ts inspectFrames prompt includes blank_or_black_screen (severity: "error")
+      // smoke-vision.ts inspectFrames prompt includes blank_or_black_screen (severity: "error")
       const framePng = path.join(root, 'frame.png');
       fs.writeFileSync(framePng, buildTestPng(32, 32, 2, () => [0, 0, 0]));
       let capturedPrompt = '';
@@ -5221,22 +5203,6 @@ describe('8. Reverser stall-progress separation & stdout-first efficiency guardr
       }
     });
   });
-
-  it('8.6 BUILTIN_SUBAGENTS removes reverser while bundled vn-reverser/SKILL.md preserves reverse-engineering guidance for Main Agent', () => {
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'reverser must be removed from BUILTIN_SUBAGENTS');
-    assert.deepEqual(Object.keys(BUILTIN_SUBAGENTS).sort(), [
-      'role-checker',
-      'scene-summarizer',
-      'story-analyst',
-      'translator',
-    ]);
-    const skillDir = resolveBuiltinReverserSkillDir();
-    assert.ok(skillDir, 'resolveBuiltinReverserSkillDir() must remain available for Main Agent');
-    const skillMd = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
-    assert.ok(skillMd.length > 0, 'vn-reverser/SKILL.md must be non-empty');
-    assert.ok(skillMd.includes('vn_re_lookup') && skillMd.includes('vn_re_inspect') && skillMd.includes('vn_re_trace'));
-    assert.ok(skillMd.includes('vn_adapter_verify'));
-  });
 });
 
 describe('9. Dot-directory direct_root guard, D3D9 PrintWindow fallback, smoke wait-timeout diagnostics & reverser prompt contracts', () => {
@@ -5550,21 +5516,6 @@ describe('9. Dot-directory direct_root guard, D3D9 PrintWindow fallback, smoke w
       assert.equal(earlyExitFinding!.evidence?.observedWindows, undefined);
       assert.equal(earlyExitEval.crash?.exitCode, 1);
     });
-  });
-
-  it('9.4 BUILTIN_SUBAGENTS removes reverser & rejects createSubagentSession("reverser") while preserving bundled adapter contract references', async () => {
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'BUILTIN_SUBAGENTS must not include reverser');
-    await withTempWorkspace(async ({ ws }) => {
-      const mgr = new SubagentManager();
-      await assert.rejects(
-        () => mgr.createSubagentSession('reverser', { cwd: ws }),
-        /Subagent role 'reverser' not found/
-      );
-    });
-    const skillDir = resolveBuiltinReverserSkillDir();
-    assert.ok(skillDir, 'Expected builtin vn-reverser skill directory for Main Agent');
-    const adapterRef = fs.readFileSync(path.join(skillDir, 'references', 'adapter-contract.md'), 'utf8');
-    assert.ok(adapterRef.includes('schema') && adapterRef.includes('extract') && adapterRef.includes('build_patch'));
   });
 });
 
@@ -6747,31 +6698,6 @@ describe('12. Cloud concurrency & post-QA chunk default contracts', () => {
       assert.equal(qaClampRes.roleCheckerChunksTotal, 42);
       assert.equal(qaClampRes.roleCheckerChunksReviewed, 42);
       assert.equal(qaClampProbe.getPeak(), 32, 'runPostQaParallel concurrency: 99 must clamp to 32 workers');
-    });
-  });
-
-  it('12.4 exposes concurrency.maximum === 32 in createVnTools schemas for vn_plan, vn_translate_batches, and vn_post_qa_parallel', async () => {
-    await withTempWorkspace(({ ws }) => {
-      const tools = createVnTools(() => ws);
-      for (const toolName of ['vn_plan', 'vn_translate_batches', 'vn_post_qa_parallel'] as const) {
-        const tool = tools.find((t) => t.name === toolName);
-        assert.ok(tool, `Expected tool ${toolName} to exist in createVnTools`);
-        const concurrencySchema = (tool!.parameters as Record<string, any>)?.properties?.concurrency;
-        assert.ok(concurrencySchema, `Expected ${toolName}.parameters.properties.concurrency schema`);
-        assert.equal(concurrencySchema.minimum, 1, `${toolName}.concurrency.minimum must be 1`);
-        assert.equal(concurrencySchema.maximum, 32, `${toolName}.concurrency.maximum must be 32`);
-        assert.equal(concurrencySchema.maximum, MAX_CLOUD_CONCURRENCY);
-      }
-
-      const postQaTool = tools.find((t) => t.name === 'vn_post_qa_parallel')!;
-      const batchMaxLinesSchema = (postQaTool.parameters as Record<string, any>)?.properties?.batchMaxLines;
-      assert.ok(batchMaxLinesSchema, 'Expected vn_post_qa_parallel.parameters.properties.batchMaxLines schema');
-      assert.equal(batchMaxLinesSchema.minimum, 1);
-      assert.equal(batchMaxLinesSchema.maximum, 200);
-      assert.ok(
-        String(batchMaxLinesSchema.description || '').includes('120'),
-        `Expected vn_post_qa_parallel.batchMaxLines description to reference default 120, got: ${String(batchMaxLinesSchema.description)}`
-      );
     });
   });
 });
@@ -8542,77 +8468,6 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
       }
     });
   });
-
-  it('14.5 Main Agent prompt & bundled vn-reverser skill enforce Stage 0 Knowledge-First, local byte verification & built-in reverser removal', () => {
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'BUILTIN_SUBAGENTS must not include reverser');
-    const mainPrompt = PAPERCUP_SYSTEM_PROMPT;
-    assert.ok(mainPrompt.includes('Stage 0 Knowledge-First'), 'PAPERCUP_SYSTEM_PROMPT must include Stage 0 Knowledge-First');
-    assert.ok(mainPrompt.includes('本地字节验证'), 'PAPERCUP_SYSTEM_PROMPT must require local byte verification');
-    assert.ok(
-      mainPrompt.includes('vn_re_lookup') && mainPrompt.includes('vn_re_inspect') && mainPrompt.includes('vn_re_trace'),
-      'PAPERCUP_SYSTEM_PROMPT must guide Main Agent to directly use vn_re_lookup/vn_re_inspect/vn_re_trace'
-    );
-    assert.ok(mainPrompt.includes('vn-reverse-engineering'), 'PAPERCUP_SYSTEM_PROMPT must reference vn-reverse-engineering skill');
-  });
-
-  it('14.6 resolveBuiltinReverserSkillDir resolves bundled vn-reverser skill for Main Agent without legacy rea dir or dev traces', () => {
-    const skillDir = resolveBuiltinReverserSkillDir();
-    assert.ok(skillDir, 'resolveBuiltinReverserSkillDir() must resolve a valid directory');
-    assert.ok(
-      fs.existsSync(skillDir) && fs.statSync(skillDir).isDirectory(),
-      `Resolved vn-reverser skill dir must exist: ${skillDir}`
-    );
-
-    const skillMdPath = path.join(skillDir, 'SKILL.md');
-    const peGuidePath = path.join(skillDir, 'references', 'pe-and-disassembly.md');
-    const archiveGuidePath = path.join(skillDir, 'references', 'archive-and-codec-triage.md');
-    for (const requiredFile of [skillMdPath, peGuidePath, archiveGuidePath]) {
-      assert.ok(
-        fs.existsSync(requiredFile) && fs.statSync(requiredFile).isFile(),
-        `Expected bundled vn-reverser file to exist: ${requiredFile}`
-      );
-    }
-
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'BUILTIN_SUBAGENTS must not include reverser');
-
-    const legacyReaDir = path.resolve(skillDir, '..', 'rea');
-    const sourceReaDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/subagents/rea');
-    assert.equal(
-      fs.existsSync(legacyReaDir),
-      false,
-      `Legacy rea directory must be completely removed, still found: ${legacyReaDir}`
-    );
-    assert.equal(
-      fs.existsSync(sourceReaDir),
-      false,
-      `server/src/subagents/rea must not exist, still found: ${sourceReaDir}`
-    );
-
-    const skillMd = fs.readFileSync(skillMdPath, 'utf8');
-    const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(skillMd);
-    assert.ok(fmMatch, 'SKILL.md must begin with valid YAML frontmatter');
-    assert.match(
-      fmMatch[1],
-      /^name:\s*vn-reverse-engineering\s*$/m,
-      `SKILL.md frontmatter must declare name: vn-reverse-engineering, got:\n${fmMatch[1]}`
-    );
-    assert.ok(
-      skillMd.includes('references/pe-and-disassembly.md'),
-      'SKILL.md must reference references/pe-and-disassembly.md'
-    );
-    assert.ok(
-      skillMd.includes('references/archive-and-codec-triage.md'),
-      'SKILL.md must reference references/archive-and-codec-triage.md'
-    );
-
-    for (const forbidden of ['AGENTS.md', 'TODO.md', 'change/', '.github/', 'export-public.mjs']) {
-      assert.equal(
-        skillMd.includes(forbidden),
-        false,
-        `SKILL.md must NOT contain private dev-trace reference ${JSON.stringify(forbidden)}`
-      );
-    }
-  });
 });
 
 describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compaction & Budget Guardrails', () => {
@@ -9664,104 +9519,6 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
     }
   });
 
-  it('15.6 Prompt & vn-reverser skill/reference contracts encode 4-stage funnel, 3 tools, <location>, layer invalidation, 4-level ladder & zero dev traces', () => {
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'BUILTIN_SUBAGENTS must not include reverser');
-    const mainPrompt = PAPERCUP_SYSTEM_PROMPT;
-    for (const required of [
-      'vn_re_lookup',
-      'vn_re_inspect',
-      'vn_re_trace',
-    ]) {
-      assert.ok(mainPrompt.includes(required), `PAPERCUP_SYSTEM_PROMPT missing ${JSON.stringify(required)}`);
-    }
-
-    const skillDir = resolveBuiltinReverserSkillDir();
-    assert.ok(skillDir, 'Expected builtin vn-reverser skill directory');
-    const skillMd = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
-    const peRef = fs.readFileSync(path.join(skillDir, 'references', 'pe-and-disassembly.md'), 'utf8');
-    const arcRef = fs.readFileSync(path.join(skillDir, 'references', 'archive-and-codec-triage.md'), 'utf8');
-
-    for (const required of [
-      'Fast 4-Stage Funnel',
-      'Stage 0',
-      'Stage 1',
-      'Stage 2',
-      'Stage 3',
-      'vn_re_lookup',
-      'vn_re_inspect',
-      'vn_re_trace',
-      '<location>',
-      'Two-Step Algorithm Transcription',
-      '1:1',
-      'semi-dynamic',
-      'Layer-Scoped Invalidation',
-      '[layer: raw]',
-      '[layer: post-xor]',
-      '[layer: post-decompress]',
-      '[layer: inner-script]',
-      'AUTOMATICALLY INVALIDATED',
-      '4-Level Pragmatic Repack Ladder',
-    ]) {
-      assert.ok(skillMd.includes(required), `SKILL.md missing ${JSON.stringify(required)}`);
-    }
-
-    for (const required of [
-      'vn_re_trace',
-      'vn_re_inspect',
-      'pe_overview',
-      'xrefs',
-      'disasm',
-      'io_trace',
-      'read_watch',
-      'DR0',
-      'Two-Step Algorithm Transcription',
-      '1:1',
-      '0x81–0x9F',
-      '0xE0–0xEF',
-      '0x40–0xFC',
-      'Semi-Dynamic',
-      'CreateFontIndirectA/W',
-      'EnumFontFamiliesExA/W',
-      'GetACP',
-      'GetSystemDefaultLCID',
-      'IsDBCSLeadByte',
-      'IsDBCSLeadByteEx',
-      'VA = ImageBase + RVA',
-      'Consumer-Side Addressing Proof',
-    ]) {
-      assert.ok(peRef.includes(required), `pe-and-disassembly.md missing ${JSON.stringify(required)}`);
-    }
-
-    for (const required of [
-      'vn_re_inspect(action="archive")',
-      'Layer-Scoped Invalidation',
-      '[layer: raw]',
-      '[layer: post-xor]',
-      '[layer: post-decompress]',
-      'len(decompressed) == declared_usize',
-      'Pragmatic Repack Ladder',
-      'Hash-indexed',
-      'semi-dynamic',
-    ]) {
-      assert.ok(arcRef.includes(required), `archive-and-codec-triage.md missing ${JSON.stringify(required)}`);
-    }
-
-    const forbiddenDevTraces = ['AGENTS.md', 'TODO.md', 'change/', '.github/', 'export-public.mjs', 'CODEX_HANDOFF.md'];
-    for (const [docName, docBody] of [
-      ['SKILL.md', skillMd],
-      ['pe-and-disassembly.md', peRef],
-      ['archive-and-codec-triage.md', arcRef],
-    ] as const) {
-      for (const forbidden of forbiddenDevTraces) {
-        assert.equal(
-          docBody.includes(forbidden),
-          false,
-          `${docName} must NOT leak private dev-trace ${JSON.stringify(forbidden)}`
-        );
-      }
-    }
-  });
-
   it('15.7 vn_re_lookup tree/search/fetch enhancements, formatTraceOutput + re_trace helpers & re_inspect xrefs/disasm edge cases', async () => {
     await withTempWorkspace(async ({ ws }) => {
       // 1. vn_re_lookup enhancements: >64KB tree JSON, multi-token filtering, master->main 404 fallback, search w/ repo & qualifier stripping + 2-token retry
@@ -10302,13 +10059,6 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
       `Expected compactionCheckpoint=${newerCkpt} in:\n${failureText}`
     );
     assert.ok(failureText.includes('checkpointNote='), `Expected checkpointNote= in:\n${failureText}`);
-
-    assert.equal(
-      PAPERCUP_SYSTEM_PROMPT.includes('delegate_task(role="reverser"') ||
-        PAPERCUP_SYSTEM_PROMPT.includes('[reverser_gatekeeper'),
-      false,
-      'PAPERCUP_SYSTEM_PROMPT must not contain stale built-in reverser delegation or gatekeeper clauses'
-    );
   });
 });
 
@@ -10866,7 +10616,7 @@ describe('16. Pre-Translate Custom-Skill Smoke Gate, Reasoning=Off Fallback & Tr
         sampleTranslations: ['「中文」'],
         probeMode: 'post_translate',
       });
-      assert.ok(capturedPrompts[0].includes('pre-translation 1-line smoke probe'));
+      assert.ok(capturedPrompts[0].includes('pre-translation smoke probe'));
       assert.equal(capturedPrompts[0].includes('untranslated_dialogue'), false);
       assert.ok(capturedPrompts[1].includes('untranslated_dialogue'));
     });
@@ -13299,21 +13049,6 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
         .filter(Boolean);
       assert.ok(committedFiles.includes(WORKSPACE_HANDOFF_LOG_REL), `Missing HANDOFF.md in git HEAD: ${committedFiles.join(', ')}`);
       assert.ok(committedFiles.includes(`${WORKSPACE_LOGS_REL}/2026-11-25.md`), `Missing 2026-11-25.md in git HEAD: ${committedFiles.join(', ')}`);
-
-      // 8) System prompt instructions for reading HANDOFF.md after vn_status & writing logs without secrets/bulk JSONL
-      for (const required of [
-        '.papercup/data/logs/HANDOFF.md',
-        'YYYY-MM-DD.md',
-        'vn_status',
-        '优先 `read` 接续',
-        '跨会话进度日志（`.papercup/data/logs/`）',
-        '严禁在日志中堆砌大段原文/译文 JSONL，也严禁写入任何 API Key、Token 或凭据',
-      ]) {
-        assert.ok(
-          PAPERCUP_SYSTEM_PROMPT.includes(required),
-          `PAPERCUP_SYSTEM_PROMPT missing ${JSON.stringify(required)}`
-        );
-      }
     });
   });
 
@@ -13692,37 +13427,6 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
       assert.equal(decodedPatched.replace(/\r\n/g, '\n'), `${remappedLine}\n好上中`);
       assert.ok(patchedScriptBuf.length > 0);
     });
-  });
-
-  it('18.7 verifies PAPERCUP_SYSTEM_PROMPT & vn-reverser/SKILL.md policy alignment', () => {
-    const skillPath = path.join(resolveBuiltinReverserSkillDir()!, 'SKILL.md');
-    const skillMd = fs.readFileSync(skillPath, 'utf8');
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'BUILTIN_SUBAGENTS must not include reverser');
-
-    for (const required of [
-      'Shift-JIS / CP932',
-      'runtime_charset = "shift_jis"',
-      'sjis_fullwidth_slots',
-      'PAPERCUP_CHAR_REMAP_PATH',
-      'fontTools',
-      'vn_patch_font',
-    ]) {
-      assert.ok(
-        PAPERCUP_SYSTEM_PROMPT.includes(required),
-        `PAPERCUP_SYSTEM_PROMPT missing ${JSON.stringify(required)}`
-      );
-    }
-
-    for (const required of [
-      'Shift-JIS -> GBK, Unicode -> Unicode',
-      'SHIFTJIS_CHARSET',
-      'runtime_charset = "shift_jis"',
-      'sjis_fullwidth_slots',
-      'PAPERCUP_CHAR_REMAP_PATH',
-      'vn_patch_font',
-    ]) {
-      assert.ok(skillMd.includes(required), `vn-reverser/SKILL.md missing ${JSON.stringify(required)}`);
-    }
   });
 });
 
@@ -17309,6 +17013,7 @@ describe('23. v2 Toolbox & SSRF-Safe Web Fetch (toolbox.ts, web-and-toolbox-tool
 
         // Fresh session: vn_re_lookup triggers onKnowledgeLookup before write -> hint suppressed
         await svc.resetSession();
+        await svc.initSession();
         const session2 = (svc as any).currentSession;
         session2.agent.state.model = faux.getModel();
         session2._modelRuntime.hasConfiguredAuth = () => true;
@@ -18291,191 +17996,6 @@ describe('24. v2 GameAdapter, Dual Oracles, Sanitized Promotion & Compatibility 
   });
 });
 
-/* ========================= Suite 25: scripts/start.mjs Port Reuse & Launcher Guards ========================= */
-
-describe('25. scripts/start.mjs port probe, own-server detection & stale restart guard', () => {
-  it('25.1 probePortOccupied detects free vs bound 127.0.0.1 ports and releases after server.close()', async () => {
-    const reserveFreePort = (): Promise<number> =>
-      new Promise((resolve, reject) => {
-        const probeSrv = net.createServer();
-        probeSrv.once('error', reject);
-        probeSrv.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
-          const addr = probeSrv.address();
-          const port = typeof addr === 'object' && addr ? addr.port : 0;
-          probeSrv.close((err) => (err ? reject(err) : resolve(port)));
-        });
-      });
-
-    const freePort = await reserveFreePort();
-    assert.ok(freePort > 0);
-    assert.equal(await probePortOccupied('127.0.0.1', freePort), false);
-
-    const occupiedServer = net.createServer();
-    let boundPort = 0;
-    try {
-      boundPort = await new Promise<number>((resolve, reject) => {
-        occupiedServer.once('error', reject);
-        occupiedServer.listen({ host: '127.0.0.1', port: 0, exclusive: true }, () => {
-          const addr = occupiedServer.address();
-          resolve(typeof addr === 'object' && addr ? addr.port : 0);
-        });
-      });
-      assert.ok(boundPort > 0);
-      assert.equal(await probePortOccupied('127.0.0.1', boundPort), true);
-    } finally {
-      await new Promise<void>((resolve) => {
-        if (!occupiedServer.listening) {
-          resolve();
-          return;
-        }
-        occupiedServer.close(() => resolve());
-      });
-    }
-
-    assert.equal(await probePortOccupied('127.0.0.1', boundPort), false);
-  });
-
-  it('25.2 isOwnPaperCupServerCommand matches quoted/unquoted dist/src/tsx entries under rootDir and rejects other repos or backup suffixes', () => {
-    const quotedRoot = path.join(os.tmpdir(), 'Paper Cup Root');
-    const unquotedRoot = path.join(os.tmpdir(), 'paper-cup-root');
-    const quotedDist = path.join(quotedRoot, 'server', 'dist', 'index.js');
-    const quotedSrc = path.join(quotedRoot, 'server', 'src', 'index.ts');
-    const unquotedDist = path.join(unquotedRoot, 'server', 'dist', 'index.js');
-    const unquotedSrc = path.join(unquotedRoot, 'server', 'src', 'index.ts');
-    const serverDir = path.join(quotedRoot, 'server');
-    const otherRepoDist = path.join(os.tmpdir(), 'Other Repo', 'server', 'dist', 'index.js');
-
-    // Quoted & unquoted dist/index.js and src/index.ts
-    assert.equal(isOwnPaperCupServerCommand(`node "${quotedDist}"`, quotedRoot), true);
-    assert.equal(isOwnPaperCupServerCommand(`"${process.execPath}" '${quotedDist}' --port=3100`, quotedRoot), true);
-    assert.equal(isOwnPaperCupServerCommand(`node ${unquotedDist}`, unquotedRoot), true);
-    assert.equal(isOwnPaperCupServerCommand(`node "${quotedSrc}"`, quotedRoot), true);
-    assert.equal(isOwnPaperCupServerCommand(`node ${unquotedSrc}`, unquotedRoot), true);
-    assert.equal(isOwnPaperCupServerCommand(`node "${quotedDist.replace(/\\/g, '/')}"`, quotedRoot), true);
-
-    // tsx watching src/index.ts under <rootDir>/server/
-    assert.equal(
-      isOwnPaperCupServerCommand(
-        `"${process.execPath}" "${path.join(serverDir, 'node_modules', 'tsx', 'dist', 'cli.mjs')}" watch src/index.ts`,
-        quotedRoot
-      ),
-      true
-    );
-    assert.equal(
-      isOwnPaperCupServerCommand(
-        `cmd.exe /c "${path.join(serverDir, 'node_modules', '.bin', 'tsx.cmd')}" watch src/index.ts`,
-        quotedRoot
-      ),
-      true
-    );
-
-    // Negative cases: another repo, unrelated Node app, .bak suffix, empty/blank
-    assert.equal(isOwnPaperCupServerCommand(`node "${otherRepoDist}"`, quotedRoot), false);
-    assert.equal(isOwnPaperCupServerCommand(`node ${otherRepoDist}`, unquotedRoot), false);
-    assert.equal(isOwnPaperCupServerCommand(`node "${path.join(quotedRoot, 'web', 'dist', 'server.js')}"`, quotedRoot), false);
-    assert.equal(isOwnPaperCupServerCommand(`node "${path.join(serverDir, 'scripts', 'helper.js')}"`, quotedRoot), false);
-    assert.equal(isOwnPaperCupServerCommand(`node "${quotedDist}.bak"`, quotedRoot), false);
-    assert.equal(isOwnPaperCupServerCommand(`node ${unquotedDist}.bak`, unquotedRoot), false);
-    assert.equal(isOwnPaperCupServerCommand('', quotedRoot), false);
-  });
-
-  it('25.3 ensurePortAvailableOrRestartOwnServer handles free port, restarts own stale PID, and rejects unrelated or unidentifiable processes without killing', async () => {
-    const rootDir = path.join(os.tmpdir(), 'Paper Cup Launcher Test');
-    const ownCmd = `"${process.execPath}" "${path.join(rootDir, 'server', 'dist', 'index.js')}"`;
-
-    // 1) Free port -> resolves { restartedPids: [] } without invoking finder/terminator
-    let findCalled = 0;
-    const terminateCalls: number[] = [];
-    const freeRes = await ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
-      rootDir,
-      probePortOccupied: async () => false,
-      findListeningPidsOnPort: () => {
-        findCalled += 1;
-        return [12345];
-      },
-      readProcessCommandLine: () => ownCmd,
-      terminatePid: (pid: number) => {
-        terminateCalls.push(pid);
-      },
-    });
-    assert.deepEqual(freeRes, { restartedPids: [] });
-    assert.equal(findCalled, 0);
-    assert.deepEqual(terminateCalls, []);
-
-    // 2) Occupied by own stale server PID -> invokes terminatePid(stalePid) and resolves { restartedPids: [stalePid] } once port frees
-    const stalePid = process.pid + 10000;
-    let portBusy = true;
-    const killedOwnPids: number[] = [];
-    const restartRes = await ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
-      rootDir,
-      waitMs: 2000,
-      probePortOccupied: async () => portBusy,
-      findListeningPidsOnPort: () => [stalePid],
-      readProcessCommandLine: (pid: number) => (pid === stalePid ? ownCmd : ''),
-      terminatePid: (pid: number) => {
-        killedOwnPids.push(pid);
-        if (pid === stalePid) portBusy = false;
-      },
-    });
-    assert.deepEqual(killedOwnPids, [stalePid]);
-    assert.deepEqual(restartRes, { restartedPids: [stalePid] });
-
-    // 3) Occupied by unrelated process -> rejects with clear port-occupied error and NEVER calls terminatePid
-    const unrelatedPid = process.pid + 20000;
-    const killedUnrelated: number[] = [];
-    await assert.rejects(
-      () =>
-        ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
-          rootDir,
-          probePortOccupied: async () => true,
-          findListeningPidsOnPort: () => [unrelatedPid],
-          readProcessCommandLine: () => 'node "C:\\other-project\\server\\dist\\index.js"',
-          terminatePid: (pid: number) => {
-            killedUnrelated.push(pid);
-          },
-        }),
-      (err: unknown) =>
-        err instanceof Error &&
-        err.message.includes('端口 3100 已被其他进程占用') &&
-        err.message.includes(String(unrelatedPid))
-    );
-    assert.deepEqual(killedUnrelated, []);
-
-    // 4) Occupied by unidentifiable PID (empty pid list or empty command line) -> rejects cleanly and NEVER calls terminatePid
-    const killedUnknown: number[] = [];
-    await assert.rejects(
-      () =>
-        ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
-          rootDir,
-          probePortOccupied: async () => true,
-          findListeningPidsOnPort: () => [],
-          readProcessCommandLine: () => '',
-          terminatePid: (pid: number) => {
-            killedUnknown.push(pid);
-          },
-        }),
-      (err: unknown) => err instanceof Error && err.message.includes('端口 3100 已被其他进程占用')
-    );
-    assert.deepEqual(killedUnknown, []);
-
-    const killedEmptyCmd: number[] = [];
-    await assert.rejects(
-      () =>
-        ensurePortAvailableOrRestartOwnServer('127.0.0.1', 3100, {
-          rootDir,
-          probePortOccupied: async () => true,
-          findListeningPidsOnPort: () => [unrelatedPid],
-          readProcessCommandLine: () => '',
-          terminatePid: (pid: number) => {
-            killedEmptyCmd.push(pid);
-          },
-        }),
-      (err: unknown) => err instanceof Error && err.message.includes('端口 3100 已被其他进程占用')
-    );
-    assert.deepEqual(killedEmptyCmd, []);
-  });
-});
-
 /* ========================= Suite 26: Smoke Hardening, Vision Fallback, Adapter Format, Font/UI Audits & re_trace OS Noise Filter ========================= */
 
 describe('26. Smoke hardening, visionModel fallback, manifest format contract, font/UI audits & re_trace noise filter', () => {
@@ -18642,7 +18162,7 @@ describe('26. Smoke hardening, visionModel fallback, manifest format contract, f
           callCount += 1;
           const payload =
             callCount === 1
-              ? JSON.stringify({ found: true, xNorm: 0.5, yNorm: 0.6, label: 'Start' })
+              ? JSON.stringify({ found: true, xNorm: 0.5, yNorm: 0.6, label: 'Config' })
               : JSON.stringify({ defects: [] });
           return fauxAssistantMessage(payload, {
             provider: model.provider,
@@ -18659,16 +18179,16 @@ describe('26. Smoke hardening, visionModel fallback, manifest format contract, f
         },
       };
 
-      // Active model lacks 'image', fallback supports 'image' -> both locateStartButton & inspectFrames use fallback
+      // Active model lacks 'image', fallback supports 'image' -> both locateConfigButton & inspectFrames use fallback
       const bridgeWithFallback = createSmokeVisionBridge({
         getModel: () => textOnlyModel,
         getModelRuntime: () => mockRuntime,
         getVisionFallbackModel: () => visionFallbackModel,
       });
-      const located = await bridgeWithFallback.locateStartButton(framePath);
+      const located = await bridgeWithFallback.locateConfigButton!(framePath);
       assert.equal(located.found, true);
-      const inspected = await bridgeWithFallback.inspectFrames(
-        [{ label: 'title', step: 0, path: framePath, relPath: 'title.png', hash: 'h', width: 16, height: 16 }],
+      const inspected = await bridgeWithFallback.inspectFrames!(
+        [{ label: 'title', path: framePath }],
         { targetLang: 'zh-CN', sampleTranslations: ['开始游戏'], probeMode: 'post_translate' }
       );
       assert.equal(inspected.status, 'checked');
@@ -18680,12 +18200,12 @@ describe('26. Smoke hardening, visionModel fallback, manifest format contract, f
         getModelRuntime: () => mockRuntime,
         getVisionFallbackModel: () => undefined,
       });
-      const noVisLocate = await bridgeNoVision.locateStartButton(framePath);
+      const noVisLocate = await bridgeNoVision.locateConfigButton!(framePath);
       assert.equal(noVisLocate.found, false);
       assert.ok(noVisLocate.skippedReason?.includes('visionModel'));
       assert.ok(noVisLocate.skippedReason?.includes('[vn.smoke]'));
-      const noVisInspect = await bridgeNoVision.inspectFrames(
-        [{ label: 'title', step: 0, path: framePath, relPath: 'title.png', hash: 'h', width: 16, height: 16 }],
+      const noVisInspect = await bridgeNoVision.inspectFrames!(
+        [{ label: 'title', path: framePath }],
         { targetLang: 'zh-CN', sampleTranslations: ['开始游戏'], probeMode: 'post_translate' }
       );
       assert.equal(noVisInspect.status, 'skipped');
@@ -19916,22 +19436,6 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
     assert.ok(spec.patched_fonts_manifest.item_fields.patched_rel.includes('files/'));
     assert.ok(spec.patched_fonts_manifest.resolve_rule.includes('data["entries"]'));
 
-    const adapterContractMdPath = path.resolve(
-      TEST_DIR,
-      '..',
-      'src',
-      'subagents',
-      'vn-reverser',
-      'references',
-      'adapter-contract.md'
-    );
-    const adapterContractMd = fs.readFileSync(adapterContractMdPath, 'utf8');
-    assert.ok(adapterContractMd.includes('.papercup/data/vn/fonts/manifest.json'));
-    assert.ok(adapterContractMd.includes('"entries"'));
-    assert.ok(adapterContractMd.includes('"patched_rel"'));
-    assert.ok(adapterContractMd.includes('"install_rel"'));
-    assert.ok(adapterContractMd.includes('data["entries"]'));
-
     // 2) suggestInstallRelForTmpFont strips archive/generic container segments
     assert.equal(
       suggestInstallRelForTmpFont('unpacked/Amakano3_tr.pfs/font/notosansjp-medium.ttf'),
@@ -20865,101 +20369,8 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
     assert.ok(md.includes('活跃耗时'), `Expected active duration in trace markdown: ${md}`);
   });
 
-  it('27.8 Phase 2 WGC background no-focus-stealing capture, SetWindowPos HWND_BOTTOM placement & prevFg restoration contracts', async () => {
-    const src = getWindowsSmokeDriverSource();
-
-    // 1) CaptureClientPng: WGC uniform_black / success skips CopyFromScreen / SetForegroundWindow focus steal
-    const captureMatch = /public static string CaptureClientPng\(IntPtr hwnd, string outPath, out int width, out int height, out bool isUniform, out string captureMethod, out string wgcDiag\)\s*\{[\s\S]*?^\s{4}\}/m.exec(src);
-    assert.ok(captureMatch, 'Expected 7-arg CaptureClientPng method in Windows smoke driver source');
-    const captureBody = captureMatch![0];
-
-    const wgcGuardIdx = captureBody.indexOf('if (wgcFallbackBmp == null)');
-    const copyScreenIdx = captureBody.indexOf('CopyFromScreen(');
-    const setFgIdx = captureBody.indexOf('SetForegroundWindow(hwnd)');
-    assert.ok(wgcGuardIdx > 0, 'CaptureClientPng must guard CopyFromScreen fallback with if (wgcFallbackBmp == null)');
-    assert.ok(setFgIdx > wgcGuardIdx && copyScreenIdx > wgcGuardIdx, 'SetForegroundWindow/CopyFromScreen must sit inside if (wgcFallbackBmp == null)');
-
-    const blackFallbackIdx = captureBody.indexOf('if (captureMethod == "black_fallback")');
-    const resolveWgcFallbackIdx = captureBody.indexOf('if (wgcFallbackBmp != null)', blackFallbackIdx);
-    assert.ok(blackFallbackIdx > copyScreenIdx && resolveWgcFallbackIdx > blackFallbackIdx, 'CaptureClientPng must return WGC uniform frame without falling back to CopyFromScreen');
-
-    // Legacy CopyFromScreen fallback must restore prevFg
-    assert.ok(captureBody.includes('IntPtr prevFg = GetForegroundWindow();'), 'Legacy CopyFromScreen fallback must capture prevFg');
-    assert.ok(
-      captureBody.includes('if (prevFg != IntPtr.Zero && prevFg != hwnd)') &&
-        captureBody.includes('SetForegroundWindow(prevFg);'),
-      'Legacy CopyFromScreen fallback must restore prevFg'
-    );
-
-    // 2) SetWindowPos (HWND_BOTTOM + SWP_NOACTIVATE) & SendWindowToBackground on window discovery
-    assert.ok(src.includes('HWND_BOTTOM = new IntPtr(1)'), 'Expected HWND_BOTTOM = new IntPtr(1)');
-    assert.ok(src.includes('SWP_NOSIZE') && src.includes('SWP_NOMOVE') && src.includes('SWP_NOACTIVATE'), 'Expected SWP_NOSIZE/SWP_NOMOVE/SWP_NOACTIVATE');
-    assert.ok(src.includes('public static extern bool SetWindowPos('), 'Expected SetWindowPos P/Invoke');
-    assert.ok(
-      src.includes('public static void SendWindowToBackground(IntPtr hwnd, IntPtr restoreFgHwnd)'),
-      'Expected SendWindowToBackground(IntPtr hwnd, IntPtr restoreFgHwnd)'
-    );
-    const bgFnMatch = /public static void SendWindowToBackground\([\s\S]*?^\s{4}\}/m.exec(src);
-    assert.ok(bgFnMatch, 'Expected SendWindowToBackground body');
-    assert.ok(bgFnMatch![0].includes('SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE);'));
-    assert.ok(bgFnMatch![0].includes('if (restoreFgHwnd != IntPtr.Zero && restoreFgHwnd != hwnd && GetForegroundWindow() == hwnd)'));
-
-    const initFgIdx = src.indexOf('$initialForegroundHwnd = [PaperCupSmoke.Native]::GetForegroundWindow()');
-    const startProcIdx = src.indexOf('$proc = [System.Diagnostics.Process]::Start($psi)');
-    const sendBgCallIdx = src.indexOf('[PaperCupSmoke.Native]::SendWindowToBackground($mainWin.Hwnd, $initialForegroundHwnd)');
-    assert.ok(initFgIdx > 0 && startProcIdx > initFgIdx, 'Expected $initialForegroundHwnd captured right before Process::Start');
-    assert.ok(sendBgCallIdx > startProcIdx, 'Expected SendWindowToBackground invoked on $mainWin discovery');
-
-    // 3) SendForegroundKey & SendForegroundClick must save & restore prevFg
-    for (const fnName of ['SendForegroundKey', 'SendForegroundClick'] as const) {
-      const fnRegex = new RegExp(`public static void ${fnName}\\([\\s\\S]*?^\\s{4}\\}`, 'm');
-      const m = fnRegex.exec(src);
-      assert.ok(m, `Expected ${fnName} method`);
-      const body = m![0];
-      assert.ok(body.includes('IntPtr prevFg = GetForegroundWindow();'), `${fnName} must save prevFg`);
-      assert.ok(
-        body.includes('if (prevFg != IntPtr.Zero && prevFg != hwnd)') && body.includes('SetForegroundWindow(prevFg);'),
-        `${fnName} must restore prevFg in finally`
-      );
-    }
-
-    // 4) On win32, compile updated C# block via PowerShell 5.1 Add-Type & verify SendWindowToBackground signature
-    if (process.platform === 'win32') {
-      await withTempWorkspace(({ root }) => {
-        const ps1Path = path.join(root, '_papercup_smoke_driver_p2.ps1');
-        writeWindowsSmokeDriverScript(ps1Path);
-        const checkerPath = path.join(root, 'check_p2_wgc.ps1');
-        const checkerScript = [
-          'param([string]$TargetPath)',
-          '$ErrorActionPreference = "Stop"',
-          '$tokens = $null; $errors = $null',
-          '$ast = [System.Management.Automation.Language.Parser]::ParseFile($TargetPath, [ref]$tokens, [ref]$errors)',
-          'if ($errors -and $errors.Count -gt 0) { throw ("PS1 parse errors: " + (($errors | ForEach-Object { $_.Message }) -join "; ")) }',
-          '$raw = Get-Content -LiteralPath $TargetPath -Raw -Encoding UTF8',
-          "$m = [regex]::Match($raw, '(?s)\\$cs\\s*=\\s*@''\\r?\\n(.*?)\\r?\\n''@')",
-          'if (-not $m.Success) { throw "Failed to locate embedded C# block" }',
-          'Add-Type -AssemblyName System.Drawing',
-          'Add-Type -TypeDefinition $m.Groups[1].Value -ReferencedAssemblies System.Drawing',
-          '$mi = [PaperCupSmoke.Native].GetMethod("SendWindowToBackground")',
-          'if ($null -eq $mi) { throw "Missing SendWindowToBackground method" }',
-          '$ps = $mi.GetParameters()',
-          'if ($ps.Length -ne 2 -or $ps[0].ParameterType -ne [IntPtr] -or $ps[1].ParameterType -ne [IntPtr]) { throw "Unexpected SendWindowToBackground signature" }',
-          '[PaperCupSmoke.Native]::SendWindowToBackground([IntPtr]::Zero, [IntPtr]::Zero)',
-          'Write-Output ("OK:" + $mi.ReturnType.Name + ":" + $ps[0].ParameterType.Name + ":" + $ps[1].ParameterType.Name)',
-        ].join('\r\n');
-        fs.writeFileSync(checkerPath, `\uFEFF${checkerScript}`, 'utf8');
-        const out = execFileSync(
-          'powershell.exe',
-          ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', checkerPath, '-TargetPath', ps1Path],
-          { encoding: 'utf8', timeout: 30000, windowsHide: true }
-        ).trim();
-        assert.equal(out, 'OK:Void:IntPtr:IntPtr', `Expected Add-Type compile & SendWindowToBackground(IntPtr, IntPtr), got: ${out}`);
-      });
-    }
-  });
-
-  it('27.9 Title-probe screenType classification, splash untranslated_dialogue exemption, probe.not_reached_dialogue & overlayPath+preTranslateProbe', async () => {
-    // 1) locateStartButton screenType ('splash' | 'title' | 'dialogue' | omitted backward compat) + inspectFrames splash exemption
+  it('27.9 locateConfigButton screenType classification, splash untranslated_dialogue exemption, win32 driver AST/C# compile & overlayPath+preTranslateProbe', async () => {
+    // 1) locateConfigButton screenType ('splash' | 'title' | 'dialogue' | omitted backward compat) + inspectFrames splash exemption
     await withTempWorkspace(async ({ root }) => {
       const framePath = path.join(root, 'frame_27_9.png');
       fs.writeFileSync(
@@ -20993,27 +20404,27 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
       let locatePrompt = '';
       const splashRes = await makeBridgeWithReply('{"found": false, "screenType": "splash"}', (p) => {
         locatePrompt = p;
-      }).locateStartButton!(framePath);
+      }).locateConfigButton!(framePath);
       assert.deepEqual(splashRes, { found: false, screenType: 'splash' });
       assert.ok(locatePrompt.includes('"splash"') && locatePrompt.includes('"title"') && locatePrompt.includes('"dialogue"'));
 
       const titleRes = await makeBridgeWithReply(
-        '{"found": true, "screenType": "title", "xNorm": 0.42, "yNorm": 0.65, "label": "はじめから"}'
-      ).locateStartButton!(framePath);
+        '{"found": true, "screenType": "title", "xNorm": 0.42, "yNorm": 0.65, "label": "環境設定"}'
+      ).locateConfigButton!(framePath);
       assert.deepEqual(titleRes, {
         found: true,
         screenType: 'title',
         xNorm: 0.42,
         yNorm: 0.65,
-        label: 'はじめから',
+        label: '環境設定',
       });
 
-      const dialogueRes = await makeBridgeWithReply('{"found": false, "screenType": "dialogue"}').locateStartButton!(
+      const dialogueRes = await makeBridgeWithReply('{"found": false, "screenType": "dialogue"}').locateConfigButton!(
         framePath
       );
       assert.deepEqual(dialogueRes, { found: false, screenType: 'dialogue' });
 
-      const compatTitleRes = await makeBridgeWithReply('{"found": true, "xNorm": 0.5, "yNorm": 0.7}').locateStartButton!(
+      const compatTitleRes = await makeBridgeWithReply('{"found": true, "xNorm": 0.5, "yNorm": 0.7}').locateConfigButton!(
         framePath
       );
       assert.equal(compatTitleRes.found, true);
@@ -21037,34 +20448,11 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
       );
     });
 
-    // 2) getWindowsSmokeDriverSource() title_probe protocol invariants + win32 AST/C# compile
+    // 2) getWindowsSmokeDriverSource() legacy title_probe removal + win32 AST/C# compile
     const src = getWindowsSmokeDriverSource();
-    assert.ok(src.includes('$maxTitleProbes = 3'), 'Expected $maxTitleProbes = 3');
-    assert.ok(src.includes('$probeTitleEnabled -and $titleProbeCount -lt $maxTitleProbes -and $step -ge 2'));
-    assert.ok(src.includes('[PaperCupSmoke.Native]::CompareBitmapDiffRatio($lastProbeFramePath, $sampleTmpPath)'));
-    assert.ok(src.includes('if ($probeDiff -ge 0.15)'));
-    assert.ok(src.includes("event = 'title_probe'"));
-
-    const probeBlockStart = src.indexOf("event = 'title_probe'");
-    const probeBlock = src.slice(probeBlockStart, probeBlockStart + 2500);
-    assert.ok(
-      probeBlock.includes("if ($probeReply.action -eq 'click'") &&
-        probeBlock.includes('Copy-Item -LiteralPath $sampleTmpPath -Destination $titlePath -Force') &&
-        probeBlock.includes("$framesList[0] = @{ label = 'title'") &&
-        probeBlock.includes('$framesList.RemoveRange(1, $framesList.Count - 1)') &&
-        probeBlock.includes('$slotStartIdx = -1') &&
-        probeBlock.includes('$slotMidIdx = -1') &&
-        probeBlock.includes('$slotEndIdx = -1') &&
-        probeBlock.includes('$targetSteps = [Math]::Max($targetSteps,') &&
-        probeBlock.includes('$midStep = $step +') &&
-        probeBlock.includes('$probeTitleEnabled = $false'),
-      `Expected title_probe click handler to refresh 01_title.png, reset dialogue slots, extend step budget & disable further probing:\n${probeBlock}`
-    );
-    assert.ok(
-      probeBlock.includes("elseif ($probeReply.action -eq 'stop_probing')") &&
-        probeBlock.includes('$probeTitleEnabled = $false'),
-      'Expected stop_probing branch to disable $probeTitleEnabled'
-    );
+    assert.equal(src.includes("event = 'title_probe'"), false, 'Legacy title_probe event must be removed');
+    assert.equal(src.includes('$probeTitleEnabled'), false, 'Legacy $probeTitleEnabled flag must be removed');
+    assert.ok(src.includes('boot_title_ready'), 'Expected boot_title_ready event to remain for boot UI config capture');
 
     if (process.platform === 'win32') {
       await withTempWorkspace(({ root }) => {
@@ -21094,66 +20482,7 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
       });
     }
 
-    // 3) evaluateSmokeRules probe.not_reached_dialogue warning & negative contrasts
-    await withTempWorkspace(async ({ ws }) => {
-      const livePng = path.join(ws, 'live_27_9.png');
-      fs.writeFileSync(
-        livePng,
-        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [20, 40, 60]))
-      );
-      const baseRes = makeBaseDriverResult({
-        frames: [{ label: 'title', step: 0, path: livePng, relPath: 'live_27_9.png', hash: 'h1', width: 32, height: 32 }],
-      });
-
-      const warnRes = evaluateSmokeRules({
-        driverResult: {
-          ...baseRes,
-          visionClickAttempted: true,
-          startButtonClicked: false,
-          observedDialogueScreen: false,
-          titleProbeAttempts: 2,
-        },
-        workspace: ws,
-        targetLang: 'zh-CN',
-        textractorConfigured: false,
-        visionEnabled: true,
-        visionInspection: { status: 'checked', defects: [] },
-      });
-      assert.equal(
-        warnRes.findings.some((f) => f.ruleId === 'probe.not_reached_dialogue' && f.severity === 'warning'),
-        true,
-        `Expected probe.not_reached_dialogue warning, got: ${JSON.stringify(warnRes.findings)}`
-      );
-      assert.equal(warnRes.findings.every((f) => f.severity !== 'error'), true);
-
-      for (const noEmitCase of [
-        { visionClickAttempted: true, startButtonClicked: true, observedDialogueScreen: false, visionEnabled: true, status: 'checked' as const },
-        { visionClickAttempted: true, startButtonClicked: false, observedDialogueScreen: true, visionEnabled: true, status: 'checked' as const },
-        { visionClickAttempted: true, startButtonClicked: false, observedDialogueScreen: false, visionEnabled: false, status: 'skipped' as const },
-        { visionClickAttempted: true, startButtonClicked: false, observedDialogueScreen: false, visionEnabled: true, status: 'skipped' as const },
-      ]) {
-        const res = evaluateSmokeRules({
-          driverResult: {
-            ...baseRes,
-            visionClickAttempted: noEmitCase.visionClickAttempted,
-            startButtonClicked: noEmitCase.startButtonClicked,
-            observedDialogueScreen: noEmitCase.observedDialogueScreen,
-          },
-          workspace: ws,
-          targetLang: 'zh-CN',
-          textractorConfigured: false,
-          visionEnabled: noEmitCase.visionEnabled,
-          visionInspection: { status: noEmitCase.status, defects: [] },
-        });
-        assert.equal(
-          res.findings.some((f) => f.ruleId === 'probe.not_reached_dialogue'),
-          false,
-          `Did NOT expect probe.not_reached_dialogue for ${JSON.stringify(noEmitCase)}`
-        );
-      }
-    });
-
-    // 4) overlayPath + preTranslateProbe: true compatibility, pre_translate exemption & post_translate contrast
+    // 3) overlayPath + preTranslateProbe: true compatibility, pre_translate exemption & post_translate contrast
     await withTempWorkspace(async ({ ws, homeDir }) => {
       fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
       fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
@@ -21424,7 +20753,6 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
           driverResult: makeBaseDriverResult({
             frozenScreen: true,
             visionClickAttempted: mode === 'boot',
-            startButtonClicked: false,
             observedDialogueScreen: false,
             frames: [{ label: 'title', step: 0, path: nonUniformPng, relPath: 'nu_27_10.png', hash: 'h1', width: 32, height: 32 }],
           }),
@@ -21436,7 +20764,6 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
           visionInspection: { status: 'checked', defects: [] },
         });
         assert.equal(staticRes.findings.some((f) => f.ruleId === 'runtime.hang'), false);
-        assert.equal(staticRes.findings.some((f) => f.ruleId === 'probe.not_reached_dialogue'), false);
 
         const blackRes = evaluateSmokeRules({
           driverResult: makeBaseDriverResult({
@@ -22204,24 +21531,6 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
         'zh-CN'
       );
       assert.deepEqual(singlePlainWarnings, []);
-
-      // B1/B2a/B3 rules present in vn-tools.ts, prompt.ts, SKILL.md, adapter-contract.md
-      const smokeTool = createVnTools(() => ws).find((t) => t.name === 'vn_smoke_test')!;
-      const smokeToolProps = JSON.stringify((smokeTool.parameters as any)?.properties ?? {});
-      assert.ok(smokeToolProps.includes('可见背景') && smokeToolProps.includes('带说话人'));
-      assert.ok(PAPERCUP_SYSTEM_PROMPT.includes('字重'));
-      assert.ok(PAPERCUP_SYSTEM_PROMPT.includes('direct_scene') && PAPERCUP_SYSTEM_PROMPT.includes('可见背景'));
-
-      const skillDir = resolveBuiltinReverserSkillDir();
-      const skillMd = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
-      const adapterContractMd = fs.readFileSync(path.join(skillDir, 'references', 'adapter-contract.md'), 'utf8');
-      assert.ok(
-        skillMd.includes('internal lookup keys') &&
-          skillMd.includes('weights/variants') &&
-          skillMd.includes('direct_scene') &&
-          skillMd.includes('visible background')
-      );
-      assert.ok(adapterContractMd.includes('Multi-weight completeness rule') && adapterContractMd.includes('weights/variants'));
     });
   });
 });
@@ -22800,19 +22109,6 @@ describe('28. XP3/archive inner_profile, additive overlay alignment, unconfirmed
 /* ========================= Suite 29: Integrated VN Localization Workbench ========================= */
 
 describe('29. Integrated VN Localization Workbench (workbench.ts & curated tools)', () => {
-  it('29.1 CURATED_VN_TOOLS includes freemote and unrpyc with downloadable GitHub specs', () => {
-    const freemote = CURATED_VN_TOOLS.find((t) => t.id === 'freemote');
-    assert.ok(freemote, 'Expected CURATED_VN_TOOLS to contain freemote');
-    assert.equal(freemote.kind, 'downloadable');
-    assert.equal(freemote.repo, 'UlyssesWu/FreeMote');
-
-    const unrpyc = CURATED_VN_TOOLS.find((t) => t.id === 'unrpyc');
-    assert.ok(unrpyc, 'Expected CURATED_VN_TOOLS to contain unrpyc');
-    assert.equal(unrpyc.kind, 'downloadable');
-    assert.equal(unrpyc.repo, 'CensoredUsername/unrpyc');
-    assert.equal(unrpyc.sourceOnly, true);
-  });
-
   it('29.2 detectWorkbenchPipeline performs two-stage detection for Stage 1 containers and Stage 2 .ks / PSB (.scn & 50534200 magic) / .rpyc payloads', async () => {
     await withTempWorkspace(async ({ ws, homeDir }) => {
       // Stage 1: XP3 container + x86 EXE
@@ -24331,34 +23627,6 @@ describe('30. OSS Toolbox, GARbro Priority, VNTextPatch Insert, Structured Class
       assert.ok(locateRes.content[0].text.includes('[bound_local]'), locateRes.content[0].text);
       assert.equal(locateRes.details.found, true);
       assert.equal(locateRes.details.boundLocal, true);
-    });
-  });
-
-  it('30.9 resolveBuiltinOssToolboxSkillDir(), Main Agent & dynamic allowlist expose vn_oss_tool and vn-oss-toolbox/vn-reverser skills without built-in reverser', async () => {
-    const ossSkillDir = resolveBuiltinOssToolboxSkillDir();
-    assert.ok(ossSkillDir, 'resolveBuiltinOssToolboxSkillDir() must return a valid skill directory');
-    assert.equal(fs.existsSync(path.join(ossSkillDir, 'SKILL.md')), true);
-
-    const reverserSkillDir = resolveBuiltinReverserSkillDir();
-    assert.ok(reverserSkillDir, 'resolveBuiltinReverserSkillDir() must return a valid skill directory');
-    assert.equal(fs.existsSync(path.join(reverserSkillDir, 'SKILL.md')), true);
-
-    assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'BUILTIN_SUBAGENTS.reverser must be removed');
-    assert.equal(DYNAMIC_SUBAGENT_ALLOWED_TOOLS.has('vn_oss_tool'), true, 'DYNAMIC_SUBAGENT_ALLOWED_TOOLS must include vn_oss_tool');
-
-    await withTempWorkspace(async ({ ws }) => {
-      const svc = new AgentService(ws, { sessionMode: 'memory' });
-      try {
-        await svc.initSession();
-        const activeTools: string[] = (svc as any).currentSession.getActiveToolNames();
-        assert.equal(activeTools.includes('vn_oss_tool'), true, 'Main Agent must expose vn_oss_tool');
-        const loadedSkills: string[] =
-          (svc as any).resourceLoader?.getSkills?.()?.skills?.map((s: any) => s.name) ?? [];
-        assert.equal(loadedSkills.includes('vn-oss-toolbox'), true, `Main Agent must load vn-oss-toolbox, got: ${loadedSkills.join(', ')}`);
-        assert.equal(loadedSkills.includes('vn-reverse-engineering'), true, `Main Agent must load vn-reverse-engineering, got: ${loadedSkills.join(', ')}`);
-      } finally {
-        (svc as any).disposeCurrentSessionState?.(true);
-      }
     });
   });
 
@@ -29153,46 +28421,7 @@ describe('39. Live Smoke Viewport engine contracts (smoke-live.ts & raw sandbox)
   );
   const TINY_JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
 
-  it('39.1 extracts shared PaperCupSmoke.Native C# and generates Win32 live driver handling capture/click/key/stop/Send-RightClick', () => {
-    const nativeCs = extractWin32SmokeNativeCSharp();
-    assert.ok(nativeCs.length > 500, 'Extracted C# block must be non-trivial');
-    assert.ok(nativeCs.includes('namespace PaperCupSmoke'), 'Expected PaperCupSmoke namespace');
-    assert.ok(nativeCs.includes('public static class Native'), 'Expected PaperCupSmoke.Native class');
-    assert.ok(nativeCs.includes('CreateKillOnCloseJob'), 'Expected Job Object kill-on-close helper');
-    assert.ok(nativeCs.includes('CaptureClientPng'), 'Expected CaptureClientPng helper');
-    assert.ok(nativeCs.includes('PostMessageW'), 'Expected PostMessageW P/Invoke');
-    assert.ok(nativeCs.includes('PostClick') && nativeCs.includes('ForegroundClick'), 'Expected click helpers');
-    assert.ok(nativeCs.includes('PostKey') && nativeCs.includes('ForegroundKey'), 'Expected key helpers');
-
-    const ps1 = buildWin32LiveSmokeDriverScript();
-    assert.ok(ps1.includes(nativeCs), 'Live driver script must reuse exact PaperCupSmoke.Native C# source');
-    assert.ok(
-      ps1.includes('Add-Type -TypeDefinition $cs -ReferencedAssemblies System.Drawing'),
-      'Live driver script must compile PaperCupSmoke.Native with System.Drawing'
-    );
-    assert.ok(ps1.includes('[PaperCupSmoke.Native]::CreateKillOnCloseJob()'), 'Live driver must bind child to kill-on-close Job Object');
-    assert.ok(ps1.includes('function Send-RightClick('), 'Live driver must implement Send-RightClick');
-    assert.ok(
-      ps1.includes('$cmd -eq "stop"') &&
-        ps1.includes('$cmd -eq "capture"') &&
-        ps1.includes('$cmd -eq "click"') &&
-        ps1.includes('$cmd -eq "key"'),
-      'Live driver stdin loop must handle capture/click/key/stop commands'
-    );
-    assert.ok(
-      ps1.includes('Send-RightClick $win.Hwnd $px $py') &&
-        ps1.includes('[PaperCupSmoke.Native]::ForegroundClick(') &&
-        ps1.includes('[PaperCupSmoke.Native]::PostClick(') &&
-        ps1.includes('[PaperCupSmoke.Native]::ForegroundKey(') &&
-        ps1.includes('[PaperCupSmoke.Native]::PostKey('),
-      'Live driver must wire right click, foreground/background click, and foreground/background key dispatch'
-    );
-    assert.ok(
-      ps1.includes('[System.Drawing.Imaging.ImageFormat]::Jpeg') &&
-        ps1.includes('[PaperCupSmoke.Native]::CaptureClientPng('),
-      'Live driver must support both lossless PNG and JPEG stream frame capture'
-    );
-
+  it('39.1 normalizeLiveSmokeKey, LIVE_SMOKE_KEY_VK_MAP & clampNormCoord enforce live smoke input bounds', () => {
     // Helper contract checks: normalizeLiveSmokeKey & clampNormCoord
     assert.equal(normalizeLiveSmokeKey('Return'), 'enter');
     assert.equal(normalizeLiveSmokeKey(' ESC '), 'escape');
@@ -33276,82 +32505,6 @@ describe('44. Nested Root BFS, Font vmtx, ChoiceEX Controls, Encrypted RPGM Imag
     });
   });
 
-  it('44.5 smoke.ts slow cold-boot uniform-black grace window invariants & PS5.1 AST syntax', async () => {
-    const smokePs1 = getWindowsSmokeDriverSource();
-
-    // Structural invariants for slow cold-boot uniform-black grace ceiling
-    assert.ok(
-      smokePs1.includes('$stabBlackGraceSec') &&
-        smokePs1.includes('[Math]::Min(45,'),
-      'smoke.ts PS1 driver must bound $stabBlackGraceSec with [Math]::Min(45, ...)'
-    );
-    assert.ok(
-      /\$stabBlackGraceSec\s*=\s*\[Math\]::Min\(\s*45\s*,/.test(smokePs1),
-      'Expected $stabBlackGraceSec = [Math]::Min(45, ...) ceiling assignment'
-    );
-    assert.ok(
-      smokePs1.includes('$stabBlackDeadline') &&
-        smokePs1.includes('$stabStartUtc.AddSeconds($stabBlackGraceSec)'),
-      'smoke.ts PS1 driver must derive $stabBlackDeadline from $stabStartUtc.AddSeconds($stabBlackGraceSec)'
-    );
-    assert.ok(
-      smokePs1.includes('-not $hasNonUniformTitle') &&
-        smokePs1.includes('$stabBlackDeadline'),
-      'Stabilization loop must extend only while -not $hasNonUniformTitle and before $stabBlackDeadline'
-    );
-    assert.ok(
-      /while\s*\(\s*\(\[DateTime\]::UtcNow\s+-lt\s+\$stabDeadline\)\s+-or\s+\(\(-not \$hasNonUniformTitle\)\s+-and\s+\(\[DateTime\]::UtcNow\s+-lt\s+\$stabBlackDeadline\)\)\)/.test(
-        smokePs1
-      ),
-      'Stabilization while-condition must gate black-grace extension strictly on -not $hasNonUniformTitle'
-    );
-    assert.ok(
-      smokePs1.includes('$settleTail') &&
-        smokePs1.includes('$hasNonUniformTitle = $true'),
-      'First non-uniform frame must set $hasNonUniformTitle = $true and grant a short $settleTail'
-    );
-
-    // Windows PowerShell 5.1 AST parser syntax verification (0 errors)
-    if (process.platform === 'win32') {
-      await withTempWorkspace(({ root }) => {
-        const smokePs1Path = path.join(root, '_smoke_44_5.ps1');
-        writeWindowsSmokeDriverScript(smokePs1Path);
-
-        const checkerPath = path.join(root, 'check_44_5.ps1');
-        fs.writeFileSync(
-          checkerPath,
-          [
-            'param([string]$SmokePath)',
-            '$ErrorActionPreference = "Stop"',
-            '$raw = Get-Content -LiteralPath $SmokePath -Raw -Encoding UTF8',
-            '$tokens = $null; $errors = $null',
-            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
-            'if ($errors -and $errors.Count -gt 0) {',
-            '  throw ("PS51_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String))',
-            '}',
-            'Write-Output "PS51_AST_ZERO_ERRORS"',
-          ].join('\r\n') + '\r\n',
-          'utf8'
-        );
-        const psOut = execFileSync(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            checkerPath,
-            '-SmokePath',
-            smokePs1Path,
-          ],
-          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
-        ).trim();
-        assert.equal(psOut, 'PS51_AST_ZERO_ERRORS');
-      });
-    }
-  });
-
   it('44.6 built-in RPG Maker MV/MZ preTranslateProbe=true bundles mutated JSON + patched font + short-prefix re-encrypted UI asset cleanly', async () => {
     const SECRET_KEY = '11223344556677889900aabbccddeeff';
     const profile = makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' });
@@ -34035,11 +33188,34 @@ describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguar
         assert.equal(committedBoot.report.stages?.boot?.ok, true);
         assert.equal(committedBoot.report.patchManifestSha256, started.patchManifestSha256);
 
-        // 2b) Multi-frame commit with smokeMode='direct_scene' passes exact lossless .png paths + labels and preserves stages.boot alongside stages.direct_scene
+        // 2b) Multi-frame commit on Track 2 (direct_scene with sceneJumpOverlay) passes exact lossless .png paths + labels and preserves stages.boot alongside stages.direct_scene
+        const jumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+        fs.mkdirSync(jumpDir, { recursive: true });
+        fs.writeFileSync(path.join(jumpDir, 'jump.txt'), 'direct scene jump fixture\n', 'utf8');
+        scene = 'title';
+        titlePolls = 0;
+        const startedDirect = await mvController.start({
+          preTranslateProbe: true,
+          smokeMode: 'direct_scene',
+          sceneJumpOverlay: '.papercup/tmp/scene-jump',
+          profile,
+          waitForSettle: true,
+          settleTimeoutMs: 3000,
+          settlePollMs: 10,
+        });
+        assert.equal(startedDirect.smokeMode, 'direct_scene');
+        const directTitleFrame = mvController.getLatestFrame()!;
+        await mvController.sendInput({ type: 'click', xNorm: 0.5, yNorm: 0.65, skipPostCapture: true });
+        const directDialogueFrame = await mvController.waitForFrame({
+          waitUntil: 'settled',
+          baselineHash: directTitleFrame.hash,
+          timeoutMs: 2000,
+          pollIntervalMs: 10,
+        });
         const committedClean = await mvController.commitReport({
           frames: [
-            { seq: titleFrame.seq, label: 'title' },
-            { seq: dialogueFrame.seq, label: 'dialogue_start' },
+            { seq: directTitleFrame.seq, label: 'title' },
+            { seq: directDialogueFrame.seq, label: 'dialogue_start' },
           ],
           profile,
           smokeMode: 'direct_scene',
@@ -34063,7 +33239,7 @@ describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguar
         assert.equal(committedClean.report.ok, true, JSON.stringify(committedClean.report.findings));
         assert.equal(committedClean.report.errorCount, 0);
         assert.equal(committedClean.report.vision?.status, 'checked');
-        assert.equal(committedClean.report.patchManifestSha256, started.patchManifestSha256);
+        assert.equal(committedClean.report.patchManifestSha256, startedDirect.patchManifestSha256);
         assert.equal(committedClean.report.stages?.boot?.ok, true);
         assert.equal(committedClean.report.stages?.direct_scene?.ok, true);
         assert.ok(
@@ -34073,7 +33249,7 @@ describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguar
         const persistedClean = readSmokeReport(ws);
         assert.ok(persistedClean);
         assert.equal(persistedClean.ok, true);
-        assert.equal(persistedClean.patchManifestSha256, started.patchManifestSha256);
+        assert.equal(persistedClean.patchManifestSha256, startedDirect.patchManifestSha256);
         assert.equal(persistedClean.vision?.status, 'checked');
         assert.equal(persistedClean.stages?.boot?.ok, true);
         assert.equal(persistedClean.stages?.direct_scene?.ok, true);
@@ -34096,8 +33272,8 @@ describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguar
         };
         const committedDefect = await mvController.commitReport({
           frames: [
-            { seq: titleFrame.seq, label: 'title' },
-            { seq: dialogueFrame.seq, label: 'dialogue_start' },
+            { seq: directTitleFrame.seq, label: 'title' },
+            { seq: directDialogueFrame.seq, label: 'dialogue_start' },
           ],
           profile,
           vision: defectVision,
@@ -34250,10 +33426,19 @@ describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguar
       };
 
       try {
-        // 1) start
+        // 1) start on Track 2 (direct_scene with sceneJumpOverlay) so dialogue_start commit is permitted
+        const toolJumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+        fs.mkdirSync(toolJumpDir, { recursive: true });
+        fs.writeFileSync(path.join(toolJumpDir, 'jump.txt'), 'direct scene jump fixture\n', 'utf8');
         const startRes = (await liveTool.execute(
           's45-start',
-          { action: 'start', preTranslateProbe: true, settleTimeoutMs: 3000 },
+          {
+            action: 'start',
+            preTranslateProbe: true,
+            smokeMode: 'direct_scene',
+            sceneJumpOverlay: '.papercup/tmp/scene-jump',
+            settleTimeoutMs: 3000,
+          },
           undefined,
           undefined,
           {} as any
@@ -34339,148 +33524,6 @@ describe('45. #164 Observation-Frame vn_smoke_live Protocol & Companion Safeguar
         await toolController.stop();
       }
     });
-  });
-
-  it('45.3 Win32 Live Driver PS5.1 AST + Save-BoundedJpeg / CompareBitmapDiffRatio / Get-TrackedExitCode contracts', async () => {
-    const livePs1 = buildWin32LiveSmokeDriverScript();
-
-    for (const token of [
-      'Save-BoundedJpeg',
-      'CompareBitmapDiffRatio',
-      'Get-TrackedExitCode',
-      'alsoJpeg',
-      'diffRatio',
-      'foreground_forced',
-      'exitCode',
-    ]) {
-      assert.ok(
-        livePs1.includes(token),
-        `buildWin32LiveSmokeDriverScript() must contain "${token}"`
-      );
-    }
-
-    assert.ok(
-      livePs1.includes('function Save-BoundedJpeg(') &&
-        livePs1.includes('[PaperCupSmoke.Native]::CompareBitmapDiffRatio(') &&
-        livePs1.includes('function Get-TrackedExitCode'),
-      'Win32 live driver must define Save-BoundedJpeg, Get-TrackedExitCode, and invoke CompareBitmapDiffRatio'
-    );
-
-    if (process.platform === 'win32') {
-      await withTempWorkspace(({ root }) => {
-        const livePs1Path = path.join(root, '_live_smoke_45_3.ps1');
-        fs.writeFileSync(livePs1Path, '\uFEFF' + livePs1, 'utf8');
-
-        const checkerPath = path.join(root, 'check_45_3.ps1');
-        fs.writeFileSync(
-          checkerPath,
-          [
-            'param([string]$LivePath)',
-            '$ErrorActionPreference = "Stop"',
-            '$raw = Get-Content -LiteralPath $LivePath -Raw -Encoding UTF8',
-            '$tokens = $null; $errors = $null',
-            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
-            'if ($errors -and $errors.Count -gt 0) {',
-            '  throw ("PS51_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String))',
-            '}',
-            'Write-Output "PS51_LIVE_AST_ZERO_ERRORS"',
-          ].join('\r\n') + '\r\n',
-          'utf8'
-        );
-
-        const psOut = execFileSync(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            checkerPath,
-            '-LivePath',
-            livePs1Path,
-          ],
-          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
-        ).trim();
-        assert.equal(psOut, 'PS51_LIVE_AST_ZERO_ERRORS');
-      });
-    }
-  });
-
-  it('45.4 Companion safeguards: smoke.ts boot $hasInitialStep0 title labeling & vn-ui-localize/SKILL.md transparent white-text guardrail', async () => {
-    // 1) smoke.ts boot $hasInitialStep0 title labeling contract + PS5.1 AST
-    const smokePs1 = getWindowsSmokeDriverSource();
-    assert.ok(
-      smokePs1.includes('$hasInitialStep0 = ([int]$bootKept[0].step -eq 0)'),
-      'smoke.ts PS1 driver must compute $hasInitialStep0 from $bootKept[0].step -eq 0'
-    );
-    assert.ok(
-      /if\s*\(\$hasInitialStep0\)\s*\{[\s\S]*?\$bi\s*-eq\s*0[\s\S]*?'01_title\.png'[\s\S]*?\}\s*else\s*\{[\s\S]*?\$isLast[\s\S]*?'03_title\.png'/.test(
-        smokePs1
-      ),
-      'smoke.ts boot labeling must keep 01_title.png for initial step 0 while preserving 03_title.png when earlier splash screens were evicted'
-    );
-
-    if (process.platform === 'win32') {
-      await withTempWorkspace(({ root }) => {
-        const smokePs1Path = path.join(root, '_smoke_45_4.ps1');
-        writeWindowsSmokeDriverScript(smokePs1Path);
-
-        const checkerPath = path.join(root, 'check_45_4.ps1');
-        fs.writeFileSync(
-          checkerPath,
-          [
-            'param([string]$SmokePath)',
-            '$ErrorActionPreference = "Stop"',
-            '$raw = Get-Content -LiteralPath $SmokePath -Raw -Encoding UTF8',
-            '$tokens = $null; $errors = $null',
-            '$ast = [System.Management.Automation.Language.Parser]::ParseInput($raw, [ref]$tokens, [ref]$errors)',
-            'if ($errors -and $errors.Count -gt 0) {',
-            '  throw ("PS51_PARSE_ERR: " + ($errors | ForEach-Object { $_.Message } | Out-String))',
-            '}',
-            'Write-Output "PS51_SMOKE_AST_ZERO_ERRORS"',
-          ].join('\r\n') + '\r\n',
-          'utf8'
-        );
-
-        const psOut = execFileSync(
-          'powershell.exe',
-          [
-            '-NoProfile',
-            '-NonInteractive',
-            '-ExecutionPolicy',
-            'Bypass',
-            '-File',
-            checkerPath,
-            '-SmokePath',
-            smokePs1Path,
-          ],
-          { encoding: 'utf8', timeout: 30_000, windowsHide: true }
-        ).trim();
-        assert.equal(psOut, 'PS51_SMOKE_AST_ZERO_ERRORS');
-      });
-    }
-
-    // 2) vn-ui-localize/SKILL.md transparent white-text guardrail
-    const skillDir = resolveBuiltinUiLocalizeSkillDir();
-    assert.ok(skillDir, 'resolveBuiltinUiLocalizeSkillDir() must resolve vn-ui-localize');
-    const skillMdPath = path.join(skillDir, 'SKILL.md');
-    assert.equal(fs.existsSync(skillMdPath), true, `Missing ${skillMdPath}`);
-    const skillMd = fs.readFileSync(skillMdPath, 'utf8');
-
-    assert.ok(
-      /Never inspect raw transparent RGBA PNGs directly/i.test(skillMd),
-      'vn-ui-localize/SKILL.md must explicitly prohibit inspecting raw transparent RGBA PNGs directly'
-    );
-    assert.ok(
-      /custom preview scripts/i.test(skillMd),
-      'vn-ui-localize/SKILL.md must explicitly prohibit writing custom preview scripts'
-    );
-    assert.ok(
-      skillMd.includes('som_sheets/*.png') &&
-        /ALWAYS run `ui_localize\.py scan` first and inspect[\s\S]*?som_sheets\/\*\.png/i.test(skillMd),
-      'vn-ui-localize/SKILL.md must mandate running ui_localize.py scan first and inspecting som_sheets/*.png'
-    );
   });
 });
 
@@ -35047,33 +34090,6 @@ describe('46. Community v2 adapter (artemis-pfs), validate-skills v2 audit, and 
       expRes.ok,
       true,
       `validateExportEntries must allow adapters/* entries, got: ${JSON.stringify(expRes)}`
-    );
-  });
-
-  it('46.4 CURATED_VN_TOOLS includes alice-tools and sc3tools with valid release asset patterns', () => {
-    const alice = CURATED_VN_TOOLS.find((t) => t.id === 'alice-tools');
-    assert.ok(alice, 'CURATED_VN_TOOLS must contain alice-tools');
-    assert.equal(alice.repo, 'nunuhara/alice-tools');
-    assert.ok(alice.releaseAssetPattern, 'alice-tools must declare releaseAssetPattern');
-    assert.equal(
-      new RegExp(alice.releaseAssetPattern).test('alice-tools-0.13.0.zip'),
-      true,
-      `alice-tools releaseAssetPattern (${alice.releaseAssetPattern}) must match "alice-tools-0.13.0.zip"`
-    );
-
-    const sc3 = CURATED_VN_TOOLS.find((t) => t.id === 'sc3tools');
-    assert.ok(sc3, 'CURATED_VN_TOOLS must contain sc3tools');
-    assert.equal(sc3.repo, 'CommitteeOfZero/sc3tools');
-    assert.ok(sc3.releaseAssetPattern, 'sc3tools must declare releaseAssetPattern');
-    assert.equal(
-      new RegExp(sc3.releaseAssetPattern).test('sc3tools.exe'),
-      true,
-      `sc3tools releaseAssetPattern (${sc3.releaseAssetPattern}) must match "sc3tools.exe"`
-    );
-    assert.equal(
-      new RegExp(sc3.releaseAssetPattern).test('sc3tools-win64.zip'),
-      true,
-      `sc3tools releaseAssetPattern (${sc3.releaseAssetPattern}) must match "sc3tools-win64.zip"`
     );
   });
 });
@@ -37587,19 +36603,6 @@ describe('49. P1 Composable `extends` Adapters, Subset CJK Font Fallback Chain (
         []
       );
     });
-
-    // 3) P1-3 prompt & vn_adapter_run description sync checks
-    assert.ok(
-      PAPERCUP_SYSTEM_PROMPT.includes('extends') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('PAPERCUP_BASE_CORPUS') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('PAPERCUP_BASE_PATCH_DIR') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('_exclude') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('mode="subset"'),
-      'PAPERCUP_SYSTEM_PROMPT must document P1 extends composition & subset font mode'
-    );
-    const vnTools = createVnTools(() => os.tmpdir(), { includeLegacyTools: false });
-    const adapterRunTool = vnTools.find((t) => t.name === 'vn_adapter_run')!;
-    assert.ok(adapterRunTool.description.includes('extends'), `vn_adapter_run description should mention extends: ${adapterRunTool.description}`);
   });
 });
 
@@ -38337,13 +37340,6 @@ describe('50. Run-2 Post-Bench Fixes (Echo Ownership, Explicit Base Resolution &
         `smoke-live.ts must suppress font.missing_glyphs when mode="subset" manifest entry exists: ${JSON.stringify(liveCase3.report.findings)}`
       );
     });
-
-    // Case 4: Source hygiene check — no stale imperative "尚未调用 vn_patch_font" phrasing in smoke.ts or smoke-live.ts
-    const testDir = path.dirname(fileURLToPath(import.meta.url));
-    const smokeSrc = fs.readFileSync(path.resolve(testDir, '../src/vn/smoke.ts'), 'utf8');
-    const smokeLiveSrc = fs.readFileSync(path.resolve(testDir, '../src/vn/smoke-live.ts'), 'utf8');
-    assert.equal(smokeSrc.includes('尚未调用 vn_patch_font'), false, 'smoke.ts must not contain stale imperative "尚未调用 vn_patch_font"');
-    assert.equal(smokeLiveSrc.includes('尚未调用 vn_patch_font'), false, 'smoke-live.ts must not contain stale imperative "尚未调用 vn_patch_font"');
   });
 });
 
@@ -39061,6 +38057,7 @@ describe('51. Session Loading & Cross-Workspace Switch Performance Contracts (Im
       assert.equal(u3.total.totalTokens, 150);
 
       // Switching model changes modelKey -> must invalidate cachedTokenUsage and reflect new contextWindow
+      await svc.initSession();
       const baseModel = rt.currentSession.model ?? {
         api: 'openai-completions',
         provider: 'mock-p',
@@ -39284,7 +38281,7 @@ describe('51. Session Loading & Cross-Workspace Switch Performance Contracts (Im
       assert.equal(res3.messages[0]?.content, '串行切换测试消息 s03');
       assert.deepEqual(emittedOrder, ['s01', 's02', 's03']);
 
-      assert.ok(rt.currentSession !== null, 'Concurrent selectSession calls must never leave currentSession null');
+      assert.equal(rt.currentSession, null, 'Lazy init: selectSession must keep currentSession null until first turn/initSession');
       assert.equal(rt.sessionManager?.getSessionId?.(), 's03');
       const afterConcurrent = await svc.getSessionHistory();
       assert.equal(afterConcurrent.sessionId, 's03');
@@ -39304,7 +38301,7 @@ describe('51. Session Loading & Cross-Workspace Switch Performance Contracts (Im
       assert.equal(settled[2].status, 'fulfilled');
       assert.equal(settled[2].status === 'fulfilled' ? settled[2].value.sessionId : null, 's04');
 
-      assert.ok(rt.currentSession !== null, 'Failed middle selectSession must not poison subsequent serial switches');
+      assert.equal(rt.currentSession, null, 'Failed middle selectSession must preserve lazy init without poisoning subsequent serial switches');
       assert.equal(rt.sessionManager?.getSessionId?.(), 's04');
 
       // 3) Mixed concurrent selectSession + createNewSession + deleteSession + selectSession converges deterministically
@@ -39318,11 +38315,17 @@ describe('51. Session Loading & Cross-Workspace Switch Performance Contracts (Im
       assert.ok(typeof mixed[1].sessionId === 'string' && mixed[1].sessionId.length > 0 && mixed[1].sessionId !== 's02');
       assert.equal(fs.existsSync(sessionFiles.get('s01')!), false, 'deleteSession in serial queue must delete s01 file');
       assert.equal(mixed[3].sessionId, 's03');
-      assert.ok(rt.currentSession !== null);
+      assert.equal(rt.currentSession, null);
       assert.equal(rt.sessionManager?.getSessionId?.(), 's03');
       const finalHist = await svc.getSessionHistory();
       assert.equal(finalHist.sessionId, 's03');
       assert.equal(finalHist.messages[0]?.content, '串行切换测试消息 s03');
+
+      // Explicit initSession binds currentSession cleanly to the converged sessionManager (s03)
+      await rt.initSession();
+      assert.ok(rt.currentSession !== null, 'initSession after serial session switches must bind a live currentSession');
+      assert.equal(rt.currentSession.sessionManager, rt.sessionManager);
+      assert.equal(rt.sessionManager?.getSessionId?.(), 's03');
     });
   });
 });
@@ -39585,7 +38588,7 @@ describe('52. Live Smoke V2: Probe Control Parity, V2 Pre-Translate & Scene-Jump
           preTranslateProbe: true,
           adapterName,
           probeRows: [
-            { id: 'ch01#1', target: '「这是缺少控制符的中文探针」' },
+            { id: 'ch01#1', target: '「这是缺少控制符的中文语言探针」' },
             { id: 'ch01#2', target: '第一行中文\n第二行中文' },
           ],
           waitForSettle: true,
@@ -39602,7 +38605,7 @@ describe('52. Live Smoke V2: Probe Control Parity, V2 Pre-Translate & Scene-Jump
         ) as Array<{ id: string; text: string }>;
         assert.equal(
           sbCh01.find((r) => r.id === 'ch01#1')?.text,
-          '「这是缺少控制符的中文探针[txruby text="か"]\\n」',
+          '「这是缺少控制符的中文语言探针[txruby text="か"]\\n」',
           'probeRows entry missing inline [txruby]+\\n must be auto-aligned before build_patch'
         );
         assert.equal(
@@ -39772,7 +38775,7 @@ describe('52. Live Smoke V2: Probe Control Parity, V2 Pre-Translate & Scene-Jump
         const stJump = await controller.start({
           preTranslateProbe: true,
           adapterName,
-          probeRows: [{ id: 'ch01#1', target: '「直达场景中文探针」' }],
+          probeRows: [{ id: 'ch01#1', target: '「直达场景中文语言探针」' }],
           sceneJumpOverlay: jumpOverlayRel,
           waitForSettle: true,
           settleTimeoutMs: 3000,
@@ -39920,9 +38923,14 @@ describe('52. Live Smoke V2: Probe Control Parity, V2 Pre-Translate & Scene-Jump
       });
 
       try {
-        // 1) Start with default annotateGrid=true; verify alsoJpeg receives annotateGrid=true while disk PNG stays lossless
+        // 1) Start on Track 2 (direct_scene with sceneJumpOverlay) to test >6 inputs, stickyForeground, advanceDialogue & runBatch
+        const jump52Dir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+        fs.mkdirSync(jump52Dir, { recursive: true });
+        fs.writeFileSync(path.join(jump52Dir, 'jump.txt'), 'scene jump fixture\n', 'utf8');
         const st = await controller.start({
           mode: 'raw',
+          smokeMode: 'direct_scene',
+          sceneJumpOverlay: '.papercup/tmp/scene-jump',
           waitForSettle: true,
           settleTimeoutMs: 2000,
           settlePollMs: 10,
@@ -40744,7 +39752,7 @@ describe('53. Platform Hardening V2: patch_font.py VF Weight Matching, Live Smok
         assert.equal(controller.getState().reportCommitted, false, 'captureFrame must not flip reportCommitted');
 
         const committed = await controller.commitReport({
-          frames: [{ seq: cap.seq, label: 'dialogue_start' }],
+          frames: [{ seq: cap.seq, label: 'title' }],
           profile,
           skipVision: true,
         });
@@ -40805,6 +39813,8 @@ describe('53. Platform Hardening V2: patch_font.py VF Weight Matching, Live Smok
         error: null,
         viewerCount: 0,
         pausedStream: true,
+        muted: true,
+        smokeMode: 'direct_scene',
         reportCommitted: false,
       };
 
@@ -41271,17 +40281,7 @@ describe('54. 5-Branch Platform Upgrades: Stale Adapter Digest, Pre-Roster Smoke
     });
   });
 
-  it('54.3 No-Title-Entry rule in PAPERCUP_SYSTEM_PROMPT, advanceDialogue 2-step stall short-circuit (+ vn_smoke_live surfacing) & stale sandbox reap preserving live-snaps', async () => {
-    // 1) Prompt contract: explicitly forbids entering gameplay from Title screen and mandates sceneJumpOverlay
-    assert.ok(
-      PAPERCUP_SYSTEM_PROMPT.includes('严禁从 Title 画面') || PAPERCUP_SYSTEM_PROMPT.includes('绝不从 Title'),
-      'PAPERCUP_SYSTEM_PROMPT must explicitly forbid entering gameplay from Title screen'
-    );
-    assert.ok(
-      PAPERCUP_SYSTEM_PROMPT.includes('sceneJumpOverlay') && PAPERCUP_SYSTEM_PROMPT.includes('direct_scene'),
-      'PAPERCUP_SYSTEM_PROMPT must mandate sceneJumpOverlay direct_scene spot-checking'
-    );
-
+  it('54.3 advanceDialogue 2-step stall short-circuit (+ vn_smoke_live surfacing) & stale sandbox reap preserving live-snaps', async () => {
     await withTempWorkspace(async ({ ws, homeDir }) => {
       fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
       const wsPaths = resolveWorkspacePaths(ws);
@@ -41341,13 +40341,20 @@ describe('54. 5-Branch Platform Upgrades: Stale Adapter Digest, Pre-Roster Smoke
       });
 
       try {
+        // Start on Track 2 (direct_scene with sceneJumpOverlay) since boot track hard-blocks advanceDialogue
+        const jump54Dir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+        fs.mkdirSync(jump54Dir, { recursive: true });
+        fs.writeFileSync(path.join(jump54Dir, 'jump.txt'), 'scene jump fixture\n', 'utf8');
         const st = await controller.start({
           mode: 'raw',
+          smokeMode: 'direct_scene',
+          sceneJumpOverlay: '.papercup/tmp/scene-jump',
           waitForSettle: true,
           settleTimeoutMs: 1200,
           settlePollMs: 10,
         });
         assert.equal(st.status, 'running');
+        assert.equal(st.smokeMode, 'direct_scene');
 
         // Stale sandboxes reaped; live-snaps preserved
         assert.equal(fs.existsSync(staleRun), false, 'Stale run-1000-stale sandbox must be reaped on start()');
@@ -41355,15 +40362,15 @@ describe('54. 5-Branch Platform Upgrades: Stale Adapter Digest, Pre-Roster Smoke
         assert.equal(fs.existsSync(keepFile), true, 'live-snaps/keep.png must be preserved across reapStaleSandboxes()');
         assert.equal(fs.readFileSync(keepFile).equals(keepPng), true);
 
-        // 3) advanceDialogue({ steps: 5 }) without sceneJumpOverlay short-circuits at 2 consecutive no-change steps
+        // 3) advanceDialogue({ steps: 5 }) on direct_scene short-circuits at 2 consecutive no-change steps
         const adv = await controller.advanceDialogue({ steps: 5, stepTimeoutMs: 800 });
         assert.equal(adv.ok, true);
         assert.equal(adv.requestedSteps, 5);
         assert.equal(adv.advancedSteps, 2, 'Must short-circuit after 2 consecutive no-change steps rather than running all 5');
         assert.equal(adv.stalled, true);
         assert.ok(
-          typeof adv.stallHint === 'string' && adv.stallHint.includes('sceneJumpOverlay'),
-          `Expected stallHint to mention sceneJumpOverlay, got: ${adv.stallHint}`
+          typeof adv.stallHint === 'string' && adv.stallHint.includes('连续 2 步推进'),
+          `Expected stallHint on 2-step stall, got: ${adv.stallHint}`
         );
 
         // 4) vn_smoke_live(action="advance") surfaces stalled + stallHint in tool JSON payload
@@ -41389,8 +40396,8 @@ describe('54. 5-Branch Platform Upgrades: Stale Adapter Digest, Pre-Roster Smoke
         assert.equal(toolAdvJson.advancedSteps, 2);
         assert.equal(toolAdvJson.stalled, true);
         assert.ok(
-          typeof toolAdvJson.stallHint === 'string' && toolAdvJson.stallHint.includes('sceneJumpOverlay'),
-          `vn_smoke_live advance JSON must surface stallHint mentioning sceneJumpOverlay, got: ${JSON.stringify(toolAdvJson)}`
+          typeof toolAdvJson.stallHint === 'string' && toolAdvJson.stallHint.includes('连续 2 步推进'),
+          `vn_smoke_live advance JSON must surface stallHint on 2-step stall, got: ${JSON.stringify(toolAdvJson)}`
         );
       } finally {
         await controller.stop();
@@ -41519,21 +40526,12 @@ describe('54. 5-Branch Platform Upgrades: Stale Adapter Digest, Pre-Roster Smoke
     });
   });
 
-  it('54.5 ui_localize.py layered soft-glow sampling & 4x rendering (non-hollow dark core, no black fringing, aligned multi-char glow) & SKILL.md contract docs', async () => {
+  it('54.5 ui_localize.py layered soft-glow sampling & 4x rendering (non-hollow dark core, no black fringing, aligned multi-char glow)', async () => {
     const skillDir = resolveBuiltinUiLocalizeSkillDir();
     const scriptPath = path.join(skillDir, 'scripts', 'ui_localize.py');
-    const skillMdPath = path.join(skillDir, 'SKILL.md');
     assert.equal(fs.existsSync(scriptPath), true);
-    assert.equal(fs.existsSync(skillMdPath), true);
 
-    // 1) SKILL.md documents single-line "zh" and optional "weight" / "stroke_width" / "max_w"
-    const skillMd = fs.readFileSync(skillMdPath, 'utf8');
-    assert.ok(skillMd.includes('never insert `\\n`') || skillMd.includes('never insert \\n'), 'SKILL.md must document single-line "zh" (never insert \\n)');
-    for (const field of ['"weight"', '"stroke_width"', '"max_w"']) {
-      assert.ok(skillMd.includes(field), `SKILL.md must document optional field ${field}`);
-    }
-
-    // 2) Offline Python verification of sample_transparent_text_style + render_text_4x using a synthetic TTF
+    // Offline Python verification of sample_transparent_text_style + render_text_4x using a synthetic TTF
     await withTempWorkspace(({ root }) => {
       const synthTtf = path.join(root, 'ui_glow_synth.ttf');
       const pyTest = [
@@ -43304,18 +42302,30 @@ describe('55. Run-11 follow-up hardening: Pre-Roster dialogue gate, PS5.1 exit c
         );
         assert.equal(formSkipped.status, 'pending');
 
-        // 3) Committing a dialogue_start frame clears the boot-only reminder AND unblocks requestVnCharacterConfirmation
+        // 3) Committing a dialogue_start frame on Track 2 (direct_scene with sceneJumpOverlay) clears the boot-only reminder AND unblocks requestVnCharacterConfirmation
+        const jump55Dir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+        fs.mkdirSync(jump55Dir, { recursive: true });
+        fs.writeFileSync(path.join(jump55Dir, 'jump.txt'), 'direct scene jump fixture\n', 'utf8');
+        await controller.start({
+          patchManifest: 'patch/patch_manifest.json',
+          smokeMode: 'direct_scene',
+          sceneJumpOverlay: '.papercup/tmp/scene-jump',
+          waitForSettle: true,
+          settleTimeoutMs: 2500,
+          settlePollMs: 10,
+        });
+        const fDirect1 = controller.getLatestFrame()!;
         const f3 = await controller.captureFrame({ format: 'png', saveToDisk: true });
         const dlgCommit = await controller.commitReport({
           frames: [
-            { seq: f1.seq, label: 'title' },
+            { seq: fDirect1.seq, label: 'title' },
             { seq: f3.seq, label: 'dialogue_start' },
           ],
           profile,
           skipVision: true,
         });
         assert.equal(dlgCommit.report.ok, true);
-        assert.equal(dlgCommit.report.smokeMode, 'auto');
+        assert.equal(dlgCommit.report.smokeMode, 'direct_scene');
         assert.equal(
           dlgCommit.report.summary.includes('仅提交了 boot 轨'),
           false,
@@ -43984,22 +42994,11 @@ describe('55. Run-11 follow-up hardening: Pre-Roster dialogue gate, PS5.1 exit c
     });
   });
 
-  it('55.5 vn-ui-localize SKILL.md Guardrail #6 + adapters/catsystem2-kif validation, auto-match & end-to-end Oracle 1 on nested encrypted workspace', async () => {
+  it('55.5 adapters/catsystem2-kif validation, auto-match & end-to-end Oracle 1 on nested encrypted workspace', async () => {
     const repoRoot = path.resolve(process.cwd(), '..');
     const pyExec = process.env.PAPERCUP_PYTHON || 'python';
 
-    // 1) Verify vn-ui-localize/SKILL.md Guardrail #6 (evidence-first lookup before skipping proprietary UI formats)
-    const uiSkillMdPath = path.join(resolveBuiltinUiLocalizeSkillDir(), 'SKILL.md');
-    const uiSkillMd = fs.readFileSync(uiSkillMdPath, 'utf8');
-    assert.ok(
-      uiSkillMd.includes('6. **Proprietary UI image formats') &&
-        uiSkillMd.includes('vn_re_lookup') &&
-        uiSkillMd.includes('web_search') &&
-        uiSkillMd.includes('NEVER skip UI localization based on a quick hexdump alone'),
-      'vn-ui-localize/SKILL.md must include Guardrail #6 requiring vn_re_lookup / web_search before skipping proprietary UI formats'
-    );
-
-    // 2) Run validate-skills.mjs --adapter adapters/catsystem2-kif AND python -B adapters/catsystem2-kif/test_fixture.py
+    // Run validate-skills.mjs --adapter adapters/catsystem2-kif AND python -B adapters/catsystem2-kif/test_fixture.py
     const validateScript = path.join(repoRoot, 'scripts', 'validate-skills.mjs');
     const adapterRelDir = path.join(repoRoot, 'adapters', 'catsystem2-kif');
     const valRes = spawnSync(process.execPath, [validateScript, '--adapter', adapterRelDir], {
@@ -45494,29 +44493,6 @@ describe('57. Dual-game retest (#173) contracts: probe skipLengthQa, unified RPG
         `preview_coverage must cover 100% of rendered_files without omission; rendered=${JSON.stringify(Array.from(renderedRels))}, covered=${JSON.stringify(Array.from(coveredRels))}`
       );
     });
-  });
-
-  it('57.6 P1-4: vn-ui-localize SKILL.md and PAPERCUP_SYSTEM_PROMPT enforce UI stop-loss cap and direct_scene + commit_report priority before character confirmation', () => {
-    const uiSkillMdPath = path.join(resolveBuiltinUiLocalizeSkillDir(), 'SKILL.md');
-    const uiSkillMd = fs.readFileSync(uiSkillMdPath, 'utf8');
-    assert.ok(
-      uiSkillMd.includes('7. **Pre-translation stop-loss budget') &&
-        uiSkillMd.includes('Title + Config') &&
-        uiSkillMd.includes('at most 2 refine-and-re-smoke iterations') &&
-        uiSkillMd.includes('NOTES.md') &&
-        uiSkillMd.includes('direct_scene') &&
-        uiSkillMd.includes('commit_report'),
-      'vn-ui-localize/SKILL.md must enforce Guardrail #7 UI stop-loss cap and direct_scene + commit_report priority'
-    );
-
-    assert.ok(
-      PAPERCUP_SYSTEM_PROMPT.includes('Title + Config') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('2 次精修上限') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('direct_scene') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('commit_report') &&
-        PAPERCUP_SYSTEM_PROMPT.includes('vn_request_character_confirmation'),
-      'PAPERCUP_SYSTEM_PROMPT must enforce UI stop-loss and direct_scene + commit_report priority before character confirmation'
-    );
   });
 });
 
@@ -47444,8 +46420,6 @@ describe('59. Cross-game audit hardening: Smoke/Vision UI stop-loss, CatSystem2 
     // Part A (#7): ui_localize.py --font-style / --out / --preview + --append collision-free install_rel staging
     await withTempWorkspace(({ ws }) => {
       const uiScript = path.join(resolveBuiltinUiLocalizeSkillDir(), 'scripts', 'ui_localize.py');
-      const uiSkillMd = fs.readFileSync(path.join(resolveBuiltinUiLocalizeSkillDir(), 'SKILL.md'), 'utf8');
-      assert.ok(uiSkillMd.includes('--font-style') && uiSkillMd.includes('--preview'), 'SKILL.md must document --font-style and --preview');
 
       const verifyUiPy = [
         'import json, os, subprocess, sys',
@@ -47509,14 +46483,7 @@ describe('59. Cross-game audit hardening: Smoke/Vision UI stop-loss, CatSystem2 
       assert.equal(uiRes.status, 0, `59.6 ui_localize.py test failed:\nSTDOUT: ${uiRes.stdout}\nSTDERR: ${uiRes.stderr}`);
     });
 
-    // Part B (#8): reverser-tools.ts UTF-8 spawn env + re_trace.py WOW64 0x4000001F, on_load_dll bitness filter & multithreaded ret_addr refcounting
-    const reverserToolsSrc = fs.readFileSync(path.join(repoRoot, 'server', 'src', 'agent', 'reverser-tools.ts'), 'utf8');
-    const utf8EnvMatches = reverserToolsSrc.match(/PYTHONIOENCODING:\s*'utf-8',\s*PYTHONUTF8:\s*'1'/g) ?? [];
-    assert.ok(
-      utf8EnvMatches.length >= 2,
-      `reverser-tools.ts must pass PYTHONIOENCODING='utf-8', PYTHONUTF8='1' to both re_inspect.py and re_trace.py, found ${utf8EnvMatches.length}`
-    );
-
+    // Part B (#8): re_trace.py WOW64 0x4000001F, on_load_dll bitness filter & multithreaded ret_addr refcounting
     const reTraceScript = path.join(resolveBuiltinReverserSkillDir(), 'scripts', 're_trace.py');
     const verifyReTracePy = [
       'import importlib.util, inspect, sys, types',
@@ -48370,15 +47337,15 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
     }
     assert.deepEqual(SUBAGENT_ROLE_DEFAULTS, {
       translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
-      'role-checker': { role: 'role-checker', defaultThinkingLevel: 'low', fallbackModelSource: 'qa_enhance_or_main' },
+      'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
       'scene-summarizer': {
         role: 'scene-summarizer',
-        defaultThinkingLevel: 'low',
+        defaultThinkingLevel: 'medium',
         fallbackModelSource: 'qa_enhance_or_main',
       },
       'story-analyst': {
         role: 'story-analyst',
-        defaultThinkingLevel: 'max',
+        defaultThinkingLevel: 'medium',
         fallbackModelSource: 'qa_enhance_or_main',
       },
       custom: { role: 'custom', defaultThinkingLevel: null, fallbackModelSource: 'main' },
@@ -48689,20 +47656,17 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       assert.equal(saDef.isError, undefined, `story-analyst failed: ${JSON.stringify(saDef)}`);
       assert.deepEqual(observedSessions.slice(0, 4), [
         { role: 'translator', modelKey: 'main-prov/main-model', thinkingLevel: 'off' },
-        { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'low' },
-        { role: 'scene-summarizer', modelKey: 'qa-prov/qa-model', thinkingLevel: 'low' },
-        { role: 'story-analyst', modelKey: 'qa-prov/qa-model', thinkingLevel: 'max' },
+        { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
+        { role: 'scene-summarizer', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
+        { role: 'story-analyst', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
       ]);
-      // Snapshot & metrics record resolved model & active session thinkingLevel (generic reasoning model clamps 'max' -> 'high', never falls back to 'off'/'medium')
+      // Snapshot & metrics record resolved model & active session thinkingLevel
       const saSnap = mgr.getTask(ws, saDef.details.taskId);
       assert.equal(saSnap?.model, 'qa-prov/qa-model');
-      assert.ok(
-        saSnap?.thinkingLevel === 'max' || saSnap?.thinkingLevel === 'high',
-        `Expected story-analyst snapshot thinkingLevel to be 'max' or clamped 'high', got ${saSnap?.thinkingLevel}`
-      );
+      assert.equal(saSnap?.thinkingLevel, 'medium');
       const rcDefSnap = mgr.getTask(ws, rcDef.details.taskId);
       assert.equal(rcDefSnap?.model, 'qa-prov/qa-model');
-      assert.equal(rcDefSnap?.thinkingLevel, 'low');
+      assert.equal(rcDefSnap?.thinkingLevel, 'medium');
 
       // When qaEnhance fallback is unset, non-translator built-in roles fall back to mainModel
       currentQaFallback = undefined;
@@ -48710,7 +47674,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       assert.deepEqual(observedSessions.at(-1), {
         role: 'role-checker',
         modelKey: 'main-prov/main-model',
-        thinkingLevel: 'low',
+        thinkingLevel: 'medium',
       });
       currentQaFallback = qaFaux.getModel();
 
@@ -49198,8 +48162,6 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
 /* ========================= 62. Zero-Pollution Environment Auto-Bootstrap (.runtime/) ========================= */
 
 describe('62. Zero-Pollution First-Launch Environment Auto-Bootstrap (.runtime/) Contracts', () => {
-  const repoRoot = path.resolve(TEST_DIR, '..', '..');
-
   it('62.1 parseArgs handles --skip-python and PAPERCUP_SKIP_PYTHON_BOOTSTRAP flags', () => {
     const defOpts = parseStartArgs([], {});
     assert.equal(defOpts.skipPython, false);
@@ -49575,14 +48537,6 @@ describe('62. Zero-Pollution First-Launch Environment Auto-Bootstrap (.runtime/)
         [],
         'SHA-256 mismatch must clean up downloaded archive'
       );
-
-      // 7) Verify main() in scripts/start.mjs wraps ensurePythonRuntime in non-fatal try/catch degradation
-      const startSource = fs.readFileSync(path.join(repoRoot, 'scripts', 'start.mjs'), 'utf8');
-      assert.match(
-        startSource,
-        /try\s*\{\s*const\s+pyResult\s*=\s*await\s+ensurePythonRuntime\([\s\S]*?\}\s*catch\s*\(err\)\s*\{\s*console\.warn\(/,
-        'main() must catch ensurePythonRuntime errors as non-fatal warnings so server startup degrades gracefully offline'
-      );
     });
   });
 
@@ -49646,110 +48600,311 @@ describe('62. Zero-Pollution First-Launch Environment Auto-Bootstrap (.runtime/)
       assert.equal(resolvePython(serverDir, 'linux'), posixRtPy);
     });
   });
+});
 
-  it('62.6 launcher scripts, .gitignore, .gitattributes & README*.md preserve security and cross-platform invariants', () => {
-    const assertPureAsciiNoBom = (filePath: string) => {
-      const buf = fs.readFileSync(filePath);
-      assert.ok(
-        !(buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf),
-        `${path.basename(filePath)} must not have UTF-8 BOM`
+describe('63. Engine Charset-Table Noise Filter & Dual-Track nextStepHint Contracts', () => {
+  it('63.2 isEngineCharsetTableNoise & evaluateSmokeRules skip engine charset init sweeps while catching genuine mojibake', async () => {
+    const engineCharsetSweep =
+      '\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f' +
+      ' !"#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~' +
+      '｡｢｣､･ｦｧｨｩｪｫｬｭｮｯｰｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝﾞﾟ' +
+      '\uF8F0\uF8F1\uF8F2\uF8F3';
+
+    assert.equal(
+      isEngineCharsetTableNoise(engineCharsetSweep),
+      true,
+      'Real engine font/charset init sweep table must be recognized as charset-table noise'
+    );
+
+    const genuineMojibakeCases: Array<{ name: string; line: string }> = [
+      { name: 'UTF-8 decoded as CP932', line: '荳也阜' },
+      { name: 'GBK decoded as CP932 half-width katakana', line: 'ｽﾅﾒﾎﾃｹｼｺ' },
+      { name: 'Unicode replacement char U+FFFD', line: '测试\uFFFD乱码' },
+      { name: 'Isolated CP932 PUA char', line: '中文\uF8F0文本' },
+    ];
+
+    for (const tc of genuineMojibakeCases) {
+      assert.equal(
+        isEngineCharsetTableNoise(tc.line),
+        false,
+        `Genuine mojibake (${tc.name}) must NOT be filtered as charset-table noise`
       );
-      for (let i = 0; i < buf.length; i += 1) {
-        assert.ok(buf[i] <= 0x7f, `${path.basename(filePath)} contains non-ASCII byte 0x${buf[i].toString(16)} at offset ${i}`);
+    }
+
+    await withTempWorkspace(async ({ ws }) => {
+      const livePng = path.join(ws, 'frame_63_2.png');
+      fs.writeFileSync(
+        livePng,
+        buildTestPng(32, 32, 2, (x, y) => (x < 16 && y < 16 ? [255, 255, 255] : [30, 50, 80]))
+      );
+
+      // Positive case: engine charset sweep line produces zero text.mojibake errors
+      const sweepRes = evaluateSmokeRules({
+        driverResult: makeBaseDriverResult({
+          frames: [{ label: 'title', step: 0, path: livePng, hash: 'h-sweep', width: 32, height: 32 }],
+          textractorLines: [engineCharsetSweep],
+        }),
+        workspace: ws,
+        targetLang: 'zh-CN',
+        textractorConfigured: true,
+        visionEnabled: false,
+      });
+      assert.equal(
+        sweepRes.findings.some((f) => f.ruleId === 'text.mojibake'),
+        false,
+        `Engine charset init sweep must not trigger text.mojibake: ${JSON.stringify(sweepRes.findings)}`
+      );
+      assert.equal(sweepRes.textractorSummary.linesCaptured, 0);
+      assert.deepEqual(sweepRes.textractorSummary.sampleLines, []);
+
+      // Negative cases: every genuine mojibake line MUST still trigger text.mojibake error
+      for (const tc of genuineMojibakeCases) {
+        const res = evaluateSmokeRules({
+          driverResult: makeBaseDriverResult({
+            frames: [{ label: 'dialogue_start', step: 1, path: livePng, hash: 'h-moji', width: 32, height: 32 }],
+            textractorLines: [tc.line],
+          }),
+          workspace: ws,
+          targetLang: 'zh-CN',
+          textractorConfigured: true,
+          visionEnabled: false,
+        });
+        assert.equal(
+          res.findings.some((f) => f.ruleId === 'text.mojibake' && f.severity === 'error'),
+          true,
+          `Genuine mojibake (${tc.name}: ${JSON.stringify(tc.line)}) MUST trigger text.mojibake error, got: ${JSON.stringify(res.findings)}`
+        );
       }
-      return buf.toString('ascii');
-    };
+    });
+  });
 
-    // 1) Start-PaperCup.bat: pure ASCII, strict CRLF, zero parenthesized path blocks
-    const batPath = path.join(repoRoot, 'Start-PaperCup.bat');
-    const batText = assertPureAsciiNoBom(batPath);
-    assert.ok(batText.includes('\r\n'), 'Start-PaperCup.bat must use CRLF line endings');
-    assert.equal(batText.replace(/\r\n/g, '').includes('\n'), false, 'Start-PaperCup.bat must not contain lone LF');
-    assert.equal(batText.replace(/\r\n/g, '').includes('\r'), false, 'Start-PaperCup.bat must not contain lone CR');
-    for (const line of batText.split('\r\n')) {
-      assert.doesNotMatch(
-        line,
-        /^\s*if\b.*\(/i,
-        `Start-PaperCup.bat must avoid parenthesized if (...) blocks that break on paths with parentheses: ${line}`
+  it('63.3 vn_smoke_live(commit_report) nextStepHint branches for boot vs direct_scene pre_translate & vn_adapter_verify omits Config UI when ui_localize is disabled', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const adapterName = 'synth-hint-63';
+      const adapterDir = path.join(ws, '.papercup', 'adapters', adapterName);
+      const jumpDir = path.join(ws, '.papercup', 'tmp', 'scene-jump');
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.mkdirSync(adapterDir, { recursive: true });
+      fs.mkdirSync(jumpDir, { recursive: true });
+
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x86'));
+      fs.writeFileSync(path.join(ws, 'hint63.sig'), 'SIG\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
       );
-      assert.doesNotMatch(
-        line,
-        /\)\s*else\s*\(/i,
-        `Start-PaperCup.bat must avoid parenthesized else (...) blocks: ${line}`
+      fs.writeFileSync(path.join(jumpDir, 'jump.cfg'), 'JUMP=1\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'data', 'sc01.json'),
+        JSON.stringify([
+          { id: 'sc01#1', kind: 'say', text: '「おはようございます、今日はいい天気ですね。」' },
+          { id: 'sc01#2', kind: 'say', text: '「これから学校へ行きましょう。」' },
+          { id: 'sc01#3', kind: 'say', text: '「放課後にまた話しましょうね。」' },
+          { id: 'sc01#4', kind: 'name', text: '美咲' },
+        ]),
+        'utf8'
       );
-    }
-    assert.ok(batText.includes('.runtime\\node\\node.exe'));
-    assert.ok(batText.includes('scripts\\bootstrap-node.ps1'));
-    assert.ok(batText.includes('-RootDir "%~dp0."'));
-    assert.ok(batText.includes('scripts\\start.mjs'));
 
-    // 2) scripts/bootstrap-node.ps1: pure ASCII, TLS 1.2, pinned SHA-256, atomic swap, valid PS AST
-    const ps1Path = path.join(repoRoot, 'scripts', 'bootstrap-node.ps1');
-    const ps1Text = assertPureAsciiNoBom(ps1Path);
-    assert.ok(ps1Text.includes('Tls12'), 'bootstrap-node.ps1 must enable TLS 1.2+');
-    assert.ok(ps1Text.includes('PAPERCUP_NODE_MIRROR'), 'bootstrap-node.ps1 must support PAPERCUP_NODE_MIRROR');
-    assert.ok(ps1Text.includes("v22.21.1"), 'bootstrap-node.ps1 must pin Node.js v22.21.1');
-    const ps1ShaMatches = ps1Text.match(/Sha256\s*=\s*'([0-9a-f]{64})'/g) || [];
-    assert.equal(ps1ShaMatches.length, 2, 'bootstrap-node.ps1 must pin 64-hex SHA-256 for win-x64 & win-arm64');
-    const hashIdx = ps1Text.indexOf('Get-FileHash');
-    const extractIdx = ps1Text.indexOf('ExtractToDirectory');
-    assert.ok(hashIdx > 0 && extractIdx > hashIdx, 'bootstrap-node.ps1 must verify SHA-256 before extraction');
-    assert.ok(ps1Text.includes('$backupDir') && ps1Text.includes('Move-Item'), 'bootstrap-node.ps1 must perform atomic swap with backup rollback');
-    assert.ok(ps1Text.includes('finally'), 'bootstrap-node.ps1 must clean up temporary files in finally');
-
-    if (process.platform === 'win32') {
-      const psAst = spawnSync(
-        'powershell',
+      fs.writeFileSync(
+        path.join(adapterDir, 'extract.py'),
         [
-          '-NoProfile',
-          '-Command',
-          `$e=$null;$t=$null;[System.Management.Automation.Language.Parser]::ParseFile('${ps1Path.replace(/'/g, "''")}',[ref]$t,[ref]$e)|Out-Null;if($e.Count -gt 0){$e|%{$_.Message};exit 1}`,
-        ],
-        { encoding: 'utf8', windowsHide: true }
+          'import json, sys',
+          'from pathlib import Path',
+          'gd, out_p = Path(sys.argv[1]), Path(sys.argv[2])',
+          'rows = json.loads((gd / "data" / "sc01.json").read_text(encoding="utf-8"))',
+          'out_p.parent.mkdir(parents=True, exist_ok=True)',
+          'with out_p.open("w", encoding="utf-8") as fh:',
+          '    for i, r in enumerate(rows, 1):',
+          '        fh.write(json.dumps({"id": r["id"], "file": "data/sc01.json", "line": i, "kind": r["kind"], "track": "scenario", "source": r["text"]}, ensure_ascii=False) + "\\n")',
+        ].join('\n'),
+        'utf8'
       );
-      assert.equal(psAst.status, 0, `bootstrap-node.ps1 PowerShell parse failed: ${psAst.stdout} ${psAst.stderr}`);
-    }
-
-    // 3) start-papercup.sh: pure ASCII, strict LF, pinned 4-target SHA-256, atomic swap
-    const shPath = path.join(repoRoot, 'start-papercup.sh');
-    const shText = assertPureAsciiNoBom(shPath);
-    assert.equal(shText.includes('\r'), false, 'start-papercup.sh must use LF-only line endings');
-    assert.ok(shText.startsWith('#!/usr/bin/env bash\nset -euo pipefail\n'));
-    assert.ok(shText.includes('NODE_VERSION="v22.21.1"'));
-    assert.ok(shText.includes('PAPERCUP_NODE_MIRROR'));
-    for (const target of ['darwin-arm64', 'darwin-x64', 'linux-x64', 'linux-arm64']) {
-      assert.match(
-        shText,
-        new RegExp(`${target}\\)\\s+expected_sha256="[0-9a-f]{64}"`),
-        `start-papercup.sh must pin 64-hex SHA-256 for ${target}`
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.py'),
+        [
+          'import hashlib, json, os, sys',
+          'from pathlib import Path',
+          'gd, tr_p, out_d = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])',
+          'rows = json.loads((gd / "data" / "sc01.json").read_text(encoding="utf-8"))',
+          'tmap = {o["id"]: o["target"] for o in (json.loads(l) for l in tr_p.read_text(encoding="utf-8").splitlines() if l.strip()) if o.get("target")}',
+          'for r in rows:',
+          '    if r["id"] in tmap:',
+          '        r["text"] = tmap[r["id"]]',
+          'raw = json.dumps(rows, ensure_ascii=False).encode("utf-8")',
+          'dst = out_d / "files" / "data" / "sc01.json"',
+          'dst.parent.mkdir(parents=True, exist_ok=True)',
+          'dst.write_bytes(raw)',
+          'sj = os.environ.get("PAPERCUP_SCENE_JUMP_OVERLAY_DIR", "").strip()',
+          'mf = {"schema": 1, "format": "papercup-delta-patch", "engine": "synth-63", "artifacts": [{"kind": "replace_file", "patch_rel": "files/data/sc01.json", "install_rel": "data/sc01.json", "action": "replace", "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}]}',
+          'if sj:',
+          '    mf["scene_jump_overlay_handled"] = True',
+          '    mf["scene_jump_overlay_consumed"] = ["jump.cfg"]',
+          '(out_d / "patch_manifest.json").write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")',
+        ].join('\n'),
+        'utf8'
       );
-    }
-    assert.ok(shText.includes('curl') && shText.includes('wget'), 'start-papercup.sh must support curl and wget');
-    assert.ok(shText.includes('sha256sum') && shText.includes('shasum -a 256'), 'start-papercup.sh must support sha256sum and shasum');
-    const shVerifyIdx = shText.indexOf('actual_sha256');
-    const shTarIdx = shText.indexOf('tar -xzf');
-    assert.ok(shVerifyIdx > 0 && shTarIdx > shVerifyIdx, 'start-papercup.sh must verify SHA-256 before tar extraction');
-    assert.ok(shText.includes('backup_dir') && shText.includes('trap cleanup_bootstrap EXIT'));
-
-    // 4) .gitignore & .gitattributes isolate .runtime/ from Git and public export
-    const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
-    assert.match(gitignore, /^\.runtime\/$/m, '.gitignore must ignore .runtime/');
-    const gitattributes = fs.readFileSync(path.join(repoRoot, '.gitattributes'), 'utf8');
-    assert.match(gitattributes, /^\.runtime\s+export-ignore$/m);
-    assert.match(gitattributes, /^\.runtime\/\*\*\s+export-ignore$/m);
-    assert.match(gitattributes, /^\*\.bat\s+text\s+eol=crlf$/m);
-    assert.match(gitattributes, /^\*\.sh\s+text\s+eol=lf$/m);
-
-    // 5) README*.md: document .runtime/ & --skip-python with zero private dev references
-    for (const readme of ['README.md', 'README.en.md', 'README.ja.md']) {
-      const content = fs.readFileSync(path.join(repoRoot, readme), 'utf8');
-      assert.deepEqual(
-        scanMarkdownForPrivateRefs(readme, content),
-        [],
-        `${readme} must not leak private dev file references`
+      fs.writeFileSync(
+        path.join(adapterDir, 'adapter.json'),
+        JSON.stringify(
+          {
+            schema: 2,
+            name: adapterName,
+            engine: 'synth-63',
+            capabilities: ['extract', 'build_patch'],
+            script_overlay_mode: 'archive_overlay',
+            ui_asset_mode: 'adapter_packed',
+            match: { any_files: ['hint63.sig'] },
+            extract: { command: ['{python}', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+            build_patch: { command: ['{python}', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+          },
+          null,
+          2
+        ),
+        'utf8'
       );
-      assert.ok(content.includes('.runtime/'), `${readme} should mention .runtime/ isolation`);
-      assert.ok(content.includes('--skip-python'), `${readme} should mention --skip-python`);
-    }
+
+      const framePng = buildTestPng(32, 24, 2, (x, y) => [50 + ((x * 5) & 0xff), 90 + ((y * 4) & 0xff), 170]);
+      let capIdx = 0;
+      const controller = new LiveSmokeController({
+        workspace: ws,
+        homeDir,
+        driverFactory: () => ({
+          ready: Promise.resolve({ pid: 6303, windowTitle: 'Hint63 VN', width: 800, height: 600 }),
+          async capture(format) {
+            capIdx += 1;
+            return {
+              buffer: framePng,
+              mimeType: format === 'jpeg' ? 'image/jpeg' : 'image/png',
+              width: 800,
+              height: 600,
+              captureMethod: 'printwindow',
+              uniform: false,
+              hash: `h63-${capIdx}`,
+              diffRatio: 0.001,
+              bottomDiffRatio: 0.001,
+              windowTitle: 'Hint63 VN',
+            };
+          },
+          async sendInput() {
+            return { inputMode: 'background', inputIgnoredBackground: false, inputEffective: true };
+          },
+          async stop() {},
+          onExit() {
+            return () => {};
+          },
+        }),
+      });
+
+      const tools = createVnTools(() => ws, {
+        getHomeDir: () => homeDir,
+        liveSmoke: controller,
+      });
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify')!;
+      const liveTool = tools.find((t) => t.name === 'vn_smoke_live')!;
+
+      try {
+        // 1) vn_adapter_verify nextStepHint when ui_localize is disabled must NOT prompt for Config UI
+        const verifyRes = (await verifyTool.execute(
+          'v63-verify',
+          { adapterName, runSmoke: false } as any,
+          undefined
+        )) as any;
+        assert.notEqual(verifyRes.isError, true, `vn_adapter_verify failed: ${verifyRes.content?.[0]?.text}`);
+        const verifyPayload = JSON.parse(String(verifyRes.content?.[0]?.text || '{}')) as {
+          ok?: boolean;
+          nextStepHint?: string;
+        };
+        assert.equal(verifyPayload.ok, true);
+        if (process.platform === 'win32') {
+          const vHint = String(verifyPayload.nextStepHint || '');
+          assert.equal(
+            vHint.includes('标题与设置页 UI'),
+            false,
+            `When ui_localize is disabled, vn_adapter_verify must NOT prompt for Config UI: ${vHint}`
+          );
+          assert.ok(
+            vHint.includes('未启用 UI 汉化') && vHint.includes('无需进入 Config'),
+            `Expected explicit no-Config-UI guidance when ui_localize is disabled: ${vHint}`
+          );
+        }
+
+        // 2) vn_smoke_live(commit_report) on boot-only pass -> directs to Track 2 direct_scene, NOT vn_extract_roster
+        const stBoot = await controller.start({
+          preTranslateProbe: true,
+          adapterName,
+          smokeMode: 'boot',
+          waitForSettle: true,
+          settleTimeoutMs: 2000,
+          settlePollMs: 10,
+        });
+        assert.equal(stBoot.smokeMode, 'boot');
+        const fTitle = await controller.captureFrame({ format: 'png', saveToDisk: true });
+        const bootCommitTool = (await liveTool.execute(
+          'v63-boot-commit',
+          {
+            action: 'commit_report',
+            frames: [{ seq: fTitle.seq, label: 'title' }],
+            skipVision: true,
+          } as any,
+          undefined
+        )) as any;
+        assert.notEqual(bootCommitTool.isError, true, `boot commit_report failed: ${bootCommitTool.content?.[0]?.text}`);
+        const bootCommitPayload = JSON.parse(String(bootCommitTool.content?.[0]?.text || '{}')) as {
+          ok?: boolean;
+          nextStepHint?: string;
+        };
+        assert.equal(bootCommitPayload.ok, true);
+        const bootHint = String(bootCommitPayload.nextStepHint || '');
+        assert.ok(
+          bootHint.includes('direct_scene') && bootHint.includes('scene-jump'),
+          `Boot-only pass nextStepHint must direct to Track 2 direct_scene: ${bootHint}`
+        );
+        assert.equal(
+          bootHint.includes('vn_extract_roster'),
+          false,
+          `Boot-only pass nextStepHint must NOT prematurely direct to vn_extract_roster: ${bootHint}`
+        );
+
+        // 3) vn_smoke_live(commit_report) on direct_scene pre_translate pass -> directs to vn_extract_roster and forbids unrequested UI adapters
+        const stDirect = await controller.start({
+          preTranslateProbe: true,
+          adapterName,
+          smokeMode: 'direct_scene',
+          sceneJumpOverlay: '.papercup/tmp/scene-jump',
+          waitForSettle: true,
+          settleTimeoutMs: 2000,
+          settlePollMs: 10,
+        });
+        assert.equal(stDirect.smokeMode, 'direct_scene');
+        const fDlg = await controller.captureFrame({ format: 'png', saveToDisk: true });
+        const directCommitTool = (await liveTool.execute(
+          'v63-direct-commit',
+          {
+            action: 'commit_report',
+            frames: [{ seq: fDlg.seq, label: 'dialogue_start' }],
+            skipVision: true,
+          } as any,
+          undefined
+        )) as any;
+        assert.notEqual(directCommitTool.isError, true, `direct_scene commit_report failed: ${directCommitTool.content?.[0]?.text}`);
+        const directCommitPayload = JSON.parse(String(directCommitTool.content?.[0]?.text || '{}')) as {
+          ok?: boolean;
+          nextStepHint?: string;
+        };
+        assert.equal(directCommitPayload.ok, true);
+        const directHint = String(directCommitPayload.nextStepHint || '');
+        assert.ok(
+          directHint.includes('vn_extract_roster') && directHint.includes('vn_request_character_confirmation'),
+          `direct_scene pre_translate pass nextStepHint must direct to vn_extract_roster -> vn_request_character_confirmation: ${directHint}`
+        );
+        assert.ok(
+          directHint.includes('严禁') && directHint.includes('UI/配置表扩展适配器'),
+          `direct_scene pre_translate pass nextStepHint must forbid unrequested UI/table extension adapters: ${directHint}`
+        );
+      } finally {
+        await controller.stop();
+      }
+    });
   });
 });

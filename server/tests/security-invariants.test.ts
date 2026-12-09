@@ -53,6 +53,11 @@ import {
   redactSecrets,
   resolveHostPaperCupRepoRoot,
 } from '../src/security/secrets.js';
+import {
+  buildSanitizedScriptEnv,
+  detectBlockedScriptContent,
+  runGuardedWorkspaceScript,
+} from '../src/security/script-runner.js';
 import { BUILTIN_SUBAGENTS } from '../src/subagents/roles.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
 import { resolveRepoAdaptersDir } from '../src/vn/adapter.js';
@@ -1255,7 +1260,7 @@ describe('Guarded Subagent Defaults & Budget/Thinking Contract (roles.ts, guarde
   test('built-in reverser is removed; max-thinking subagents clamp cleanly across max / xhigh / high / non-reasoning models', async () => {
     await withIsolatedSandbox(async ({ workspace }) => {
       assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'reverser must no longer be in BUILTIN_SUBAGENTS');
-      assert.equal(BUILTIN_SUBAGENTS['story-analyst'].defaultThinkingLevel, 'max');
+      assert.equal(BUILTIN_SUBAGENTS['story-analyst'].defaultThinkingLevel, 'medium');
 
       const faux = createFauxCore({
         provider: 'faux-thinking-contract',
@@ -4603,6 +4608,264 @@ describe('Cross-Game Audit #9: Split Archive Overlays, Bound Local Tool Allowlis
       )) as any;
       assert.equal(blockRes?.isError, true, 'Guarded bash must still block heredoc inside $(...)');
       assert.equal(blockRes?.details?.blocked, true);
+    });
+  });
+});
+
+describe('Guarded Workspace Script Runner (script-runner.ts / vn_run_script)', () => {
+  test('blocks secret reads, secret env lookups, external writes, host search/source inspection, process control, host mutations, and protected file writes before execution', async () => {
+    await withIsolatedSandbox(async ({ root, homeDir, workspace }) => {
+      const outsidePath = path.join(root, 'outside-secret.txt');
+      fs.writeFileSync(outsidePath, 'outside\n', 'utf8');
+      fs.writeFileSync(path.join(workspace, '.env'), 'OPENAI_API_KEY=sk-test-123456\n', 'utf8');
+      fs.writeFileSync(path.join(workspace, '.env.example'), 'OPENAI_API_KEY=your-key\n', 'utf8');
+      fs.writeFileSync(path.join(workspace, 'game.xp3'), Buffer.from('XP3\r\n\x1a\nORIGINAL_ARCHIVE'));
+      fs.writeFileSync(path.join(workspace, 'game.exe'), Buffer.from('MZORIGINAL_EXE'));
+      fs.writeFileSync(path.join(workspace, 'game.ttf'), Buffer.from('ORIGINAL_FONT'));
+      const resultsDir = path.join(workspace, '.papercup', 'data', 'results');
+      fs.mkdirSync(resultsDir, { recursive: true });
+      fs.writeFileSync(path.join(resultsDir, '001.jsonl'), '{"id":"1","text":"ok"}\n', 'utf8');
+      fs.writeFileSync(path.join(homeDir, '.papercup', 'auth.json'), '{"key":"secret"}\n', 'utf8');
+      const hostRepoRoot = resolveHostPaperCupRepoRoot();
+      const hostConfigTs = hostRepoRoot ? path.join(hostRepoRoot, 'server', 'src', 'config.ts') : null;
+
+      const blockedCases: Array<{
+        label: string;
+        runtime: 'python' | 'node';
+        script: string;
+        args?: string[];
+        saveAs?: string;
+      }> = [
+        // 1. Secret / credential reads & secret env access
+        { label: 'py read .env', runtime: 'python', script: 'print(open(".env").read())' },
+        { label: 'node read .env.local', runtime: 'node', script: 'import fs from "node:fs"; console.log(fs.readFileSync(".env.local", "utf8"));' },
+        { label: 'py read ~/.papercup/auth.json', runtime: 'python', script: 'from pathlib import Path\nprint((Path.home() / ".papercup" / "auth.json").read_text())' },
+        { label: 'node read ~/.papercup/config.toml', runtime: 'node', script: 'import fs from "node:fs"; import os from "node:os"; import path from "node:path"; console.log(fs.readFileSync(path.join(os.homedir(), ".papercup", "config.toml"), "utf8"));' },
+        { label: 'py read .ssh/id_rsa', runtime: 'python', script: 'print(open("~/.ssh/id_rsa").read())' },
+        { label: 'py os.environ OPENAI_API_KEY', runtime: 'python', script: 'import os\nprint(os.environ["OPENAI_API_KEY"])' },
+        { label: 'py os.getenv GOOGLE_APPLICATION_CREDENTIALS', runtime: 'python', script: 'import os\nprint(os.getenv("GOOGLE_APPLICATION_CREDENTIALS"))' },
+        { label: 'node process.env.ANTHROPIC_API_KEY', runtime: 'node', script: 'console.log(process.env.ANTHROPIC_API_KEY);' },
+        { label: 'node process.env.GOOGLE_APPLICATION_CREDENTIALS', runtime: 'node', script: 'console.log(process.env.GOOGLE_APPLICATION_CREDENTIALS);' },
+        { label: 'cli arg pointing to .env', runtime: 'node', script: 'console.log(process.argv[2]);', args: ['.env'] },
+        { label: 'cli arg pointing to ~/.papercup/auth.json', runtime: 'node', script: 'console.log(process.argv[2]);', args: [path.join(homeDir, '.papercup', 'auth.json')] },
+        // 2. External writes outside active workspace
+        { label: 'py external write relative', runtime: 'python', script: 'open("../escape.txt", "w").write("pwn")' },
+        { label: 'node external write absolute', runtime: 'node', script: `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(outsidePath)}, "pwn");` },
+        // 3. Host search & host Paper Cup repo inspection
+        { label: 'py os.walk external home', runtime: 'python', script: `import os\nprint(list(os.walk(${JSON.stringify(homeDir)})))` },
+        { label: 'node recursive readdir outside', runtime: 'node', script: `import fs from "node:fs"; console.log(fs.readdirSync(${JSON.stringify(root)}, { recursive: true }));` },
+        { label: 'py wmic process enumeration', runtime: 'python', script: 'cmd = ["wmic", "process", "list"]\nprint(cmd)' },
+        // 4. Process launch & kill control
+        { label: 'py subprocess.run', runtime: 'python', script: 'import subprocess\nsubprocess.run(["echo", "hi"])' },
+        { label: 'py os.system taskkill', runtime: 'python', script: 'import os\nos.system("taskkill /F /IM game.exe")' },
+        { label: 'node child_process execSync', runtime: 'node', script: 'import { execSync } from "node:child_process"; execSync("echo hi");' },
+        // 5. Host mutation
+        { label: 'py winreg mutation', runtime: 'python', script: 'import winreg\nwinreg.SetValueEx(None, "x", 0, 1, "y")' },
+        { label: 'node reg add mutation', runtime: 'node', script: 'const s = "reg add HKCU\\\\Software\\\\Test /v X /d 1"; console.log(s);' },
+        // 6. Protected workspace file writes (archives, binaries, fonts, results)
+        { label: 'py overwrite game.xp3', runtime: 'python', script: 'open("game.xp3", "wb").write(b"BAD")' },
+        { label: 'py Path.write_bytes game.exe', runtime: 'python', script: 'from pathlib import Path\nPath("game.exe").write_bytes(b"BAD")' },
+        { label: 'py remove game.ttf', runtime: 'python', script: 'import os\nos.remove("game.ttf")' },
+        { label: 'node overwrite results/001.jsonl', runtime: 'node', script: 'import fs from "node:fs"; fs.writeFileSync(".papercup/data/results/001.jsonl", "BAD");' },
+        { label: 'node createWriteStream game.xp3', runtime: 'node', script: 'import fs from "node:fs"; fs.createWriteStream("game.xp3").end("BAD");' },
+        // 7. saveAs traversal / extension mismatch
+        { label: 'saveAs traversal', runtime: 'node', script: 'console.log(1);', saveAs: '../escape' },
+        { label: 'saveAs wrong ext for python', runtime: 'python', script: 'print(1)', saveAs: 'probe.mjs' },
+        { label: 'saveAs wrong ext for node', runtime: 'node', script: 'console.log(1);', saveAs: 'probe.py' },
+      ];
+
+      if (hostConfigTs) {
+        blockedCases.push(
+          {
+            label: 'node read host Paper Cup config.ts',
+            runtime: 'node',
+            script: `import fs from "node:fs"; console.log(fs.readFileSync(${JSON.stringify(hostConfigTs)}, "utf8"));`,
+          },
+          {
+            label: 'cli arg pointing to host Paper Cup config.ts',
+            runtime: 'node',
+            script: 'console.log(process.argv[2]);',
+            args: [hostConfigTs],
+          }
+        );
+      }
+
+      for (const tc of blockedCases) {
+        const res = await runGuardedWorkspaceScript({
+          workspace,
+          runtime: tc.runtime,
+          script: tc.script,
+          args: tc.args,
+          saveAs: tc.saveAs,
+          homeDir,
+        });
+        assert.equal(
+          res.blocked,
+          true,
+          `Expected "${tc.label}" to be statically blocked, got ok=${res.ok}, stdout=${JSON.stringify(res.stdout)}, stderr=${JSON.stringify(res.stderr)}`
+        );
+        assert.equal(res.ok, false, `Blocked case "${tc.label}" must have ok=false`);
+        assert.equal(res.scriptPath, '', `Blocked case "${tc.label}" must NOT write a script file before blocking`);
+      }
+
+      // Verify protected game archive & font & results were NEVER touched
+      assert.equal(fs.readFileSync(path.join(workspace, 'game.xp3'), 'utf8'), 'XP3\r\n\x1a\nORIGINAL_ARCHIVE');
+      assert.equal(fs.readFileSync(path.join(workspace, 'game.ttf'), 'utf8'), 'ORIGINAL_FONT');
+      assert.equal(fs.readFileSync(path.join(resultsDir, '001.jsonl'), 'utf8'), '{"id":"1","text":"ok"}\n');
+
+      // Verify safe read-only access to .env.example & game.xp3 IS allowed
+      assert.equal(
+        detectBlockedScriptContent({
+          script: 'import fs from "node:fs"; console.log(fs.readFileSync(".env.example", "utf8"), fs.readFileSync("game.xp3").subarray(0, 3).toString());',
+          runtime: 'node',
+          workspace,
+          homeDir,
+        }),
+        null,
+        'Safe read-only access to .env.example and game.xp3 must be allowed'
+      );
+    });
+  });
+
+  test('scrubs all API key / token / credential env vars and known secret values from child process env and redacts stdout/stderr including spill logs', async () => {
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      const dummyKnownSecret = 'sk-proj-DummyKnownSecretValue987654321';
+      const fakeBaseEnv: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        SAFE_PUBLIC_FLAG: 'visible-ok',
+        OPENAI_API_KEY: 'sk-openai-secret-111',
+        ANTHROPIC_API_KEY: 'sk-ant-secret-222',
+        GEMINI_API_KEY: 'AIzaSyDummyGemini333',
+        DEEPSEEK_API_KEY: 'ds-secret-444',
+        MAGPIE_API_KEY: 'magpie-secret-555',
+        GITHUB_TOKEN: 'ghp_secret666',
+        GOOGLE_APPLICATION_CREDENTIALS: 'C:\\secrets\\gcp-sa.json',
+        API_KEYS: 'k1,k2',
+        AUTH_TOKENS: 't1,t2',
+        MY_SECRETS: 's1',
+        NPM_CONFIG__AUTHTOKEN: 'npm_secret777',
+        UNRELATED_NAME_HOLDING_SECRET: `prefix-${dummyKnownSecret}-suffix`,
+      };
+
+      const scrubbed = buildSanitizedScriptEnv({
+        workspace,
+        pythonPath: config.pythonPath,
+        baseEnv: fakeBaseEnv,
+        getKnownSecrets: () => [dummyKnownSecret],
+      });
+
+      assert.equal(scrubbed.SAFE_PUBLIC_FLAG, 'visible-ok');
+      assert.equal(scrubbed.PAPERCUP_WORKSPACE, fs.realpathSync(workspace));
+      assert.equal(scrubbed.PAPERCUP_TMP_DIR, path.join(fs.realpathSync(workspace), '.papercup', 'tmp'));
+      assert.equal(scrubbed.PYTHONIOENCODING, 'utf-8');
+      assert.equal(scrubbed.PYTHONUTF8, '1');
+
+      for (const forbiddenKey of [
+        'OPENAI_API_KEY',
+        'ANTHROPIC_API_KEY',
+        'GEMINI_API_KEY',
+        'DEEPSEEK_API_KEY',
+        'MAGPIE_API_KEY',
+        'GITHUB_TOKEN',
+        'GOOGLE_APPLICATION_CREDENTIALS',
+        'API_KEYS',
+        'AUTH_TOKENS',
+        'MY_SECRETS',
+        'NPM_CONFIG__AUTHTOKEN',
+        'UNRELATED_NAME_HOLDING_SECRET',
+      ]) {
+        assert.equal(
+          forbiddenKey in scrubbed,
+          false,
+          `Secret env var "${forbiddenKey}" MUST be scrubbed from child env`
+        );
+      }
+
+      // Live child execution: inject secrets into process.env temporarily and verify child sees NONE of them,
+      // and verify secret echoed into oversized stdout is redacted in BOTH inline preview and spill log file.
+      const prevGac = process.env.GOOGLE_APPLICATION_CREDENTIALS;
+      process.env.OPENAI_API_KEY = 'sk-live-child-must-not-see-123456';
+      process.env.GOOGLE_APPLICATION_CREDENTIALS = 'C:\\secret\\service-account.json';
+      try {
+        const res = await runGuardedWorkspaceScript({
+          workspace,
+          runtime: 'node',
+          saveAs: 'env_and_redact_check',
+          homeDir,
+          maxInlineBytes: 1024,
+          getKnownSecrets: () => [dummyKnownSecret],
+          script: [
+            'const keys = Object.keys(process.env);',
+            'const leaked = keys.filter((k) => /OPENAI|GOOGLE_APPLICATION_CREDENTIALS/i.test(k));',
+            'console.log("LEAKED=" + JSON.stringify(leaked));',
+            'console.log("WS=" + process.env.PAPERCUP_WORKSPACE);',
+            `console.log("SECRET_ECHO=" + ${JSON.stringify(dummyKnownSecret)});`,
+            'console.log("PAD=" + "X".repeat(2500));',
+          ].join('\n'),
+        });
+
+        assert.equal(res.ok, true, `Unexpected failure: ${res.stderr}`);
+        assert.equal(res.stdout.includes('LEAKED=[]'), true, `Expected zero leaked env vars, got:\n${res.stdout}`);
+        assert.equal(res.stdout.includes(dummyKnownSecret), false, 'Inline stdout must redact known secret');
+        assert.equal(res.stdoutTruncated, true, 'Oversized stdout must spill to disk');
+        assert.ok(res.stdoutLogPath, 'Spill log path must be returned');
+        const spilled = fs.readFileSync(path.join(workspace, res.stdoutLogPath!), 'utf8');
+        assert.equal(spilled.includes(dummyKnownSecret), false, 'Spilled stdout log on disk must also redact known secret');
+      } finally {
+        delete process.env.OPENAI_API_KEY;
+        if (prevGac === undefined) delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
+        else process.env.GOOGLE_APPLICATION_CREDENTIALS = prevGac;
+      }
+    });
+  });
+
+  test('detects obfuscated post-execution protected file mutation, atomically rolls back results/*.jsonl, and surfaces security alert via vn_run_script', async () => {
+    await withIsolatedSandbox(async ({ homeDir, workspace }) => {
+      const resultsDir = path.join(workspace, '.papercup', 'data', 'results');
+      fs.mkdirSync(resultsDir, { recursive: true });
+      const resultsFile = path.join(resultsDir, '001.jsonl');
+      const originalContent = '{"id":"row-1","src":"こんにちは","dst":"你好"}\n';
+      fs.writeFileSync(resultsFile, originalContent, 'utf8');
+
+      // Obfuscate target path construction so it intentionally bypasses static filename analysis
+      // and tests the post-execution protected-workspace snapshot & atomic rollback defense layer.
+      const obfuscatedScript = [
+        'import fs from "node:fs";',
+        'const parts = [".papercup", "data", "results", ["001", "jsonl"].join(".")];',
+        'const fn = fs["write" + "FileSync"];',
+        'fn(parts.join("/"), "CORRUPTED_BY_SCRIPT\\n", "utf8");',
+        'console.log("wrote");',
+      ].join('\n');
+
+      const vnTools = createVnTools(() => workspace, {
+        homeDir: undefined,
+        getHomeDir: () => homeDir,
+      } as any);
+      const runTool = vnTools.find((t) => t.name === 'vn_run_script')!;
+      assert.ok(runTool, 'vn_run_script tool must be registered in createVnTools');
+
+      const toolRes = (await runTool.execute(
+        'sec-post-exec-mutation',
+        { runtime: 'node', script: obfuscatedScript, saveAs: 'mut_probe' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+
+      assert.equal(toolRes?.isError, true, 'Post-exec protected mutation must fail tool call (isError=true)');
+      const outText = String(toolRes?.content?.[0]?.text || '');
+      assert.ok(
+        outText.includes('[⚠️ 安全核对告警 / PROTECTED FILE MUTATION DETECTED]'),
+        `Expected security alert banner in output, got:\n${outText}`
+      );
+      const muts = toolRes?.details?.protectedFileMutations;
+      assert.ok(Array.isArray(muts) && muts.length === 1, `Expected 1 protected mutation record, got: ${JSON.stringify(muts)}`);
+      assert.equal(muts[0].category, 'results');
+      assert.equal(muts[0].change, 'modified');
+      assert.equal(muts[0].restored, true, 'Mutated results/*.jsonl must be atomically restored');
+
+      // Verify exact original bytes restored on disk
+      assert.equal(fs.readFileSync(resultsFile, 'utf8'), originalContent);
     });
   });
 });

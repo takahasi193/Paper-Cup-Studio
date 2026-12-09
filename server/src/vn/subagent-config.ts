@@ -8,14 +8,9 @@
  * Pure TypeScript, zero external npm dependencies.
  */
 
-import fs from 'node:fs';
 import path from 'node:path';
-import {
-  isSymlinkPath,
-  pickTomlString,
-  readWorkspaceTomlSection,
-  resolveHomeDir,
-} from './profile.js';
+import { atomicWriteFile, readJsonSafe, resolveHomeDir } from './fs-safe.js';
+import { pickTomlString, readWorkspaceTomlSection } from './profile.js';
 
 export const SUBAGENT_ROLE_CONFIG_KEYS = [
   'translator',
@@ -104,77 +99,35 @@ export const DEFAULT_SUBAGENT_ROLE_CONFIG: Readonly<SubagentRoleModelConfig> = O
   thinkingLevel: 'default',
 });
 
+function mapRoleKeys<T>(fn: (key: SubagentRoleConfigKey) => T): Record<SubagentRoleConfigKey, T> {
+  const out = {} as Record<SubagentRoleConfigKey, T>;
+  for (const key of SUBAGENT_ROLE_CONFIG_KEYS) out[key] = fn(key);
+  return out;
+}
+
 export const DEFAULT_SUBAGENT_MODELS_CONFIG: SubagentModelsConfig = {
-  roles: {
-    translator: { model: '', thinkingLevel: 'default' },
-    'role-checker': { model: '', thinkingLevel: 'default' },
-    'scene-summarizer': { model: '', thinkingLevel: 'default' },
-    'story-analyst': { model: '', thinkingLevel: 'default' },
-    custom: { model: '', thinkingLevel: 'default' },
-  },
+  roles: mapRoleKeys(() => ({ ...DEFAULT_SUBAGENT_ROLE_CONFIG })),
 };
 
 export const SUBAGENT_ROLE_DEFAULTS: Record<SubagentRoleConfigKey, SubagentRoleDefaultInfo> = {
-  translator: {
-    role: 'translator',
-    defaultThinkingLevel: 'off',
-    fallbackModelSource: 'main',
-  },
-  'role-checker': {
-    role: 'role-checker',
-    defaultThinkingLevel: 'low',
-    fallbackModelSource: 'qa_enhance_or_main',
-  },
-  'scene-summarizer': {
-    role: 'scene-summarizer',
-    defaultThinkingLevel: 'low',
-    fallbackModelSource: 'qa_enhance_or_main',
-  },
-  'story-analyst': {
-    role: 'story-analyst',
-    defaultThinkingLevel: 'max',
-    fallbackModelSource: 'qa_enhance_or_main',
-  },
-  custom: {
-    role: 'custom',
-    defaultThinkingLevel: null,
-    fallbackModelSource: 'main',
-  },
+  translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
+  'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+  'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+  'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+  custom: { role: 'custom', defaultThinkingLevel: null, fallbackModelSource: 'main' },
 };
 
 export function cloneSubagentModelsConfig(cfg: SubagentModelsConfig): SubagentModelsConfig {
-  return {
-    roles: {
-      translator: { ...cfg.roles.translator },
-      'role-checker': { ...cfg.roles['role-checker'] },
-      'scene-summarizer': { ...cfg.roles['scene-summarizer'] },
-      'story-analyst': { ...cfg.roles['story-analyst'] },
-      custom: { ...cfg.roles.custom },
-    },
-  };
+  return { roles: mapRoleKeys((key) => ({ ...cfg.roles[key] })) };
 }
 
 export function cloneSubagentRoleDefaults(): Record<SubagentRoleConfigKey, SubagentRoleDefaultInfo> {
-  return {
-    translator: { ...SUBAGENT_ROLE_DEFAULTS.translator },
-    'role-checker': { ...SUBAGENT_ROLE_DEFAULTS['role-checker'] },
-    'scene-summarizer': { ...SUBAGENT_ROLE_DEFAULTS['scene-summarizer'] },
-    'story-analyst': { ...SUBAGENT_ROLE_DEFAULTS['story-analyst'] },
-    custom: { ...SUBAGENT_ROLE_DEFAULTS.custom },
-  };
+  return mapRoleKeys((key) => ({ ...SUBAGENT_ROLE_DEFAULTS[key] }));
 }
 
 export function resolveSubagentRoleConfigKey(roleName: string): SubagentRoleConfigKey {
   const normalized = String(roleName ?? '').trim().toLowerCase();
-  if (
-    normalized === 'translator' ||
-    normalized === 'role-checker' ||
-    normalized === 'scene-summarizer' ||
-    normalized === 'story-analyst'
-  ) {
-    return normalized;
-  }
-  return 'custom';
+  return VALID_ROLE_KEY_SET.has(normalized) ? (normalized as SubagentRoleConfigKey) : 'custom';
 }
 
 export function parseSubagentThinkingPreference(raw: unknown): SubagentThinkingPreference | null {
@@ -315,22 +268,10 @@ export function mergeSubagentModelsConfig(
 }
 
 export function loadGlobalSubagentModelsConfig(homeDir?: string | null): SubagentModelsConfig {
-  const filePath = resolveSubagentModelsConfigPath(homeDir);
-  if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) {
-    return cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG);
-  }
-  try {
-    if (!fs.statSync(filePath).isFile()) {
-      return cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG);
-    }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) as Record<
-      string,
-      unknown
-    >;
-    return normalizeSubagentModelsConfig(parsed, DEFAULT_SUBAGENT_MODELS_CONFIG);
-  } catch {
-    return cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG);
-  }
+  const parsed = readJsonSafe<Record<string, unknown>>(resolveSubagentModelsConfigPath(homeDir));
+  return parsed && typeof parsed === 'object'
+    ? normalizeSubagentModelsConfig(parsed, DEFAULT_SUBAGENT_MODELS_CONFIG)
+    : cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG);
 }
 
 export function saveGlobalSubagentModelsConfig(
@@ -338,16 +279,11 @@ export function saveGlobalSubagentModelsConfig(
   homeDir?: string | null
 ): SubagentModelsConfig {
   const filePath = resolveSubagentModelsConfigPath(homeDir);
-  if (isSymlinkPath(filePath)) {
-    throw new Error(`Refusing to write symlink subagent-models config: ${filePath}`);
-  }
   const current = loadGlobalSubagentModelsConfig(homeDir);
   const next = normalizeSubagentModelsConfig(patch as Record<string, unknown>, current);
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  atomicWriteFile(filePath, JSON.stringify(next, null, 2) + '\n', {
+    onSymlink: (p) => new Error(`Refusing to write symlink subagent-models config: ${p}`),
+  });
   return next;
 }
 

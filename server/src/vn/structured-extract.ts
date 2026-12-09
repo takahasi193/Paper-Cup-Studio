@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Classification, TextLine } from './classify.js';
+import { safeIsDir } from './fs-safe.js';
 import { decodeBytes, isSymlinkPath, realpathSafe } from './profile.js';
 import { parseRvpackerTxtFile } from './rgss.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
@@ -637,14 +638,7 @@ interface WalkedFile {
 }
 
 function walkStructuredFiles(unpackedRoot: string): WalkedFile[] {
-  if (isSymlinkPath(unpackedRoot) || !fs.existsSync(unpackedRoot)) return [];
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(unpackedRoot);
-  } catch {
-    return [];
-  }
-  if (!st.isDirectory()) return [];
+  if (!safeIsDir(unpackedRoot)) return [];
 
   const baseReal = realpathSafe(unpackedRoot);
   const out: WalkedFile[] = [];
@@ -656,16 +650,8 @@ function walkStructuredFiles(unpackedRoot: string): WalkedFile[] {
     budget: number,
     skipTopLevelDirs?: Set<string>
   ) => {
-    if (isSymlinkPath(startDir) || !fs.existsSync(startDir)) return;
-    let dirSt: fs.Stats;
-    try {
-      dirSt = fs.statSync(startDir);
-    } catch {
-      return;
-    }
-    if (!dirSt.isDirectory()) return;
-    const startReal = realpathSafe(startDir);
-    const startRelCheck = path.relative(baseReal, startReal);
+    if (!safeIsDir(startDir)) return;
+    const startRelCheck = path.relative(baseReal, realpathSafe(startDir));
     if (startRelCheck.startsWith('..') || path.isAbsolute(startRelCheck)) return;
 
     let collected = 0;

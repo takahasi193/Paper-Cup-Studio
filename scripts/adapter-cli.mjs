@@ -468,11 +468,16 @@ export function runAdapterFixture(adapterDir, pythonOverride) {
   };
 }
 
+function resolveAdapterTargets(name, adaptersDir) {
+  const absRoot = path.resolve(adaptersDir);
+  if (!name) return listAdapterDirs(absRoot);
+  const slug = name.trim().toLowerCase();
+  return [{ name: slug, dir: path.join(absRoot, slug) }];
+}
+
 export function testAdapterPlugins({ name = '', adaptersDir = DEFAULT_ADAPTERS_DIR, python = '' } = {}) {
   const absRoot = path.resolve(adaptersDir);
-  const targets = name
-    ? [{ name: name.trim().toLowerCase(), dir: path.join(absRoot, name.trim().toLowerCase()) }]
-    : listAdapterDirs(absRoot);
+  const targets = resolveAdapterTargets(name, absRoot);
 
   if (!targets.length) {
     return { ok: false, adaptersDir: absRoot, results: [], errors: [`No adapter plugins found under ${absRoot}`] };
@@ -622,10 +627,7 @@ function main() {
   }
 
   if (cmd === 'hash') {
-    const targetName = positional[0] || '';
-    const targets = targetName
-      ? [{ name: targetName.trim().toLowerCase(), dir: path.join(path.resolve(adaptersDir), targetName.trim().toLowerCase()) }]
-      : listAdapterDirs(adaptersDir);
+    const targets = resolveAdapterTargets(positional[0] || '', adaptersDir);
     if (!targets.length) {
       console.error(`[adapter-cli] No adapter plugins found in ${path.resolve(adaptersDir)}`);
       process.exit(1);

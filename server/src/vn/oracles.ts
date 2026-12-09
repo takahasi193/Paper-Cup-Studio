@@ -17,6 +17,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  computeSafeSubdirRel,
+  defaultFallbackLocalizationProfile,
   extractComposedCorpusRows,
   mergePostBuildPatchAssets,
   parseAndValidateCorpusJsonl,
@@ -24,6 +26,7 @@ import {
   runAdapterCommand,
   runAdapterExtractToWorkspace,
   runComposedAdapterBuildPatch,
+  validateControlPatternField,
   validatePatchManifestBundle,
   type AdapterCorpusRow,
   type AdapterRowOwner,
@@ -32,14 +35,24 @@ import {
 import {
   loadProjectHarnessEngineJson,
   projectHarnessDir,
+} from './archives.js';
+import {
+  atomicWriteFile,
+  hashFileSha256,
+  readJsonObjectSafe,
+  readJsonlRecords,
+  renderJsonl,
+  safeIsDir,
+  safeIsFile,
   sha256Hex,
   staysInside,
-} from './archives.js';
-import { writebackVnCopy } from './core.js';
+  toPosixRel as toPosix,
+} from './fs-safe.js';
+import { writebackLegacyOrBuiltinPatch } from './pipeline-ops.js';
 import {
   buildInstallBatchScripts,
   type PatchArtifactEntry,
-} from './patch.js';
+} from './patch-utils.js';
 import {
   auditAdapterFontCoverage as auditBaseAdapterFontCoverage,
   type AdapterFontArtifactRef,
@@ -47,13 +60,11 @@ import {
 } from './fonts.js';
 import {
   displayRel,
-  insideWorkspace,
   isSymlinkPath,
   loadProfile,
   loadWorkspacePatchConfig,
   realpathSafe,
   resolveWorkspaceControlPattern,
-  type LocalizationProfile,
 } from './profile.js';
 import { extractControls } from './qa.js';
 import {
@@ -87,13 +98,11 @@ function readBoundedPatchArtifactText(probePatchDir: string, patchRel: string): 
   if (!probePatchDir || !patchRel) return null;
   try {
     const absPatchDir = path.resolve(probePatchDir);
-    if (isSymlinkPath(absPatchDir) || !fs.existsSync(absPatchDir) || !fs.statSync(absPatchDir).isDirectory()) {
-      return null;
-    }
+    if (!safeIsDir(absPatchDir)) return null;
     const candidate = staysInside(absPatchDir, patchRel);
-    if (isSymlinkPath(candidate) || !fs.existsSync(candidate)) return null;
+    if (!safeIsFile(candidate)) return null;
     const st = fs.statSync(candidate);
-    if (!st.isFile() || st.size <= 0 || st.size > MAX_FONT_STRATEGY_INSPECT_BYTES) return null;
+    if (st.size <= 0 || st.size > MAX_FONT_STRATEGY_INSPECT_BYTES) return null;
     return fs.readFileSync(candidate, 'utf8');
   } catch {
     return null;
@@ -207,24 +216,8 @@ export function auditAdapterFontCoverage(
   return filtered.map(formatFactualFontWarning);
 }
 
-function hashFileSha256(filePath: string): string {
-  const hash = crypto.createHash('sha256');
-  const fd = fs.openSync(filePath, 'r');
-  try {
-    const buf = Buffer.allocUnsafe(64 * 1024);
-    while (true) {
-      const n = fs.readSync(fd, buf, 0, buf.length, null);
-      if (n <= 0) break;
-      hash.update(buf.subarray(0, n));
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-  return hash.digest('hex');
-}
-
 function assertSafeInstallerBatchFile(batPath: string, label: string): string {
-  if (isSymlinkPath(batPath) || !fs.existsSync(batPath) || !fs.statSync(batPath).isFile()) {
+  if (!safeIsFile(batPath)) {
     throw new OracleError(`Oracle 1 失败：补丁缺少合法的 ${label}（非符号链接普通文件）`);
   }
   const raw = fs.readFileSync(batPath);
@@ -285,7 +278,7 @@ async function verifyPatchInstallerRoundtrip(params: {
   const seenInstallKeys = new Set<string>();
   for (const art of artifacts) {
     const srcPatchFile = staysInside(realPatch, art.patch_rel);
-    if (isSymlinkPath(srcPatchFile) || !fs.existsSync(srcPatchFile) || !fs.statSync(srcPatchFile).isFile()) {
+    if (!safeIsFile(srcPatchFile)) {
       throw new OracleError(`Oracle 1 安装器校验失败：补丁产物不存在 ${art.patch_rel}`);
     }
     const normKey = process.platform === 'win32' ? art.install_rel.toLowerCase() : art.install_rel;
@@ -301,7 +294,7 @@ async function verifyPatchInstallerRoundtrip(params: {
     let existedBefore = false;
     let origSha: string | null = null;
 
-    if (origInClean && !isSymlinkPath(origInClean) && fs.existsSync(origInClean) && fs.statSync(origInClean).isFile()) {
+    if (origInClean && safeIsFile(origInClean)) {
       existedBefore = true;
       fs.mkdirSync(path.dirname(dstInSandbox), { recursive: true });
       const origSize = fs.statSync(origInClean).size;
@@ -322,104 +315,75 @@ async function verifyPatchInstallerRoundtrip(params: {
     baselines.push({ art, existedBefore, origSha });
   }
 
-  if (process.platform === 'win32') {
-    // 1) Execute install_patch.bat against isolated sandbox
-    try {
-      await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${installBatPath}" "${realSandbox}""`], {
-        cwd: realPatch,
-        timeout: 60_000,
-        signal,
-        windowsHide: true,
-        windowsVerbatimArguments: true,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-    } catch (err) {
-      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-      const detail = String(e.stderr?.trim() || e.stdout?.trim() || e.message || '').slice(0, 600);
-      throw new OracleError(
-        `Oracle 1 失败：隔离沙箱执行 install_patch.bat 失败（退出码 ${e.code ?? 1}）${detail ? `：${detail}` : ''}`
-      );
-    }
-
-    // 2) Verify every installed artifact SHA-256 and backup integrity
+  const backupDir = path.join(realSandbox, '.papercup_backup');
+  const assertInstalledAndBackedUp = () => {
     for (const rec of baselines) {
       const dst = staysInside(realSandbox, rec.art.install_rel);
-      if (!fs.existsSync(dst) || !fs.statSync(dst).isFile()) {
-        throw new OracleError(
-          `Oracle 1 失败：install_patch.bat 执行后缺少目标文件 ${rec.art.install_rel}`
-        );
+      if (!safeIsFile(dst)) {
+        throw new OracleError(`Oracle 1 失败：install_patch.bat 执行后缺少目标文件 ${rec.art.install_rel}`);
       }
-      const actualPatchedSha = hashFileSha256(dst);
-      if (actualPatchedSha !== rec.art.sha256.toLowerCase()) {
+      const actualSha = hashFileSha256(dst);
+      if (actualSha !== rec.art.sha256.toLowerCase()) {
         throw new OracleError(
-          `Oracle 1 失败：install_patch.bat 安装后的文件 ${rec.art.install_rel} SHA-256 不匹配（期望 ${rec.art.sha256.slice(0, 12)}，实际 ${actualPatchedSha.slice(0, 12)}）`
+          `Oracle 1 失败：install_patch.bat 安装后的文件 ${rec.art.install_rel} SHA-256 不匹配（期望 ${rec.art.sha256.slice(0, 12)}，实际 ${actualSha.slice(0, 12)}）`
         );
       }
       if (rec.art.action === 'replace' && rec.existedBefore && rec.origSha) {
-        const bk = staysInside(path.join(realSandbox, '.papercup_backup'), rec.art.install_rel);
-        if (!fs.existsSync(bk) || !fs.statSync(bk).isFile()) {
-          throw new OracleError(
-            `Oracle 1 失败：install_patch.bat 未将覆盖文件原版备份至 .papercup_backup/${rec.art.install_rel}`
-          );
+        const bk = staysInside(backupDir, rec.art.install_rel);
+        if (!safeIsFile(bk)) {
+          throw new OracleError(`Oracle 1 失败：install_patch.bat 未将覆盖文件原版备份至 .papercup_backup/${rec.art.install_rel}`);
         }
-        const actualBkSha = hashFileSha256(bk);
-        if (actualBkSha !== rec.origSha) {
-          throw new OracleError(
-            `Oracle 1 失败：.papercup_backup/${rec.art.install_rel} 备份 SHA-256 与原版不一致`
-          );
+        if (hashFileSha256(bk) !== rec.origSha) {
+          throw new OracleError(`Oracle 1 失败：.papercup_backup/${rec.art.install_rel} 备份 SHA-256 与原版不一致`);
         }
       }
     }
-
-    // 3) Execute uninstall_patch.bat against isolated sandbox
-    try {
-      await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${uninstallBatPath}" "${realSandbox}""`], {
-        cwd: realPatch,
-        timeout: 60_000,
-        signal,
-        windowsHide: true,
-        windowsVerbatimArguments: true,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-    } catch (err) {
-      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-      const detail = String(e.stderr?.trim() || e.stdout?.trim() || e.message || '').slice(0, 600);
-      throw new OracleError(
-        `Oracle 1 失败：隔离沙箱执行 uninstall_patch.bat 失败（退出码 ${e.code ?? 1}）${detail ? `：${detail}` : ''}`
-      );
-    }
-
-    // 4) Verify backups restored to exact original SHA-256 & added files removed
+  };
+  const assertUninstalledCleanly = () => {
     for (const rec of baselines) {
       const dst = staysInside(realSandbox, rec.art.install_rel);
       if (rec.art.action === 'add' && !rec.existedBefore) {
         if (fs.existsSync(dst)) {
-          throw new OracleError(
-            `Oracle 1 失败：uninstall_patch.bat 未移除新增补丁文件 ${rec.art.install_rel}`
-          );
+          throw new OracleError(`Oracle 1 失败：uninstall_patch.bat 未移除新增补丁文件 ${rec.art.install_rel}`);
         }
       } else if (rec.art.action === 'replace' && rec.existedBefore && rec.origSha) {
-        if (!fs.existsSync(dst) || !fs.statSync(dst).isFile()) {
-          throw new OracleError(
-            `Oracle 1 失败：uninstall_patch.bat 卸载后丢失原版文件 ${rec.art.install_rel}`
-          );
+        if (!safeIsFile(dst)) {
+          throw new OracleError(`Oracle 1 失败：uninstall_patch.bat 卸载后丢失原版文件 ${rec.art.install_rel}`);
         }
-        const restoredSha = hashFileSha256(dst);
-        if (restoredSha !== rec.origSha) {
-          throw new OracleError(
-            `Oracle 1 失败：uninstall_patch.bat 还原后的文件 ${rec.art.install_rel} SHA-256 与原版不一致`
-          );
+        if (hashFileSha256(dst) !== rec.origSha) {
+          throw new OracleError(`Oracle 1 失败：uninstall_patch.bat 还原后的文件 ${rec.art.install_rel} SHA-256 与原版不一致`);
         }
       }
     }
+  };
+
+  if (process.platform === 'win32') {
+    const runSandboxBatch = async (batPath: string, batName: string) => {
+      try {
+        await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${batPath}" "${realSandbox}""`], {
+          cwd: realPatch,
+          timeout: 60_000,
+          signal,
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+      } catch (err) {
+        const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+        const detail = String(e.stderr?.trim() || e.stdout?.trim() || e.message || '').slice(0, 600);
+        throw new OracleError(`Oracle 1 失败：隔离沙箱执行 ${batName} 失败（退出码 ${e.code ?? 1}）${detail ? `：${detail}` : ''}`);
+      }
+    };
+    await runSandboxBatch(installBatPath, 'install_patch.bat');
+    assertInstalledAndBackedUp();
+    await runSandboxBatch(uninstallBatPath, 'uninstall_patch.bat');
+    assertUninstalledCleanly();
   } else {
     // Non-Windows fallback: verify artifact checksums & sandbox apply/restore mechanics deterministically
-    const backupDir = path.join(realSandbox, '.papercup_backup');
     for (const rec of baselines) {
       const src = staysInside(realPatch, rec.art.patch_rel);
       const dst = staysInside(realSandbox, rec.art.install_rel);
-      const srcSha = hashFileSha256(src);
-      if (srcSha !== rec.art.sha256.toLowerCase()) {
+      if (hashFileSha256(src) !== rec.art.sha256.toLowerCase()) {
         throw new OracleError(`Oracle 1 失败：补丁产物 ${rec.art.patch_rel} SHA-256 不匹配`);
       }
       if (rec.art.action === 'replace' && rec.existedBefore) {
@@ -429,26 +393,19 @@ async function verifyPatchInstallerRoundtrip(params: {
       }
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.copyFileSync(src, dst);
-      if (hashFileSha256(dst) !== rec.art.sha256.toLowerCase()) {
-        throw new OracleError(`Oracle 1 失败：沙箱安装校验失败 ${rec.art.install_rel}`);
-      }
     }
+    assertInstalledAndBackedUp();
     for (const rec of baselines) {
       const dst = staysInside(realSandbox, rec.art.install_rel);
       if (rec.art.action === 'add' && !rec.existedBefore) {
         fs.rmSync(dst, { force: true });
-        if (fs.existsSync(dst)) {
-          throw new OracleError(`Oracle 1 失败：沙箱卸载未删除 ${rec.art.install_rel}`);
-        }
       } else if (rec.art.action === 'replace' && rec.existedBefore && rec.origSha) {
         const bk = staysInside(backupDir, rec.art.install_rel);
         fs.copyFileSync(bk, dst);
         fs.rmSync(bk, { force: true });
-        if (hashFileSha256(dst) !== rec.origSha) {
-          throw new OracleError(`Oracle 1 失败：沙箱卸载未还原 ${rec.art.install_rel}`);
-        }
       }
     }
+    assertUninstalledCleanly();
   }
 }
 
@@ -566,7 +523,7 @@ export function auditExtractedWorkspaceReadiness(
   const ws = realpathSafe(workspace);
   const wsPaths = resolveWorkspacePaths(ws);
   const loadedProf = loadProfile(ws);
-  const profile = loadedProf.profile ?? defaultSmokeLocalizationProfile();
+  const profile = loadedProf.profile ?? { ...defaultFallbackLocalizationProfile(), residueCheck: true };
 
   const rows = readCorpusRowsFromWorkspaceBuild(ws);
   const encodingWarnings =
@@ -574,39 +531,18 @@ export function auditExtractedWorkspaceReadiness(
 
   let resolvedGameDir = ws;
   if (options.gameDir?.trim()) {
-    const candidate = path.isAbsolute(options.gameDir)
-      ? path.resolve(options.gameDir)
-      : path.resolve(ws, options.gameDir);
-    if (!isSymlinkPath(candidate) && fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-      resolvedGameDir = candidate;
-    }
+    const candidate = path.isAbsolute(options.gameDir) ? path.resolve(options.gameDir) : path.resolve(ws, options.gameDir);
+    if (safeIsDir(candidate)) resolvedGameDir = candidate;
   }
   const emptyProbePatchDir = path.join(wsPaths.tmpDir, '__readiness_empty_probe_dir__');
-  const fontWarnings = auditAdapterFontCoverage(
-    resolvedGameDir,
-    emptyProbePatchDir,
-    [],
-    profile.targetLang,
-    { workspaceDir: ws }
-  );
+  const fontWarnings = auditAdapterFontCoverage(resolvedGameDir, emptyProbePatchDir, [], profile.targetLang, { workspaceDir: ws });
 
-  let oracle1Verified = false;
-  try {
-    if (!isSymlinkPath(wsPaths.adapterVerifyFile) && fs.existsSync(wsPaths.adapterVerifyFile)) {
-      const parsed = JSON.parse(fs.readFileSync(wsPaths.adapterVerifyFile, 'utf8')) as {
-        ok?: unknown;
-        adapterName?: unknown;
-      };
-      const wantedName = options.adapterName?.trim();
-      oracle1Verified =
-        parsed?.ok === true &&
-        (!wantedName ||
-          typeof parsed.adapterName !== 'string' ||
-          parsed.adapterName.trim() === wantedName);
-    }
-  } catch {
-    oracle1Verified = false;
-  }
+  const parsedVerify = readJsonObjectSafe<{ ok?: unknown; adapterName?: unknown }>(wsPaths.adapterVerifyFile);
+  const wantedName = options.adapterName?.trim();
+  const oracle1Verified = Boolean(
+    parsedVerify?.ok === true &&
+      (!wantedName || typeof parsedVerify.adapterName !== 'string' || parsedVerify.adapterName.trim() === wantedName)
+  );
 
   const reminders: string[] = [];
   if (/^zh(?:[-_]|$)/i.test(profile.targetLang) && fontWarnings.length > 0) {
@@ -649,18 +585,7 @@ const HARDLINK_MIN_BYTES = 4 * 1024 * 1024;
 
 const VIEW_EXCLUDE_ANY_DEPTH = new Set(['.git', '.hg', '.svn', '.papercup', '.papercup_backup', 'papercup_backup']);
 const VIEW_EXCLUDE_TOP = new Set([
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'patch',
-  'unpacked',
-  'build',
-  'work',
-  'results',
-  'release',
-  'backup',
-  'backups',
+  'node_modules', '__pycache__', '.venv', 'venv', 'patch', 'unpacked', 'build', 'work', 'results', 'release', 'backup', 'backups',
 ]);
 const VIEW_EXCLUDE_ROOT_FILES = new Set(['papercup.toml', '补丁说明.md']);
 const MUTABLE_EXTS = new Set([
@@ -668,10 +593,6 @@ const MUTABLE_EXTS = new Set([
   '.toml', '.yaml', '.yml', '.txt', '.csv', '.ks', '.tjs', '.scn', '.rpy', '.rpyc',
   '.db', '.sqlite', '.sqlite3', '.reg', '.env', '.bak',
 ]);
-
-function toPosix(rel: string): string {
-  return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
-}
 
 function hasOracleRelPrefix(rel: string, prefix: string): boolean {
   const cleanPref = toPosix(prefix).replace(/\/+$/g, '');
@@ -721,7 +642,7 @@ function findNestedMatchingFileRel(rootDir: string, targetRel: string, maxDepth 
       if (isSymlinkPath(nextAbs)) continue;
       const nextRel = curRel ? `${curRel}/${ent.name}` : ent.name;
       const candAbs = path.join(nextAbs, ...targetParts);
-      if (!isSymlinkPath(candAbs) && fs.existsSync(candAbs) && fs.statSync(candAbs).isFile()) {
+      if (safeIsFile(candAbs)) {
         matches.push(`${nextRel}/${cleanTarget}`);
       } else if (depth < maxDepth) {
         walk(nextAbs, nextRel, depth + 1);
@@ -754,9 +675,7 @@ function stageFile(src: string, dst: string): void {
 
 function collectBackupFiles(backupDir: string): Map<string, string> {
   const map = new Map<string, string>();
-  if (isSymlinkPath(backupDir) || !fs.existsSync(backupDir) || !fs.statSync(backupDir).isDirectory()) {
-    return map;
-  }
+  if (!safeIsDir(backupDir)) return map;
   const realBackup = realpathSafe(backupDir);
   const walk = (cur: string): void => {
     for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
@@ -850,38 +769,32 @@ function hasProbeInlineControl(text: string, controlPattern?: string | null): bo
   return extractProbePreservedTokens(text, controlPattern).length > 0;
 }
 
+function unwrapJaQuotes(text: string): { prefix: string; core: string; suffix: string } {
+  for (const [open, close] of [['「', '」'], ['『', '』']] as const) {
+    if (text.startsWith(open) && text.endsWith(close) && text.length > 2) {
+      return { prefix: open, core: text.slice(1, -1), suffix: close };
+    }
+  }
+  return { prefix: '', core: text, suffix: '' };
+}
+
 export function buildDeterministicProbeTarget(
   source: string,
   index: number,
   controlPattern?: string | null
 ): string {
   const safeControlPattern = typeof controlPattern === 'string' ? controlPattern : null;
-  const bracketMarkerConflicts = (() => {
-    if (!safeControlPattern || !safeControlPattern.trim()) return false;
-    try {
-      return new RegExp(safeControlPattern).test('【PCUP】');
-    } catch {
-      return false;
-    }
-  })();
+  let bracketMarkerConflicts = false;
+  if (safeControlPattern?.trim()) {
+    try { bracketMarkerConflicts = new RegExp(safeControlPattern).test('【PCUP】'); } catch { /* ignore */ }
+  }
   const marker = bracketMarkerConflicts ? 'PCUP ' : '【PCUP】';
   const templates = [
     `${marker}中文探针一：变长写回与重提取一致性校验测试`,
     `${marker}中文探针二：确认多段译文写回后长度变化不截断且相邻行不受影响`,
     `${marker}中文探针三：第三句边界长度探测样本`,
   ];
-  let prefix = '';
-  let suffix = '';
-  let core = source;
-  if (source.startsWith('「') && source.endsWith('」') && source.length > 2) {
-    prefix = '「';
-    suffix = '」';
-    core = source.slice(1, -1);
-  } else if (source.startsWith('『') && source.endsWith('』') && source.length > 2) {
-    prefix = '『';
-    suffix = '』';
-    core = source.slice(1, -1);
-  }
+  const { prefix, core, suffix } = unwrapJaQuotes(source);
   const controlTail = extractProbePreservedTokens(core, controlPattern).join('');
   const body = templates[index % templates.length];
   let candidate = `${prefix}${body}${controlTail}${suffix}`;
@@ -968,43 +881,25 @@ export function pickRepresentativeProbeRows(
   };
 
   const indexed = basePool.map((row, idx) => ({ row, idx }));
+  const rankBy = (items: typeof indexed, scoreFn: (row: AdapterCorpusRow, trimmed: string) => number) =>
+    items
+      .map((item) => ({ ...item, score: scoreFn(item.row, item.row.source.trim()) }))
+      .sort((a, b) => b.score - a.score || a.idx - b.idx);
+
   const sayItems = indexed.filter((item) => item.row.kind === 'say');
-  const nonSayItems = indexed.filter((item) => item.row.kind !== 'say');
-
-  const rankedCleanSay = [...sayItems]
-    .map((item) => {
-      const s = item.row.source.trim();
-      const score = (isClean(s) ? 30 : 0) + lengthBonus(s);
-      return { ...item, score };
-    })
-    .sort((a, b) => b.score - a.score || a.idx - b.idx);
-
-  const rankedControlSay = sayItems
-    .filter((item) => hasProbeInlineControl(item.row.source, controlPattern))
-    .map((item) => {
-      const s = item.row.source.trim();
-      const tokenCount = extractProbePreservedTokens(s, controlPattern).length;
-      const score = tokenCount * 10 + lengthBonus(s);
-      return { ...item, score };
-    })
-    .sort((a, b) => b.score - a.score || a.idx - b.idx);
-
-  const rankedNonSay = [...nonSayItems]
-    .map((item) => {
-      const s = item.row.source.trim();
-      const kindBonus = NON_SAY_PRIORITY_KINDS.has(item.row.kind) ? 20 : 0;
-      const score = kindBonus + (isClean(s) ? 15 : 0) + (s.length >= 4 ? 10 : 0);
-      return { ...item, score };
-    })
-    .sort((a, b) => b.score - a.score || a.idx - b.idx);
-
-  const rankedFallback = [...indexed]
-    .map((item) => {
-      const s = item.row.source.trim();
-      const score = (item.row.kind === 'say' ? 100 : 0) + (isClean(s) ? 30 : 0) + lengthBonus(s);
-      return { ...item, score };
-    })
-    .sort((a, b) => b.score - a.score || a.idx - b.idx);
+  const rankedCleanSay = rankBy(sayItems, (_r, s) => (isClean(s) ? 30 : 0) + lengthBonus(s));
+  const rankedControlSay = rankBy(
+    sayItems.filter((item) => hasProbeInlineControl(item.row.source, controlPattern)),
+    (_r, s) => extractProbePreservedTokens(s, controlPattern).length * 10 + lengthBonus(s)
+  );
+  const rankedNonSay = rankBy(
+    indexed.filter((item) => item.row.kind !== 'say'),
+    (r, s) => (NON_SAY_PRIORITY_KINDS.has(r.kind) ? 20 : 0) + (isClean(s) ? 15 : 0) + (s.length >= 4 ? 10 : 0)
+  );
+  const rankedFallback = rankBy(
+    indexed,
+    (r, s) => (r.kind === 'say' ? 100 : 0) + (isClean(s) ? 30 : 0) + lengthBonus(s)
+  );
 
   const selected: AdapterCorpusRow[] = [];
   const seenIds = new Set<string>();
@@ -1127,12 +1022,7 @@ function readCorpusRowsFromWorkspaceBuild(ws: string): AdapterCorpusRow[] {
   const wsPaths = resolveWorkspacePaths(ws);
   const rows: AdapterCorpusRow[] = [];
   for (const track of ['scenario', 'ui'] as const) {
-    const fp = wsPaths.buildTrackFile(track);
-    if (!fs.existsSync(fp) || !fs.statSync(fp).isFile()) continue;
-    const raw = fs.readFileSync(fp, 'utf8').replace(/^\uFEFF/, '');
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const obj = JSON.parse(line) as Record<string, unknown>;
+    for (const obj of readJsonlRecords(wsPaths.buildTrackFile(track))) {
       rows.push({
         ...obj,
         id: String(obj.id || ''),
@@ -1393,35 +1283,16 @@ export function auditUiTechnicalKeyLeakage(rows: readonly AdapterCorpusRow[]): U
   }
 
   const warnings: string[] = [];
-  if (categoryCounts.prohibit_chars > 0) {
-    const sampleStr = samples
-      .filter((s) => s.category === 'prohibit_chars')
-      .slice(0, 3)
-      .map((s) => `${s.id} (${s.source.slice(0, 24)})`)
-      .join('、');
-    warnings.push(
-      `UI 轨道疑漏出 ${categoryCounts.prohibit_chars} 条禁则/纯标点假名配置串（样本：${sampleStr}），请检查 extract 是否误提取了引擎排版配置。`
-    );
-  }
-  if (categoryCounts.config_enum > 0) {
-    const sampleStr = samples
-      .filter((s) => s.category === 'config_enum')
-      .slice(0, 3)
-      .map((s) => `${s.id}=${s.source}`)
-      .join('、');
-    warnings.push(
-      `UI 轨道疑漏出 ${categoryCounts.config_enum} 条配置枚举字面量（样本：${sampleStr}），请过滤配置文件或技术键。`
-    );
-  }
-  if (categoryCounts.asset_path > 0) {
-    const sampleStr = samples
-      .filter((s) => s.category === 'asset_path')
-      .slice(0, 3)
-      .map((s) => `${s.id} (${s.source})`)
-      .join('、');
-    warnings.push(
-      `UI 轨道疑漏出 ${categoryCounts.asset_path} 条原始资源文件路径（样本：${sampleStr}），翻译这些路径会导致资源加载失败。`
-    );
+  const warningSpecs: Array<[UiTechnicalKeyAuditSample['category'], (s: UiTechnicalKeyAuditSample) => string, (n: number, str: string) => string]> = [
+    ['prohibit_chars', (s) => `${s.id} (${s.source.slice(0, 24)})`, (n, str) => `UI 轨道疑漏出 ${n} 条禁则/纯标点假名配置串（样本：${str}），请检查 extract 是否误提取了引擎排版配置。`],
+    ['config_enum', (s) => `${s.id}=${s.source}`, (n, str) => `UI 轨道疑漏出 ${n} 条配置枚举字面量（样本：${str}），请过滤配置文件或技术键。`],
+    ['asset_path', (s) => `${s.id} (${s.source})`, (n, str) => `UI 轨道疑漏出 ${n} 条原始资源文件路径（样本：${str}），翻译这些路径会导致资源加载失败。`],
+  ];
+  for (const [cat, fmtSample, fmtMsg] of warningSpecs) {
+    if (categoryCounts[cat] > 0) {
+      const sampleStr = samples.filter((s) => s.category === cat).slice(0, 3).map(fmtSample).join('、');
+      warnings.push(fmtMsg(categoryCounts[cat], sampleStr));
+    }
   }
 
   return {
@@ -1675,7 +1546,7 @@ export async function verifyAdapterStatic(
   const ws = realpathSafe(workspace);
   const wsPaths = resolveWorkspacePaths(ws);
   const sourceGameDir = options.gameDir ? path.resolve(ws, options.gameDir) : ws;
-  if (isSymlinkPath(sourceGameDir) || !fs.existsSync(sourceGameDir) || !fs.statSync(sourceGameDir).isDirectory()) {
+  if (!safeIsDir(sourceGameDir)) {
     throw new OracleError(`游戏目录不存在或是符号链接：${sourceGameDir}`);
   }
 
@@ -1749,17 +1620,8 @@ export async function verifyAdapterStatic(
       return readCorpusRowsFromWorkspaceBuild(targetDir);
     };
 
-    const rawSourceGameRel = path.relative(ws, sourceGameDir).replace(/\\/g, '/');
-    const sourceGameRel =
-      rawSourceGameRel &&
-      rawSourceGameRel !== '.' &&
-      !rawSourceGameRel.startsWith('..') &&
-      !path.isAbsolute(rawSourceGameRel)
-        ? rawSourceGameRel.replace(/^\/+|\/+$/g, '')
-        : '';
-    const gameRootEnv: Record<string, string> = sourceGameRel
-      ? { PAPERCUP_GAME_ROOT_REL: sourceGameRel }
-      : {};
+    const sourceGameRel = computeSafeSubdirRel(ws, sourceGameDir);
+    const gameRootEnv: Record<string, string> = sourceGameRel ? { PAPERCUP_GAME_ROOT_REL: sourceGameRel } : {};
 
     const origRows = await extractFromDir(
       cleanViewDir,
@@ -1817,35 +1679,10 @@ export async function verifyAdapterStatic(
       );
     }
 
-    const rawAdapterControlPattern: unknown = adapter.manifest?.control_pattern;
-    if (rawAdapterControlPattern !== undefined && typeof rawAdapterControlPattern !== 'string') {
-      const actualKind = Array.isArray(rawAdapterControlPattern)
-        ? 'array'
-        : rawAdapterControlPattern === null
-          ? 'null'
-          : typeof rawAdapterControlPattern;
-      throw new OracleError(
-        `Oracle 1 失败：适配器 ${adapter.name} 的 adapter.json 中 control_pattern 必须是单个正则表达式字符串（当前类型为 ${actualKind}，不可为数组、对象或其他非字符串类型；请使用 "|" 合并多个正则为单个字符串）`
-      );
-    }
-    const rawBaseControlPattern: unknown = resolvedBaseAdapter?.manifest?.control_pattern;
-    if (rawBaseControlPattern !== undefined && typeof rawBaseControlPattern !== 'string') {
-      const actualKind = Array.isArray(rawBaseControlPattern)
-        ? 'array'
-        : rawBaseControlPattern === null
-          ? 'null'
-          : typeof rawBaseControlPattern;
-      throw new OracleError(
-        `Oracle 1 失败：基础适配器 ${resolvedBaseAdapter?.name ?? 'base'} 的 adapter.json 中 control_pattern 必须是单个正则表达式字符串（当前类型为 ${actualKind}，不可为数组、对象或其他非字符串类型；请使用 "|" 合并多个正则为单个字符串）`
-      );
-    }
+    const oracleErr = (msg: string) => new OracleError(`Oracle 1 失败：${msg}`);
     const controlPattern =
-      (typeof rawAdapterControlPattern === 'string' && rawAdapterControlPattern.trim()
-        ? rawAdapterControlPattern
-        : undefined) ??
-      (typeof rawBaseControlPattern === 'string' && rawBaseControlPattern.trim()
-        ? rawBaseControlPattern
-        : undefined) ??
+      validateControlPatternField(adapter.manifest?.control_pattern, `适配器 ${adapter.name}`, oracleErr) ??
+      validateControlPatternField(resolvedBaseAdapter?.manifest?.control_pattern, `基础适配器 ${resolvedBaseAdapter?.name ?? 'base'}`, oracleErr) ??
       resolveWorkspaceControlPattern(ws, options.homeDir ?? null, resolvedBaseAdapter?.engine ?? adapter.engine);
     const uiAudit = auditUiTechnicalKeyLeakage(origRows);
     const pickedRows = pickRepresentativeProbeRows(origRows, 3, controlPattern, pass1Owners);
@@ -1879,16 +1716,12 @@ export async function verifyAdapterStatic(
         repoAdaptersDir: options.repoAdaptersDir,
         oracleHomeDir,
         explicitOwners: pass1Owners,
-        profileForBase: loadedProfile ?? defaultSmokeLocalizationProfile(),
+        profileForBase: loadedProfile ?? { ...defaultFallbackLocalizationProfile(), residueCheck: true },
         extraEnv: Object.keys(gameRootEnv).length > 0 ? gameRootEnv : undefined,
         signal: options.signal,
       });
     } else if (adapter.kind === 'v2') {
-      fs.writeFileSync(
-        probeJsonlPath,
-        probeEntries.map((p) => JSON.stringify(p.probeRow)).join('\n') + '\n',
-        'utf8'
-      );
+      fs.writeFileSync(probeJsonlPath, renderJsonl(probeEntries.map((p) => p.probeRow)), 'utf8');
       await runAdapterCommand({
         workspace: ws,
         adapter,
@@ -1904,27 +1737,20 @@ export async function verifyAdapterStatic(
       // Bridged legacy_skill / builtin: stage results in cleanViewDir and build patch using isolated oracleHomeDir
       const cleanPaths = resolveWorkspacePaths(cleanViewDir);
       fs.mkdirSync(cleanPaths.resultsDir, { recursive: true });
-      const scenProbes = probeEntries.filter((p) => p.origRow.track === 'scenario').map((p) => p.probeRow);
-      const uiProbes = probeEntries.filter((p) => p.origRow.track === 'ui').map((p) => p.probeRow);
-      const origByTrack = {
-        scenario: origRows.filter((r) => r.track === 'scenario'),
-        ui: origRows.filter((r) => r.track === 'ui'),
-      };
       const probeById = new Map(probeEntries.map((p) => [p.origRow.id, p.probeRow]));
+      let wroteAnyTrack = false;
       for (const tr of ['scenario', 'ui'] as const) {
-        if (origByTrack[tr].length === 0) continue;
-        const rowsForTrack = origByTrack[tr].map((r) => probeById.get(r.id) ?? { ...r, target: r.source, ok: true });
-        fs.writeFileSync(
-          cleanPaths.resultsTrackFile(tr),
-          rowsForTrack.map((r) => JSON.stringify(r)).join('\n') + '\n',
-          'utf8'
-        );
+        const origTrack = origRows.filter((r) => r.track === tr);
+        if (!origTrack.length) continue;
+        wroteAnyTrack = true;
+        const rowsForTrack = origTrack.map((r) => probeById.get(r.id) ?? { ...r, target: r.source, ok: true });
+        fs.writeFileSync(cleanPaths.resultsTrackFile(tr), renderJsonl(rowsForTrack), 'utf8');
       }
-      if (!scenProbes.length && !uiProbes.length) {
+      if (!wroteAnyTrack || !probeEntries.length) {
         throw new OracleError('Oracle 1 失败：无法构造探针译文轨道');
       }
       stageLocalizationConfigForOracleView(ws, cleanViewDir);
-      await writebackVnCopy(
+      await writebackLegacyOrBuiltinPatch(
         cleanViewDir,
         { dest: probePatchDir, force: true, homeDir: oracleHomeDir },
         options.signal
@@ -1951,10 +1777,7 @@ export async function verifyAdapterStatic(
         ? stripOracleRelPrefix(rawRel, sourceGameRel)
         : rawRel;
       if (!relInClean) continue;
-      const atCleanRoot = path.join(cleanViewDir, ...relInClean.split('/'));
-      if (!isSymlinkPath(atCleanRoot) && fs.existsSync(atCleanRoot) && fs.statSync(atCleanRoot).isFile()) {
-        continue;
-      }
+      if (safeIsFile(path.join(cleanViewDir, ...relInClean.split('/')))) continue;
       const matchedNestedInClean = findNestedMatchingFileRel(cleanViewDir, relInClean);
       if (matchedNestedInClean) {
         const expectedDisplay =
@@ -2009,7 +1832,10 @@ export async function verifyAdapterStatic(
       probePatchDir,
       validatedPatch.artifacts,
       loadedProfile?.targetLang ?? 'zh-CN',
-      { workspaceDir: ws }
+      {
+        workspaceDir: ws,
+        fontsHandled: (validatedPatch.manifest as { fonts_handled?: unknown }).fonts_handled === true,
+      }
     );
 
     // Stage cleanViewDir -> sandboxDir, overlay probePatchDir, then re-extract with verify_readback env
@@ -2172,7 +1998,7 @@ export async function verifyAdapterStatic(
       neighborsChecked,
       artifactsVerified: validatedPatch.artifacts.length,
     });
-    const digest = crypto.createHash('sha256').update(digestPayload, 'utf8').digest('hex');
+    const digest = sha256Hex(Buffer.from(digestPayload, 'utf8'));
     const adapterFilesDigest =
       adapter.kind === 'v2' && adapter.directory ? computeAdapterDirectoryFilesDigest(adapter.directory) : undefined;
 
@@ -2210,34 +2036,14 @@ export async function verifyAdapterStatic(
       ...(uiAudit.warnings.length > 0 ? { uiAuditWarnings: uiAudit.warnings } : {}),
     };
 
-    if (isSymlinkPath(wsPaths.adapterVerifyFile)) {
-      throw new OracleError(`验证报告路径不能是符号链接：${wsPaths.adapterVerifyFile}`);
-    }
-    fs.mkdirSync(path.dirname(wsPaths.adapterVerifyFile), { recursive: true });
-    const tmpVerify = `${wsPaths.adapterVerifyFile}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmpVerify, JSON.stringify(result, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmpVerify, wsPaths.adapterVerifyFile);
+    atomicWriteFile(wsPaths.adapterVerifyFile, JSON.stringify(result, null, 2) + '\n', {
+      onSymlink: (p) => new OracleError(`验证报告路径不能是符号链接：${p}`),
+    });
 
     return result;
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
-}
-
-function defaultSmokeLocalizationProfile(): LocalizationProfile {
-  return {
-    narrativePov: 'third',
-    playerAddress: '',
-    mixedRules: '',
-    sourceLang: 'ja',
-    targetLang: 'zh-CN',
-    maxLenRatio: 0,
-    maxLenAbs: 0,
-    requireGlossary: false,
-    residueCheck: true,
-    glossaryFile: '',
-    personaFile: '',
-  };
 }
 
 function resolveOraclePatchManifestPath(ws: string, explicitPatchDir?: string): string {
@@ -2251,20 +2057,10 @@ function resolveOraclePatchManifestPath(ws: string, explicitPatchDir?: string): 
   if (!isSymlinkPath(wsPaths.patchManifestFile) && fs.existsSync(wsPaths.patchManifestFile)) {
     return wsPaths.patchManifestFile;
   }
-  if (!isSymlinkPath(wsPaths.adapterVerifyFile) && fs.existsSync(wsPaths.adapterVerifyFile)) {
-    try {
-      const verifyData = JSON.parse(fs.readFileSync(wsPaths.adapterVerifyFile, 'utf8')) as {
-        savedProbePatchDir?: string;
-      };
-      if (typeof verifyData.savedProbePatchDir === 'string' && verifyData.savedProbePatchDir.trim()) {
-        const probeManifest = path.resolve(ws, verifyData.savedProbePatchDir, 'patch_manifest.json');
-        if (!isSymlinkPath(probeManifest) && fs.existsSync(probeManifest)) {
-          return probeManifest;
-        }
-      }
-    } catch {
-      // ignore unreadable adapter-verify.json
-    }
+  const verifyData = readJsonObjectSafe<{ savedProbePatchDir?: string }>(wsPaths.adapterVerifyFile);
+  if (typeof verifyData?.savedProbePatchDir === 'string' && verifyData.savedProbePatchDir.trim()) {
+    const probeManifest = path.resolve(ws, verifyData.savedProbePatchDir, 'patch_manifest.json');
+    if (!isSymlinkPath(probeManifest) && fs.existsSync(probeManifest)) return probeManifest;
   }
   return wsPaths.patchManifestFile;
 }
@@ -2283,6 +2079,7 @@ export async function runRuntimeSmokeOracle(
     homeDir?: string | null;
     skipVision?: boolean;
     verifyUiLocalization?: boolean;
+    muteAudio?: boolean;
     strictSilent?: boolean;
     useLocaleEmulator?: boolean;
     timeoutSec?: number;
@@ -2301,7 +2098,7 @@ export async function runRuntimeSmokeOracle(
   );
   const smokeMode: SmokeMode = options.smokeMode ?? 'boot';
   const loadedProf = loadProfile(ws);
-  const profile = loadedProf.profile ?? defaultSmokeLocalizationProfile();
+  const profile = loadedProf.profile ?? { ...defaultFallbackLocalizationProfile(), residueCheck: true };
 
   const outcome = await runSmokeTest(ws, profile, {
     homeDir: options.homeDir,
@@ -2314,6 +2111,7 @@ export async function runRuntimeSmokeOracle(
     ...(typeof options.verifyUiLocalization === 'boolean'
       ? { verifyUiLocalization: options.verifyUiLocalization }
       : {}),
+    ...(typeof options.muteAudio === 'boolean' ? { muteAudio: options.muteAudio } : {}),
     ...(typeof options.strictSilent === 'boolean' ? { strictSilent: options.strictSilent } : {}),
     useLocaleEmulator: options.useLocaleEmulator,
     timeoutSec: options.timeoutSec,

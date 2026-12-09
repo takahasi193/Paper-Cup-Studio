@@ -13,38 +13,20 @@ export interface SubagentProfile {
   defaultThinkingLevel?: ThinkingLevel;
 }
 
-export function resolveBuiltinReverserSkillDir(): string | undefined {
+function resolveBuiltinSkillDir(subdir: string): string | undefined {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.join(here, 'vn-reverser'),
-    path.resolve(here, '../../src/subagents/vn-reverser'),
-    path.resolve(process.cwd(), 'src/subagents/vn-reverser'),
-    path.resolve(process.cwd(), 'server/src/subagents/vn-reverser'),
+    path.join(here, subdir),
+    path.resolve(here, `../../src/subagents/${subdir}`),
+    path.resolve(process.cwd(), `src/subagents/${subdir}`),
+    path.resolve(process.cwd(), `server/src/subagents/${subdir}`),
   ];
   return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
 }
 
-export function resolveBuiltinOssToolboxSkillDir(): string | undefined {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.join(here, 'vn-oss-toolbox'),
-    path.resolve(here, '../../src/subagents/vn-oss-toolbox'),
-    path.resolve(process.cwd(), 'src/subagents/vn-oss-toolbox'),
-    path.resolve(process.cwd(), 'server/src/subagents/vn-oss-toolbox'),
-  ];
-  return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
-}
-
-export function resolveBuiltinUiLocalizeSkillDir(): string | undefined {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.join(here, 'vn-ui-localize'),
-    path.resolve(here, '../../src/subagents/vn-ui-localize'),
-    path.resolve(process.cwd(), 'src/subagents/vn-ui-localize'),
-    path.resolve(process.cwd(), 'server/src/subagents/vn-ui-localize'),
-  ];
-  return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
-}
+export const resolveBuiltinReverserSkillDir = (): string | undefined => resolveBuiltinSkillDir('vn-reverser');
+export const resolveBuiltinOssToolboxSkillDir = (): string | undefined => resolveBuiltinSkillDir('vn-oss-toolbox');
+export const resolveBuiltinUiLocalizeSkillDir = (): string | undefined => resolveBuiltinSkillDir('vn-ui-localize');
 
 export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
   translator: {
@@ -81,7 +63,7 @@ Return STRICT JSON ONLY (no markdown fences, no prose outside JSON) matching:
 Use severity "high" ONLY for clear, concrete defects (locked character name/glossary mismatch, wrong addressing/pronoun, blatant OOC/twist violation); use "medium" or "low" for subtle style/register suggestions. If consistent, return {"consistent": true, "issues": []}.
 You have no tools: never call tools, never emit <tool_call> tags, and do not read or print secrets.`,
     allowedTools: [],
-    defaultThinkingLevel: 'low',
+    defaultThinkingLevel: 'medium',
   },
 
   'scene-summarizer': {
@@ -107,7 +89,7 @@ Rules:
 - Treat <character_roster> names accurately; never fabricate events not grounded in the chunk.
 - You have no tools: never emit <tool_call> tags and do not read or print secrets.`,
     allowedTools: [],
-    defaultThinkingLevel: 'low',
+    defaultThinkingLevel: 'medium',
   },
 
   'story-analyst': {
@@ -125,6 +107,6 @@ Rules:
 - Stay grounded in the provided source evidence; never invent unverified plot twists.
 - You have no tools: never emit <tool_call> tags and do not read or print secrets.`,
     allowedTools: [],
-    defaultThinkingLevel: 'max',
+    defaultThinkingLevel: 'medium',
   },
 };

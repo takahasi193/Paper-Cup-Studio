@@ -1,0 +1,61 @@
+{
+  "schema": 2,
+  "name": "qlie-pack",
+  "engine": "qlie",
+  "version": "1.0.0",
+  "license": "MIT",
+  "capabilities": [
+    "extract",
+    "build_patch",
+    "encrypted_archive",
+    "incremental_overlay",
+    "unicode_native"
+  ],
+  "script_overlay_mode": "archive_overlay",
+  "ui_asset_mode": "adapter_packed",
+  "description": "QLIE / IMOSURUME (.pack FilePackVer3.1 / HashVer1.4 archives + UTF-16LE .s scripts) streaming extractor and additive overlay archive patch builder.",
+  "match": {
+    "extensions": [
+      ".pack"
+    ],
+    "companion_files": [
+      "EngineSetting.exe",
+      "Engine_gui.u.txt",
+      "EngineSetting_gui.u.txt",
+      "Engine_message.u.txt",
+      "FileCheck.exe",
+      "FileCheck_filelist.txt",
+      "SystemInfo.dll",
+      "TheoraLib.dll",
+      "abmp.dll"
+    ],
+    "priority": 15
+  },
+  "control_pattern": "(?:\\[(?:n|r|p|l|w|br|hr|rb,[^\\]]+|f,[^\\]]+|s,[^\\]]+|pc,[^\\]]+|color,[^\\]]+|/[a-zA-Z]+)\\])",
+  "extract": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/extract.py",
+      "{game_dir}",
+      "{out_corpus}"
+    ]
+  },
+  "build_patch": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/build_patch.py",
+      "{game_dir}",
+      "{translated_jsonl}",
+      "{out_patch_dir}"
+    ]
+  },
+  "notes": "Streams only script and KV config entries from FilePackVer3.1/HashVer1.4 .pack archives (supporting obf 0/1/2 + 1PC/BPE decompression) without unpacking multi-hundred-MB media archives, emits a compact additive next-number overlay .pack (dataN.pack) for modified scripts and staged UI images plus loose System/etc/Game.txt preserving both translated KV strings and CJK font overrides.",
+  "sha256_files": {
+    "build_patch.py": "6d94d371f538cf77f6998c868f37816adea2b8e2149d8e397fa8db9177427f76",
+    "extract.py": "ad459873684caab57ca95f73c6ff125b239c3f576133d5f8ef08698f732aed6e",
+    "qlie_pack.py": "eaabb9e0082fd791940f0f6538900a42e0e01937df662f93f60367cbcb7aae37",
+    "qlie_text.py": "da1316ed3d910dcd0238241bb77fcc498b6488239d2808f4b0c7d7b785d2e928",
+    "SKILL.md": "1c198c86de7217a6dd37575932eed68fab00b5d446dd6fd97ac4faac5bfc20e5",
+    "test_fixture.py": "7143cb3c1165edbe2533e19bb869b379f6181268d3abea2e0a0a8e11b9f799f5"
+  }
+}

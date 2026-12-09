@@ -32,7 +32,6 @@ if str(ADAPTER_DIR) not in sys.path:
 
 from ast_parser import apply_ast_translations
 from pfs_codec import (
-    VirtualAsset,
     collect_virtual_ast_files,
     compute_next_overlay_target,
     normalize_pfs_name,
@@ -242,32 +241,40 @@ def collect_staged_ui_assets(
     return pfs_ui_updates, loose_ui_updates, sorted(consumed_rels)
 
 
-def merge_patched_fonts(
+def collect_patched_fonts(
     workspace_dir: Optional[Path],
     game_dir: Path,
     engine_root: Path,
-    out_patch_dir: Path,
-    artifacts: List[Dict[str, object]],
     pfs_entry_map: Dict[str, str],
     engine_root_rel: str = "",
     game_root_rel: str = "",
-) -> List[str]:
+) -> Tuple[List[Tuple[str, bytes]], List[Tuple[str, Path, bool]], List[str]]:
+    """Collect workspace patched fonts and route archive-resident fonts into PFS overlays.
+
+    Returns (pfs_font_updates[(pfs_name, payload)], loose_font_specs[(install_rel, src_font, requires_proxy_load)], merged_rels).
+    - Fonts with requires_proxy_load=True always stay loose (for Win32 proxy AddFontResourceExW).
+    - Fonts that already exist loose on disk stay loose (Artemis loose-over-PFS precedence).
+    - Fonts whose target path exists inside base .pfs archives are packed into the incremental .pfs.NNN overlay.
+    """
     if workspace_dir is None:
-        return []
+        return [], [], []
     fonts_dir = workspace_dir / ".papercup" / "data" / "vn" / "fonts"
     manifest_path = fonts_dir / "manifest.json"
     if not manifest_path.is_file() or manifest_path.is_symlink():
-        return []
+        return [], [], []
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return []
+        return [], [], []
     entries = data.get("entries")
     if not isinstance(entries, list):
-        return []
+        return [], [], []
 
-    seen_installs = {str(a.get("install_rel", "")).lower() for a in artifacts}
+    pfs_font_updates: List[Tuple[str, bytes]] = []
+    loose_font_specs: List[Tuple[str, Path, bool]] = []
+    seen_targets: Set[str] = set()
     merged_rels: List[str] = []
+
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -299,39 +306,134 @@ def merge_patched_fonts(
             if not targets_existing_font:
                 continue
 
-        if install_rel.lower() in seen_installs:
+        dedupe_key = install_rel.lower()
+        if dedupe_key in seen_targets:
             continue
         src_font = _resolve_safe_file_inside(fonts_dir / patched_rel, fonts_dir)
         if src_font is None:
             continue
 
-        patch_rel = f"files/{install_rel}"
-        dst_font = out_patch_dir / patch_rel
-        dst_font.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_font, dst_font)
         requires_proxy_load = bool(entry.get("requires_proxy_load"))
+        loose_disk_target = engine_root / engine_local_rel
+        exists_loose_on_disk = not loose_disk_target.is_symlink() and loose_disk_target.is_file()
+
+        if not requires_proxy_load and not exists_loose_on_disk and engine_local_rel.lower() in pfs_entry_map:
+            pfs_name = pfs_entry_map[engine_local_rel.lower()]
+            pfs_font_updates.append((pfs_name, src_font.read_bytes()))
+        else:
+            loose_font_specs.append((install_rel, src_font, requires_proxy_load))
+
+        seen_targets.add(dedupe_key)
+        merged_rels.append(install_rel)
+        if raw_install_rel.lower() != install_rel.lower():
+            merged_rels.append(raw_install_rel)
+
+    return pfs_font_updates, loose_font_specs, sorted(set(merged_rels))
+
+
+def _emit_loose_artifact(
+    out_patch_dir: Path,
+    artifacts: List[Dict[str, object]],
+    kind: str,
+    install_rel: str,
+    action: str,
+    *,
+    payload: Optional[bytes] = None,
+    src_path: Optional[Path] = None,
+) -> None:
+    patch_rel = f"files/{install_rel}"
+    dst_path = out_patch_dir / patch_rel
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    if src_path is not None:
+        shutil.copy2(src_path, dst_path)
+    elif payload is not None:
+        dst_path.write_bytes(payload)
+    else:
+        raise ValueError("Either payload or src_path is required")
+    artifacts.append(
+        {
+            "kind": kind,
+            "patch_rel": patch_rel,
+            "install_rel": install_rel,
+            "action": action,
+            "sha256": sha256_file(dst_path),
+            "bytes": dst_path.stat().st_size,
+        }
+    )
+
+
+def emit_loose_patched_fonts(
+    game_dir: Path,
+    out_patch_dir: Path,
+    artifacts: List[Dict[str, object]],
+    loose_font_specs: List[Tuple[str, Path, bool]],
+) -> int:
+    seen_installs = {str(a.get("install_rel", "")).lower() for a in artifacts}
+    emitted = 0
+    for install_rel, src_font, requires_proxy_load in loose_font_specs:
+        if install_rel.lower() in seen_installs:
+            continue
         disk_target = game_dir / install_rel
         action = (
             "replace"
             if (not requires_proxy_load and not disk_target.is_symlink() and disk_target.is_file())
             else "add"
         )
-        artifacts.append(
-            {
-                "kind": "font",
-                "patch_rel": patch_rel,
-                "install_rel": install_rel,
-                "action": action,
-                "sha256": sha256_file(dst_font),
-                "bytes": dst_font.stat().st_size,
-            }
-        )
+        _emit_loose_artifact(out_patch_dir, artifacts, "font", install_rel, action, src_path=src_font)
         seen_installs.add(install_rel.lower())
-        merged_rels.append(install_rel)
-        if raw_install_rel.lower() != install_rel.lower():
-            merged_rels.append(raw_install_rel)
+        emitted += 1
+    return emitted
 
-    return sorted(set(merged_rels))
+
+def collect_scene_jump_overlay(
+    engine_root_rel: str,
+    game_root_rel: str,
+    pfs_entry_map: Dict[str, str],
+) -> Tuple[List[Tuple[str, bytes]], List[str]]:
+    """Collect smoke-only scene-jump overlay files from PAPERCUP_SCENE_JUMP_OVERLAY_DIR.
+
+    Never auto-discovers workspace directories; only active when the env var is explicitly set.
+    Returns (pfs_scene_jump_updates[(pfs_name, payload)], consumed_raw_rels).
+    """
+    raw_dir = os.environ.get("PAPERCUP_SCENE_JUMP_OVERLAY_DIR", "").strip()
+    if not raw_dir:
+        return [], []
+    overlay_root = Path(raw_dir)
+    if overlay_root.is_symlink() or not overlay_root.is_dir():
+        return [], []
+
+    real_root = overlay_root.resolve()
+    updates: List[Tuple[str, bytes]] = []
+    consumed_rels: List[str] = []
+
+    for dirpath, dirnames, filenames in os.walk(real_root):
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if not d.startswith(".") and d != "__pycache__" and not Path(dirpath, d).is_symlink()
+        )
+        for fname in sorted(filenames, key=lambda s: s.lower()):
+            if fname.startswith("."):
+                continue
+            cand = Path(dirpath) / fname
+            safe_file = _resolve_safe_file_inside(cand, real_root)
+            if safe_file is None:
+                continue
+            raw_rel = safe_file.relative_to(real_root).as_posix()
+            try:
+                norm_raw = normalize_pfs_name(raw_rel)
+            except ValueError:
+                continue
+            if not norm_raw:
+                continue
+            local_rel = _strip_engine_root(_strip_engine_root(norm_raw, game_root_rel), engine_root_rel)
+            if not local_rel:
+                continue
+            pfs_name = pfs_entry_map.get(local_rel.lower(), local_rel)
+            updates.append((pfs_name, safe_file.read_bytes()))
+            consumed_rels.append(raw_rel)
+
+    return updates, sorted(set(consumed_rels))
 
 
 def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: Path) -> Dict[str, object]:
@@ -398,12 +500,26 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
         game_root_rel=game_root_rel,
     )
 
-    # Combine & deduplicate PFS overlay entries (scripts + staged UI; last write wins per normalized key)
+    pfs_font_updates, loose_font_specs, merged_font_rels = collect_patched_fonts(
+        workspace_dir,
+        game_dir,
+        engine_root,
+        pfs_entry_map,
+        engine_root_rel=engine_root_rel,
+        game_root_rel=game_root_rel,
+    )
+
+    pfs_scene_jump_updates, consumed_scene_jump_rels = (
+        collect_scene_jump_overlay(engine_root_rel, game_root_rel, pfs_entry_map)
+        if archives
+        else ([], [])
+    )
+
+    # Combine & deduplicate PFS overlay entries (scripts + staged UI + archive-resident fonts + smoke scene-jump; last write wins)
     pfs_by_key: Dict[str, Tuple[str, bytes]] = {}
-    for name, payload in pfs_script_updates:
-        pfs_by_key[normalize_pfs_name(name).lower()] = (name, payload)
-    for name, payload in pfs_ui_updates:
-        pfs_by_key[normalize_pfs_name(name).lower()] = (name, payload)
+    for batch in (pfs_script_updates, pfs_ui_updates, pfs_font_updates, pfs_scene_jump_updates):
+        for name, payload in batch:
+            pfs_by_key[normalize_pfs_name(name).lower()] = (name, payload)
     pfs_updates: List[Tuple[str, bytes]] = list(pfs_by_key.values())
 
     out_patch_dir.mkdir(parents=True, exist_ok=True)
@@ -427,6 +543,7 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
                     "pfs_version": f"pf{target_ver}",
                     "patched_scripts": len(pfs_script_updates),
                     **({"patched_ui_assets": len(pfs_ui_updates)} if pfs_ui_updates else {}),
+                    **({"patched_fonts": len(pfs_font_updates)} if pfs_font_updates else {}),
                 }
             )
         else:
@@ -444,20 +561,8 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
     # 2) Loose .ast overrides (never shadowed by PFS archives; prepend engine_root_rel when nested)
     for rel_path, payload in sorted(loose_updates, key=lambda x: x[0].lower()):
         install_rel = _prepend_engine_root(rel_path, engine_root_rel)
-        patch_rel = f"files/{install_rel}"
-        dst_path = out_patch_dir / patch_rel
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_path.write_bytes(payload)
-        artifacts.append(
-            {
-                "kind": "replace_file",
-                "patch_rel": patch_rel,
-                "install_rel": install_rel,
-                "action": "replace" if (game_dir / install_rel).is_file() else "add",
-                "sha256": sha256_file(dst_path),
-                "bytes": dst_path.stat().st_size,
-            }
-        )
+        action = "replace" if (game_dir / install_rel).is_file() else "add"
+        _emit_loose_artifact(out_patch_dir, artifacts, "replace_file", install_rel, action, payload=payload)
 
     # 3) Loose UI overrides (for UI files that already exist loose on disk or loose-only games)
     seen_installs = {str(a.get("install_rel", "")).lower() for a in artifacts}
@@ -465,34 +570,17 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
         install_rel = _prepend_engine_root(rel_path, engine_root_rel)
         if install_rel.lower() in seen_installs:
             continue
-        patch_rel = f"files/{install_rel}"
-        dst_path = out_patch_dir / patch_rel
-        dst_path.parent.mkdir(parents=True, exist_ok=True)
-        dst_path.write_bytes(payload)
         disk_target = game_dir / install_rel
         action = "replace" if (not disk_target.is_symlink() and disk_target.is_file()) else action_hint
-        artifacts.append(
-            {
-                "kind": "ui_asset",
-                "patch_rel": patch_rel,
-                "install_rel": install_rel,
-                "action": action,
-                "sha256": sha256_file(dst_path),
-                "bytes": dst_path.stat().st_size,
-            }
-        )
+        _emit_loose_artifact(out_patch_dir, artifacts, "ui_asset", install_rel, action, payload=payload)
         seen_installs.add(install_rel.lower())
 
-    # 4) Merge patched fonts if present in workspace
-    merged_font_rels = merge_patched_fonts(
-        workspace_dir,
+    # 4) Emit remaining loose patched fonts (proxy-loaded, disk-resident, or non-archive paths)
+    loose_fonts_emitted = emit_loose_patched_fonts(
         game_dir,
-        engine_root,
         out_patch_dir,
         artifacts,
-        pfs_entry_map,
-        engine_root_rel=engine_root_rel,
-        game_root_rel=game_root_rel,
+        loose_font_specs,
     )
 
     if not artifacts:
@@ -513,6 +601,8 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
             "loose_scripts": len(loose_updates),
             "pfs_ui_assets": len(pfs_ui_updates),
             "loose_ui_assets": len(loose_ui_updates),
+            "pfs_fonts": len(pfs_font_updates),
+            "loose_fonts": loose_fonts_emitted,
             "merged_fonts": len(merged_font_rels),
             "artifact_count": len(artifacts),
         },
@@ -524,6 +614,9 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
     if merged_font_rels:
         manifest["fonts_handled"] = True
         manifest["fonts_consumed"] = merged_font_rels
+    if consumed_scene_jump_rels:
+        manifest["scene_jump_overlay_handled"] = True
+        manifest["scene_jump_overlay_consumed"] = consumed_scene_jump_rels
 
     manifest_path = out_patch_dir / "patch_manifest.json"
     tmp_manifest = out_patch_dir / f".patch_manifest.{os.getpid()}.tmp"

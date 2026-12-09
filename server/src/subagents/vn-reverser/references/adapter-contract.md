@@ -33,9 +33,15 @@ Authoritative reference for authoring v2 `GameAdapter` packages in Paper Cup.
     "command": ["{python}", "{adapter_dir}/adapter.py", "build_patch", "{game_dir}", "{translated_jsonl}", "{out_patch_dir}"]
   },
   "control_pattern": "\\\\n|\\[[^\\]]+\\]",
-  "default_exe": "Game.exe"
+  "default_exe": "Game.exe",
+  "script_overlay_mode": "loose_files",
+  "ui_asset_mode": "platform_loose"
 }
 ```
+
+Optional declarative delivery capabilities in `adapter.json`:
+- `script_overlay_mode`: `"loose_files"` (default, engine reads loose script overrides) | `"archive_overlay"` (incremental overlay archive such as `root.pfs.NNN` / `dataN.pack` / `patch.xp3`) | `"replace_archive"` (rebuilds modified original archive such as `scene.int` / `.pac`). Smoke tooling uses this to decide whether loose `sceneJumpOverlay` files are valid or whether `preTranslateProbe` / archive overlay should be used.
+- `ui_asset_mode`: `"platform_loose"` (default, Paper Cup merges staged UI assets as loose files) | `"adapter_packed"` (adapter packs staged UI art directly into engine archives/codecs and reports `ui_localize_handled: true`).
 
 ## 3. Command Placeholders (`execFile`, `shell: false`)
 
@@ -58,13 +64,15 @@ Commands are executed directly via `execFile` (never a shell). Supported placeho
 | `PAPERCUP_EXTRACT_MODE` | `source` \| `verify_readback` | `source` during workspace extraction & Oracle 1 Pass 1; `verify_readback` during Oracle 1 Pass 2 after applying the probe patch. |
 | `PAPERCUP_VERIFY_PATCHED_FILES` | JSON array of `install_rel` strings | Present in `verify_readback` mode; lists files modified by the probe patch so `extract` only decodes patched targets with the target encoding. |
 | `PAPERCUP_TARGET_ENCODING` | e.g. `gbk`, `utf-8`, `utf-16le-bom`, `cp932` | Target patch encoding configured in `[vn.patch]` (when not `auto`). |
-| `PAPERCUP_CHAR_REMAP_PATH` | Path to `char_remap.json` | Set when `vn_patch_font(remapMode="sjis_fullwidth_slots")` was generated; read `json.load(f).get("char_map", {})`. |
+| `PAPERCUP_CHAR_REMAP_PATH` | Path to `char_remap.json` | Set automatically during `build_patch` (and `verify_readback`) when `vn_patch_font(remapMode="sjis_fullwidth_slots")` was generated; read `json.load(f).get("char_map", {})`. |
+| `PAPERCUP_FONT_FAMILY` | Font family name string (e.g. `PCupFont`) | Set automatically during `build_patch` from `.papercup/data/vn/fonts/manifest.json` (`private_family` / `family_name`) so adapters can update engine font configs (e.g. `startup.xml`) without hardcoding `Microsoft YaHei`. |
 | `PAPERCUP_WORKSPACE` | Workspace root path | Always provided (read-only context; during Oracle 1 `extract`, points to an isolated temp workspace). |
 | `PAPERCUP_ADAPTER_DIR` | Adapter directory path | Always provided. |
 | `PAPERCUP_TOOLS_DIR` | Global `~/.papercup/tools` path | Always provided. |
 | `PAPERCUP_PYTHON` | Python executable path | Always provided. |
 | `PAPERCUP_WIN32_PROXY_DIR` | Win32 Proxy DLL `bin/` dir (if built) | Provided when available. |
 | `PAPERCUP_FONT_PATCH_SCRIPT` | Path to `patch_font.py` | Provided when available. |
+| `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` | Workspace-local scene-jump overlay dir (e.g. `.papercup/tmp/scene-jump`) | **Smoke-only** (`build_patch` phase ONLY, when `sceneJumpOverlayDir` is explicitly passed by smoke probe building; NEVER set during official `vn_adapter_run(action="build_patch")` / `vn_writeback` / `vn_release`). Archive adapters (`archive_overlay` / `replace_archive`) pack matching files from this directory into the smoke overlay archive and emit `scene_jump_overlay_handled` / `scene_jump_overlay_consumed` in `patch_manifest.json`. |
 
 ## 5. `extract` JSONL Output Contract & `build_patch` `patch_manifest.json` Contract
 
@@ -105,6 +113,9 @@ Required fields per row:
 - `"bytes"` is the canonical artifact byte-length field (legacy `"size_bytes"` is also accepted for compatibility).
 - `action` is `"replace"` (overwrite existing game file; backed up to `.papercup_backup/`) or `"add"` (new file such as `patch.xp3`, `version.dll`, `papercup_patch.ini`, `papercup_font.ttf`).
 - If `install_patch.bat` / `uninstall_patch.bat` are omitted, Paper Cup auto-generates them from `patch_manifest.json`.
+- **Smoke-only archive scene-jump fields** (emitted ONLY when `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` was explicitly set during a smoke probe build):
+  - `scene_jump_overlay_handled`: `true` when ALL files inside `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` were packed into the smoke archive overlay (so the smoke sandbox skips redundant loose copying).
+  - `scene_jump_overlay_consumed`: sorted array of POSIX paths relative to `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` that were packed into the archive; any remaining unconsumed files (e.g. save files) are still overlaid as loose files in the smoke sandbox.
 
 ### Bundling `vn_patch_font` Staged Fonts (`.papercup/data/vn/fonts/manifest.json`)
 
@@ -207,7 +218,10 @@ When scripts are Shift-JIS (`cp932`) or the executable enforces `SHIFTJIS_CHARSE
   - Emit GBK text + `papercup_patch.ini` (`codepage=936`, `charset=134`) + Win32 Proxy DLL (`version.dll` / `winmm.dll`).
 - **Path B — Pure Shift-JIS Byte Shell + `vn_patch_font(remapMode="sjis_fullwidth_slots")`**:
   - Use specifically when the engine **hardcodes `IsSJISLeadByte` (`0x81–0x9F` / `0xE0–0xFC`)** to advance 2-byte characters while treating **`0xA1–0xDF` as 1-byte half-width katakana** (causing GBK bytes to split mid-character or garble), or when zero-DLL delivery is required.
-  - Keep script bytes valid CP932 using `PAPERCUP_CHAR_REMAP_PATH` (`data["char_map"]`) + private/patched font (`papercup_font.ttf` / `PCupFont` + `papercup_patch.ini` with `font_file`, `font_name=PCupFont`, `force_font_name=1`, `codepage=0`, `charset=0`, `enable_width_compat=0`).
+  - Keep script bytes valid CP932 using `PAPERCUP_CHAR_REMAP_PATH` (`data["char_map"]`). Adapters only handle static content (and update engine font configs using `PAPERCUP_FONT_FAMILY` when set).
+  - **Unified Post-Build `RuntimeAssembler`**: When `.papercup/data/vn/fonts/manifest.json` stages a private font with `requires_proxy_load=true`, Paper Cup automatically runs `RuntimeAssembler` after `build_patch`:
+    - In **Path B** (`hook.needed !== true`): auto-assembles matching-arch proxy DLL (`version.dll` / `winmm.dll`) + `papercup_patch.ini` in pure font-load mode (`codepage=0`, `charset=128`, `font_name=<private_family>`, `font_file=<rel_font>`, `force_font_name=1`, `enable_width_compat=0`) and records `hook.mode = "win32_proxy_font_only"`, preserving CP932 decoding (`hookCp=FALSE`, `hookWidth=FALSE`, `hookGdi=TRUE`).
+    - In **Path A** (`hook.needed === true`): cleanly merges `font_file`, `font_name=<private_family>`, and `force_font_name=1` into `papercup_patch.ini` without clobbering the adapter's `codepage`/`charset`, and bundles the proxy DLL if absent.
 - **Path C — Structured JIS + GBK Hybrid**:
   - Use when script containers embed Shift-JIS syntactic delimiters/commands/control punctuation (`「」`, `『』`, fullwidth brackets, command tokens) interleaved with dialogue text.
   - Preserve outer syntax/command/control punctuation as CP932 bytes while encoding dialogue/display payload via Path A (Proxy Hook) or Path B (`sjis_fullwidth_slots` remap).
@@ -217,3 +231,30 @@ When scripts are Shift-JIS (`cp932`) or the executable enforces `SHIFTJIS_CHARSE
 - **No Unix heredocs in Windows `.bat` scripts**: Any generated `install_patch.bat` / `uninstall_patch.bat` (or helper batch script) must **never** use Unix shell heredocs (`<<EOF` / `<<'EOF'`), which fail under Windows `cmd.exe`. Use native `cmd.exe` commands (`copy`, `move`, `del`, `if exist`) or single-line invocations instead (or let Paper Cup auto-generate the `.bat` files from `patch_manifest.json`).
 - **Preserve internal speaker lookup keys in multi-slot name structures**: When an engine stores speaker names in multi-slot records (e.g., an internal voice/character lookup key slot paired with a display name slot), **never** overwrite the internal lookup key slot—only extract and patch the display name slot so voice playback and script bindings remain intact.
 - **Merge inline ruby/rich-text fragments into whole-sentence units**: When a script AST or tag array splits one spoken line around inline ruby/furigana, font, color, or wait tags (including attributed tag tables such as `{"ruby", text="..."}` or `{"font", size=24}`), merge all fragments of the same utterance into one coherent row—never leak ASCII tag names into `source` and never emit broken half-sentence fragments as separate rows.
+
+## 9. Operational Checklists (Extends, Fonts, Dual-Track Smoke & UI Stop-Loss)
+
+### 9.1 Extending Built-in Engines (`extends` Composition)
+- When `vn_detect` reports uncovered primary scenario/core script files (e.g., `uncovered_custom_json` or vendor plugin tables) on top of a standard engine (`rpgmaker-mv`, `rpgmaker-mz`, etc.) or the user explicitly requests extra coverage, create a lightweight workspace adapter in `.papercup/adapters/<name>/adapter.json` with `"extends": "<base-engine>"` instead of reimplementing the base engine parser.
+- Your `extract` script consumes `PAPERCUP_BASE_CORPUS` and emits additional rows, overridden rows, or `{"id": "...", "_exclude": true}` exclusions.
+- Your `build_patch` script consumes `PAPERCUP_BASE_PATCH_DIR` and layers only the delta artifacts for the custom files into `{out_patch_dir}`.
+- **Scope stop-loss**: Once an existing base adapter has already passed Oracle 1 + dual-track smoke (`boot` + `direct_scene`) and UI localization is disabled (or not requested by the user), **do NOT author speculative UI/table `extends` adapters** — proceed immediately to `vn_adapter_run(action="extract")` -> `vn_extract_roster` -> `vn_request_character_confirmation`.
+
+### 9.2 Font Fallback, Subset & Pre-Rendered Cache Checklist
+- **Pixel / stylized fonts (RPG Maker MV/MZ / Web runtimes)**: Prefer `vn_patch_font(mode="subset", familyName="PaperCupZh")` to emit a lightweight static Chinese subset and hook it into the engine's CSS / font fallback chain rather than force-merging `simhei` over pixel art glyphs.
+- **Native engines with bundled TTF/OTF/TTC**: Enumerate **every** referenced weight/style (Regular, Medium, Bold, Italic) and check for pre-rendered bitmap/atlas caches (`.tft`, `_font_cache`, `*font_atlas*`, `.fnt`). Apply `merge_inplace` or `remap_sjis` (`remapMode="sjis_fullwidth_slots"`) consistently across all referenced weights, verify `build_patch` bundles `data["entries"][].install_rel` from `.papercup/data/vn/fonts/manifest.json`, and never copy OS fonts manually into the game root.
+- **Probe text requirement**: Every Chinese smoke probe MUST include Simplified-Chinese-exclusive characters (e.g., `这`, `为`, `们`, `说`, `么`, `个`) so missing-glyph fallback is never masked by shared JP/CN kanji.
+
+### 9.3 Dual-Track Smoke (`boot` vs `direct_scene`) & 2-Round Repair Cap
+- **Track 1 (`boot`)**: Used exclusively to verify clean startup, Title screen, and Config screen (when `ui_localize` is enabled with `verifyInSmoke=true`, catching `untranslated_ui_title` / `untranslated_ui_config`). **Code-level hard gates**: `boot` forbids `advance`, caps clicks/keys at `6` steps, and rejects `dialogue_*` / `choice` / `backlog` frame commits. **Never** click "New Game / Start" from Title to grind through intro videos, tutorials, or opening menus.
+- **Track 2 (`direct_scene`)**: To verify in-game Chinese dialogue and font rendering, pick a mid-scene dialogue node that immediately shows a **visible background + speaker dialogue**, stage ONLY the minimal **boot-to-scene** jump trigger under `.papercup/tmp/scene-jump/` (**never** bundle jump triggers into `build_patch`; archive adapters pack it during smoke builds via `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` and report `scene_jump_overlay_handled: true`). The jump MUST intercept the **boot startup route** to bypass logos, warnings, and Title with **zero clicks**—never hook only "New Game" so the game still boots into Title; if the initial frame lands on Title/warning, immediately `stop` and fix the boot jump instead of clicking title buttons. **Code-level hard gate**: `direct_scene` requires `sceneJumpOverlay` or `scene_jump_overlay_handled: true`.
+  - Vision-capable models: `vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump", probeFile=...)` -> `vn_smoke_live(action="advance", steps=4)` (contact sheet) -> `vn_smoke_live(action="commit_report", frames=[{seq, label}], autoStop=true)`.
+  - Text-only models / automated runs: `vn_smoke_test(smokeMode="direct_scene", sceneJumpOverlay=".papercup/tmp/scene-jump", preTranslateProbe=true)` (configurable `maxScreenshots` `1..12`, `advanceSteps` `3..100`, `muteAudio` default `true`).
+  - Smoke windows mute game process-tree audio by default (`muteAudio: true`; toggle live with `vn_smoke_live(action="mute", muted=...)`). Never pass `skipVision=true` when a vision-capable model is configured. Do not confuse overlapping/in-place fallback glyphs with missing-glyph blanks.
+- **Repair cap**: `harness.driver_failed` (`failureKind="harness"`) is an environment/driver failure and does not consume repair budget. For patch defects, diagnose root cause (consumer addressing, control tags, `vn_re_trace(mode="io_trace", overlayPath=...)`) and adhere strictly to the **2-round self-repair cap** (`repairLimitReached=true` -> stop and report diagnostics + screenshots).
+
+### 9.4 Pre-Translation UI Localization Stop-Loss Discipline
+- Check `vn_status` for the live `ui_localize` setting (stored in `~/.papercup/ui-localize.json`, not `papercup.toml`).
+- Prioritize **Title + Config** core screens first; cap pre-translation UI refinement + `vn_smoke_live` re-verification at **at most 2 iterations**.
+- Defer minor stray badges or manual cutout art to `.papercup/data/vn/ui-localize/NOTES.md`, then immediately complete `direct_scene` dialogue verification + `vn_smoke_live(action="commit_report", ..., autoStop=true)` before invoking `vn_extract_roster` -> `vn_request_character_confirmation`.
+

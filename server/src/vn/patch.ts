@@ -28,11 +28,19 @@ import {
   resolveEngineJson,
   runPythonScript,
   scanWorkspace,
-  sha256Hex,
   skillBinding,
-  staysInside,
   type ArchiveHit,
 } from './archives.js';
+import {
+  DEFAULT_STAGE_EXCLUDE_DIRS as STAGE_EXCLUDE_DIRS,
+  atomicWriteFile,
+  readJsonObjectSafe,
+  safeIsDir,
+  safeIsFile,
+  sha256Hex,
+  staysInside,
+  toPosixRel as toPosix,
+} from './fs-safe.js';
 import {
   TRACKS,
   TRACK_LABELS,
@@ -60,11 +68,7 @@ import {
   type RuntimeCharsetHint,
 } from './profile.js';
 import { qaReport } from './qa.js';
-import { loadPatchedFontManifest, resolvePatchedFontFile } from './fonts.js';
-import { detectRgssProject } from './rgss.js';
-import { detectRpgMakerProject } from './rpgmaker.js';
-import { loadUiLocalizeManifest, resolveLocalizedUiAssetFile } from './ui-localize-config.js';
-import { detectUnityProject } from './unity.js';
+import { loadPatchedFontManifest } from './fonts.js';
 import {
   ExportCopyError,
   copyTreeRecursive,
@@ -72,9 +76,23 @@ import {
   resolveReadyDirectSkill,
   resolveReadySkillScript,
   unlinkBaksRecursive,
-} from './workflow.js';
+} from './fs-ops.js';
 import {
-  WORKSPACE_LAST_PATCH_REL,
+  LAST_PATCH_META_REL,
+  buildInstallBatchScripts,
+  inspectPrimaryGameExe,
+  mergeLocalizedUiAssetsIntoPatchDir,
+  mergePatchedFontsIntoPatchDir,
+  normArchiveRelKey,
+  readPeArchitecture,
+  type BuildPatchBundleResult,
+  type MergeStagedAssetsOptions,
+  type PatchArtifactEntry,
+  type PatchHookMeta,
+  type PatchManifest,
+  type PatchStrategy,
+} from './patch-utils.js';
+import {
   WORKSPACE_PATCH_GUIDE_REL,
   WORKSPACE_PATCH_REL,
   WORKSPACE_RESULTS_REL,
@@ -83,31 +101,56 @@ import {
 } from './workspace-paths.js';
 import {
   chooseProxyDllName,
-  readPeMachineArch,
   resolvePrebuiltProxyDll,
-  type ProxyDllName,
 } from './win32-proxy.js';
 
-export { isBackupOrNonOriginalArchiveRel };
+export {
+  LAST_PATCH_META_REL,
+  buildInstallBatchScripts,
+  inspectPrimaryGameExe,
+  isBackupOrNonOriginalArchiveRel,
+  mergeLocalizedUiAssetsIntoPatchDir,
+  mergePatchedFontsIntoPatchDir,
+  readPeArchitecture,
+  type BuildPatchBundleResult,
+  type MergeStagedAssetsOptions,
+  type PatchArtifactEntry,
+  type PatchHookMeta,
+  type PatchManifest,
+  type PatchStrategy,
+};
 
-export const LAST_PATCH_META_REL = WORKSPACE_LAST_PATCH_REL;
+const MANIFEST_KIND_MAP: Record<string, 'xp3' | 'rpa' | 'pe-zip' | 'nsa' | 'rgss' | 'skill'> = {
+  [XP3_MANIFEST]: 'xp3',
+  [RPA_MANIFEST]: 'rpa',
+  [PEZIP_MANIFEST]: 'pe-zip',
+  [NSA_MANIFEST]: 'nsa',
+  [RGSS_MANIFEST]: 'rgss',
+  [SKILL_MANIFEST]: 'skill',
+};
 
-const BACKUP_ARCHIVE_DIR_SEGMENTS = new Set(['backup', 'backups', '.papercup_backup', 'papercup_backup']);
+const MANIFEST_ENGINE_MAP: Record<string, string> = {
+  [XP3_MANIFEST]: 'kirikiri',
+  [RPA_MANIFEST]: 'renpy',
+  [PEZIP_MANIFEST]: 'pe-zip',
+  [NSA_MANIFEST]: 'nscripter',
+};
 
-function normArchiveRelKey(rel: string): string {
-  const cleaned = rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
-  return process.platform === 'win32' ? cleaned.toLowerCase() : cleaned;
+function manifestEngineLabel(mName: string, mData: Record<string, unknown>, fallback = 'custom'): string {
+  if (MANIFEST_ENGINE_MAP[mName]) return MANIFEST_ENGINE_MAP[mName];
+  if (mName === RGSS_MANIFEST) return String(mData.engine || 'rpgmaker-vxace').trim() || 'rpgmaker-vxace';
+  return String(mData.engine || fallback).trim() || fallback;
 }
 
 function expectedEngineFromManifest(mName: string, mData: Record<string, unknown>): string {
   const eng = typeof mData.engine === 'string' ? mData.engine.trim().toLowerCase() : '';
-  if (eng) return eng;
-  if (mName === XP3_MANIFEST) return 'kirikiri';
-  if (mName === RPA_MANIFEST) return 'renpy';
-  if (mName === NSA_MANIFEST) return 'nscripter';
-  if (mName === PEZIP_MANIFEST) return 'pe-zip';
-  if (mName === RGSS_MANIFEST) return String(mData.engine || 'rpgmaker-vxace').trim() || 'rpgmaker-vxace';
-  return '';
+  return eng || manifestEngineLabel(mName, mData, '');
+}
+
+function posixDirOf(rel?: string | null): string {
+  if (!rel) return '';
+  const dir = toPosix(path.posix.dirname(toPosix(rel)));
+  return dir && dir !== '.' ? dir : '';
 }
 
 function recommendOriginalArchivePaths(
@@ -137,26 +180,29 @@ export function validateWritebackSourceArchive(
   mData: Record<string, unknown>,
   detectedOriginal: ArchiveHit[]
 ): string {
-  if (!orig || !orig.trim()) {
-    return 'archive.bin';
-  }
+  if (!orig || !orig.trim()) return 'archive.bin';
   const rawRel = path.relative(ws, realpathSafe(orig));
   const expectedEngine = expectedEngineFromManifest(mName, mData);
+  const failWithRec = (candidate: string, recPrefix: string, body: string): never => {
+    const recs = recommendOriginalArchivePaths(candidate, expectedEngine, detectedOriginal);
+    const recHint = recs.length ? `（${recPrefix}：${recs.join('、')}）` : '';
+    throw new ExportCopyError(`${body}${recHint}。`);
+  };
 
   if (!rawRel || rawRel.startsWith('..') || path.isAbsolute(rawRel)) {
-    const recs = recommendOriginalArchivePaths(path.basename(orig), expectedEngine, detectedOriginal);
-    const recHint = recs.length ? `（推荐原始封包：${recs.join('、')}）` : '';
-    throw new ExportCopyError(
-      `拒绝生成补丁：解包源「${orig}」位于工作区之外，无法确定正确的游戏目录 install_rel。请从 vn_detect 识别的原始封包位置重新执行 vn_unpack${recHint}。`
+    failWithRec(
+      path.basename(orig),
+      '推荐原始封包',
+      `拒绝生成补丁：解包源「${orig}」位于工作区之外，无法确定正确的游戏目录 install_rel。请从 vn_detect 识别的原始封包位置重新执行 vn_unpack`
     );
   }
 
   const relArchive = toPosix(rawRel);
   if (isBackupOrNonOriginalArchiveRel(relArchive)) {
-    const recs = recommendOriginalArchivePaths(relArchive, expectedEngine, detectedOriginal);
-    const recHint = recs.length ? `（推荐从以下原始位置重新 vn_unpack：${recs.join('、')}）` : '';
-    throw new ExportCopyError(
-      `拒绝生成补丁：解包源「${relArchive}」位于备份或非原始游戏位置，直接回包会导致 install_rel 错误指向该路径。请改从 vn_detect 识别的原始封包位置重新执行 vn_unpack${recHint}。`
+    failWithRec(
+      relArchive,
+      '推荐从以下原始位置重新 vn_unpack',
+      `拒绝生成补丁：解包源「${relArchive}」位于备份或非原始游戏位置，直接回包会导致 install_rel 错误指向该路径。请改从 vn_detect 识别的原始封包位置重新执行 vn_unpack`
     );
   }
 
@@ -170,10 +216,10 @@ export function validateWritebackSourceArchive(
           (expectedEngine && (h.engine.toLowerCase() === expectedEngine || h.kind.toLowerCase() === expectedEngine))
       );
       if (hasMatchingOriginal) {
-        const recs = recommendOriginalArchivePaths(relArchive, expectedEngine, detectedOriginal);
-        const recHint = recs.length ? `（推荐从以下原始位置重新 vn_unpack：${recs.join('、')}）` : '';
-        throw new ExportCopyError(
-          `拒绝生成补丁：解包源「${relArchive}」不在 vn_detect 识别出的原始封包位置中，继续回包会导致 install_rel 错位。请改从原始封包位置重新执行 vn_unpack${recHint}。`
+        failWithRec(
+          relArchive,
+          '推荐从以下原始位置重新 vn_unpack',
+          `拒绝生成补丁：解包源「${relArchive}」不在 vn_detect 识别出的原始封包位置中，继续回包会导致 install_rel 错位。请改从原始封包位置重新执行 vn_unpack`
         );
       }
     }
@@ -188,534 +234,14 @@ export function readLastPatchMeta(workspace: string): {
   sha256: string;
   created_at: string;
 } | null {
-  const ws = realpathSafe(workspace);
-  const p = path.join(ws, LAST_PATCH_META_REL);
-  if (isSymlinkPath(p) || !fs.existsSync(p)) return null;
-  try {
-    const data = JSON.parse(fs.readFileSync(p, 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-    if (typeof data.manifest_path === 'string' && data.manifest_path.trim()) {
-      return {
-        manifest_path: data.manifest_path,
-        patch_dir: String(data.patch_dir || path.dirname(data.manifest_path)),
-        sha256: String(data.sha256 || ''),
-        created_at: String(data.created_at || ''),
-      };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-export type PatchStrategy =
-  | 'xp3_overlay'
-  | 'rpa_loose_overlay'
-  | 'archive_replace'
-  | 'direct_file_replace';
-
-export interface PatchHookMeta {
-  needed: boolean;
-  mode: 'none' | 'win32_proxy' | 'locale_emulator';
-  phase: 'phase1_config_ready' | 'phase2_proxy_bundled';
-  proxy_dll?: ProxyDllName;
-  proxy_bundled?: boolean;
-  codepage?: number;
-  charset?: number;
-  font_name?: string;
-  font_file?: string;
-  force_font_name?: boolean;
-  enable_width_compat?: boolean;
-  config_file?: string;
-  target_exe?: string | null;
-  target_arch?: 'x86' | 'x64' | 'unknown';
-  note?: string;
-}
-
-export interface PatchArtifactEntry {
-  kind:
-    | 'overlay_archive'
-    | 'loose_file'
-    | 'replace_archive'
-    | 'replace_file'
-    | 'hook_config'
-    | 'hook_proxy'
-    | 'font_patch'
-    | 'ui_asset';
-  patch_rel: string;
-  install_rel: string;
-  action: 'add' | 'replace';
-  sha256: string;
-  bytes: number;
-  source_archive?: string;
-  changed_files?: number;
-}
-
-export interface MergeStagedAssetsOptions {
-  gameDir?: string;
-  engineRootRel?: string;
-  manifest?: Record<string, unknown> | null;
-  /** Base directory for checking whether an install_rel already exists on disk (defaults to workspace). */
-  origCheckDir?: string;
-  /** Optional leading workspace-relative subdir prefix to strip when staging against an isolated subdir view. */
-  stripInstallPrefix?: string;
-  /** Extra install_rel / rel paths already consumed by the adapter. */
-  consumedRels?: readonly string[];
-}
-
-function normalizePosixPrefix(raw?: string | null): string {
-  if (!raw || typeof raw !== 'string') return '';
-  const cleaned = raw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '').trim();
-  if (!cleaned || cleaned === '.' || cleaned.split('/').some((seg) => !seg || seg === '.' || seg === '..')) {
-    return '';
-  }
-  return cleaned;
-}
-
-function hasPathPrefix(rel: string, prefix: string): boolean {
-  if (!prefix) return false;
-  const r = process.platform === 'win32' ? rel.toLowerCase() : rel;
-  const p = process.platform === 'win32' ? prefix.toLowerCase() : prefix;
-  return r === p || r.startsWith(`${p}/`);
-}
-
-function stripPathPrefixIfPresent(rel: string, prefix: string): string {
-  if (!prefix || !hasPathPrefix(rel, prefix)) return rel;
-  if (rel.length === prefix.length) return '';
-  return rel.slice(prefix.length + 1);
-}
-
-function collectStringArrayField(obj: Record<string, unknown> | null | undefined, key: string): string[] {
-  if (!obj || typeof obj !== 'object') return [];
-  const val = obj[key];
-  if (!Array.isArray(val)) return [];
-  return val.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-}
-
-function resolveNestedMergeContext(
-  ws: string,
-  existingArtifacts: readonly PatchArtifactEntry[],
-  options: MergeStagedAssetsOptions
-): {
-  origCheckDir: string;
-  stripPrefix: string;
-  confirmedEngineRootRel: string;
-  diskProbePrefixes: string[];
-  dedupPrefixes: string[];
-} {
-  const origCheckDir = options.origCheckDir ? realpathSafe(options.origCheckDir) : ws;
-  const stripPrefix = normalizePosixPrefix(options.stripInstallPrefix);
-
-  let explicitPrefix = normalizePosixPrefix(options.engineRootRel);
-  if (!explicitPrefix && options.gameDir && !stripPrefix) {
-    const absGameDir = path.resolve(ws, options.gameDir);
-    const relFromWs = path.relative(ws, absGameDir);
-    if (relFromWs && relFromWs !== '.' && !relFromWs.startsWith('..') && !path.isAbsolute(relFromWs)) {
-      explicitPrefix = normalizePosixPrefix(relFromWs);
-    }
-  }
-
-  const detectorRoots: string[] = [];
-  const detectorContentRoots: string[] = [];
-  try {
-    const rpgm = detectRpgMakerProject(origCheckDir, { scanPluginClues: false });
-    if (rpgm) {
-      const gr = normalizePosixPrefix(rpgm.gameRootRel);
-      const cr = normalizePosixPrefix(rpgm.contentRootRel);
-      if (gr) detectorRoots.push(gr);
-      if (cr && cr !== gr) detectorContentRoots.push(cr);
-    }
-  } catch {
-    // ignore ambiguous/unreadable RPG Maker detection
-  }
-  try {
-    const rgss = detectRgssProject(origCheckDir);
-    if (rgss) {
-      const gr = normalizePosixPrefix(rgss.gameRootRel);
-      if (gr) detectorRoots.push(gr);
-    }
-  } catch {
-    // ignore ambiguous/unreadable RGSS detection
-  }
-  try {
-    const unity = detectUnityProject(origCheckDir);
-    if (unity) {
-      const gr = normalizePosixPrefix(unity.gameRootRel);
-      if (gr) detectorRoots.push(gr);
-    }
-  } catch {
-    // ignore ambiguous/unreadable Unity detection
-  }
-
-  let exeDir = '';
-  try {
-    const exe = inspectPrimaryGameExe(origCheckDir);
-    if (exe.exeRel) {
-      const d = toPosix(path.posix.dirname(toPosix(exe.exeRel)));
-      exeDir = normalizePosixPrefix(d === '.' ? '' : d);
-    }
-  } catch {
-    exeDir = '';
-  }
-
-  let confirmedEngineRootRel = explicitPrefix;
-  if (!confirmedEngineRootRel && detectorRoots.length > 0) {
-    confirmedEngineRootRel = detectorRoots[0];
-  }
-  if (!confirmedEngineRootRel && exeDir) {
-    const allExistingUnderExeDir =
-      existingArtifacts.length === 0 ||
-      existingArtifacts.every((a) => {
-        const clean = toPosix(a.install_rel);
-        return !clean.includes('/') || hasPathPrefix(clean, exeDir);
-      });
-    if (allExistingUnderExeDir) {
-      confirmedEngineRootRel = exeDir;
-    }
-  }
-
-  const diskProbeSet = new Set<string>();
-  const addPrefix = (p: string) => {
-    const norm = normalizePosixPrefix(p);
-    if (norm) diskProbeSet.add(norm);
-  };
-  addPrefix(confirmedEngineRootRel);
-  addPrefix(explicitPrefix);
-  for (const r of detectorRoots) addPrefix(r);
-  for (const r of detectorContentRoots) addPrefix(r);
-  addPrefix(exeDir);
-  for (const art of existingArtifacts) {
-    const parts = toPosix(art.install_rel).split('/').filter(Boolean);
-    for (let i = 1; i < parts.length; i++) {
-      addPrefix(parts.slice(0, i).join('/'));
-    }
-  }
-
-  const diskProbePrefixes = Array.from(diskProbeSet);
+  const data = readJsonObjectSafe<Record<string, unknown>>(path.join(realpathSafe(workspace), LAST_PATCH_META_REL));
+  if (!data || typeof data.manifest_path !== 'string' || !data.manifest_path.trim()) return null;
   return {
-    origCheckDir,
-    stripPrefix,
-    confirmedEngineRootRel,
-    diskProbePrefixes,
-    dedupPrefixes: diskProbePrefixes,
+    manifest_path: data.manifest_path,
+    patch_dir: String(data.patch_dir || path.dirname(data.manifest_path)),
+    sha256: String(data.sha256 || ''),
+    created_at: String(data.created_at || ''),
   };
-}
-
-function normCaseInsensitiveRelKey(rel: string): string {
-  return rel.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').toLowerCase();
-}
-
-function isKeyCoveredWithPrefixes(
-  rawRel: string,
-  effectiveRel: string,
-  keySet: ReadonlySet<string>,
-  prefixes: readonly string[],
-  stripPrefix: string,
-  caseInsensitive = false
-): boolean {
-  const candidates = new Set<string>();
-  const norm = caseInsensitive ? normCaseInsensitiveRelKey : normArchiveRelKey;
-  const push = (rel: string) => {
-    const clean = rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!clean) return;
-    candidates.add(norm(clean));
-  };
-  push(rawRel);
-  push(effectiveRel);
-  if (stripPrefix) {
-    push(stripPathPrefixIfPresent(rawRel, stripPrefix));
-    push(`${stripPrefix}/${effectiveRel}`);
-  }
-  for (const pref of prefixes) {
-    push(`${pref}/${rawRel}`);
-    if (hasPathPrefix(rawRel, pref)) {
-      push(stripPathPrefixIfPresent(rawRel, pref));
-    }
-    if (hasPathPrefix(effectiveRel, pref)) {
-      push(stripPathPrefixIfPresent(effectiveRel, pref));
-    }
-  }
-  for (const k of candidates) {
-    if (keySet.has(k)) return true;
-  }
-  return false;
-}
-
-function resolveInstallRelWithNestedPrefix(
-  rawInstallRel: string,
-  origCheckDir: string,
-  diskProbePrefixes: readonly string[],
-  confirmedEngineRootRel: string,
-  stripPrefix: string
-): { installRel: string; origExists: boolean } {
-  let clean = rawInstallRel.replace(/\\/g, '/').replace(/^\/+/, '');
-  if (stripPrefix && hasPathPrefix(clean, stripPrefix)) {
-    const stripped = stripPathPrefixIfPresent(clean, stripPrefix);
-    if (stripped) clean = stripped;
-  }
-  const directAbs = path.join(origCheckDir, ...clean.split('/'));
-  if (!isSymlinkPath(directAbs) && fs.existsSync(directAbs) && fs.statSync(directAbs).isFile()) {
-    return { installRel: clean, origExists: true };
-  }
-  for (const pref of diskProbePrefixes) {
-    if (hasPathPrefix(clean, pref)) continue;
-    const cand = `${pref}/${clean}`;
-    const candAbs = path.join(origCheckDir, ...cand.split('/'));
-    if (!isSymlinkPath(candAbs) && fs.existsSync(candAbs) && fs.statSync(candAbs).isFile()) {
-      return { installRel: cand, origExists: true };
-    }
-  }
-  if (confirmedEngineRootRel && !hasPathPrefix(clean, confirmedEngineRootRel)) {
-    const prefixed = `${confirmedEngineRootRel}/${clean}`;
-    const prefAbs = path.join(origCheckDir, ...prefixed.split('/'));
-    const origExists = !isSymlinkPath(prefAbs) && fs.existsSync(prefAbs) && fs.statSync(prefAbs).isFile();
-    return { installRel: prefixed, origExists };
-  }
-  return { installRel: clean, origExists: false };
-}
-
-/**
- * Copy any workspace-staged localized UI art assets (`.papercup/data/vn/ui-localize/manifest.json`)
- * into `<patchDir>/files/<install_rel>` and return the newly added `ui_asset` artifact entries
- * (skipping any `install_rel` already produced or consumed by the adapter or script writeback).
- */
-export function mergeLocalizedUiAssetsIntoPatchDir(
-  workspace: string,
-  patchDir: string,
-  existingArtifacts: readonly PatchArtifactEntry[],
-  options: MergeStagedAssetsOptions = {}
-): PatchArtifactEntry[] {
-  if (options.manifest?.ui_localize_handled === true) return [];
-
-  const ws = realpathSafe(workspace);
-  const uiManifest = loadUiLocalizeManifest(ws);
-  if (!uiManifest.entries.length) return [];
-
-  const ctx = resolveNestedMergeContext(ws, existingArtifacts, options);
-  const existingKeys = new Set(existingArtifacts.map((a) => normArchiveRelKey(a.install_rel)));
-  const consumedKeys = new Set<string>();
-  for (const rel of [
-    ...collectStringArrayField(options.manifest, 'ui_localize_consumed'),
-    ...collectStringArrayField(options.manifest, 'merged_ui_install_rels'),
-    ...(options.consumedRels ?? []),
-  ]) {
-    const clean = rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!clean) continue;
-    consumedKeys.add(normCaseInsensitiveRelKey(clean));
-    if (ctx.stripPrefix && hasPathPrefix(clean, ctx.stripPrefix)) {
-      const stripped = stripPathPrefixIfPresent(clean, ctx.stripPrefix);
-      if (stripped) consumedKeys.add(normCaseInsensitiveRelKey(stripped));
-    }
-    for (const pref of ctx.dedupPrefixes) {
-      if (hasPathPrefix(clean, pref)) {
-        const stripped = stripPathPrefixIfPresent(clean, pref);
-        if (stripped) consumedKeys.add(normCaseInsensitiveRelKey(stripped));
-      }
-    }
-  }
-
-  const added: PatchArtifactEntry[] = [];
-
-  for (const entry of uiManifest.entries) {
-    const rawInstallRel = entry.install_rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    const rawRel = entry.rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!rawInstallRel) continue;
-    try {
-      staysInside('.', rawInstallRel);
-    } catch {
-      continue;
-    }
-
-    const { installRel, origExists } = resolveInstallRelWithNestedPrefix(
-      rawInstallRel,
-      ctx.origCheckDir,
-      ctx.diskProbePrefixes,
-      ctx.confirmedEngineRootRel,
-      ctx.stripPrefix
-    );
-    try {
-      staysInside('.', installRel);
-    } catch {
-      continue;
-    }
-
-    if (
-      isKeyCoveredWithPrefixes(rawInstallRel, installRel, existingKeys, ctx.dedupPrefixes, ctx.stripPrefix) ||
-      isKeyCoveredWithPrefixes(rawInstallRel, installRel, consumedKeys, ctx.dedupPrefixes, ctx.stripPrefix, true) ||
-      (rawRel && isKeyCoveredWithPrefixes(rawRel, installRel, consumedKeys, ctx.dedupPrefixes, ctx.stripPrefix, true))
-    ) {
-      continue;
-    }
-    const srcFile = resolveLocalizedUiAssetFile(ws, entry);
-    if (!srcFile) continue;
-
-    const patchRel = `files/${installRel}`;
-    const dstFile = path.join(patchDir, ...patchRel.split('/'));
-    if (isSymlinkPath(dstFile)) continue;
-    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
-    fs.copyFileSync(srcFile, dstFile);
-    const buf = fs.readFileSync(dstFile);
-    const dupKey = normArchiveRelKey(installRel);
-    existingKeys.add(dupKey);
-    added.push({
-      kind: 'ui_asset',
-      patch_rel: patchRel,
-      install_rel: installRel,
-      action: origExists ? 'replace' : 'add',
-      sha256: sha256Hex(buf),
-      bytes: buf.length,
-    });
-  }
-
-  return added;
-}
-
-/**
- * Copy any workspace-staged patched fonts (`.papercup/data/vn/fonts/manifest.json`, excluding
- * `mode="subset"` fonts that require engine-specific CSS/bridge wiring) into `<patchDir>/files/<install_rel>`
- * when not already emitted by the adapter or writeback pipeline.
- */
-export function mergePatchedFontsIntoPatchDir(
-  workspace: string,
-  patchDir: string,
-  existingArtifacts: readonly PatchArtifactEntry[],
-  options: MergeStagedAssetsOptions = {}
-): PatchArtifactEntry[] {
-  if (options.manifest?.fonts_handled === true) return [];
-
-  const ws = realpathSafe(workspace);
-  const fontManifest = loadPatchedFontManifest(ws);
-  if (!fontManifest.entries.length) return [];
-
-  const ctx = resolveNestedMergeContext(ws, existingArtifacts, options);
-  const existingKeys = new Set(existingArtifacts.map((a) => normArchiveRelKey(a.install_rel)));
-  const consumedKeys = new Set<string>();
-  for (const rel of [
-    ...collectStringArrayField(options.manifest, 'fonts_consumed'),
-    ...(options.consumedRels ?? []),
-  ]) {
-    const clean = rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!clean) continue;
-    consumedKeys.add(normCaseInsensitiveRelKey(clean));
-    if (ctx.stripPrefix && hasPathPrefix(clean, ctx.stripPrefix)) {
-      const stripped = stripPathPrefixIfPresent(clean, ctx.stripPrefix);
-      if (stripped) consumedKeys.add(normCaseInsensitiveRelKey(stripped));
-    }
-    for (const pref of ctx.dedupPrefixes) {
-      if (hasPathPrefix(clean, pref)) {
-        const stripped = stripPathPrefixIfPresent(clean, pref);
-        if (stripped) consumedKeys.add(normCaseInsensitiveRelKey(stripped));
-      }
-    }
-  }
-
-  const added: PatchArtifactEntry[] = [];
-
-  for (const entry of fontManifest.entries) {
-    if (entry.mode === 'subset') continue;
-    const rawInstallRel = entry.install_rel.replace(/\\/g, '/').replace(/^\/+/, '');
-    if (!rawInstallRel) continue;
-    try {
-      staysInside('.', rawInstallRel);
-    } catch {
-      continue;
-    }
-
-    const { installRel, origExists } = resolveInstallRelWithNestedPrefix(
-      rawInstallRel,
-      ctx.origCheckDir,
-      ctx.diskProbePrefixes,
-      ctx.confirmedEngineRootRel,
-      ctx.stripPrefix
-    );
-    try {
-      staysInside('.', installRel);
-    } catch {
-      continue;
-    }
-
-    if (
-      isKeyCoveredWithPrefixes(rawInstallRel, installRel, existingKeys, ctx.dedupPrefixes, ctx.stripPrefix) ||
-      isKeyCoveredWithPrefixes(rawInstallRel, installRel, consumedKeys, ctx.dedupPrefixes, ctx.stripPrefix, true)
-    ) {
-      continue;
-    }
-    const srcFile = resolvePatchedFontFile(ws, entry);
-    if (!srcFile) continue;
-
-    const patchRel = `files/${installRel}`;
-    const dstFile = path.join(patchDir, ...patchRel.split('/'));
-    if (isSymlinkPath(dstFile)) continue;
-    fs.mkdirSync(path.dirname(dstFile), { recursive: true });
-    fs.copyFileSync(srcFile, dstFile);
-    const buf = fs.readFileSync(dstFile);
-    const action: 'add' | 'replace' = !entry.requires_proxy_load && origExists ? 'replace' : 'add';
-    const dupKey = normArchiveRelKey(installRel);
-    existingKeys.add(dupKey);
-    added.push({
-      kind: 'font_patch',
-      patch_rel: patchRel,
-      install_rel: installRel,
-      action,
-      sha256: sha256Hex(buf),
-      bytes: buf.length,
-    });
-  }
-
-  return added;
-}
-
-export interface PatchManifest {
-  schema: 1;
-  format: 'papercup-delta-patch';
-  created_at: string;
-  engine: string;
-  engine_kind: string;
-  strategy: PatchStrategy;
-  writeback_mode: 'builtin_apply' | 'skill_apply' | 'direct_skill_apply';
-  source_lang: string;
-  target_lang: string;
-  encoding: {
-    source_detected: string;
-    target: string;
-    override: boolean;
-  };
-  hook: PatchHookMeta;
-  tracks_applied: Record<string, number>;
-  changed_files: string[];
-  artifacts: PatchArtifactEntry[];
-  sources: Record<string, { path: string; sha256: string; bytes: number; segments: number }>;
-  install_scripts: {
-    windows_install: string;
-    windows_uninstall: string;
-  };
-  scope?: 'full' | 'partial';
-  translated_count?: number;
-  total_count?: number;
-  ui_localize_handled?: boolean;
-  ui_localize_consumed?: string[];
-  merged_ui_install_rels?: string[];
-  fonts_handled?: boolean;
-  fonts_consumed?: string[];
-}
-
-export interface BuildPatchBundleResult {
-  patch_dir: string;
-  export_dir: string;
-  manifest_path: string;
-  strategy: PatchStrategy;
-  writeback_mode: 'builtin_apply' | 'skill_apply' | 'direct_skill_apply';
-  encoding: string;
-  source_encoding: string;
-  hook_needed: boolean;
-  hook: PatchHookMeta;
-  tracks_applied: Record<string, number>;
-  changed_files: string[];
-  artifacts: PatchArtifactEntry[];
-  repacked_archives: string[];
-  patch_bytes: number;
-  install_script: string;
-  uninstall_script: string;
-  patch_guide_path: string;
 }
 
 const MANIFEST_BASENAMES = new Set([
@@ -725,23 +251,6 @@ const MANIFEST_BASENAMES = new Set([
   NSA_MANIFEST,
   RGSS_MANIFEST,
   SKILL_MANIFEST,
-]);
-
-const STAGE_EXCLUDE_DIRS = new Set([
-  '.git',
-  '.hg',
-  '.svn',
-  '.papercup',
-  'node_modules',
-  '__pycache__',
-  '.venv',
-  'venv',
-  'patch',
-  'unpacked',
-  'build',
-  'work',
-  'results',
-  'release',
 ]);
 
 const DIRECT_SKIP_EXTS = new Set([
@@ -778,9 +287,6 @@ const DIRECT_SKIP_EXTS = new Set([
 ]);
 
 const MAX_DIRECT_COMPANION_BYTES = 32 * 1024 * 1024;
-const UNINSTALLER_EXE_RE =
-  /^(?:unins\d*|uninstall(?:er)?|install(?:$|[_.\-\s\d])|installer|setup|dx(?:web)?setup|vc_?redist|config(?:$|[_.\-\s\d])|crash(?:reporter|handler|sender)|unitycrashhandler\d*|crashpad_handler|nwjc|updat(?:er|e(?:$|[_.\-\s\d]))|startup(?:$|[_.\-\s\d])|support[_-]?tools?|autorun|notification_helper|chromedriver|elevation_service|nacl64)/i;
-const LAUNCHER_EXE_RE = /(?:^|[_.\-\s])launcher(?:$|[_.\-\s\d])/i;
 
 export const SHRINK_REPLACE_MIN_ORIGINAL_BYTES = 10 * 1024 * 1024;
 export const SHRINK_REPLACE_MIN_RATIO = 0.5;
@@ -826,211 +332,6 @@ export function assertNoDestructiveShrinkReplace(
   }
 }
 
-function toPosix(rel: string): string {
-  return rel.replace(/\\/g, '/').replace(/^\/+/, '');
-}
-
-function isPureAscii(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code > 0x7e || (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d)) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function readPeArchitecture(filePath: string): 'x86' | 'x64' | 'unknown' {
-  return readPeMachineArch(filePath);
-}
-
-const MAX_EXE_SCAN_DEPTH = 4;
-
-function classifyExePriorityTier(fileName: string): number {
-  const stem = fileName.replace(/\.exe$/i, '');
-  if (UNINSTALLER_EXE_RE.test(stem)) return 2;
-  if (LAUNCHER_EXE_RE.test(stem)) return 1;
-  return 0;
-}
-
-function computeArchiveProximity(exeDirPosix: string, archiveDirs: string[]): number {
-  if (!archiveDirs.length) return 0;
-  const eParts = exeDirPosix ? exeDirPosix.split('/').filter(Boolean) : [];
-  let best = Number.POSITIVE_INFINITY;
-  for (const archDir of archiveDirs) {
-    if (exeDirPosix === archDir) return 0;
-    const aParts = archDir ? archDir.split('/').filter(Boolean) : [];
-    const minLen = Math.min(eParts.length, aParts.length);
-    let common = 0;
-    while (common < minLen && eParts[common].toLowerCase() === aParts[common].toLowerCase()) {
-      common++;
-    }
-    let dist: number;
-    if (common === eParts.length) {
-      // Executable sits above the archive directory (e.g. Game.exe at root, data/main.xp3)
-      dist = aParts.length - common;
-    } else if (common > 0) {
-      // Executable and archive share a non-root workspace subdirectory (e.g. game/bin/Game.exe & game/data/main.xp3)
-      dist = 1 + (eParts.length - common) + (aParts.length - common);
-    } else {
-      dist = 99;
-    }
-    if (dist < best) best = dist;
-  }
-  return Number.isFinite(best) ? best : 0;
-}
-
-export function inspectPrimaryGameExe(
-  workspace: string,
-  options: { homeDir?: string | null } = {}
-): {
-  exeRel: string | null;
-  arch: 'x86' | 'x64' | 'unknown';
-} {
-  const archiveDirSet = new Set<string>();
-  try {
-    const scan = scanWorkspace(workspace, options.homeDir ?? null);
-    const knownPaths = scan.hits
-      .filter((h) => !isBackupOrNonOriginalArchiveRel(h.path))
-      .map((h) => h.path);
-    const sourcePaths =
-      knownPaths.length > 0
-        ? knownPaths
-        : scan.unknown
-            .filter((u) => !isBackupOrNonOriginalArchiveRel(u.path) && u.size >= 64 * 1024)
-            .map((u) => u.path);
-    for (const p of sourcePaths) {
-      const d = toPosix(path.posix.dirname(toPosix(p)));
-      archiveDirSet.add(d === '.' ? '' : d);
-    }
-  } catch {
-    // ignore archive scan errors
-  }
-
-  // Consult structural engine detectors (RPG Maker MV/MZ, RGSS XP/VX/VXAce, Unity) so
-  // nested game roots without indexed archives (e.g. `data/www/data/System.json`) still
-  // anchor archive proximity and prefer the real engine executable over shallow thin wrappers.
-  const preferredDetectorExeRels: string[] = [];
-  const registerDetectorResult = (gameRootRel: string | null | undefined, defaultExe: string | null | undefined) => {
-    const normRoot = gameRootRel ? toPosix(gameRootRel) : '';
-    archiveDirSet.add(normRoot === '.' ? '' : normRoot);
-    if (preferredDetectorExeRels.length === 0 && defaultExe) {
-      const cleanExe = toPosix(defaultExe);
-      const absExe = path.join(workspace, ...cleanExe.split('/'));
-      if (
-        cleanExe &&
-        !isSymlinkPath(absExe) &&
-        fs.existsSync(absExe) &&
-        fs.statSync(absExe).isFile() &&
-        classifyExePriorityTier(path.posix.basename(cleanExe)) === 0
-      ) {
-        preferredDetectorExeRels.push(cleanExe);
-      }
-    }
-  };
-  try {
-    const rpgm = detectRpgMakerProject(workspace, { scanPluginClues: false });
-    if (rpgm) registerDetectorResult(rpgm.gameRootRel, rpgm.defaultExe);
-  } catch {
-    // ignore ambiguous or unreadable RPG Maker detection
-  }
-  try {
-    const rgss = detectRgssProject(workspace);
-    if (rgss) registerDetectorResult(rgss.gameRootRel, rgss.defaultExe);
-  } catch {
-    // ignore ambiguous or unreadable RGSS detection
-  }
-  try {
-    const unity = detectUnityProject(workspace);
-    if (unity) registerDetectorResult(unity.gameRootRel, unity.defaultExe);
-  } catch {
-    // ignore ambiguous or unreadable Unity detection
-  }
-
-  const archiveDirs = Array.from(archiveDirSet);
-  const preferredDetectorExeRel: string | null = preferredDetectorExeRels[0] ?? null;
-  const preferredDetectorExeKey = preferredDetectorExeRel ? normArchiveRelKey(preferredDetectorExeRel) : null;
-
-  const candidates: Array<{
-    rel: string;
-    full: string;
-    size: number;
-    depth: number;
-    detectorPreferred: boolean;
-    priorityTier: number;
-    archiveProximity: number;
-  }> = [];
-  const seenCandidateKeys = new Set<string>();
-  const pushCandidate = (full: string, depth: number) => {
-    try {
-      const st = fs.statSync(full);
-      if (!st.isFile()) return;
-      const rel = toPosix(path.relative(workspace, full));
-      const key = normArchiveRelKey(rel);
-      if (seenCandidateKeys.has(key)) return;
-      seenCandidateKeys.add(key);
-      const rawDir = toPosix(path.posix.dirname(rel));
-      const exeDir = rawDir === '.' ? '' : rawDir;
-      candidates.push({
-        rel,
-        full,
-        size: st.size,
-        depth,
-        detectorPreferred: preferredDetectorExeKey !== null && key === preferredDetectorExeKey,
-        priorityTier: classifyExePriorityTier(path.basename(full)),
-        archiveProximity: computeArchiveProximity(exeDir, archiveDirs),
-      });
-    } catch {
-      // ignore unreadable file
-    }
-  };
-
-  const collectDir = (dir: string, depth: number) => {
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    for (const ent of entries) {
-      const full = path.join(dir, ent.name);
-      if (isSymlinkPath(full)) continue;
-      if (ent.isDirectory()) {
-        const low = ent.name.toLowerCase();
-        if (
-          depth < MAX_EXE_SCAN_DEPTH &&
-          !ent.name.startsWith('.') &&
-          !STAGE_EXCLUDE_DIRS.has(low) &&
-          !BACKUP_ARCHIVE_DIR_SEGMENTS.has(low)
-        ) {
-          collectDir(full, depth + 1);
-        }
-        continue;
-      }
-      if (!ent.isFile() || !ent.name.toLowerCase().endsWith('.exe')) continue;
-      pushCandidate(full, depth);
-    }
-  };
-  collectDir(workspace, 0);
-  if (preferredDetectorExeRel && preferredDetectorExeKey && !seenCandidateKeys.has(preferredDetectorExeKey)) {
-    const full = path.join(workspace, ...preferredDetectorExeRel.split('/'));
-    if (!isSymlinkPath(full) && fs.existsSync(full)) {
-      pushCandidate(full, preferredDetectorExeRel.split('/').length - 1);
-    }
-  }
-  if (!candidates.length) return { exeRel: null, arch: 'unknown' };
-  candidates.sort((a, b) => {
-    if (a.detectorPreferred !== b.detectorPreferred) return a.detectorPreferred ? -1 : 1;
-    if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
-    if (a.archiveProximity !== b.archiveProximity) return a.archiveProximity - b.archiveProximity;
-    if (a.depth !== b.depth) return a.depth - b.depth;
-    if (a.size !== b.size) return b.size - a.size;
-    return a.rel.localeCompare(b.rel);
-  });
-  const chosen = candidates[0];
-  return { exeRel: chosen.rel, arch: readPeArchitecture(chosen.full) };
-}
-
 export function readSkillEncodingHint(engineJson: Record<string, unknown> | null | undefined): string | undefined {
   if (!engineJson || typeof engineJson !== 'object') return undefined;
   const wb = engineJson.writeback;
@@ -1068,13 +369,7 @@ export function buildApplyPythonEnv(
     PAPERCUP_PATCH_OPTIONS_JSON: JSON.stringify(customOptions ?? {}),
   };
   const remapPath = path.join(fontsDataDir, 'char_remap.json');
-  try {
-    if (!isSymlinkPath(remapPath) && fs.existsSync(remapPath) && fs.statSync(remapPath).isFile()) {
-      env.PAPERCUP_CHAR_REMAP_PATH = remapPath;
-    }
-  } catch {
-    // ignore unreadable remap file
-  }
+  if (safeIsFile(remapPath)) env.PAPERCUP_CHAR_REMAP_PATH = remapPath;
   return env;
 }
 
@@ -1130,8 +425,7 @@ export function probeSourceEncoding(
       if (!rel || seen.has(rel)) continue;
       const full = path.resolve(rootDir, rel);
       const check = path.relative(rootDir, full);
-      if (!check || check.startsWith('..') || path.isAbsolute(check)) continue;
-      if (isSymlinkPath(full) || !fs.existsSync(full) || !fs.statSync(full).isFile()) continue;
+      if (!check || check.startsWith('..') || path.isAbsolute(check) || !safeIsFile(full)) continue;
       seen.add(rel);
       try {
         const buf = fs.readFileSync(full);
@@ -1180,9 +474,7 @@ function resetManagedPatchDirOutputs(patchDir: string, options: { keepHookConfig
   }
   if (!options.keepHookConfig) {
     const iniPath = path.join(patchDir, 'papercup_patch.ini');
-    if (!isSymlinkPath(iniPath) && fs.existsSync(iniPath) && fs.statSync(iniPath).isFile()) {
-      fs.rmSync(iniPath, { force: true });
-    }
+    if (safeIsFile(iniPath)) fs.rmSync(iniPath, { force: true });
   }
 }
 
@@ -1379,261 +671,29 @@ export function buildPatchIni(manifest: {
   return lines.join('\r\n') + '\r\n';
 }
 
-function assertSafeBatchRelPath(rawRel: string, label: string): string {
-  const cleaned = rawRel.replace(/\\/g, '/').trim();
-  if (!cleaned || cleaned.includes('\x00') || /^[A-Za-z]:/.test(cleaned) || cleaned.startsWith('/')) {
-    throw new ExportCopyError(`拒绝生成不安全的补丁脚本：${label} 路径不合法（${rawRel}）`);
-  }
-  const parts = cleaned.split('/').filter((p) => p && p !== '.');
-  if (!parts.length || parts.some((p) => p === '..')) {
-    throw new ExportCopyError(`拒绝生成不安全的补丁脚本：${label} 包含路径穿越（${rawRel}）`);
-  }
-  return parts.join('/');
+function formatPatchSummaryBullets(manifest: PatchManifest, totalBytes: number): string[] {
+  const hookSummary = manifest.hook.needed
+    ? `需要（\`${manifest.hook.mode}\`，${
+        manifest.hook.proxy_bundled
+          ? `Phase 2 已内置 \`${manifest.hook.proxy_dll ?? 'version.dll'}\``
+          : 'Phase 1 配置就绪'
+      }，CP${manifest.hook.codepage} / Charset ${manifest.hook.charset} / 字体 ${manifest.hook.font_name}）`
+    : '无需额外 Hook（原生支持）';
+  return [
+    `- 引擎：\`${manifest.engine}\`（类型：\`${manifest.engine_kind}\`）`,
+    `- 补丁策略：\`${manifest.strategy}\``,
+    `- 语言：\`${manifest.source_lang}\` -> \`${manifest.target_lang}\``,
+    `- 编码：源检测 \`${manifest.encoding.source_detected}\` -> 补丁写回 \`${manifest.encoding.target}\`${manifest.encoding.override ? '（显式覆盖）' : ''}`,
+    `- 变更脚本数：${manifest.changed_files.length} 个`,
+    `- 补丁产物数：${manifest.artifacts.length} 个（约 ${(totalBytes / 1024).toFixed(1)} KiB）`,
+    `- Hook 需求：${hookSummary}`,
+  ];
 }
 
-function isSafeCmdAsciiPath(rel: string): boolean {
-  return isPureAscii(rel) && !/["%&|<>^!\r\n]/.test(rel);
-}
-
-export function buildInstallBatchScripts(artifacts: PatchArtifactEntry[]): {
-  installBat: string;
-  uninstallBat: string;
-} {
-  const normalizedArtifacts = artifacts.map((art) => ({
-    ...art,
-    patch_rel: assertSafeBatchRelPath(art.patch_rel, 'patch_rel'),
-    install_rel: assertSafeBatchRelPath(art.install_rel, 'install_rel'),
-  }));
-  const allAscii = normalizedArtifacts.every(
-    (a) => isSafeCmdAsciiPath(a.patch_rel) && isSafeCmdAsciiPath(a.install_rel)
+function formatArtifactBulletLines(manifest: PatchManifest, targetPrefix = ''): string[] {
+  return manifest.artifacts.map(
+    (a) => `- \`${a.patch_rel}\` -> ${targetPrefix}\`${a.install_rel}\`（\`${a.action}\`，${a.bytes} B，SHA-256 \`${a.sha256.slice(0, 12)}...\`）`
   );
-
-  // Pure-ASCII PowerShell snippet shared by both ASCII and non-ASCII installers:
-  // validates patch_manifest.json, rejects path traversal/rooted escapes outside PATCH_DIR/GAME_DIR,
-  // and verifies every artifact's SHA-256 BEFORE any game file or backup is touched.
-  const psAssertSafeRel =
-    "function Assert-SafeRel([string]$r,[string]$root,[string]$rootBase){" +
-    "if([string]::IsNullOrWhiteSpace($r)){throw 'Empty artifact relative path'};" +
-    "if([System.IO.Path]::IsPathRooted($r) -or $r -match '^[A-Za-z]:'){throw ('Rooted path rejected: '+$r)};" +
-    "$segs=$r -split '[\\\\/]';" +
-    "if($segs -contains '..'){throw ('Path traversal rejected: '+$r)};" +
-    "$full=[System.IO.Path]::GetFullPath((Join-Path $root $r));" +
-    "if(-not $full.StartsWith($rootBase,[System.StringComparison]::OrdinalIgnoreCase)){throw ('Path escape rejected: '+$r)};" +
-    "return $full}";
-
-  const psVerifyPhase =
-    "$ErrorActionPreference='Stop';" +
-    "$p=[System.IO.Path]::GetFullPath($env:PATCH_DIR);" +
-    "$g=[System.IO.Path]::GetFullPath($env:GAME_DIR);" +
-    "$pBase=$p.TrimEnd('\\','/')+'\\';" +
-    "$gBase=$g.TrimEnd('\\','/')+'\\';" +
-    "$b=[System.IO.Path]::GetFullPath((Join-Path $g '.papercup_backup'));" +
-    "$bBase=$b.TrimEnd('\\','/')+'\\';" +
-    "$mf=Join-Path $p 'patch_manifest.json';" +
-    "if(-not (Test-Path -LiteralPath $mf -PathType Leaf)){throw 'Missing patch_manifest.json'};" +
-    "$m=Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json;" +
-    "$arts=@($m.artifacts);" +
-    "if($arts.Count -eq 0){throw 'Empty artifacts in patch_manifest.json'};" +
-    psAssertSafeRel +
-    ";" +
-    "$plan=@();" +
-    "foreach($a in $arts){" +
-    "$src=Assert-SafeRel ([string]$a.patch_rel) $p $pBase;" +
-    "$dst=Assert-SafeRel ([string]$a.install_rel) $g $gBase;" +
-    "$bk=Assert-SafeRel ([string]$a.install_rel) $b $bBase;" +
-    "if(-not (Test-Path -LiteralPath $src -PathType Leaf)){throw ('Missing patch artifact: '+$a.patch_rel)};" +
-    "$exp=([string]$a.sha256).Trim().ToLowerInvariant();" +
-    "if($exp.Length -ne 64){throw ('Missing or invalid sha256 in patch_manifest.json for '+$a.patch_rel)};" +
-    "$act=(Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash.ToLowerInvariant();" +
-    "if($act -ne $exp){throw ('SHA-256 mismatch for '+$a.patch_rel+' (expected '+$exp+', actual '+$act+')')};" +
-    "$plan+=,[pscustomobject]@{src=$src;dst=$dst;bk=$bk;action=([string]$a.action)}" +
-    "}";
-
-  const installLines: string[] = [
-    '@echo off',
-    'setlocal enableextensions',
-    'set "PATCH_DIR=%~dp0"',
-    'if "%PATCH_DIR:~-1%"=="\\" set "PATCH_DIR=%PATCH_DIR:~0,-1%"',
-    'for %%I in ("%PATCH_DIR%\\..") do set "DEFAULT_GAME_DIR=%%~fI"',
-    'set "GAME_DIR=%~1"',
-    'set "INTERACTIVE=0"',
-    'if not "%GAME_DIR%"=="" goto :has_game_dir',
-    'set "INTERACTIVE=1"',
-    'echo Default target game directory: "%DEFAULT_GAME_DIR%"',
-    'set /p "GAME_DIR=Press Enter to install to parent directory [..], or enter game root path: "',
-    ':has_game_dir',
-    'if not "%GAME_DIR%"=="" set "GAME_DIR=%GAME_DIR:"=%"',
-    'if "%GAME_DIR%"=="" set "GAME_DIR=%DEFAULT_GAME_DIR%"',
-    'if "%GAME_DIR:~-1%"=="\\" set "GAME_DIR=%GAME_DIR:~0,-1%"',
-    'if exist "%GAME_DIR%\\" goto :game_dir_ok',
-    'echo Error: Game directory not found: "%GAME_DIR%"',
-    'if "%INTERACTIVE%"=="1" pause',
-    'exit /b 1',
-    ':game_dir_ok',
-    'set "BACKUP_DIR=%GAME_DIR%\\.papercup_backup"',
-    'echo Verifying Paper Cup patch manifest and SHA-256 checksums...',
-  ];
-
-  const uninstallLines: string[] = [
-    '@echo off',
-    'setlocal enableextensions',
-    'set "PATCH_DIR=%~dp0"',
-    'if "%PATCH_DIR:~-1%"=="\\" set "PATCH_DIR=%PATCH_DIR:~0,-1%"',
-    'for %%I in ("%PATCH_DIR%\\..") do set "DEFAULT_GAME_DIR=%%~fI"',
-    'set "GAME_DIR=%~1"',
-    'set "INTERACTIVE=0"',
-    'if not "%GAME_DIR%"=="" goto :has_game_dir',
-    'set "INTERACTIVE=1"',
-    'echo Default target game directory: "%DEFAULT_GAME_DIR%"',
-    'set /p "GAME_DIR=Press Enter to uninstall from parent directory [..], or enter game root path: "',
-    ':has_game_dir',
-    'if not "%GAME_DIR%"=="" set "GAME_DIR=%GAME_DIR:"=%"',
-    'if "%GAME_DIR%"=="" set "GAME_DIR=%DEFAULT_GAME_DIR%"',
-    'if "%GAME_DIR:~-1%"=="\\" set "GAME_DIR=%GAME_DIR:~0,-1%"',
-    'if exist "%GAME_DIR%\\" goto :game_dir_ok',
-    'echo Error: Game directory not found: "%GAME_DIR%"',
-    'if "%INTERACTIVE%"=="1" pause',
-    'exit /b 1',
-    ':game_dir_ok',
-    'set "BACKUP_DIR=%GAME_DIR%\\.papercup_backup"',
-    'echo Uninstalling Paper Cup localization patch from "%GAME_DIR%"...',
-  ];
-
-  if (allAscii) {
-    installLines.push(
-      `powershell -NoProfile -ExecutionPolicy Bypass -InputFormat None -Command "${psVerifyPhase}" <nul`,
-      'if errorlevel 1 (',
-      '  echo Error: Patch SHA-256 or path verification failed. No game files were modified.',
-      '  if "%INTERACTIVE%"=="1" pause',
-      '  exit /b 1',
-      ')',
-      'echo Installing Paper Cup localization patch into "%GAME_DIR%"...'
-    );
-
-    const hasReplace = normalizedArtifacts.some((a) => a.action === 'replace');
-    const backupSubdirs = new Set<string>();
-    if (hasReplace) {
-      installLines.push('if not exist "%BACKUP_DIR%" mkdir "%BACKUP_DIR%"');
-    }
-    for (const art of normalizedArtifacts) {
-      const winPatch = art.patch_rel.replace(/\//g, '\\');
-      const winInstall = art.install_rel.replace(/\//g, '\\');
-      const installParent = path.win32.dirname(winInstall);
-      if (art.action === 'replace') {
-        if (installParent && installParent !== '.') {
-          installLines.push(`if not exist "%BACKUP_DIR%\\${installParent}" mkdir "%BACKUP_DIR%\\${installParent}"`);
-          let curParent = installParent;
-          while (curParent && curParent !== '.') {
-            backupSubdirs.add(curParent);
-            const nextParent = path.win32.dirname(curParent);
-            if (nextParent === curParent) break;
-            curParent = nextParent;
-          }
-        }
-        installLines.push(
-          `if exist "%GAME_DIR%\\${winInstall}" if not exist "%BACKUP_DIR%\\${winInstall}" copy /Y "%GAME_DIR%\\${winInstall}" "%BACKUP_DIR%\\${winInstall}" >nul || exit /b 1`
-        );
-      }
-      if (installParent && installParent !== '.') {
-        installLines.push(`if not exist "%GAME_DIR%\\${installParent}" mkdir "%GAME_DIR%\\${installParent}"`);
-      }
-      installLines.push(`copy /Y "%PATCH_DIR%\\${winPatch}" "%GAME_DIR%\\${winInstall}" >nul || exit /b 1`);
-
-      if (art.action === 'add') {
-        uninstallLines.push(`if exist "%GAME_DIR%\\${winInstall}" del /F /Q "%GAME_DIR%\\${winInstall}"`);
-      } else {
-        if (installParent && installParent !== '.') {
-          uninstallLines.push(
-            `if exist "%BACKUP_DIR%\\${winInstall}" if not exist "%GAME_DIR%\\${installParent}" mkdir "%GAME_DIR%\\${installParent}"`
-          );
-        }
-        uninstallLines.push(
-          `if exist "%BACKUP_DIR%\\${winInstall}" (copy /Y "%BACKUP_DIR%\\${winInstall}" "%GAME_DIR%\\${winInstall}" >nul && del /F /Q "%BACKUP_DIR%\\${winInstall}")`
-        );
-      }
-    }
-    if (hasReplace) {
-      const sortedSubdirs = [...backupSubdirs].sort((a, b) => b.split('\\').length - a.split('\\').length || b.length - a.length);
-      for (const sub of sortedSubdirs) {
-        uninstallLines.push(`if exist "%BACKUP_DIR%\\${sub}" rd "%BACKUP_DIR%\\${sub}" 2>nul`);
-      }
-      uninstallLines.push('if exist "%BACKUP_DIR%" rd "%BACKUP_DIR%" 2>nul');
-    }
-  } else {
-    // Non-ASCII or cmd-special filenames: verify ALL paths & SHA-256 first, then apply via Copy-Item while keeping .bat pure ASCII.
-    const psInstallCmd =
-      psVerifyPhase +
-      ";" +
-      "foreach($item in $plan){" +
-      "if($item.action -eq 'replace' -and (Test-Path -LiteralPath $item.dst -PathType Leaf)){" +
-      "if(-not (Test-Path -LiteralPath $item.bk)){" +
-      "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $item.bk) | Out-Null;" +
-      "Copy-Item -LiteralPath $item.dst -Destination $item.bk -Force" +
-      "}};" +
-      "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $item.dst) | Out-Null;" +
-      "Copy-Item -LiteralPath $item.src -Destination $item.dst -Force" +
-      "}";
-
-    const psUninstallCmd =
-      "$ErrorActionPreference='Stop';" +
-      "$p=[System.IO.Path]::GetFullPath($env:PATCH_DIR);" +
-      "$g=[System.IO.Path]::GetFullPath($env:GAME_DIR);" +
-      "$gBase=$g.TrimEnd('\\','/')+'\\';" +
-      "$b=[System.IO.Path]::GetFullPath((Join-Path $g '.papercup_backup'));" +
-      "$bBase=$b.TrimEnd('\\','/')+'\\';" +
-      "$mf=Join-Path $p 'patch_manifest.json';" +
-      "if(-not (Test-Path -LiteralPath $mf -PathType Leaf)){throw 'Missing patch_manifest.json'};" +
-      "$m=Get-Content -LiteralPath $mf -Raw -Encoding UTF8 | ConvertFrom-Json;" +
-      "$arts=@($m.artifacts);" +
-      psAssertSafeRel +
-      ";" +
-      "$plan=@();" +
-      "foreach($a in $arts){" +
-      "$dst=Assert-SafeRel ([string]$a.install_rel) $g $gBase;" +
-      "$bk=Assert-SafeRel ([string]$a.install_rel) $b $bBase;" +
-      "$plan+=,[pscustomobject]@{dst=$dst;bk=$bk;action=([string]$a.action)}" +
-      "};" +
-      "foreach($item in $plan){" +
-      "if($item.action -eq 'add'){" +
-      "if(Test-Path -LiteralPath $item.dst -PathType Leaf){Remove-Item -LiteralPath $item.dst -Force}" +
-      "} else {" +
-      "if(Test-Path -LiteralPath $item.bk -PathType Leaf){" +
-      "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $item.dst) | Out-Null;" +
-      "Copy-Item -LiteralPath $item.bk -Destination $item.dst -Force;" +
-      "Remove-Item -LiteralPath $item.bk -Force" +
-      "}}};" +
-      "if(Test-Path -LiteralPath $b -PathType Container){" +
-      "Get-ChildItem -LiteralPath $b -Directory -Recurse | Sort-Object {$_.FullName.Length} -Descending | ForEach-Object {" +
-      "if(-not (Get-ChildItem -LiteralPath $_.FullName -Force)){Remove-Item -LiteralPath $_.FullName -Force}" +
-      "};" +
-      "if(-not (Get-ChildItem -LiteralPath $b -Force)){Remove-Item -LiteralPath $b -Force}" +
-      "}";
-
-    installLines.push(
-      `powershell -NoProfile -ExecutionPolicy Bypass -InputFormat None -Command "${psInstallCmd}" <nul`,
-      'if errorlevel 1 (',
-      '  echo Error: Patch verification or installation failed.',
-      '  if "%INTERACTIVE%"=="1" pause',
-      '  exit /b 1',
-      ')'
-    );
-    uninstallLines.push(
-      `powershell -NoProfile -ExecutionPolicy Bypass -InputFormat None -Command "${psUninstallCmd}" <nul`,
-      'if errorlevel 1 (',
-      '  echo Error: Patch uninstallation failed.',
-      '  if "%INTERACTIVE%"=="1" pause',
-      '  exit /b 1',
-      ')'
-    );
-  }
-
-  installLines.push('echo Patch installation completed.', 'if "%INTERACTIVE%"=="1" pause', 'exit /b 0');
-  uninstallLines.push('echo Patch uninstallation completed.', 'if "%INTERACTIVE%"=="1" pause', 'exit /b 0');
-
-  return {
-    installBat: installLines.join('\r\n') + '\r\n',
-    uninstallBat: uninstallLines.join('\r\n') + '\r\n',
-  };
 }
 
 function buildPatchReadme(manifest: PatchManifest, totalBytes: number): string {
@@ -1645,21 +705,7 @@ function buildPatchReadme(manifest: PatchManifest, totalBytes: number): string {
     '',
     '## 补丁摘要',
     '',
-    `- 引擎：\`${manifest.engine}\`（类型：\`${manifest.engine_kind}\`）`,
-    `- 补丁策略：\`${manifest.strategy}\``,
-    `- 语言：\`${manifest.source_lang}\` -> \`${manifest.target_lang}\``,
-    `- 编码：源检测 \`${manifest.encoding.source_detected}\` -> 补丁写回 \`${manifest.encoding.target}\`${manifest.encoding.override ? '（显式覆盖）' : ''}`,
-    `- 变更脚本数：${manifest.changed_files.length} 个`,
-    `- 补丁产物数：${manifest.artifacts.length} 个（约 ${(totalBytes / 1024).toFixed(1)} KiB）`,
-    `- Hook 需求：${
-      manifest.hook.needed
-        ? `需要（\`${manifest.hook.mode}\`，${
-            manifest.hook.proxy_bundled
-              ? `Phase 2 已内置 \`${manifest.hook.proxy_dll ?? 'version.dll'}\``
-              : 'Phase 1 配置就绪'
-          }，CP${manifest.hook.codepage} / Charset ${manifest.hook.charset} / 字体 ${manifest.hook.font_name}）`
-        : '无需额外 Hook（原生支持）'
-    }`,
+    ...formatPatchSummaryBullets(manifest, totalBytes),
     '',
     '## 安装与卸载',
     '',
@@ -1686,14 +732,7 @@ function buildPatchReadme(manifest: PatchManifest, totalBytes: number): string {
     );
   }
 
-  lines.push(
-    '## 产物清单',
-    '',
-    ...manifest.artifacts.map(
-      (a) => `- \`${a.patch_rel}\` -> 游戏目录 \`${a.install_rel}\`（\`${a.action}\`，${a.bytes} B，SHA-256 \`${a.sha256.slice(0, 12)}...\`）`
-    ),
-    ''
-  );
+  lines.push('## 产物清单', '', ...formatArtifactBulletLines(manifest, '游戏目录 '), '');
   return lines.join('\n');
 }
 
@@ -1734,21 +773,7 @@ export function buildWorkspacePatchGuide(
     '',
     `- 更新时间：\`${manifest.created_at}\``,
     `- 补丁位置：\`${patchDisplay}\``,
-    `- 引擎：\`${manifest.engine}\`（类型：\`${manifest.engine_kind}\`）`,
-    `- 补丁策略：\`${manifest.strategy}\``,
-    `- 语言：\`${manifest.source_lang}\` -> \`${manifest.target_lang}\``,
-    `- 编码：源检测 \`${manifest.encoding.source_detected}\` -> 补丁写回 \`${manifest.encoding.target}\`${manifest.encoding.override ? '（显式覆盖）' : ''}`,
-    `- 变更脚本数：${manifest.changed_files.length} 个`,
-    `- 补丁产物数：${manifest.artifacts.length} 个（约 ${(totalBytes / 1024).toFixed(1)} KiB）`,
-    `- Hook 需求：${
-      manifest.hook.needed
-        ? `需要（\`${manifest.hook.mode}\`，${
-            manifest.hook.proxy_bundled
-              ? `Phase 2 已内置 \`${manifest.hook.proxy_dll ?? 'version.dll'}\``
-              : 'Phase 1 配置就绪'
-          }，CP${manifest.hook.codepage} / Charset ${manifest.hook.charset} / 字体 ${manifest.hook.font_name}）`
-        : '无需额外 Hook（原生支持）'
-    }`,
+    ...formatPatchSummaryBullets(manifest, totalBytes),
     ''
   );
 
@@ -1771,9 +796,7 @@ export function buildWorkspacePatchGuide(
   lines.push(
     '## 产物与工程说明',
     '',
-    ...manifest.artifacts.map(
-      (a) => `- \`${a.patch_rel}\` -> \`${a.install_rel}\`（\`${a.action}\`，${a.bytes} B，SHA-256 \`${a.sha256.slice(0, 12)}...\`）`
-    ),
+    ...formatArtifactBulletLines(manifest),
     '',
     `- 补丁包内同步附带详细清单 \`${patchPrefix}patch_manifest.json\` 与 \`${patchPrefix}README.md\`。`,
     '- 持久化译文与工程状态位于 `.papercup/data/`，解包与冒烟等临时缓存位于 `.papercup/tmp/`（可随时清理，不影响已生成的补丁与译文）。',
@@ -1839,22 +862,9 @@ export function stageDirectWorkspaceSubset(
 }
 
 function manifestKindFromFilename(mName: string): 'xp3' | 'rpa' | 'pe-zip' | 'nsa' | 'rgss' | 'skill' {
-  if (mName === XP3_MANIFEST) return 'xp3';
-  if (mName === RPA_MANIFEST) return 'rpa';
-  if (mName === PEZIP_MANIFEST) return 'pe-zip';
-  if (mName === NSA_MANIFEST) return 'nsa';
-  if (mName === RGSS_MANIFEST) return 'rgss';
-  if (mName === SKILL_MANIFEST) return 'skill';
-  throw new ExportCopyError(`不支持重打包的清单类型：${mName}`);
-}
-
-function manifestEngineLabel(mName: string, mData: Record<string, unknown>): string {
-  if (mName === XP3_MANIFEST) return 'kirikiri';
-  if (mName === RPA_MANIFEST) return 'renpy';
-  if (mName === PEZIP_MANIFEST) return 'pe-zip';
-  if (mName === NSA_MANIFEST) return 'nscripter';
-  if (mName === RGSS_MANIFEST) return String(mData.engine || 'rpgmaker-vxace').trim() || 'rpgmaker-vxace';
-  return String(mData.engine || 'custom').trim() || 'custom';
+  const kind = MANIFEST_KIND_MAP[mName];
+  if (!kind) throw new ExportCopyError(`不支持重打包的清单类型：${mName}`);
+  return kind;
 }
 
 export function detectChangedEntriesInManifestDir(
@@ -1920,9 +930,7 @@ export async function buildPatchBundle(
   const ws = realpathSafe(workspace);
   const wsPaths = resolveWorkspacePaths(ws);
   const unpackedDir = options.unpackedRoot ? insideWorkspace(ws, options.unpackedRoot) : wsPaths.unpackedDir;
-  const hasUnpackedDir = Boolean(
-    unpackedDir && !isSymlinkPath(unpackedDir) && fs.existsSync(unpackedDir) && fs.statSync(unpackedDir).isDirectory()
-  );
+  const hasUnpackedDir = Boolean(unpackedDir && safeIsDir(unpackedDir));
   const unpackedManifests = hasUnpackedDir && unpackedDir ? findUnpackManifests(unpackedDir) : [];
   const manifestFallbackEngine = String(readManifest(ws)?.engine || '');
   const directSkill =
@@ -1984,7 +992,7 @@ export async function buildPatchBundle(
           throw new ExportCopyError(`${TRACK_LABELS[track]}仅覆盖 ${rows.length}/${expected} 段，拒绝生成不完整补丁。`);
         }
         trackFiles.push({ track, file: resPath, rows });
-      } else if (!isSymlinkPath(resPath) && fs.existsSync(resPath) && fs.statSync(resPath).isFile()) {
+      } else if (safeIsFile(resPath)) {
         const rows = readResultsJsonl(resPath);
         if (rows.length) trackFiles.push({ track, file: resPath, rows });
       }
@@ -2063,85 +1071,34 @@ export async function buildPatchBundle(
     fs.mkdirSync(patchDir, { recursive: true });
 
     const allArtifacts = [...meta.artifacts];
+    const addedFonts = mergePatchedFontsIntoPatchDir(ws, patchDir, allArtifacts);
+    if (addedFonts.length > 0) allArtifacts.push(...addedFonts);
+
     const patchedFonts = loadPatchedFontManifest(ws);
-    const fontMergeCtx = resolveNestedMergeContext(ws, allArtifacts, {});
-    const existingFontKeys = new Set(allArtifacts.map((a) => normArchiveRelKey(a.install_rel)));
     let proxyFontEntry: (typeof patchedFonts.entries)[number] | null = null;
     let proxyFontInstallRel = '';
     for (const fontEntry of patchedFonts.entries) {
-      if (fontEntry.mode === 'subset') continue;
-      const rawInstallRel = fontEntry.install_rel.replace(/\\/g, '/').replace(/^\/+/, '');
-      if (!rawInstallRel) continue;
-      try {
-        staysInside('.', rawInstallRel);
-      } catch {
-        continue;
-      }
-      const { installRel, origExists } = resolveInstallRelWithNestedPrefix(
-        rawInstallRel,
-        fontMergeCtx.origCheckDir,
-        fontMergeCtx.diskProbePrefixes,
-        fontMergeCtx.confirmedEngineRootRel,
-        fontMergeCtx.stripPrefix
-      );
-      try {
-        staysInside('.', installRel);
-      } catch {
-        continue;
-      }
-      if (
-        isKeyCoveredWithPrefixes(
-          rawInstallRel,
-          installRel,
-          existingFontKeys,
-          fontMergeCtx.dedupPrefixes,
-          fontMergeCtx.stripPrefix
-        )
-      ) {
-        continue;
-      }
-      const srcFont = resolvePatchedFontFile(ws, fontEntry);
-      if (!srcFont) continue;
-      const patchRel = `files/${installRel}`;
-      const dstFont = path.join(patchDir, ...patchRel.split('/'));
-      fs.mkdirSync(path.dirname(dstFont), { recursive: true });
-      fs.copyFileSync(srcFont, dstFont);
-      const buf = fs.readFileSync(dstFont);
-      existingFontKeys.add(normArchiveRelKey(installRel));
-      allArtifacts.push({
-        kind: 'font_patch',
-        patch_rel: patchRel,
-        install_rel: installRel,
-        action: !fontEntry.requires_proxy_load && origExists ? 'replace' : 'add',
-        sha256: sha256Hex(buf),
-        bytes: buf.length,
-      });
-      if (fontEntry.requires_proxy_load === true && !proxyFontEntry) {
+      if (fontEntry.mode === 'subset' || fontEntry.requires_proxy_load !== true) continue;
+      const matched = addedFonts.find((a) => a.sha256 === fontEntry.sha256.toLowerCase());
+      if (matched) {
         proxyFontEntry = fontEntry;
-        proxyFontInstallRel = installRel;
+        proxyFontInstallRel = matched.install_rel;
+        break;
       }
     }
 
     const addedUiAssets = mergeLocalizedUiAssetsIntoPatchDir(ws, patchDir, allArtifacts);
-    if (addedUiAssets.length > 0) {
-      allArtifacts.push(...addedUiAssets);
-    }
+    if (addedUiAssets.length > 0) allArtifacts.push(...addedUiAssets);
 
     if (proxyFontEntry) {
       meta.hook.needed = true;
       meta.hook.mode = 'win32_proxy';
-      if (!meta.hook.target_exe && exeInfo.exeRel) {
-        meta.hook.target_exe = exeInfo.exeRel;
-      }
+      if (!meta.hook.target_exe && exeInfo.exeRel) meta.hook.target_exe = exeInfo.exeRel;
       if ((!meta.hook.target_arch || meta.hook.target_arch === 'unknown') && exeInfo.arch !== 'unknown') {
         meta.hook.target_arch = exeInfo.arch;
       }
-      const rawExePosix = meta.hook.target_exe ? toPosix(meta.hook.target_exe) : '';
-      const rawExeDir = rawExePosix ? toPosix(path.posix.dirname(rawExePosix)) : '';
-      const exeDirPosix = rawExeDir && rawExeDir !== '.' ? rawExeDir : '';
-      meta.hook.font_file = exeDirPosix
-        ? path.posix.relative(exeDirPosix, proxyFontInstallRel)
-        : proxyFontInstallRel;
+      const exeDirPosix = posixDirOf(meta.hook.target_exe);
+      meta.hook.font_file = exeDirPosix ? path.posix.relative(exeDirPosix, proxyFontInstallRel) : proxyFontInstallRel;
       meta.hook.font_name = proxyFontEntry.private_family || 'PCupFont';
       meta.hook.force_font_name = true;
       if (meta.targetEncoding.toLowerCase() === 'cp932') {
@@ -2153,8 +1110,7 @@ export async function buildPatchBundle(
 
     if (meta.hook.needed) {
       const targetExePosix = meta.hook.target_exe ? toPosix(meta.hook.target_exe) : '';
-      const rawExeDir = targetExePosix ? toPosix(path.posix.dirname(targetExePosix)) : '';
-      const exeDirPosix = rawExeDir && rawExeDir !== '.' ? rawExeDir : '';
+      const exeDirPosix = posixDirOf(targetExePosix);
       const absTargetExe = targetExePosix ? path.join(ws, ...targetExePosix.split('/')) : null;
       const proxyDllName = chooseProxyDllName(absTargetExe, patchConfig.proxyDll);
       meta.hook.proxy_dll = proxyDllName;
@@ -2165,19 +1121,19 @@ export async function buildPatchBundle(
 
       if (exeDirPosix) {
         const staleRootIni = path.join(patchDir, 'papercup_patch.ini');
-        if (!isSymlinkPath(staleRootIni) && fs.existsSync(staleRootIni) && fs.statSync(staleRootIni).isFile()) {
-          fs.rmSync(staleRootIni, { force: true });
-        }
+        if (safeIsFile(staleRootIni)) fs.rmSync(staleRootIni, { force: true });
       }
 
-      const iniContent = buildPatchIni({
-        engine: meta.engine,
-        strategy: meta.strategy,
-        targetLang: profile.targetLang,
-        targetEncoding: meta.targetEncoding,
-        hook: meta.hook,
-      });
-      const iniBuf = Buffer.from(iniContent, 'utf8');
+      const iniBuf = Buffer.from(
+        buildPatchIni({
+          engine: meta.engine,
+          strategy: meta.strategy,
+          targetLang: profile.targetLang,
+          targetEncoding: meta.targetEncoding,
+          hook: meta.hook,
+        }),
+        'utf8'
+      );
       const iniPath = path.join(patchDir, ...iniPatchRel.split('/'));
       fs.mkdirSync(path.dirname(iniPath), { recursive: true });
       fs.writeFileSync(iniPath, iniBuf);
@@ -2201,9 +1157,7 @@ export async function buildPatchBundle(
           const dstProxy = path.join(patchDir, ...proxyPatchRel.split('/'));
           fs.mkdirSync(path.dirname(dstProxy), { recursive: true });
           fs.copyFileSync(resolvedProxy.path, dstProxy);
-          const wsOrigProxy = path.join(ws, ...proxyInstallRel.split('/'));
-          const existsInWs =
-            !isSymlinkPath(wsOrigProxy) && fs.existsSync(wsOrigProxy) && fs.statSync(wsOrigProxy).isFile();
+          const existsInWs = safeIsFile(path.join(ws, ...proxyInstallRel.split('/')));
           allArtifacts.push({
             kind: 'hook_proxy',
             patch_rel: proxyPatchRel,
@@ -2274,25 +1228,16 @@ export async function buildPatchBundle(
     const manifestPath = path.join(patchDir, 'patch_manifest.json');
     const manifestJsonStr = JSON.stringify(manifestObj, null, 2) + '\n';
     fs.writeFileSync(manifestPath, manifestJsonStr, 'utf8');
-    const isTempProbeBuild = Boolean(
-      isInsideTmp || (options.probeTrackFiles && options.probeTrackFiles.length > 0)
-    );
+    const isTempProbeBuild = Boolean(isInsideTmp || (options.probeTrackFiles && options.probeTrackFiles.length > 0));
     const lastMetaPath = wsPaths.lastPatchFile;
     if (!isTempProbeBuild && !isSymlinkPath(lastMetaPath)) {
-      fs.mkdirSync(path.dirname(lastMetaPath), { recursive: true });
-      fs.writeFileSync(
+      atomicWriteFile(
         lastMetaPath,
         JSON.stringify(
-          {
-            manifest_path: manifestPath,
-            patch_dir: patchDir,
-            sha256: sha256Hex(Buffer.from(manifestJsonStr, 'utf8')),
-            created_at: manifestObj.created_at,
-          },
+          { manifest_path: manifestPath, patch_dir: patchDir, sha256: sha256Hex(Buffer.from(manifestJsonStr, 'utf8')), created_at: manifestObj.created_at },
           null,
           2
-        ) + '\n',
-        'utf8'
+        ) + '\n'
       );
     }
 
@@ -2302,24 +1247,7 @@ export async function buildPatchBundle(
 
     const guidePath = wsPaths.patchGuideFile;
     if (!isTempProbeBuild && !isSymlinkPath(guidePath)) {
-      const guideTmp = `${guidePath}.${process.pid}.${Date.now()}.tmp`;
-      try {
-        fs.writeFileSync(
-          guideTmp,
-          buildWorkspacePatchGuide(manifestObj, patchBytes, { isBuiltinPatchDir, patchDir }),
-          'utf8'
-        );
-        fs.renameSync(guideTmp, guidePath);
-      } catch (err) {
-        if (fs.existsSync(guideTmp)) {
-          try {
-            fs.rmSync(guideTmp, { force: true });
-          } catch {
-            // ignore cleanup error
-          }
-        }
-        throw err;
-      }
+      atomicWriteFile(guidePath, buildWorkspacePatchGuide(manifestObj, patchBytes, { isBuiltinPatchDir, patchDir }));
     }
 
     return {
@@ -2346,6 +1274,48 @@ export async function buildPatchBundle(
   const stageRoot = path.join(wsPaths.tmpDir, `patch-${process.pid}-${Date.now()}`);
   fs.mkdirSync(stageRoot, { recursive: true });
 
+  const runCustomApplyPy = async (scriptPath: string, targetRoot: string, combinedName: string, targetEncoding: string) => {
+    const prepared = prepareCombinedResultsFile(path.join(stageRoot, combinedName), targetEncoding);
+    try {
+      await runPythonScript(
+        scriptPath,
+        [prepared.file, targetRoot],
+        targetRoot,
+        undefined,
+        options.signal,
+        buildApplyPythonEnv(ws, wsPaths.fontsDataDir, targetEncoding, patchConfig.customOptions)
+      );
+    } finally {
+      prepared.cleanup();
+    }
+  };
+
+  const stageLooseFile = (
+    installRel: string,
+    buf: Buffer,
+    kind: 'replace_file' | 'loose_file',
+    artifacts: PatchArtifactEntry[],
+    repackedArchives: string[],
+    changedFiles: string[],
+    sourceArchive?: string
+  ) => {
+    const patchRel = `files/${installRel}`;
+    const dstFull = path.join(patchDir, patchRel);
+    fs.mkdirSync(path.dirname(dstFull), { recursive: true });
+    fs.writeFileSync(dstFull, buf);
+    artifacts.push({
+      kind,
+      patch_rel: patchRel,
+      install_rel: installRel,
+      action: safeIsFile(path.join(ws, installRel)) ? 'replace' : 'add',
+      sha256: sha256Hex(buf),
+      bytes: buf.length,
+      ...(sourceArchive ? { source_archive: sourceArchive } : {}),
+    });
+    repackedArchives.push(dstFull);
+    changedFiles.push(installRel);
+  };
+
   try {
     if (directSkill) {
       const tracksApplied = validateTracksForCustomApply(directSkill.engine);
@@ -2357,13 +1327,7 @@ export async function buildPatchBundle(
       }
       const sourceDirectRoot = !directRel || directRel === '.' ? ws : path.resolve(ws, directRel);
       const relCheck = path.relative(ws, sourceDirectRoot);
-      if (
-        relCheck.startsWith('..') ||
-        path.isAbsolute(relCheck) ||
-        isSymlinkPath(sourceDirectRoot) ||
-        !fs.existsSync(sourceDirectRoot) ||
-        !fs.statSync(sourceDirectRoot).isDirectory()
-      ) {
+      if (relCheck.startsWith('..') || path.isAbsolute(relCheck) || !safeIsDir(sourceDirectRoot)) {
         throw new ExportCopyError(`direct 技能目标目录无效或越界：${directRel}`);
       }
 
@@ -2383,9 +1347,7 @@ export async function buildPatchBundle(
       const stageDirectRoot = path.join(stageRoot, 'direct');
       stageDirectWorkspaceSubset(sourceDirectRoot, stageDirectRoot, explicitTargets);
 
-      const profileEncHint = readSkillEncodingHint(directSkill.profile);
-      const sourceEncoding = probeSourceEncoding(stageDirectRoot, trackFiles, profileEncHint);
-      const allowedCustomEncodings = collectSkillCustomEncodings(directSkill.profile);
+      const sourceEncoding = probeSourceEncoding(stageDirectRoot, trackFiles, readSkillEncodingHint(directSkill.profile));
       const resolved = resolvePatchEncodingAndHook({
         engineKind: 'direct',
         sourceEncoding,
@@ -2394,73 +1356,44 @@ export async function buildPatchBundle(
         explicitEncoding: options.encoding,
         exeInfo,
         allowCustomEncoding: true,
-        allowedCustomEncodings,
+        allowedCustomEncodings: collectSkillCustomEncodings(directSkill.profile),
         runtimeCharset: readSkillRuntimeCharsetHint(directSkill.profile),
       });
 
       const preSnap = snapshotFiles(stageDirectRoot, new Set());
-      const prepared = prepareCombinedResultsFile(
-        path.join(stageRoot, 'direct-combined.jsonl'),
-        resolved.targetEncoding
-      );
-      try {
-        await runPythonScript(
-          directSkill.applyPy,
-          [prepared.file, stageDirectRoot],
-          stageDirectRoot,
-          undefined,
-          options.signal,
-          buildApplyPythonEnv(ws, wsPaths.fontsDataDir, resolved.targetEncoding, patchConfig.customOptions)
-        );
-      } finally {
-        prepared.cleanup();
-      }
+      await runCustomApplyPy(directSkill.applyPy, stageDirectRoot, 'direct-combined.jsonl', resolved.targetEncoding);
       unlinkBaksRecursive(stageDirectRoot);
 
       const postSnap = snapshotFiles(stageDirectRoot, new Set());
-      const changedRels: string[] = [];
-      for (const [rel, meta] of postSnap.entries()) {
-        const before = preSnap.get(rel);
-        if (!before || before.size !== meta.size || before.sha256 !== meta.sha256) {
-          changedRels.push(rel);
-        }
-      }
+      const changedRels = [...postSnap.entries()]
+        .filter(([rel, meta]) => {
+          const before = preSnap.get(rel);
+          return !before || before.size !== meta.size || before.sha256 !== meta.sha256;
+        })
+        .map(([rel]) => rel)
+        .sort();
       if (!changedRels.length) {
         throw new ExportCopyError('direct 技能写回后未检测到任何变更文件，拒绝生成空补丁。');
       }
-      changedRels.sort();
 
       if (shouldResetManagedOutputs) {
         resetManagedPatchDirOutputs(patchDir, { keepHookConfig: resolved.hook.needed });
       }
-      const filesRoot = path.join(patchDir, 'files');
-      fs.mkdirSync(filesRoot, { recursive: true });
+      fs.mkdirSync(path.join(patchDir, 'files'), { recursive: true });
       const artifacts: PatchArtifactEntry[] = [];
       const repackedArchives: string[] = [];
       const changedFiles: string[] = [];
-
       const prefixRel = directRel && directRel !== '.' ? toPosix(directRel).replace(/\/+$/, '') : '';
       for (const rel of changedRels) {
         staysInside('.', rel);
-        const installRel = prefixRel ? `${prefixRel}/${rel}` : rel;
-        const patchRel = `files/${installRel}`;
-        const srcFull = path.join(stageDirectRoot, rel);
-        const dstFull = path.join(patchDir, patchRel);
-        fs.mkdirSync(path.dirname(dstFull), { recursive: true });
-        const buf = fs.readFileSync(srcFull);
-        fs.writeFileSync(dstFull, buf);
-        const wsOrig = path.join(ws, installRel);
-        const existsInWs = !isSymlinkPath(wsOrig) && fs.existsSync(wsOrig) && fs.statSync(wsOrig).isFile();
-        artifacts.push({
-          kind: 'replace_file',
-          patch_rel: patchRel,
-          install_rel: installRel,
-          action: existsInWs ? 'replace' : 'add',
-          sha256: sha256Hex(buf),
-          bytes: buf.length,
-        });
-        repackedArchives.push(dstFull);
-        changedFiles.push(installRel);
+        stageLooseFile(
+          prefixRel ? `${prefixRel}/${rel}` : rel,
+          fs.readFileSync(path.join(stageDirectRoot, rel)),
+          'replace_file',
+          artifacts,
+          repackedArchives,
+          changedFiles
+        );
       }
 
       return finalizeBundle({
@@ -2547,22 +1480,7 @@ export async function buildPatchBundle(
 
     if (customApplyPy) {
       tracksApplied = validateTracksForCustomApply(customApply?.engine || primaryEngine);
-      const prepared = prepareCombinedResultsFile(
-        path.join(stageRoot, 'combined-results.jsonl'),
-        resolved.targetEncoding
-      );
-      try {
-        await runPythonScript(
-          customApplyPy,
-          [prepared.file, applyRoot],
-          applyRoot,
-          undefined,
-          options.signal,
-          buildApplyPythonEnv(ws, wsPaths.fontsDataDir, resolved.targetEncoding, patchConfig.customOptions)
-        );
-      } finally {
-        prepared.cleanup();
-      }
+      await runCustomApplyPy(customApplyPy, applyRoot, 'combined-results.jsonl', resolved.targetEncoding);
     } else if (trackFiles.length === 1) {
       const tf = trackFiles[0];
       const outcome = applyResults(ws, applyRoot, tf.rows, profile, memory, tf.track, {
@@ -2673,25 +1591,15 @@ export async function buildPatchBundle(
       } else if (mName === RPA_MANIFEST) {
         chosenStrategy = chosenStrategy ?? 'rpa_loose_overlay';
         for (const item of changed) {
-          const installRel = cleanArchiveDir ? `${cleanArchiveDir}/${item.internalRel}` : item.internalRel;
-          const patchRel = `files/${installRel}`;
-          const dstFull = path.join(patchDir, patchRel);
-          fs.mkdirSync(path.dirname(dstFull), { recursive: true });
-          fs.writeFileSync(dstFull, item.buf);
-          const wsExisting = path.join(ws, installRel);
-          const existsInWs =
-            !isSymlinkPath(wsExisting) && fs.existsSync(wsExisting) && fs.statSync(wsExisting).isFile();
-          artifacts.push({
-            kind: 'loose_file',
-            patch_rel: patchRel,
-            install_rel: installRel,
-            action: existsInWs ? 'replace' : 'add',
-            sha256: sha256Hex(item.buf),
-            bytes: item.buf.length,
-            source_archive: relArchive,
-          });
-          repackedArchives.push(dstFull);
-          changedFiles.push(installRel);
+          stageLooseFile(
+            cleanArchiveDir ? `${cleanArchiveDir}/${item.internalRel}` : item.internalRel,
+            item.buf,
+            'loose_file',
+            artifacts,
+            repackedArchives,
+            changedFiles,
+            relArchive
+          );
         }
       } else {
         chosenStrategy = chosenStrategy ?? 'archive_replace';
@@ -2699,6 +1607,11 @@ export async function buildPatchBundle(
         const targetArchive = path.join(patchDir, patchRel);
         fs.mkdirSync(path.dirname(targetArchive), { recursive: true });
 
+        const builtinRepackers: Record<string, (dir: string, out: string) => unknown> = {
+          [PEZIP_MANIFEST]: repackPeZip,
+          [NSA_MANIFEST]: repackNsa,
+          [RGSS_MANIFEST]: repackRgss,
+        };
         if (mName === SKILL_MANIFEST) {
           const engine = String(mData.engine || '');
           const binding = skillBinding(ws, options.homeDir ?? null, engine);
@@ -2706,26 +1619,16 @@ export async function buildPatchBundle(
             const detail = binding.errors?.length ? `（${binding.errors.join('；')}）` : '';
             throw new ExportCopyError(`${engine} 的技能与画像不一致，拒绝回包${detail}。`);
           }
-          await runPythonScript(
-            path.join(binding.directory, 'repack.py'),
-            [mDir, targetArchive],
-            mDir,
-            undefined,
-            options.signal
-          );
-        } else if (mName === PEZIP_MANIFEST) {
-          repackPeZip(mDir, targetArchive);
-        } else if (mName === NSA_MANIFEST) {
-          repackNsa(mDir, targetArchive);
-        } else if (mName === RGSS_MANIFEST) {
-          repackRgss(mDir, targetArchive);
+          await runPythonScript(path.join(binding.directory, 'repack.py'), [mDir, targetArchive], mDir, undefined, options.signal);
+        } else if (builtinRepackers[mName]) {
+          builtinRepackers[mName](mDir, targetArchive);
         } else {
           throw new ExportCopyError(`不支持重打包的清单类型：${mName}`);
         }
 
         const outBuf = fs.readFileSync(targetArchive);
         const wsOrigArchive = path.join(ws, ...relArchive.split('/'));
-        if (!isSymlinkPath(wsOrigArchive) && fs.existsSync(wsOrigArchive) && fs.statSync(wsOrigArchive).isFile()) {
+        if (safeIsFile(wsOrigArchive)) {
           assertNoDestructiveShrinkReplace({
             action: 'replace',
             targetRel: relArchive,

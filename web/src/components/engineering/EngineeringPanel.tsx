@@ -25,14 +25,17 @@ import { CorpusEditorDialog } from '@/components/dialogs/CorpusEditorDialog.js';
 import { Dialog } from '@/components/ui/Dialog.js';
 import type { ToastItem } from '@/components/ui/ToastRegion.js';
 import {
+  EngineeringBatchProgress,
+  EngineeringPostQaSummary,
   EngineeringStatus,
+  EngineeringTranslatorInfo,
   WorkbenchState,
   buildWorkbenchReleaseZip,
   fetchWorkbenchState,
   openWorkbenchFolder,
   resolveEngineDisplay,
 } from '@/lib/api.js';
-import { gsap, prefersReducedMotion, useGsapDetails } from '@/lib/gsap.js';
+import { gsap, prefersReducedMotion, useGsapDetails, useStaggerReveal } from '@/lib/gsap.js';
 import { cn } from '@/lib/utils.js';
 
 interface EngineeringPanelProps {
@@ -56,6 +59,46 @@ const QUICK_WORKFLOWS = [
 
 type StageState = 'done' | 'pending' | 'info';
 
+function computeQaStage(
+  postQa: EngineeringPostQaSummary | null,
+  batchProgress: EngineeringBatchProgress | null
+): { state: StageState; label: string } {
+  if (postQa) {
+    const label = postQa.ok
+      ? `已通过 ${postQa.deterministicPassed} 段`
+      : postQa.deterministicFailed > 0
+        ? `阻塞 ${postQa.deterministicFailed} 段`
+        : postQa.interrupted
+          ? `QA 中断（已复核 ${postQa.roleCheckerChunksReviewed}${postQa.roleCheckerChunksTotal ? `/${postQa.roleCheckerChunksTotal}` : ''}）`
+          : (postQa.roleCheckerPendingChunks ?? 0) > 0 || (postQa.roleCheckerErrors ?? 0) > 0
+            ? `语义待续检 ${postQa.roleCheckerPendingChunks ?? postQa.roleCheckerErrors ?? 0} 片`
+            : '语义 QA 未完成';
+    return { state: postQa.ok ? 'done' : 'info', label };
+  }
+  const allBatchesPassed = Boolean(
+    batchProgress &&
+      batchProgress.qaPassed > 0 &&
+      batchProgress.pendingBatches === 0 &&
+      batchProgress.savedPendingQa === 0 &&
+      batchProgress.qaFailed === 0
+  );
+  return {
+    state: allBatchesPassed ? 'done' : 'info',
+    label: batchProgress && batchProgress.savedPendingQa > 0 ? `${batchProgress.savedPendingQa} 批待检` : '写回前执行',
+  };
+}
+
+function buildTranslatorTooltip(t: EngineeringTranslatorInfo): string {
+  if (t.mode !== 'local_mt') return '云端 Subagent';
+  const suffix =
+    t.ollamaRunning === true
+      ? ` · Ollama 后台运行中${t.ollamaVersion ? ` v${t.ollamaVersion}` : ''}${t.ollamaManaged ? '（Paper Cup 托管）' : ''}${t.concurrency ? ` · 并发 ${t.concurrency}` : ''}`
+      : t.ollamaRunning === false
+        ? ' · 本机 Ollama 未运行'
+        : '';
+  return `${t.model || '未选模型'} · ${t.baseUrl}${suffix}`;
+}
+
 function StageBead({
   icon: Icon,
   title,
@@ -75,12 +118,7 @@ function StageBead({
 }) {
   return (
     <li className="relative pb-3.5 last:pb-0" title={tooltip}>
-      {!last && (
-        <span
-          className="absolute top-8 bottom-0 left-[15px] w-px bg-line-strong"
-          aria-hidden="true"
-        />
-      )}
+      {!last && <span className="absolute top-8 bottom-0 left-[15px] w-px bg-line-strong" aria-hidden="true" />}
       <div className="flex items-center gap-3">
         <div
           className={cn(
@@ -113,6 +151,11 @@ function StageBead({
   );
 }
 
+const TOOL_ROW_BTN_CLS =
+  'flex w-full items-center justify-between gap-2 rounded-xl border border-line bg-sheet px-3 py-2 text-left text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer';
+const TOOL_HALF_BTN_CLS =
+  'inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-sheet px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer';
+
 export function EngineeringPanel({
   status,
   workbenchState,
@@ -139,9 +182,7 @@ export function EngineeringPanel({
     const controller = new AbortController();
     fetchWorkbenchState(false, controller.signal)
       .then((data) => {
-        if (!controller.signal.aborted) {
-          setLocalWb(data);
-        }
+        if (!controller.signal.aborted) setLocalWb(data);
       })
       .catch(() => undefined);
     return () => controller.abort();
@@ -152,113 +193,46 @@ export function EngineeringPanel({
   const segPassedRef = React.useRef<HTMLDivElement>(null);
   const segPendingRef = React.useRef<HTMLDivElement>(null);
   const segFailedRef = React.useRef<HTMLDivElement>(null);
-
   const { detailsRef, bodyRef, chevronRef, handleSummaryClick, handleToggle } = useGsapDetails();
 
-  const engineInfo = resolveEngineDisplay(status);
-  const rawEngine = engineInfo.rawEngine;
-  const engineKnown = engineInfo.known;
-  const engineDisplay = engineInfo.displayLabel;
-
+  const { rawEngine, known: engineKnown, displayLabel: engineDisplay } = resolveEngineDisplay(status);
   const learnedSkills = status?.skills ?? [];
   const batchProgress = status?.batchProgress ?? null;
   const plan = status?.plan ?? null;
   const checkpoints = status?.checkpoints ?? null;
   const postQa = status?.postQa ?? null;
+  const qaStage = computeQaStage(postQa, batchProgress);
 
-  const qaStageState: StageState = postQa
-    ? postQa.ok
-      ? 'done'
-      : 'info'
-    : batchProgress &&
-        batchProgress.qaPassed > 0 &&
-        batchProgress.pendingBatches === 0 &&
-        batchProgress.savedPendingQa === 0 &&
-        batchProgress.qaFailed === 0
-      ? 'done'
-      : 'info';
+  useStaggerReveal(pipelineRef, { y: 7, duration: 0.3, stagger: 0.055 });
 
-  const qaStageLabel = postQa
-    ? postQa.ok
-      ? `已通过 ${postQa.deterministicPassed} 段`
-      : postQa.deterministicFailed > 0
-        ? `阻塞 ${postQa.deterministicFailed} 段`
-        : postQa.interrupted
-          ? `QA 中断（已复核 ${postQa.roleCheckerChunksReviewed}${postQa.roleCheckerChunksTotal ? `/${postQa.roleCheckerChunksTotal}` : ''}）`
-          : (postQa.roleCheckerPendingChunks ?? 0) > 0 || (postQa.roleCheckerErrors ?? 0) > 0
-            ? `语义待续检 ${postQa.roleCheckerPendingChunks ?? postQa.roleCheckerErrors ?? 0} 片`
-            : '语义 QA 未完成'
-    : batchProgress && batchProgress.savedPendingQa > 0
-      ? `${batchProgress.savedPendingQa} 批待检`
-      : '写回前执行';
-
-  // Staggered pipeline stages on mount
-  React.useLayoutEffect(() => {
-    const list = pipelineRef.current;
-    if (!list) return undefined;
-
-    const mm = gsap.matchMedia();
-    mm.add('(prefers-reduced-motion: no-preference)', () => {
-      gsap.from(Array.from(list.children), {
-        y: 7,
-        opacity: 0,
-        duration: 0.3,
-        stagger: 0.055,
-        ease: 'power2.out',
-        clearProps: 'transform,opacity',
-      });
-    });
-    return () => mm.revert();
-  }, []);
-
-  // Refresh icon GSAP rotation
   React.useLayoutEffect(() => {
     const icon = refreshIconRef.current;
     if (!icon) return undefined;
-
     if (!refreshing) {
       gsap.killTweensOf(icon);
       gsap.set(icon, { rotation: 0 });
       return undefined;
     }
-
     const mm = gsap.matchMedia();
     mm.add('(prefers-reduced-motion: no-preference)', () => {
-      gsap.to(icon, {
-        rotation: 360,
-        duration: 0.8,
-        repeat: -1,
-        ease: 'none',
-      });
+      gsap.to(icon, { rotation: 360, duration: 0.8, repeat: -1, ease: 'none' });
     });
     return () => mm.revert();
   }, [refreshing]);
 
-  // Animate segmented batch distribution bars via GSAP
   React.useLayoutEffect(() => {
     if (!batchProgress || batchProgress.totalBatches <= 0) return;
-
     const total = batchProgress.totalBatches;
-    const passedPct = `${(batchProgress.qaPassed / total) * 100}%`;
-    const pendingPct = `${(batchProgress.savedPendingQa / total) * 100}%`;
-    const failedPct = `${(batchProgress.qaFailed / total) * 100}%`;
     const duration = prefersReducedMotion() ? 0 : 0.36;
-
-    if (segPassedRef.current) {
-      gsap.to(segPassedRef.current, { width: passedPct, duration, ease: 'power2.out' });
+    const pairs: Array<[HTMLDivElement | null, number]> = [
+      [segPassedRef.current, batchProgress.qaPassed],
+      [segPendingRef.current, batchProgress.savedPendingQa],
+      [segFailedRef.current, batchProgress.qaFailed],
+    ];
+    for (const [el, count] of pairs) {
+      if (el) gsap.to(el, { width: `${(count / total) * 100}%`, duration, ease: 'power2.out' });
     }
-    if (segPendingRef.current) {
-      gsap.to(segPendingRef.current, { width: pendingPct, duration, ease: 'power2.out' });
-    }
-    if (segFailedRef.current) {
-      gsap.to(segFailedRef.current, { width: failedPct, duration, ease: 'power2.out' });
-    }
-  }, [
-    batchProgress?.qaPassed,
-    batchProgress?.savedPendingQa,
-    batchProgress?.qaFailed,
-    batchProgress?.totalBatches,
-  ]);
+  }, [batchProgress?.qaPassed, batchProgress?.savedPendingQa, batchProgress?.qaFailed, batchProgress?.totalBatches]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -266,8 +240,7 @@ export function EngineeringPanel({
       await onRefresh();
       if (workbenchState === undefined) {
         try {
-          const data = await fetchWorkbenchState(true);
-          setLocalWb(data);
+          setLocalWb(await fetchWorkbenchState(true));
         } catch {
           // Ignore transient refresh error
         }
@@ -278,64 +251,49 @@ export function EngineeringPanel({
   };
 
   const corpusStats = wb?.corpusStats ?? null;
-  const extractedCount = wb
-    ? wb.summaryCounts.scenarioTotal + wb.summaryCounts.uiTotal
-    : 0;
+  const extractedCount = wb ? wb.summaryCounts.scenarioTotal + wb.summaryCounts.uiTotal : 0;
   const hasCorpus = Boolean((corpusStats && corpusStats.total > 0) || extractedCount > 0);
   const smokeReport = wb?.smokeReport ?? null;
   const screenshots = smokeReport?.screenshotUrls ?? [];
   const hasScreenshots = screenshots.length > 0;
   const releaseSummary = wb?.releaseSummary ?? null;
   const hasPatchArtifacts = Boolean(
-    releaseSummary &&
-      (releaseSummary.patchManifestExists || releaseSummary.artifacts.length > 0)
+    releaseSummary && (releaseSummary.patchManifestExists || releaseSummary.artifacts.length > 0)
   );
-  const clampedShotIndex = hasScreenshots
-    ? Math.max(0, Math.min(activeShotIndex, screenshots.length - 1))
-    : 0;
+  const clampedShotIndex = hasScreenshots ? Math.max(0, Math.min(activeShotIndex, screenshots.length - 1)) : 0;
   const activeShot = hasScreenshots ? screenshots[clampedShotIndex] : null;
 
-  const handleBuildZip = async () => {
-    if (zipping || busy || !hasPatchArtifacts) return;
-    setZipping(true);
+  const runPatchArtifactAction = async (
+    setPending: React.Dispatch<React.SetStateAction<boolean>>,
+    errorTitle: string,
+    fallbackMsg: string,
+    action: () => Promise<void>
+  ) => {
+    setPending(true);
     try {
-      const res = await buildWorkbenchReleaseZip();
-      onShowToast?.({
-        tone: 'success',
-        title: '补丁 ZIP 打包完成',
-        message: `${res.zipRel}（共 ${res.fileCount} 个文件）`,
-      });
-      await handleRefresh();
+      await action();
     } catch (err: unknown) {
-      onShowToast?.({
-        tone: 'error',
-        title: 'ZIP 打包失败',
-        message: err instanceof Error ? err.message : '打包失败',
-      });
+      onShowToast?.({ tone: 'error', title: errorTitle, message: err instanceof Error ? err.message : fallbackMsg });
     } finally {
-      setZipping(false);
+      setPending(false);
     }
   };
 
-  const handleOpenPatchFolder = async () => {
+  const handleBuildZip = () => {
+    if (zipping || busy || !hasPatchArtifacts) return;
+    void runPatchArtifactAction(setZipping, 'ZIP 打包失败', '打包失败', async () => {
+      const res = await buildWorkbenchReleaseZip();
+      onShowToast?.({ tone: 'success', title: '补丁 ZIP 打包完成', message: `${res.zipRel}（共 ${res.fileCount} 个文件）` });
+      await handleRefresh();
+    });
+  };
+
+  const handleOpenPatchFolder = () => {
     if (openingFolder || !hasPatchArtifacts) return;
-    setOpeningFolder(true);
-    try {
+    void runPatchArtifactAction(setOpeningFolder, '打开补丁目录失败', '打开目录失败', async () => {
       const res = await openWorkbenchFolder('patch');
-      onShowToast?.({
-        tone: 'info',
-        title: '已打开补丁目录',
-        message: res.path,
-      });
-    } catch (err: unknown) {
-      onShowToast?.({
-        tone: 'error',
-        title: '打开补丁目录失败',
-        message: err instanceof Error ? err.message : '打开目录失败',
-      });
-    } finally {
-      setOpeningFolder(false);
-    }
+      onShowToast?.({ tone: 'info', title: '已打开补丁目录', message: res.path });
+    });
   };
 
   const completionPct =
@@ -375,7 +333,6 @@ export function EngineeringPanel({
       </header>
 
       <div className="pc-scroller flex-1 space-y-3.5 overflow-y-auto p-3.5">
-        {/* Ticket-style Engine Card */}
         <section
           aria-label="识别引擎"
           className="rounded-2xl border border-line-strong bg-surface-raised shadow-[var(--shadow-card)]"
@@ -383,25 +340,16 @@ export function EngineeringPanel({
           <div className="px-4 pt-3.5 pb-3">
             <div className="text-[11px] font-medium text-ink-3">识别引擎</div>
             <div className="mt-1.5 flex items-center justify-between gap-2">
-              <span
-                className="truncate font-mono text-base font-semibold tracking-tight text-ink"
-                title={rawEngine || undefined}
-              >
+              <span className="truncate font-mono text-base font-semibold tracking-tight text-ink" title={rawEngine || undefined}>
                 {engineDisplay}
               </span>
               <span
                 className={cn(
                   'inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium',
-                  engineKnown
-                    ? 'border-ok/40 bg-ok-soft text-ok'
-                    : 'border-line-strong bg-well text-ink-2'
+                  engineKnown ? 'border-ok/40 bg-ok-soft text-ok' : 'border-line-strong bg-well text-ink-2'
                 )}
               >
-                {engineKnown ? (
-                  <Check className="size-3" aria-hidden="true" />
-                ) : (
-                  <Compass className="size-3" aria-hidden="true" />
-                )}
+                {engineKnown ? <Check className="size-3" aria-hidden="true" /> : <Compass className="size-3" aria-hidden="true" />}
                 <span>{engineKnown ? '已识别' : '待探针'}</span>
               </span>
             </div>
@@ -412,17 +360,7 @@ export function EngineeringPanel({
               <span>{status?.hasUnpacked ? 'UNPACKED' : 'ARCHIVE'}</span>
               {status?.translator && (
                 <span
-                  title={
-                    status.translator.mode === 'local_mt'
-                      ? `${status.translator.model || '未选模型'} · ${status.translator.baseUrl}${
-                          status.translator.ollamaRunning === true
-                            ? ` · Ollama 后台运行中${status.translator.ollamaVersion ? ` v${status.translator.ollamaVersion}` : ''}${status.translator.ollamaManaged ? '（Paper Cup 托管）' : ''}${status.translator.concurrency ? ` · 并发 ${status.translator.concurrency}` : ''}`
-                            : status.translator.ollamaRunning === false
-                              ? ' · 本机 Ollama 未运行'
-                              : ''
-                        }`
-                      : '云端 Subagent'
-                  }
+                  title={buildTranslatorTooltip(status.translator)}
                   className={cn(
                     'inline-flex items-center gap-1.5 truncate max-w-[11.5rem] rounded-full border px-2 py-0.5 text-[10px]',
                     status.translator.mode === 'local_mt'
@@ -432,10 +370,7 @@ export function EngineeringPanel({
                 >
                   {status.translator.mode === 'local_mt' && status.translator.ollamaRunning !== undefined && (
                     <span
-                      className={cn(
-                        'size-1.5 shrink-0 rounded-full',
-                        status.translator.ollamaRunning ? 'bg-ok' : 'bg-warn'
-                      )}
+                      className={cn('size-1.5 shrink-0 rounded-full', status.translator.ollamaRunning ? 'bg-ok' : 'bg-warn')}
                       aria-hidden="true"
                     />
                   )}
@@ -450,15 +385,9 @@ export function EngineeringPanel({
           </div>
         </section>
 
-        {/* Quick Workflow Launcher */}
         {onSendPrompt && (
-          <section
-            aria-labelledby="quick-workflows-heading"
-            className="rounded-2xl border border-line bg-surface-raised/85 p-3.5"
-          >
-            <h3 id="quick-workflows-heading" className="mb-2 text-[11px] font-semibold text-ink-3">
-              快捷工作流
-            </h3>
+          <section aria-labelledby="quick-workflows-heading" className="rounded-2xl border border-line bg-surface-raised/85 p-3.5">
+            <h3 id="quick-workflows-heading" className="mb-2 text-[11px] font-semibold text-ink-3">快捷工作流</h3>
             <div className="grid grid-cols-2 gap-1.5">
               {QUICK_WORKFLOWS.map((wf) => (
                 <button
@@ -475,22 +404,10 @@ export function EngineeringPanel({
           </section>
         )}
 
-        {/* Workspace Utilities & Artifacts */}
-        <section
-          aria-labelledby="workspace-tools-heading"
-          className="space-y-2 rounded-2xl border border-line bg-surface-raised/85 p-3.5"
-        >
-          <h3 id="workspace-tools-heading" className="text-[11px] font-semibold text-ink-3">
-            工作区工具与产物
-          </h3>
-
+        <section aria-labelledby="workspace-tools-heading" className="space-y-2 rounded-2xl border border-line bg-surface-raised/85 p-3.5">
+          <h3 id="workspace-tools-heading" className="text-[11px] font-semibold text-ink-3">工作区工具与产物</h3>
           <div className="space-y-1.5">
-            <button
-              type="button"
-              disabled={!hasCorpus}
-              onClick={() => setCorpusDialogOpen(true)}
-              className="flex w-full items-center justify-between gap-2 rounded-xl border border-line bg-sheet px-3 py-2 text-left text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-            >
+            <button type="button" disabled={!hasCorpus} onClick={() => setCorpusDialogOpen(true)} className={TOOL_ROW_BTN_CLS}>
               <span className="flex min-w-0 items-center gap-2">
                 <Languages className="size-3.5 shrink-0 text-string" aria-hidden="true" />
                 <span className="truncate">精修双语语料</span>
@@ -507,9 +424,7 @@ export function EngineeringPanel({
                   )}
                 </span>
               ) : (
-                <span className="shrink-0 text-[10.5px] text-ink-3">
-                  {hasCorpus ? `${extractedCount} 条` : '暂无语料'}
-                </span>
+                <span className="shrink-0 text-[10.5px] text-ink-3">{hasCorpus ? `${extractedCount} 条` : '暂无语料'}</span>
               )}
             </button>
 
@@ -520,7 +435,7 @@ export function EngineeringPanel({
                 setActiveShotIndex(0);
                 setScreenshotDialogOpen(true);
               }}
-              className="flex w-full items-center justify-between gap-2 rounded-xl border border-line bg-sheet px-3 py-2 text-left text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
+              className={TOOL_ROW_BTN_CLS}
             >
               <span className="flex min-w-0 items-center gap-2">
                 <ImageIcon className="size-3.5 shrink-0 text-string" aria-hidden="true" />
@@ -530,9 +445,7 @@ export function EngineeringPanel({
                 <span
                   className={cn(
                     'shrink-0 rounded-full border px-1.5 py-0.5 font-mono text-[10px]',
-                    smokeReport?.ok
-                      ? 'border-ok/35 bg-ok-soft text-ok'
-                      : 'border-warn/40 bg-warn-soft text-warn'
+                    smokeReport?.ok ? 'border-ok/35 bg-ok-soft text-ok' : 'border-warn/40 bg-warn-soft text-warn'
                   )}
                 >
                   {screenshots.length} 张
@@ -543,22 +456,11 @@ export function EngineeringPanel({
             </button>
 
             <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                disabled={!hasPatchArtifacts || zipping || busy}
-                onClick={() => void handleBuildZip()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-sheet px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-              >
+              <button type="button" disabled={!hasPatchArtifacts || zipping || busy} onClick={handleBuildZip} className={TOOL_HALF_BTN_CLS}>
                 <Archive className="size-3.5 shrink-0 text-string" aria-hidden="true" />
                 <span className="truncate">{zipping ? '打包中…' : '打包发布 ZIP'}</span>
               </button>
-
-              <button
-                type="button"
-                disabled={!hasPatchArtifacts || openingFolder}
-                onClick={() => void handleOpenPatchFolder()}
-                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-line bg-sheet px-2.5 py-1.5 text-xs font-medium text-ink transition-colors hover:border-string/45 hover:bg-string-soft/35 disabled:cursor-not-allowed disabled:opacity-45 cursor-pointer"
-              >
+              <button type="button" disabled={!hasPatchArtifacts || openingFolder} onClick={handleOpenPatchFolder} className={TOOL_HALF_BTN_CLS}>
                 <FolderOpen className="size-3.5 shrink-0 text-string" aria-hidden="true" />
                 <span className="truncate">{openingFolder ? '打开中…' : '打开补丁目录'}</span>
               </button>
@@ -566,17 +468,13 @@ export function EngineeringPanel({
           </div>
         </section>
 
-        {/* Batch Progress */}
         {batchProgress && batchProgress.totalBatches > 0 && (
           <section
             aria-labelledby="batch-progress-heading"
             className="space-y-3 rounded-2xl border border-line-strong bg-surface-raised p-4 shadow-[var(--shadow-card)]"
           >
             <div className="flex items-center justify-between gap-2">
-              <h3
-                id="batch-progress-heading"
-                className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-3"
-              >
+              <h3 id="batch-progress-heading" className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-3">
                 <ListChecks className="size-3.5 text-string" aria-hidden="true" />
                 <span>批次与校验进度</span>
               </h3>
@@ -598,24 +496,18 @@ export function EngineeringPanel({
               </div>
 
               <dl className="grid flex-1 grid-cols-3 gap-1.5 text-center">
-                <div className="rounded-xl border border-line bg-sheet px-1.5 py-1.5">
-                  <dt className="text-[10px] text-ink-3">总批次</dt>
-                  <dd className="font-mono text-xs font-semibold text-ink tabular-nums">
-                    {batchProgress.totalBatches}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-line bg-sheet px-1.5 py-1.5">
-                  <dt className="text-[10px] text-ok">通过</dt>
-                  <dd className="font-mono text-xs font-semibold text-ok tabular-nums">
-                    {batchProgress.qaPassed}
-                  </dd>
-                </div>
-                <div className="rounded-xl border border-line bg-sheet px-1.5 py-1.5">
-                  <dt className="text-[10px] text-ink-3">待完成</dt>
-                  <dd className="font-mono text-xs font-semibold text-ink tabular-nums">
-                    {batchProgress.pendingBatches + batchProgress.savedPendingQa}
-                  </dd>
-                </div>
+                {(
+                  [
+                    ['总批次', batchProgress.totalBatches, 'text-ink-3', 'text-ink'],
+                    ['通过', batchProgress.qaPassed, 'text-ok', 'text-ok'],
+                    ['待完成', batchProgress.pendingBatches + batchProgress.savedPendingQa, 'text-ink-3', 'text-ink'],
+                  ] as const
+                ).map(([dt, dd, dtCls, ddCls]) => (
+                  <div key={dt} className="rounded-xl border border-line bg-sheet px-1.5 py-1.5">
+                    <dt className={cn('text-[10px]', dtCls)}>{dt}</dt>
+                    <dd className={cn('font-mono text-xs font-semibold tabular-nums', ddCls)}>{dd}</dd>
+                  </div>
+                ))}
               </dl>
             </div>
 
@@ -631,15 +523,9 @@ export function EngineeringPanel({
             <div className="space-y-1.5">
               <div className="text-[11px] text-ink-3">批次校验分布</div>
               <div className="flex h-2 w-full overflow-hidden rounded-full bg-line">
-                {batchProgress.qaPassed > 0 && (
-                  <div ref={segPassedRef} className="h-full bg-ok" />
-                )}
-                {batchProgress.savedPendingQa > 0 && (
-                  <div ref={segPendingRef} className="h-full bg-string" />
-                )}
-                {batchProgress.qaFailed > 0 && (
-                  <div ref={segFailedRef} className="h-full bg-danger" />
-                )}
+                {batchProgress.qaPassed > 0 && <div ref={segPassedRef} className="h-full bg-ok" />}
+                {batchProgress.savedPendingQa > 0 && <div ref={segPendingRef} className="h-full bg-string" />}
+                {batchProgress.qaFailed > 0 && <div ref={segFailedRef} className="h-full bg-danger" />}
               </div>
             </div>
 
@@ -664,44 +550,29 @@ export function EngineeringPanel({
             </div>
 
             {batchProgress.routeStats &&
-              batchProgress.routeStats.localMt +
-                batchProgress.routeStats.tmCache +
-                batchProgress.routeStats.cloudEscalated >
-                0 && (
+              batchProgress.routeStats.localMt + batchProgress.routeStats.tmCache + batchProgress.routeStats.cloudEscalated > 0 && (
                 <div className="flex flex-wrap gap-1.5 border-t border-line pt-2 text-[10.5px] text-ink-3">
-                  {batchProgress.routeStats.localMt > 0 && (
-                    <span className="rounded-md border border-line bg-sheet px-1.5 py-0.5 font-mono">
-                      本地 MT {batchProgress.routeStats.localMt}
-                    </span>
-                  )}
-                  {batchProgress.routeStats.tmCache > 0 && (
-                    <span className="rounded-md border border-line bg-sheet px-1.5 py-0.5 font-mono">
-                      TM 缓存 {batchProgress.routeStats.tmCache}
-                    </span>
-                  )}
-                  {batchProgress.routeStats.cloudEscalated > 0 && (
-                    <span className="rounded-md border border-string/35 bg-string-soft px-1.5 py-0.5 font-mono text-string-ink">
-                      云端升舱 {batchProgress.routeStats.cloudEscalated}
-                    </span>
-                  )}
-                  {batchProgress.routeStats.cloudSubagent > 0 && (
-                    <span className="rounded-md border border-line bg-sheet px-1.5 py-0.5 font-mono">
-                      云端 Subagent {batchProgress.routeStats.cloudSubagent}
-                    </span>
-                  )}
+                  {(
+                    [
+                      ['本地 MT', batchProgress.routeStats.localMt, 'border-line bg-sheet'],
+                      ['TM 缓存', batchProgress.routeStats.tmCache, 'border-line bg-sheet'],
+                      ['云端升舱', batchProgress.routeStats.cloudEscalated, 'border-string/35 bg-string-soft text-string-ink'],
+                      ['云端 Subagent', batchProgress.routeStats.cloudSubagent, 'border-line bg-sheet'],
+                    ] as const
+                  )
+                    .filter(([, count]) => count > 0)
+                    .map(([label, count, cls]) => (
+                      <span key={label} className={cn('rounded-md border px-1.5 py-0.5 font-mono', cls)}>
+                        {label} {count}
+                      </span>
+                    ))}
                 </div>
               )}
           </section>
         )}
 
-        {/* Bead Pipeline */}
-        <section
-          aria-labelledby="pipeline-heading"
-          className="rounded-2xl border border-line bg-surface-raised/85 p-4"
-        >
-          <h3 id="pipeline-heading" className="mb-3 text-[11px] font-semibold text-ink-3">
-            流水线阶段
-          </h3>
+        <section aria-labelledby="pipeline-heading" className="rounded-2xl border border-line bg-surface-raised/85 p-4">
+          <h3 id="pipeline-heading" className="mb-3 text-[11px] font-semibold text-ink-3">流水线阶段</h3>
           <ol ref={pipelineRef}>
             <StageBead
               icon={FolderArchive}
@@ -718,8 +589,8 @@ export function EngineeringPanel({
             <StageBead
               icon={ShieldCheck}
               title="确定性 QA 与并检"
-              state={qaStageState}
-              label={qaStageLabel}
+              state={qaStage.state}
+              label={qaStage.label}
               last={learnedSkills.length === 0}
             />
             {learnedSkills.length > 0 && (
@@ -746,17 +617,10 @@ export function EngineeringPanel({
           </ol>
         </section>
 
-        {/* Plan Quotas */}
         {plan && (
-          <section
-            aria-labelledby="plan-config-heading"
-            className="space-y-2.5 rounded-2xl border border-line bg-surface-raised/85 p-4"
-          >
+          <section aria-labelledby="plan-config-heading" className="space-y-2.5 rounded-2xl border border-line bg-surface-raised/85 p-4">
             <div className="flex items-center justify-between gap-2">
-              <h3
-                id="plan-config-heading"
-                className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-3"
-              >
+              <h3 id="plan-config-heading" className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-3">
                 <Gauge className="size-3.5 text-string" aria-hidden="true" />
                 <span>翻译规划配额</span>
               </h3>
@@ -765,41 +629,27 @@ export function EngineeringPanel({
               </span>
             </div>
             <dl className="space-y-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2 text-ink-2">
-                <dt className="shrink-0">单批上限</dt>
-                <dd className="font-mono text-ink">
-                  {plan.batchMaxLines} 行 / {plan.batchMaxSourceTokens} tok
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-2 text-ink-2">
-                <dt className="shrink-0">会话上限</dt>
-                <dd className="font-mono text-ink">{plan.sessionMaxSourceTokens} tok</dd>
-              </div>
-              <div className="flex items-center justify-between gap-2 text-ink-2">
-                <dt className="shrink-0">并发通道</dt>
-                <dd className="font-mono text-ink">{plan.concurrency} 路</dd>
-              </div>
-              {typeof plan.estimatedSourceTokens === 'number' && (
-                <div className="flex items-center justify-between gap-2 text-ink-2">
-                  <dt className="shrink-0">估算源文</dt>
-                  <dd className="font-mono text-ink">{plan.estimatedSourceTokens} tok</dd>
+              {[
+                ['单批上限', `${plan.batchMaxLines} 行 / ${plan.batchMaxSourceTokens} tok`],
+                ['会话上限', `${plan.sessionMaxSourceTokens} tok`],
+                ['并发通道', `${plan.concurrency} 路`],
+                ...(typeof plan.estimatedSourceTokens === 'number'
+                  ? [['估算源文', `${plan.estimatedSourceTokens} tok`]]
+                  : []),
+              ].map(([dt, dd]) => (
+                <div key={dt} className="flex items-center justify-between gap-2 text-ink-2">
+                  <dt className="shrink-0">{dt}</dt>
+                  <dd className="font-mono text-ink">{dd}</dd>
                 </div>
-              )}
+              ))}
             </dl>
           </section>
         )}
 
-        {/* Git Checkpoints */}
         {checkpoints && checkpoints.count > 0 && (
-          <section
-            aria-labelledby="checkpoints-heading"
-            className="space-y-2 rounded-2xl border border-line bg-surface-raised/85 p-4"
-          >
+          <section aria-labelledby="checkpoints-heading" className="space-y-2 rounded-2xl border border-line bg-surface-raised/85 p-4">
             <div className="flex items-center justify-between gap-2">
-              <h3
-                id="checkpoints-heading"
-                className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-3"
-              >
+              <h3 id="checkpoints-heading" className="flex items-center gap-1.5 text-[11px] font-semibold text-ink-3">
                 <GitBranch className="size-3.5 text-string" aria-hidden="true" />
                 <span>本地 Git 检查点</span>
               </h3>
@@ -814,9 +664,7 @@ export function EngineeringPanel({
                     {checkpoints.latest.commit} · {checkpoints.latest.stage}
                   </div>
                   {checkpoints.latest.summary && (
-                    <div className="truncate text-[11px] text-ink-3">
-                      {checkpoints.latest.summary}
-                    </div>
+                    <div className="truncate text-[11px] text-ink-3">{checkpoints.latest.summary}</div>
                   )}
                 </div>
                 <span
@@ -837,21 +685,12 @@ export function EngineeringPanel({
           </section>
         )}
 
-        {/* Raw Diagnostics inside native <details> (GSAP animated) */}
-        <details
-          ref={detailsRef}
-          onToggle={handleToggle}
-          className="pc-details rounded-2xl border border-line bg-surface-raised/85"
-        >
+        <details ref={detailsRef} onToggle={handleToggle} className="pc-details rounded-2xl border border-line bg-surface-raised/85">
           <summary
             onClick={handleSummaryClick}
             className="flex items-center gap-2 px-4 py-3 text-xs font-semibold text-ink-2 transition-colors hover:text-ink"
           >
-            <ChevronRight
-              ref={chevronRef}
-              className="pc-chevron size-3.5 shrink-0 text-ink-3"
-              aria-hidden="true"
-            />
+            <ChevronRight ref={chevronRef} className="pc-chevron size-3.5 shrink-0 text-ink-3" aria-hidden="true" />
             <span>原始诊断</span>
           </summary>
           <div ref={bodyRef} className="border-t border-line p-3">
@@ -877,11 +716,7 @@ export function EngineeringPanel({
       <Dialog
         isOpen={screenshotDialogOpen}
         onClose={() => setScreenshotDialogOpen(false)}
-        title={
-          activeShot
-            ? `冒烟截图 · ${activeShot.label} (step ${activeShot.step})`
-            : '冒烟实机截图'
-        }
+        title={activeShot ? `冒烟截图 · ${activeShot.label} (step ${activeShot.step})` : '冒烟实机截图'}
         icon={<ImageIcon className="size-4 text-string" aria-hidden="true" />}
         maxWidthClass="[--dialog-max-w:68rem]"
       >
@@ -890,9 +725,7 @@ export function EngineeringPanel({
             <div
               className={cn(
                 'flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs',
-                smokeReport.ok
-                  ? 'border-ok/35 bg-ok-soft text-ok'
-                  : 'border-warn/40 bg-warn-soft text-warn'
+                smokeReport.ok ? 'border-ok/35 bg-ok-soft text-ok' : 'border-warn/40 bg-warn-soft text-warn'
               )}
             >
               <span className="font-medium text-ink">{smokeReport.summary}</span>
@@ -920,9 +753,7 @@ export function EngineeringPanel({
                   <button
                     type="button"
                     disabled={screenshots.length <= 1}
-                    onClick={() =>
-                      setActiveShotIndex((i) => (i - 1 + screenshots.length) % screenshots.length)
-                    }
+                    onClick={() => setActiveShotIndex((i) => (i - 1 + screenshots.length) % screenshots.length)}
                     className="inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 text-xs text-ink disabled:opacity-45 cursor-pointer"
                   >
                     <ChevronLeft className="size-3.5" aria-hidden="true" />
@@ -949,17 +780,11 @@ export function EngineeringPanel({
                       onClick={() => setActiveShotIndex(idx)}
                       className={cn(
                         'overflow-hidden rounded-xl border bg-sheet text-left transition-colors cursor-pointer',
-                        idx === clampedShotIndex
-                          ? 'border-string ring-1 ring-string/40'
-                          : 'border-line hover:border-line-strong'
+                        idx === clampedShotIndex ? 'border-string ring-1 ring-string/40' : 'border-line hover:border-line-strong'
                       )}
                     >
                       <div className="aspect-video w-full overflow-hidden bg-well">
-                        <img
-                          src={shot.url}
-                          alt={`${shot.label} step ${shot.step}`}
-                          className="h-full w-full object-cover"
-                        />
+                        <img src={shot.url} alt={`${shot.label} step ${shot.step}`} className="h-full w-full object-cover" />
                       </div>
                       <div className="truncate px-2 py-1 text-[10.5px] text-ink-2">
                         {shot.label} · {shot.step}

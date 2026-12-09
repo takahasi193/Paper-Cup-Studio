@@ -32,16 +32,10 @@ try:
     from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
     from fontTools.ttLib.tables._g_l_y_f import Glyph, GlyphCoordinates
 except ImportError as exc:
-    sys.stderr.write(
-        json.dumps(
-            {
-                "ok": False,
-                "error": f"fontTools is required to patch fonts ({exc}). Install it via: pip install fonttools",
-            },
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
+    sys.stderr.write(json.dumps({
+        "ok": False,
+        "error": f"fontTools is required to patch fonts ({exc}). Install it via: pip install fonttools",
+    }, ensure_ascii=False) + "\n")
     sys.exit(3)
 
 
@@ -73,14 +67,11 @@ class QuadToCubicPen(BasePen):
         super().__init__(glyphSet=None)
         self._out = out_pen
 
-    def _moveTo(self, pt):
-        self._out.moveTo(pt)
-
-    def _lineTo(self, pt):
-        self._out.lineTo(pt)
-
-    def _curveToOne(self, pt1, pt2, pt3):
-        self._out.curveTo(pt1, pt2, pt3)
+    def _moveTo(self, pt): self._out.moveTo(pt)
+    def _lineTo(self, pt): self._out.lineTo(pt)
+    def _curveToOne(self, pt1, pt2, pt3): self._out.curveTo(pt1, pt2, pt3)
+    def _closePath(self): self._out.closePath()
+    def _endPath(self): self._out.endPath()
 
     def _qCurveToOne(self, pt1, pt2):
         x0, y0 = self._getCurrentPoint()
@@ -90,55 +81,68 @@ class QuadToCubicPen(BasePen):
         c2 = (x2 + (2.0 / 3.0) * (x1 - x2), y2 + (2.0 / 3.0) * (y1 - y2))
         self._out.curveTo(c1, c2, pt2)
 
-    def _closePath(self):
-        self._out.closePath()
 
-    def _endPath(self):
-        self._out.endPath()
+def _close_quietly(obj) -> None:
+    if obj is not None:
+        try:
+            obj.close()
+        except Exception:
+            pass
+
+
+def _remove_quietly(path: str) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _make_tmp_path(out_path: str) -> str:
+    abs_path = os.path.abspath(out_path)
+    out_dir = os.path.dirname(abs_path)
+    os.makedirs(out_dir, exist_ok=True)
+    return os.path.join(out_dir, f".{os.path.basename(abs_path)}.{os.getpid()}.tmp")
 
 
 def extract_family_name(tt: TTFont) -> str:
     if "name" not in tt:
         return ""
-    for name_id in (1, 16, 4):
-        rec = tt["name"].getName(name_id, 3, 1, 0x0409) or tt["name"].getName(name_id, 3, 1) or tt["name"].getName(name_id, 1, 0)
-        if rec is not None:
-            try:
-                text = rec.toUnicode().strip()
-                if text:
-                    return text
-            except Exception:
-                pass
-    for rec in tt["name"].names:
-        if rec.nameID in (1, 16, 4):
-            try:
-                text = rec.toUnicode().strip()
-                if text:
-                    return text
-            except Exception:
-                pass
+    name_tbl = tt["name"]
+    candidates = [
+        name_tbl.getName(nid, 3, 1, 0x0409) or name_tbl.getName(nid, 3, 1) or name_tbl.getName(nid, 1, 0)
+        for nid in (1, 16, 4)
+    ] + [rec for rec in name_tbl.names if rec.nameID in (1, 16, 4)]
+    for rec in candidates:
+        if rec is None:
+            continue
+        try:
+            text = rec.toUnicode().strip()
+            if text:
+                return text
+        except Exception:
+            pass
     return ""
 
 
 def open_fallback_font(fallback_path: str) -> Tuple[TTFont, Optional[TTCollection]]:
-    if fallback_path.lower().endswith(".ttc"):
-        ttc = TTCollection(fallback_path)
-        best_font: Optional[TTFont] = None
-        best_cjk_hits = -1
-        for font in ttc.fonts:
-            cmap = font.getBestCmap() or {}
-            hits = sum(1 for cp in (0x4E2D, 0x6F22, 0x4F60, 0x8FD9, 0x8BF4, 0x8BDD) if cp in cmap)
-            if hits > best_cjk_hits:
-                best_cjk_hits = hits
-                best_font = font
-            if hits >= 4:
-                return font, ttc
-        if best_font is not None and best_cjk_hits > 0:
-            return best_font, ttc
-        if ttc.fonts:
-            return ttc.fonts[0], ttc
-        raise ValueError(f"Empty TTC collection: {fallback_path}")
-    return TTFont(fallback_path), None
+    if not fallback_path.lower().endswith(".ttc"):
+        return TTFont(fallback_path), None
+    ttc = TTCollection(fallback_path)
+    best_font: Optional[TTFont] = None
+    best_cjk_hits = -1
+    for font in ttc.fonts:
+        cmap = font.getBestCmap() or {}
+        hits = sum(1 for cp in (0x4E2D, 0x6F22, 0x4F60, 0x8FD9, 0x8BF4, 0x8BDD) if cp in cmap)
+        if hits > best_cjk_hits:
+            best_cjk_hits, best_font = hits, font
+        if hits >= 4:
+            return font, ttc
+    if best_font is not None and best_cjk_hits > 0:
+        return best_font, ttc
+    if ttc.fonts:
+        return ttc.fonts[0], ttc
+    raise ValueError(f"Empty TTC collection: {fallback_path}")
 
 
 def collect_target_codepoints(charset_file: Optional[str], include_gb2312: bool) -> List[int]:
@@ -146,10 +150,9 @@ def collect_target_codepoints(charset_file: Optional[str], include_gb2312: bool)
     ordered: List[int] = []
 
     def add_cp(cp: int) -> None:
-        if cp < 0x80 or cp in seen:
-            return
-        seen.add(cp)
-        ordered.append(cp)
+        if cp >= 0x80 and cp not in seen:
+            seen.add(cp)
+            ordered.append(cp)
 
     if charset_file and os.path.isfile(charset_file):
         with open(charset_file, "r", encoding="utf-8") as fh:
@@ -175,10 +178,8 @@ def resolve_ref_cjk_advance(base: TTFont, base_cmap: Dict[int, str], base_upm: i
     hmtx = base["hmtx"]
     for ref_cp in (0x4E2D, 0x6F22):  # '中', '漢'
         gname = base_cmap.get(ref_cp)
-        if gname and gname in hmtx.metrics:
-            adv = int(hmtx.metrics[gname][0])
-            if adv > 0:
-                return adv
+        if gname and gname in hmtx.metrics and int(hmtx.metrics[gname][0]) > 0:
+            return int(hmtx.metrics[gname][0])
     return int(base_upm)
 
 
@@ -199,73 +200,70 @@ def verify_patched_ttfont(tt: TTFont, label: str = "patched font") -> None:
     if not (tt.getBestCmap() or {}):
         raise ValueError(f"Verification failed: {label} has empty cmap.")
     num_glyphs = int(tt["maxp"].numGlyphs)
-    glyph_order = tt.getGlyphOrder()
-    if len(glyph_order) != num_glyphs:
-        raise ValueError(
-            f"Verification failed: {label} glyphOrder ({len(glyph_order)}) != maxp.numGlyphs ({num_glyphs})."
-        )
-    hmtx = tt["hmtx"]
-    if len(hmtx.metrics) != num_glyphs:
-        raise ValueError(
-            f"Verification failed: {label} hmtx ({len(hmtx.metrics)}) != maxp.numGlyphs ({num_glyphs})."
-        )
+    checks = [("glyphOrder", len(tt.getGlyphOrder())), ("hmtx", len(tt["hmtx"].metrics))]
     if "vmtx" in tt:
-        vmtx = tt["vmtx"]
-        if len(vmtx.metrics) != num_glyphs:
-            raise ValueError(
-                f"Verification failed: {label} vmtx ({len(vmtx.metrics)}) != maxp.numGlyphs ({num_glyphs})."
-            )
-    if "vhea" in tt:
-        _ = tt["vhea"].numberOfVMetrics
-    if "hhea" in tt:
-        _ = tt["hhea"].numberOfHMetrics
-    if "post" in tt:
-        _ = tt["post"].formatType
+        checks.append(("vmtx", len(tt["vmtx"].metrics)))
+    for tbl_name, count in checks:
+        if count != num_glyphs:
+            raise ValueError(f"Verification failed: {label} {tbl_name} ({count}) != maxp.numGlyphs ({num_glyphs}).")
+    for tbl_name, attr in (("vhea", "numberOfVMetrics"), ("hhea", "numberOfHMetrics"), ("post", "formatType")):
+        if tbl_name in tt:
+            getattr(tt[tbl_name], attr)
     if "glyf" in tt:
-        _ = len(tt["glyf"].glyphs)
+        len(tt["glyf"].glyphs)
     elif "CFF " in tt:
-        _ = len(tt["CFF "].cff.topDictIndex[0].CharStrings.charStrings)
+        len(tt["CFF "].cff.topDictIndex[0].CharStrings.charStrings)
+
+
+def _verify_and_commit_font(tmp_out: str, out_path: str, label: str, is_ttc: bool = False) -> None:
+    if is_ttc:
+        verify_ttc = TTCollection(tmp_out)
+        try:
+            if not verify_ttc.fonts:
+                raise ValueError("Verification failed: patched TTC has no faces.")
+            for idx, face in enumerate(verify_ttc.fonts):
+                verify_patched_ttfont(face, f"{label}[{idx}]")
+        finally:
+            verify_ttc.close()
+    else:
+        verify_font = TTFont(tmp_out)
+        try:
+            verify_patched_ttfont(verify_font, label)
+        finally:
+            verify_font.close()
+    os.replace(tmp_out, out_path)
 
 
 def can_encode_cp932(ch: str) -> bool:
     if len(ch) != 1:
         return False
     try:
-        encoded = ch.encode("cp932")
-        return encoded.decode("cp932") == ch
+        return ch.encode("cp932").decode("cp932") == ch
     except (UnicodeEncodeError, UnicodeDecodeError):
         return False
 
 
 def is_excluded_slot_char(ch: str) -> bool:
     cp = ord(ch)
-    if cp < 0x80:
-        return True
-    if 0x3000 <= cp <= 0x30FF:  # CJK punctuation, Hiragana, Katakana
-        return True
-    if 0xFF00 <= cp <= 0xFFEF:  # Halfwidth and Fullwidth Forms
-        return True
-    if 0x2000 <= cp <= 0x206F:  # General Punctuation
-        return True
-    if ch in FULLWIDTH_CHINESE_PUNCT:
-        return True
-    cat = unicodedata.category(ch)
-    if cat.startswith(("P", "S", "Z", "C")):
-        return True
-    return False
+    return (
+        cp < 0x80
+        or 0x3000 <= cp <= 0x30FF  # CJK punctuation, Hiragana, Katakana
+        or 0xFF00 <= cp <= 0xFFEF  # Halfwidth and Fullwidth Forms
+        or 0x2000 <= cp <= 0x206F  # General Punctuation
+        or ch in FULLWIDTH_CHINESE_PUNCT
+        or unicodedata.category(ch).startswith(("P", "S", "Z", "C"))
+    )
 
 
 def build_sjis_fullwidth_slot_pool(target_set: Set[int]) -> List[int]:
-    """
-    Build a deterministic 2-tier pool of valid 2-byte CP932 Kanji slots:
-    - Tier 1: JIS X 0208 Level-2 (0xEAA4 down to 0x989F)
-    - Tier 2: unused JIS X 0208 Level-1 Kanji (0x9872 down to 0x889F),
-      skipping any codepoint present in target_set or excluded ranges.
-    """
+    """Build deterministic 2-tier pool of valid 2-byte CP932 Kanji slots (Level-2 then unused Level-1)."""
     slots: List[int] = []
     seen_slot_cps: Set[int] = set()
-
-    def try_append_range(lead_bytes: List[int], hi_lead: int, hi_trail: int, lo_lead: int, lo_trail: int) -> None:
+    tiers = (
+        (list(range(0xEA, 0xDF, -1)) + list(range(0x9F, 0x97, -1)), 0xEA, 0xA4, 0x98, 0x9F),
+        (list(range(0x98, 0x87, -1)), 0x98, 0x72, 0x88, 0x9F),
+    )
+    for lead_bytes, hi_lead, hi_trail, lo_lead, lo_trail in tiers:
         for b1 in lead_bytes:
             b2_hi = hi_trail if b1 == hi_lead else 0xFC
             b2_lo = lo_trail if b1 == lo_lead else 0x40
@@ -280,9 +278,7 @@ def build_sjis_fullwidth_slot_pool(target_set: Set[int]) -> List[int]:
                 if len(ch) != 1:
                     continue
                 cp = ord(ch)
-                if cp > 0xFFFF or cp in target_set or cp in seen_slot_cps:
-                    continue
-                if is_excluded_slot_char(ch):
+                if cp > 0xFFFF or cp in target_set or cp in seen_slot_cps or is_excluded_slot_char(ch):
                     continue
                 try:
                     if ch.encode("cp932") != raw:
@@ -291,15 +287,6 @@ def build_sjis_fullwidth_slot_pool(target_set: Set[int]) -> List[int]:
                     continue
                 seen_slot_cps.add(cp)
                 slots.append(cp)
-
-    # Tier 1: JIS X 0208 Level-2 (0xEAA4 down to 0x989F)
-    tier1_leads = list(range(0xEA, 0xDF, -1)) + list(range(0x9F, 0x97, -1))
-    try_append_range(tier1_leads, 0xEA, 0xA4, 0x98, 0x9F)
-
-    # Tier 2: unused JIS X 0208 Level-1 Kanji (0x9872 down to 0x889F)
-    tier2_leads = list(range(0x98, 0x87, -1))
-    try_append_range(tier2_leads, 0x98, 0x72, 0x88, 0x9F)
-
     return slots
 
 
@@ -308,45 +295,35 @@ def ensure_unicode_cmap_tables(
     added_map: Dict[int, str],
     slot_remap: Optional[Dict[int, str]] = None,
 ) -> None:
-    combined_map: Dict[int, str] = dict(added_map)
+    combined_map = dict(added_map)
     if slot_remap:
         combined_map.update(slot_remap)
     if not combined_map:
         return
     cmap_table = base["cmap"]
-    need_non_bmp = any(cp > 0xFFFF for cp in combined_map)
-    has_format12 = False
-    updated_any = False
+    has_format12 = updated_any = False
 
     for sub in cmap_table.tables:
         if sub.platformID not in (0, 3):
             continue
         if sub.format == 4:
-            for cp, gname in combined_map.items():
-                if cp <= 0xFFFF:
-                    sub.cmap[cp] = gname
+            sub.cmap.update({cp: g for cp, g in combined_map.items() if cp <= 0xFFFF})
             updated_any = True
         elif sub.format == 12:
-            for cp, gname in combined_map.items():
-                sub.cmap[cp] = gname
-            has_format12 = True
-            updated_any = True
+            sub.cmap.update(combined_map)
+            has_format12 = updated_any = True
 
     if not updated_any:
         sub4 = CmapSubtable.newSubtable(4)
-        sub4.platformID = 3
-        sub4.platEncID = 1
-        sub4.language = 0
+        sub4.platformID, sub4.platEncID, sub4.language = 3, 1, 0
         sub4.cmap = {cp: g for cp, g in combined_map.items() if cp <= 0xFFFF}
         cmap_table.tables.append(sub4)
 
-    if need_non_bmp and not has_format12:
+    if any(cp > 0xFFFF for cp in combined_map) and not has_format12:
         merged = dict(base.getBestCmap() or {})
         merged.update(combined_map)
         sub12 = CmapSubtable.newSubtable(12)
-        sub12.platformID = 3
-        sub12.platEncID = 10
-        sub12.language = 0
+        sub12.platformID, sub12.platEncID, sub12.language = 3, 10, 0
         sub12.cmap = merged
         cmap_table.tables.append(sub12)
 
@@ -355,11 +332,11 @@ def _needs_os2_update(base: TTFont) -> bool:
     if "OS/2" not in base:
         return False
     os2 = base["OS/2"]
-    if getattr(os2, "version", 0) < 1:
-        return True
-    cp1 = int(getattr(os2, "ulCodePageRange1", 0))
-    ur2 = int(getattr(os2, "ulUnicodeRange2", 0))
-    return (cp1 & CODEPAGE_GB2312_BIT) == 0 or (ur2 & UNICODE_RANGE2_CJK_BIT) == 0
+    return (
+        getattr(os2, "version", 0) < 1
+        or (int(getattr(os2, "ulCodePageRange1", 0)) & CODEPAGE_GB2312_BIT) == 0
+        or (int(getattr(os2, "ulUnicodeRange2", 0)) & UNICODE_RANGE2_CJK_BIT) == 0
+    )
 
 
 def update_os2_flags(base: TTFont) -> None:
@@ -368,38 +345,27 @@ def update_os2_flags(base: TTFont) -> None:
     os2 = base["OS/2"]
     if getattr(os2, "version", 0) < 1:
         os2.version = 1
-        if not hasattr(os2, "ulCodePageRange1"):
-            os2.ulCodePageRange1 = 0
-        if not hasattr(os2, "ulCodePageRange2"):
-            os2.ulCodePageRange2 = 0
+        for attr in ("ulCodePageRange1", "ulCodePageRange2"):
+            if not hasattr(os2, attr):
+                setattr(os2, attr, 0)
     os2.ulCodePageRange1 = int(getattr(os2, "ulCodePageRange1", 0)) | CODEPAGE_GB2312_BIT
     os2.ulUnicodeRange2 = int(getattr(os2, "ulUnicodeRange2", 0)) | UNICODE_RANGE2_CJK_BIT
 
 
 def unique_glyph_name(cp: int, existing: Set[str]) -> str:
     stem = f"uni{cp:04X}" if cp <= 0xFFFF else f"u{cp:X}"
-    if stem not in existing:
-        existing.add(stem)
-        return stem
-    idx = 1
-    while True:
+    cand, idx = stem, 1
+    while cand in existing:
         cand = f"{stem}_pcup{idx}"
-        if cand not in existing:
-            existing.add(cand)
-            return cand
         idx += 1
+    existing.add(cand)
+    return cand
 
 
-def draw_scaled_via_decomposing(
-    fb_glyph_set,
-    fb_gname: str,
-    scale: float,
-    target_pen,
-) -> None:
+def draw_scaled_via_decomposing(fb_glyph_set, fb_gname: str, scale: float, target_pen, dx: float = 0.0) -> None:
     rec = DecomposingRecordingPen(fb_glyph_set)
     fb_glyph_set[fb_gname].draw(rec)
-    tpen = TransformPen(target_pen, (scale, 0, 0, scale, 0, 0))
-    rec.replay(tpen)
+    rec.replay(TransformPen(target_pen, (scale, 0, 0, scale, dx, 0)))
 
 
 def rewrite_private_family(base: TTFont, private_family: str) -> None:
@@ -407,12 +373,10 @@ def rewrite_private_family(base: TTFont, private_family: str) -> None:
         return
     name_table = base["name"]
     target_ids = (1, 4, 6, 16)
-    existing_keys = [
+    for nid, pid, eid, lid in [
         (rec.nameID, rec.platformID, rec.platEncID, rec.langID)
-        for rec in name_table.names
-        if rec.nameID in target_ids
-    ]
-    for nid, pid, eid, lid in existing_keys:
+        for rec in name_table.names if rec.nameID in target_ids
+    ]:
         try:
             name_table.setName(private_family, nid, pid, eid, lid)
         except Exception:
@@ -426,20 +390,14 @@ def rewrite_subset_family_name(tt: TTFont, family_name: str) -> None:
     if "name" not in tt:
         return
     name_table = tt["name"]
-    ps_name = re.sub(r"[^A-Za-z0-9_-]+", "", family_name) or "PaperCupZh"
-    ps_name = ps_name[:63]
+    ps_name = (re.sub(r"[^A-Za-z0-9_-]+", "", family_name) or "PaperCupZh")[:63]
     for nid in (1, 2, 3, 4, 6, 16, 17):
         name_table.removeNames(nameID=nid)
     is_ascii = all(ord(ch) < 128 for ch in family_name)
-    entries = [
-        (1, family_name),
-        (2, "Regular"),
-        (3, f"PaperCup:{ps_name}"),
-        (4, family_name),
-        (6, ps_name),
-        (16, family_name),
-        (17, "Regular"),
-    ]
+    entries = (
+        (1, family_name), (2, "Regular"), (3, f"PaperCup:{ps_name}"),
+        (4, family_name), (6, ps_name), (16, family_name), (17, "Regular"),
+    )
     for nid, val in entries:
         name_table.setName(val, nid, 3, 1, 0x0409)
         name_table.setName(val, nid, 3, 1, 0x0804)
@@ -448,27 +406,47 @@ def rewrite_subset_family_name(tt: TTFont, family_name: str) -> None:
 
 
 def collect_subset_codepoints(charset_file: Optional[str], include_gb2312: bool) -> Tuple[Set[int], Set[int]]:
-    """
-    Returns (all_subset_codepoints, requested_non_ascii_codepoints).
-    Includes printable ASCII, standard CJK punctuation, charset-file chars, and optional GB2312.
-    """
-    all_cps: Set[int] = set(range(0x20, 0x7F))
-    for ch in SUBSET_STANDARD_CJK_PUNCT:
-        all_cps.add(ord(ch))
-
-    requested_non_ascii: Set[int] = set()
-    for cp in collect_target_codepoints(charset_file, include_gb2312):
-        all_cps.add(cp)
-        requested_non_ascii.add(cp)
-
+    """Returns (all_subset_codepoints, requested_non_ascii_codepoints)."""
+    all_cps: Set[int] = set(range(0x20, 0x7F)) | {ord(ch) for ch in SUBSET_STANDARD_CJK_PUNCT}
+    requested_non_ascii = set(collect_target_codepoints(charset_file, include_gb2312))
+    all_cps |= requested_non_ascii
     if charset_file and os.path.isfile(charset_file):
         with open(charset_file, "r", encoding="utf-8") as fh:
-            for ch in fh.read():
-                cp = ord(ch)
-                if cp >= 0x20:
-                    all_cps.add(cp)
-
+            all_cps.update(ord(ch) for ch in fh.read() if ord(ch) >= 0x20)
     return all_cps, requested_non_ascii
+
+
+def _instantiate_variable_font(
+    font: TTFont,
+    target_wght: float,
+    cache: Optional[Dict[float, TTFont]] = None,
+) -> Tuple[TTFont, Optional[float]]:
+    if "fvar" not in font:
+        return font, None
+    try:
+        from fontTools.varLib.instancer import instantiateVariableFont
+
+        axes = {axis.axisTag: axis for axis in font["fvar"].axes}
+        if not axes:
+            return font, None
+        axis_limits: Dict[str, float] = {}
+        inst_wght: Optional[float] = None
+        if "wght" in axes:
+            wght_axis = axes["wght"]
+            inst_wght = min(max(target_wght, float(wght_axis.minValue)), float(wght_axis.maxValue))
+            axis_limits["wght"] = inst_wght
+        for tag, axis in axes.items():
+            axis_limits.setdefault(tag, float(axis.defaultValue))
+
+        cache_key = inst_wght if inst_wght is not None else -1.0
+        if cache is not None and cache_key in cache:
+            return cache[cache_key], inst_wght
+        instantiated = instantiateVariableFont(font, axis_limits, inplace=False)
+        if cache is not None:
+            cache[cache_key] = instantiated
+        return instantiated, inst_wght
+    except Exception:
+        return font, None
 
 
 def build_subset_ttfont(
@@ -483,46 +461,23 @@ def build_subset_ttfont(
     all_cps, requested_non_ascii = collect_subset_codepoints(charset_file, include_gb2312)
     src_font, src_ttc = open_fallback_font(source_font_path)
     instantiated_font: Optional[TTFont] = None
-    out_dir = os.path.dirname(os.path.abspath(out_font_path))
-    os.makedirs(out_dir, exist_ok=True)
-    tmp_out = os.path.join(out_dir, f".{os.path.basename(out_font_path)}.{os.getpid()}.tmp")
+    tmp_out = _make_tmp_path(out_font_path)
 
     try:
-        work_font = src_font
-        if "fvar" in work_font:
-            try:
-                from fontTools.varLib.instancer import instantiateVariableFont
+        work_font, _ = _instantiate_variable_font(src_font, 400.0)
+        if work_font is not src_font:
+            instantiated_font = work_font
 
-                axes = {axis.axisTag: axis for axis in work_font["fvar"].axes}
-                axis_limits: Dict[str, float] = {}
-                if "wght" in axes:
-                    wght_axis = axes["wght"]
-                    axis_limits["wght"] = min(max(400.0, float(wght_axis.minValue)), float(wght_axis.maxValue))
-                for tag, axis in axes.items():
-                    if tag not in axis_limits:
-                        axis_limits[tag] = float(axis.defaultValue)
-                if axis_limits:
-                    instantiated_font = instantiateVariableFont(work_font, axis_limits, inplace=False)
-                    work_font = instantiated_font
-            except Exception:
-                # Graceful fallback if static or instancer unavailable
-                work_font = src_font
-
-        sub_opts = SubsetOptions()
-        sub_opts.layout_features = ["*"]
-        sub_opts.name_IDs = ["*"]
-        sub_opts.name_legacy = True
-        sub_opts.notdef_outline = True
-        sub_opts.hinting = False
-        sub_opts.desubroutinize = True
-
+        sub_opts = SubsetOptions(
+            layout_features=["*"], name_IDs=["*"], name_legacy=True,
+            notdef_outline=True, hinting=False, desubroutinize=True,
+        )
         subsetter = Subsetter(options=sub_opts)
         subsetter.populate(unicodes=sorted(all_cps))
         subsetter.subset(work_font)
 
         if any(cp >= 0x3000 for cp in (work_font.getBestCmap() or {})):
             update_os2_flags(work_font)
-
         if family_name:
             rewrite_subset_family_name(work_font, family_name)
 
@@ -532,47 +487,26 @@ def build_subset_ttfont(
         glyph_count = len(work_font.getGlyphOrder())
 
         work_font.save(tmp_out)
-        verify_font = TTFont(tmp_out)
-        try:
-            verify_patched_ttfont(verify_font, "subset font")
-        finally:
-            verify_font.close()
-        os.replace(tmp_out, out_font_path)
-        out_bytes = os.path.getsize(out_font_path)
-        return glyph_count, still_missing, final_family, out_bytes
+        _verify_and_commit_font(tmp_out, out_font_path, "subset font")
+        return glyph_count, still_missing, final_family, os.path.getsize(out_font_path)
     except Exception:
-        if os.path.exists(tmp_out):
-            try:
-                os.remove(tmp_out)
-            except OSError:
-                pass
+        _remove_quietly(tmp_out)
         raise
     finally:
-        if instantiated_font is not None:
-            try:
-                instantiated_font.close()
-            except Exception:
-                pass
-        if src_ttc is not None:
-            src_ttc.close()
-        else:
-            src_font.close()
+        _close_quietly(instantiated_font)
+        _close_quietly(src_ttc if src_ttc is not None else src_font)
 
 
 def select_primary_cjk_ttc_face(ttc: TTCollection) -> TTFont:
     if not ttc.fonts:
         raise ValueError("Empty TTC collection.")
-    best_idx = 0
-    best_score = (-1, -1, -1)
-    for idx, face in enumerate(ttc.fonts):
+    def _face_score(pair: Tuple[int, TTFont]) -> Tuple[int, int, int]:
+        idx, face = pair
         cmap = face.getBestCmap() or {}
         cjk_hits = sum(1 for cp in (0x4E2D, 0x6F22) if cp in cmap)
         is_fixed = 1 if ("post" in face and int(getattr(face["post"], "isFixedPitch", 0) or 0) != 0) else 0
-        score = (cjk_hits, is_fixed, -idx)
-        if score > best_score:
-            best_score = score
-            best_idx = idx
-    return ttc.fonts[best_idx]
+        return (cjk_hits, is_fixed, -idx)
+    return max(enumerate(ttc.fonts), key=_face_score)[1]
 
 
 def resolve_base_weight_class(base: TTFont) -> float:
@@ -580,9 +514,7 @@ def resolve_base_weight_class(base: TTFont) -> float:
     if "OS/2" in base:
         raw = getattr(base["OS/2"], "usWeightClass", None)
         if isinstance(raw, (int, float)) and raw > 0:
-            val = float(raw)
-            if val < 50.0:
-                val *= 100.0
+            val = float(raw) * (100.0 if float(raw) < 50.0 else 1.0)
             return min(max(val, 100.0), 1000.0)
     return 400.0
 
@@ -592,44 +524,8 @@ def instantiate_variable_fallback_for_base(
     fb: TTFont,
     cache: Optional[Dict[float, TTFont]] = None,
 ) -> Tuple[TTFont, Optional[float]]:
-    """
-    If `fb` is a Variable Font (`fvar` table present), statically instantiate it to match
-    `base`'s OS/2 usWeightClass (clamped to the `wght` axis range) so merged CJK glyphs
-    retain visual weight parity with Medium/Bold/Light game fonts instead of defaulting to 400.
-    Returns (effective_fb, instantiated_wght_or_none).
-    """
-    if "fvar" not in fb:
-        return fb, None
-    try:
-        from fontTools.varLib.instancer import instantiateVariableFont
-
-        axes = {axis.axisTag: axis for axis in fb["fvar"].axes}
-        if not axes:
-            return fb, None
-
-        axis_limits: Dict[str, float] = {}
-        inst_wght: Optional[float] = None
-        if "wght" in axes:
-            wght_axis = axes["wght"]
-            target_wght = resolve_base_weight_class(base)
-            clamped_wght = min(max(target_wght, float(wght_axis.minValue)), float(wght_axis.maxValue))
-            axis_limits["wght"] = clamped_wght
-            inst_wght = clamped_wght
-
-        for tag, axis in axes.items():
-            if tag not in axis_limits:
-                axis_limits[tag] = float(axis.defaultValue)
-
-        cache_key = inst_wght if inst_wght is not None else -1.0
-        if cache is not None and cache_key in cache:
-            return cache[cache_key], inst_wght
-
-        instantiated = instantiateVariableFont(fb, axis_limits, inplace=False)
-        if cache is not None:
-            cache[cache_key] = instantiated
-        return instantiated, inst_wght
-    except Exception:
-        return fb, None
+    """Statically instantiate Variable Font `fb` at `base`'s OS/2 usWeightClass if `fvar` is present."""
+    return _instantiate_variable_font(fb, resolve_base_weight_class(base), cache=cache)
 
 
 def patch_single_ttfont(
@@ -646,28 +542,12 @@ def patch_single_ttfont(
     needs_any_remap = remap_mode == "sjis_fullwidth_slots" and any(
         not can_encode_cp932(chr(cp)) for cp in target_codepoints
     )
-
-    # Fast path: 0 missing glyphs and no slot remapping -> avoid instantiating variable fallback
-    # and avoid decompiling/recompiling huge CFF/glyf tables (e.g. 65,535-glyph CID-CFF OTFs).
-    if not missing_cps and not needs_any_remap:
-        os2_dirty = _needs_os2_update(base)
-        if os2_dirty:
-            update_os2_flags(base)
-        if private_family:
-            rewrite_private_family(base, private_family)
-        if meta_out is not None:
-            meta_out["fast_path"] = True
-            meta_out["metadata_only_modified"] = bool(os2_dirty or private_family)
-        return 0, 0, extract_family_name(base), {}, 0
-
-    fb_cmap = fb.getBestCmap() or {}
+    fb_cmap = (fb.getBestCmap() or {}) if missing_cps else {}
     appendable_count = sum(1 for cp in missing_cps if cp in fb_cmap)
-    if appendable_count > 0:
-        current_glyphs = int(base["maxp"].numGlyphs)
-        if current_glyphs + appendable_count > MAX_OPENTYPE_GLYPHS:
-            raise GlyphLimitExceededError(current_glyphs, appendable_count, MAX_OPENTYPE_GLYPHS)
-    elif not needs_any_remap:
-        # Missing codepoints are also absent from fallback font; nothing to append or remap.
+
+    # Fast path: 0 appendable glyphs and no slot remapping -> avoid instantiating variable fallback
+    # and avoid decompiling/recompiling huge CFF/glyf tables (e.g. 65,535-glyph CID-CFF OTFs).
+    if appendable_count == 0 and not needs_any_remap:
         os2_dirty = _needs_os2_update(base)
         if os2_dirty:
             update_os2_flags(base)
@@ -679,6 +559,9 @@ def patch_single_ttfont(
         return 0, len(missing_cps), extract_family_name(base), {}, 0
 
     if appendable_count > 0:
+        current_glyphs = int(base["maxp"].numGlyphs)
+        if current_glyphs + appendable_count > MAX_OPENTYPE_GLYPHS:
+            raise GlyphLimitExceededError(current_glyphs, appendable_count, MAX_OPENTYPE_GLYPHS)
         work_fb, inst_wght = instantiate_variable_fallback_for_base(base, fb, cache=fb_weight_cache)
         if meta_out is not None and inst_wght is not None:
             meta_out["fallback_instantiated_wght"] = int(round(inst_wght))
@@ -688,18 +571,12 @@ def patch_single_ttfont(
     owns_work_fb = work_fb is not fb and fb_weight_cache is None
     try:
         return _patch_single_ttfont_with_fb(
-            base=base,
-            fb=work_fb,
-            target_codepoints=target_codepoints,
-            remap_mode=remap_mode,
-            private_family=private_family,
+            base=base, fb=work_fb, target_codepoints=target_codepoints,
+            remap_mode=remap_mode, private_family=private_family,
         )
     finally:
         if owns_work_fb:
-            try:
-                work_fb.close()
-            except Exception:
-                pass
+            _close_quietly(work_fb)
 
 
 def _patch_single_ttfont_with_fb(
@@ -709,17 +586,10 @@ def _patch_single_ttfont_with_fb(
     remap_mode: str = "none",
     private_family: Optional[str] = None,
 ) -> Tuple[int, int, str, Dict[str, str], int]:
-    base_upm = int(base["head"].unitsPerEm)
-    fb_upm = int(fb["head"].unitsPerEm)
+    base_upm, fb_upm = int(base["head"].unitsPerEm), int(fb["head"].unitsPerEm)
     scale = float(base_upm) / float(fb_upm) if fb_upm > 0 else 1.0
-
-    base_cmap = dict(base.getBestCmap() or {})
-    fb_cmap = fb.getBestCmap() or {}
-
-    base_has_glyf = "glyf" in base
-    fb_has_glyf = "glyf" in fb
-    base_has_cff = "CFF " in base
-
+    base_cmap, fb_cmap = dict(base.getBestCmap() or {}), fb.getBestCmap() or {}
+    base_has_glyf, fb_has_glyf, base_has_cff = "glyf" in base, "glyf" in fb, "CFF " in base
     if not base_has_glyf and not base_has_cff:
         raise ValueError("Unsupported base font outline format (expected glyf or CFF).")
 
@@ -733,29 +603,20 @@ def _patch_single_ttfont_with_fb(
     ref_v_advance, ref_tsb = resolve_ref_cjk_vmetrics(base, base_cmap, base_upm)
 
     added_map: Dict[int, str] = {}
-    still_missing_count = 0
-    slot_pool: List[int] = (
-        build_sjis_fullwidth_slot_pool(set(target_codepoints))
-        if remap_mode == "sjis_fullwidth_slots"
-        else []
-    )
-    slot_idx = 0
+    still_missing_count = slot_idx = overflow_count = 0
+    slot_pool = build_sjis_fullwidth_slot_pool(set(target_codepoints)) if remap_mode == "sjis_fullwidth_slots" else []
     slot_remap: Dict[int, str] = {}
     char_map: Dict[str, str] = {}
-    overflow_count = 0
 
-    will_append_any = any(cp not in base_cmap and cp in fb_cmap for cp in target_codepoints)
-    if will_append_any:
-        needed = sum(1 for cp in target_codepoints if cp not in base_cmap and cp in fb_cmap)
-        if len(glyph_order) + needed > MAX_OPENTYPE_GLYPHS:
-            raise GlyphLimitExceededError(len(glyph_order), needed, MAX_OPENTYPE_GLYPHS)
+    needed = sum(1 for cp in target_codepoints if cp not in base_cmap and cp in fb_cmap)
+    will_append_any = needed > 0
+    if will_append_any and len(glyph_order) + needed > MAX_OPENTYPE_GLYPHS:
+        raise GlyphLimitExceededError(len(glyph_order), needed, MAX_OPENTYPE_GLYPHS)
 
     base_glyf = base["glyf"] if (base_has_glyf and will_append_any) else None
     fb_glyf = fb["glyf"] if (fb_has_glyf and will_append_any) else None
 
-    cff_charstrings = None
-    cff_private = None
-    cff_top_dict = None
+    cff_charstrings = cff_private = cff_top_dict = None
     is_cid_cff = False
     next_cid = 0
     if base_has_cff and will_append_any:
@@ -767,19 +628,13 @@ def _patch_single_ttfont_with_fb(
         else:
             cff_private = getattr(cff_top_dict, "Private", None)
         if is_cid_cff:
-            max_cid = 0
-            for gn in glyph_order:
-                m_cid = re.match(r"^cid(\d+)$", gn)
-                if m_cid:
-                    val = int(m_cid.group(1))
-                    if val > max_cid:
-                        max_cid = val
+            max_cid = max((int(m.group(1)) for gn in glyph_order if (m := re.match(r"^cid(\d+)$", gn))), default=0)
             next_cid = max(max_cid + 1, len(glyph_order))
 
     for cp in target_codepoints:
         ch = chr(cp)
         needs_remap = remap_mode == "sjis_fullwidth_slots" and not can_encode_cp932(ch)
-        target_gname: Optional[str] = base_cmap.get(cp)
+        target_gname = base_cmap.get(cp)
 
         if target_gname is None:
             fb_gname = fb_cmap.get(cp)
@@ -797,77 +652,57 @@ def _patch_single_ttfont_with_fb(
                 new_gname = unique_glyph_name(cp, existing_names)
 
             if base_has_glyf and base_glyf is not None:
-                new_glyph: Optional[Glyph] = None
-                if fb_has_glyf and fb_glyf is not None:
+                if fb_has_glyf and fb_glyf is not None and not fb_glyf[fb_gname].isComposite():
                     src_glyph = fb_glyf[fb_gname]
-                    if not src_glyph.isComposite():
-                        new_glyph = Glyph()
-                        new_glyph.numberOfContours = src_glyph.numberOfContours
-                        if src_glyph.numberOfContours > 0 and getattr(src_glyph, "coordinates", None) is not None:
-                            if abs(scale - 1.0) < 1e-9:
-                                new_glyph.coordinates = GlyphCoordinates(src_glyph.coordinates)
-                            else:
-                                new_glyph.coordinates = GlyphCoordinates(
-                                    [(int(round(x * scale)), int(round(y * scale))) for x, y in src_glyph.coordinates]
-                                )
-                            new_glyph.flags = copy.copy(src_glyph.flags)
-                            new_glyph.endPtsOfContours = list(src_glyph.endPtsOfContours)
-                        # Drop fallback bytecode instructions because base font fpgm/prep/cvt differ.
-                        new_glyph.program = ttProgram.Program()
-                        new_glyph.recalcBounds(base_glyf)
-                    else:
-                        tt_pen = TTGlyphPen(None)
-                        draw_scaled_via_decomposing(fb_glyph_set, fb_gname, scale, tt_pen)
-                        new_glyph = tt_pen.glyph()
-                        new_glyph.recalcBounds(base_glyf)
+                    new_glyph = Glyph()
+                    new_glyph.numberOfContours = src_glyph.numberOfContours
+                    if src_glyph.numberOfContours > 0 and getattr(src_glyph, "coordinates", None) is not None:
+                        coords = src_glyph.coordinates if abs(scale - 1.0) < 1e-9 else [
+                            (int(round(x * scale)), int(round(y * scale))) for x, y in src_glyph.coordinates
+                        ]
+                        new_glyph.coordinates = GlyphCoordinates(coords)
+                        new_glyph.flags = copy.copy(src_glyph.flags)
+                        new_glyph.endPtsOfContours = list(src_glyph.endPtsOfContours)
+                    # Drop fallback bytecode instructions because base font fpgm/prep/cvt differ.
+                    new_glyph.program = ttProgram.Program()
                 else:
                     tt_pen = TTGlyphPen(None)
-                    cu2qu = Cu2QuPen(tt_pen, max_err=1.0, reverse_direction=True)
-                    draw_scaled_via_decomposing(fb_glyph_set, fb_gname, scale, cu2qu)
+                    target_pen = tt_pen if fb_has_glyf else Cu2QuPen(tt_pen, max_err=1.0, reverse_direction=True)
+                    draw_scaled_via_decomposing(fb_glyph_set, fb_gname, scale, target_pen)
                     new_glyph = tt_pen.glyph()
-                    new_glyph.recalcBounds(base_glyf)
+                new_glyph.recalcBounds(base_glyf)
 
+                lsb = 0
                 if new_glyph.numberOfContours > 0 and hasattr(new_glyph, "xMin") and hasattr(new_glyph, "xMax"):
-                    glyph_w = new_glyph.xMax - new_glyph.xMin
-                    desired_lsb = int(round((ref_advance - glyph_w) / 2.0))
+                    desired_lsb = int(round((ref_advance - (new_glyph.xMax - new_glyph.xMin)) / 2.0))
                     dx = desired_lsb - new_glyph.xMin
                     if dx != 0 and getattr(new_glyph, "coordinates", None) is not None:
                         new_glyph.coordinates.translate((dx, 0))
                         new_glyph.recalcBounds(base_glyf)
                     lsb = int(new_glyph.xMin)
-                else:
-                    lsb = 0
-
                 base_glyf[new_gname] = new_glyph
                 hmtx[new_gname] = (ref_advance, lsb)
             else:
-                # CFF base font path (supports both name-keyed and CID-keyed CFF, plus TrueType quadratic -> cubic)
                 assert cff_charstrings is not None
-                t2_pen = T2CharStringPen(ref_advance, None)
-                draw_target = QuadToCubicPen(t2_pen) if fb_has_glyf else t2_pen
-                draw_scaled_via_decomposing(fb_glyph_set, fb_gname, scale, draw_target)
-                cs = t2_pen.getCharString(private=cff_private)
-                cs.width = ref_advance
+                rec = DecomposingRecordingPen(fb_glyph_set)
+                fb_glyph_set[fb_gname].draw(rec)
+                def _make_cs(shift_x: float = 0.0):
+                    t2_pen = T2CharStringPen(ref_advance, None)
+                    target_pen = QuadToCubicPen(t2_pen) if fb_has_glyf else t2_pen
+                    rec.replay(TransformPen(target_pen, (scale, 0, 0, scale, shift_x, 0)))
+                    out_cs = t2_pen.getCharString(private=cff_private)
+                    out_cs.width = ref_advance
+                    return out_cs
+                cs = _make_cs()
+                lsb = 0
                 if hasattr(cs, "calcBounds"):
                     bounds = cs.calcBounds(None)
                     if bounds is not None:
-                        x_min, _y_min, x_max, _y_max = bounds
-                        glyph_w = x_max - x_min
-                        desired_lsb = int(round((ref_advance - glyph_w) / 2.0))
-                        dx = desired_lsb - x_min
-                        if abs(dx) >= 1.0:
-                            t2_shift_pen = T2CharStringPen(ref_advance, None)
-                            shift_target = QuadToCubicPen(t2_shift_pen) if fb_has_glyf else t2_shift_pen
-                            rec = DecomposingRecordingPen(fb_glyph_set)
-                            fb_glyph_set[fb_gname].draw(rec)
-                            rec.replay(TransformPen(shift_target, (scale, 0, 0, scale, dx, 0)))
-                            cs = t2_shift_pen.getCharString(private=cff_private)
-                            cs.width = ref_advance
+                        x_min, _, x_max, _ = bounds
+                        desired_lsb = int(round((ref_advance - (x_max - x_min)) / 2.0))
+                        if abs(desired_lsb - x_min) >= 1.0:
+                            cs = _make_cs(desired_lsb - x_min)
                         lsb = desired_lsb
-                    else:
-                        lsb = 0
-                else:
-                    lsb = 0
                 if new_gname in cff_charstrings.charStrings:
                     cff_charstrings[new_gname] = cs
                 else:
@@ -884,8 +719,7 @@ def _patch_single_ttfont_with_fb(
                 if fb_vmtx is not None and fb_gname in fb_vmtx.metrics:
                     fb_vadv, fb_tsb = fb_vmtx.metrics[fb_gname]
                     v_adv = int(round(fb_vadv * scale)) if int(fb_vadv) > 0 else ref_v_advance
-                    tsb = int(round(fb_tsb * scale))
-                    vmtx[new_gname] = (v_adv, tsb)
+                    vmtx[new_gname] = (v_adv, int(round(fb_tsb * scale)))
                 else:
                     vmtx[new_gname] = (ref_v_advance, ref_tsb)
 
@@ -906,9 +740,7 @@ def _patch_single_ttfont_with_fb(
 
     if added_map:
         if len(glyph_order) > MAX_OPENTYPE_GLYPHS:
-            raise GlyphLimitExceededError(
-                len(glyph_order) - len(added_map), len(added_map), MAX_OPENTYPE_GLYPHS
-            )
+            raise GlyphLimitExceededError(len(glyph_order) - len(added_map), len(added_map), MAX_OPENTYPE_GLYPHS)
         base.setGlyphOrder(glyph_order)
         base["maxp"].numGlyphs = len(glyph_order)
         if vmtx is not None:
@@ -922,26 +754,19 @@ def _patch_single_ttfont_with_fb(
     if private_family:
         rewrite_private_family(base, private_family)
 
-    base_family = extract_family_name(base)
-    return len(added_map), still_missing_count, base_family, char_map, overflow_count
+    return len(added_map), still_missing_count, extract_family_name(base), char_map, overflow_count
 
 
 def write_atomic_json(out_path: str, payload: dict) -> None:
     abs_path = os.path.abspath(out_path)
-    out_dir = os.path.dirname(abs_path)
-    os.makedirs(out_dir, exist_ok=True)
-    tmp_path = os.path.join(out_dir, f".{os.path.basename(abs_path)}.{os.getpid()}.tmp")
+    tmp_path = _make_tmp_path(abs_path)
     try:
         with open(tmp_path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         os.replace(tmp_path, abs_path)
     except Exception:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        _remove_quietly(tmp_path)
         raise
 
 
@@ -950,74 +775,40 @@ def main() -> int:
     parser.add_argument("base_font", help="Path to base game font (.ttf/.otf/.ttc) or CJK source font in subset mode")
     parser.add_argument("fallback_font", help="Path to fallback/source CJK font (.ttf/.otf/.ttc)")
     parser.add_argument("out_font", help="Output patched font path")
-    parser.add_argument(
-        "--mode",
-        choices=["merge_inplace", "subset"],
-        default="merge_inplace",
-        help="Font patching mode: merge_inplace (default) or subset (compact static CJK fallback TTF)",
-    )
-    parser.add_argument(
-        "--family-name",
-        default=None,
-        help="Optional SFNT family/full/PostScript name for subset mode (e.g. PaperCupZh)",
-    )
-    parser.add_argument("--charset-file", default=None, help="Optional UTF-8 file containing required target characters")
-    parser.add_argument("--include-gb2312", action="store_true", help="Include all GB2312 Level-1/2 Hanzi and standard Chinese punctuation")
-    parser.add_argument(
-        "--remap-mode",
-        choices=["none", "sjis_fullwidth_slots"],
-        default="none",
-        help="Optional CP932 fullwidth slot remapping mode (default: none)",
-    )
-    parser.add_argument("--remap-out", default=None, help="Optional output path for char_remap.json")
-    parser.add_argument(
-        "--private-family",
-        default=None,
-        help="Optional private family name; rewrites nameID 1/4/6/16 and extracts primary CJK face from .ttc as standalone .ttf",
-    )
+    parser.add_argument("--mode", choices=["merge_inplace", "subset"], default="merge_inplace")
+    parser.add_argument("--family-name", default=None)
+    parser.add_argument("--charset-file", default=None)
+    parser.add_argument("--include-gb2312", action="store_true")
+    parser.add_argument("--remap-mode", choices=["none", "sjis_fullwidth_slots"], default="none")
+    parser.add_argument("--remap-out", default=None)
+    parser.add_argument("--private-family", default=None)
     args = parser.parse_args()
-    private_family = args.private_family.strip() if args.private_family and args.private_family.strip() else None
-    family_name = args.family_name.strip() if args.family_name and args.family_name.strip() else None
+    private_family = (args.private_family or "").strip() or None
+    family_name = (args.family_name or "").strip() or None
 
     if args.mode == "subset":
-        source_font_path = (
-            args.fallback_font
-            if args.fallback_font and os.path.isfile(args.fallback_font)
-            else args.base_font
-        )
-        if not source_font_path or not os.path.isfile(source_font_path):
-            raise FileNotFoundError(f"Subset source CJK font not found: {source_font_path}")
+        src_path = args.fallback_font if (args.fallback_font and os.path.isfile(args.fallback_font)) else args.base_font
+        if not src_path or not os.path.isfile(src_path):
+            raise FileNotFoundError(f"Subset source CJK font not found: {src_path}")
         glyph_count, still_missing, final_family, out_bytes = build_subset_ttfont(
-            source_font_path=source_font_path,
-            out_font_path=args.out_font,
-            charset_file=args.charset_file,
-            include_gb2312=args.include_gb2312,
-            family_name=family_name or private_family,
+            source_font_path=src_path, out_font_path=args.out_font, charset_file=args.charset_file,
+            include_gb2312=args.include_gb2312, family_name=family_name or private_family,
         )
-        stdout_payload = {
-            "ok": True,
-            "mode": "subset",
-            "family_name": final_family,
-            "base_family": final_family,
-            "added_glyphs": glyph_count,
-            "glyph_count": glyph_count,
-            "still_missing_count": still_missing,
-            "out_bytes": out_bytes,
-            "output_bytes": out_bytes,
-        }
-        sys.stdout.write(json.dumps(stdout_payload, ensure_ascii=False) + "\n")
+        sys.stdout.write(json.dumps({
+            "ok": True, "mode": "subset", "family_name": final_family, "base_family": final_family,
+            "added_glyphs": glyph_count, "glyph_count": glyph_count, "still_missing_count": still_missing,
+            "out_bytes": out_bytes, "output_bytes": out_bytes,
+        }, ensure_ascii=False) + "\n")
         return 0
 
     target_codepoints = collect_target_codepoints(args.charset_file, args.include_gb2312)
     fb_font, fb_ttc = open_fallback_font(args.fallback_font)
-    out_dir = os.path.dirname(os.path.abspath(args.out_font))
-    os.makedirs(out_dir, exist_ok=True)
-    tmp_out = os.path.join(out_dir, f".{os.path.basename(args.out_font)}.{os.getpid()}.tmp")
-
+    tmp_out = _make_tmp_path(args.out_font)
     char_map: Dict[str, str] = {}
     overflow_count = 0
     fb_weight_cache: Dict[float, TTFont] = {}
     patch_meta: Dict[str, object] = {}
+
     try:
         is_base_ttc = args.base_font.lower().endswith(".ttc")
         if is_base_ttc and private_family:
@@ -1025,71 +816,37 @@ def main() -> int:
             try:
                 chosen_face = select_primary_cjk_ttc_face(base_ttc)
                 total_added, total_missing, base_family, char_map, overflow_count = patch_single_ttfont(
-                    chosen_face,
-                    fb_font,
-                    target_codepoints,
-                    remap_mode=args.remap_mode,
-                    private_family=private_family,
-                    fb_weight_cache=fb_weight_cache,
-                    meta_out=patch_meta,
+                    chosen_face, fb_font, target_codepoints, remap_mode=args.remap_mode,
+                    private_family=private_family, fb_weight_cache=fb_weight_cache, meta_out=patch_meta,
                 )
                 chosen_face.save(tmp_out)
             finally:
                 base_ttc.close()
-            verify_font = TTFont(tmp_out)
-            try:
-                verify_patched_ttfont(verify_font, "patched private TTF")
-            finally:
-                verify_font.close()
-            os.replace(tmp_out, args.out_font)
+            _verify_and_commit_font(tmp_out, args.out_font, "patched private TTF")
         elif is_base_ttc:
             base_ttc = TTCollection(args.base_font)
-            total_added = 0
-            total_missing = 0
+            total_added = total_missing = 0
             base_family = ""
             try:
                 for idx, face in enumerate(base_ttc.fonts):
                     face_meta: Dict[str, object] = {}
-                    added, missing, fam, face_map, face_overflow = patch_single_ttfont(
-                        face,
-                        fb_font,
-                        target_codepoints,
-                        remap_mode=args.remap_mode,
-                        fb_weight_cache=fb_weight_cache,
-                        meta_out=face_meta,
+                    res = patch_single_ttfont(
+                        face, fb_font, target_codepoints, remap_mode=args.remap_mode,
+                        fb_weight_cache=fb_weight_cache, meta_out=face_meta,
                     )
                     if idx == 0:
-                        total_added = added
-                        total_missing = missing
-                        base_family = fam
-                        char_map = face_map
-                        overflow_count = face_overflow
+                        total_added, total_missing, base_family, char_map, overflow_count = res
                         patch_meta.update(face_meta)
                 base_ttc.save(tmp_out)
             finally:
                 base_ttc.close()
-            verify_ttc = TTCollection(tmp_out)
-            try:
-                if not verify_ttc.fonts:
-                    raise ValueError("Verification failed: patched TTC has no faces.")
-                for idx, face in enumerate(verify_ttc.fonts):
-                    verify_patched_ttfont(face, f"patched TTC face[{idx}]")
-            finally:
-                verify_ttc.close()
-            os.replace(tmp_out, args.out_font)
+            _verify_and_commit_font(tmp_out, args.out_font, "patched TTC face", is_ttc=True)
         else:
             base_font = TTFont(args.base_font)
-            fast_path_used = False
-            metadata_only_modified = False
             try:
                 total_added, total_missing, base_family, char_map, overflow_count = patch_single_ttfont(
-                    base_font,
-                    fb_font,
-                    target_codepoints,
-                    remap_mode=args.remap_mode,
-                    private_family=private_family,
-                    fb_weight_cache=fb_weight_cache,
-                    meta_out=patch_meta,
+                    base_font, fb_font, target_codepoints, remap_mode=args.remap_mode,
+                    private_family=private_family, fb_weight_cache=fb_weight_cache, meta_out=patch_meta,
                 )
                 fast_path_used = bool(patch_meta.get("fast_path"))
                 metadata_only_modified = bool(patch_meta.get("metadata_only_modified"))
@@ -1100,10 +857,8 @@ def main() -> int:
 
             if fast_path_used:
                 if not metadata_only_modified:
-                    # Byte-for-byte lossless fast copy (zero CFF/glyf decompile or recompile)
                     shutil.copy2(args.base_font, tmp_out)
                 else:
-                    # Reopen lazily without accessing cmap/CFF/glyf so raw outline bytes copy untouched
                     meta_font = TTFont(args.base_font, lazy=True)
                     try:
                         if _needs_os2_update(meta_font):
@@ -1113,90 +868,44 @@ def main() -> int:
                         meta_font.save(tmp_out)
                     finally:
                         meta_font.close()
-
-            verify_font = TTFont(tmp_out)
-            try:
-                verify_patched_ttfont(verify_font, "patched font")
-            finally:
-                verify_font.close()
-            os.replace(tmp_out, args.out_font)
+            _verify_and_commit_font(tmp_out, args.out_font, "patched font")
     except GlyphLimitExceededError as exc:
-        if os.path.exists(tmp_out):
-            try:
-                os.remove(tmp_out)
-            except OSError:
-                pass
-        sys.stderr.write(
-            json.dumps(
-                {
-                    "ok": False,
-                    "code": "GLYPH_LIMIT_EXCEEDED",
-                    "error": str(exc),
-                    "current_glyphs": exc.current_glyphs,
-                    "requested_additions": exc.requested_additions,
-                    "max_glyphs": exc.max_glyphs,
-                    "recommended_mode": "subset",
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-        )
+        _remove_quietly(tmp_out)
+        sys.stderr.write(json.dumps({
+            "ok": False, "code": "GLYPH_LIMIT_EXCEEDED", "error": str(exc),
+            "current_glyphs": exc.current_glyphs, "requested_additions": exc.requested_additions,
+            "max_glyphs": exc.max_glyphs, "recommended_mode": "subset",
+        }, ensure_ascii=False) + "\n")
         return 4
     except Exception:
-        if os.path.exists(tmp_out):
-            try:
-                os.remove(tmp_out)
-            except OSError:
-                pass
+        _remove_quietly(tmp_out)
         raise
     finally:
         for cached_fb in fb_weight_cache.values():
-            try:
-                cached_fb.close()
-            except Exception:
-                pass
-        if fb_ttc is not None:
-            fb_ttc.close()
-        else:
-            fb_font.close()
+            _close_quietly(cached_fb)
+        _close_quietly(fb_ttc if fb_ttc is not None else fb_font)
 
     remap_file_written: Optional[str] = None
     if args.remap_mode == "sjis_fullwidth_slots" and args.remap_out:
-        write_atomic_json(
-            args.remap_out,
-            {
-                "schema": 1,
-                "mode": "sjis_fullwidth_slots",
-                "base_family": base_family,
-                "remapped_count": len(char_map),
-                "overflow_count": overflow_count,
-                "char_map": char_map,
-            },
-        )
+        write_atomic_json(args.remap_out, {
+            "schema": 1, "mode": "sjis_fullwidth_slots", "base_family": base_family,
+            "remapped_count": len(char_map), "overflow_count": overflow_count, "char_map": char_map,
+        })
         remap_file_written = os.path.abspath(args.remap_out)
 
     out_bytes = os.path.getsize(args.out_font)
-    stdout_payload = {
-        "ok": True,
-        "mode": "merge_inplace",
-        "family_name": base_family,
-        "added_glyphs": total_added,
-        "still_missing_count": total_missing,
-        "base_family": base_family,
-        "out_bytes": out_bytes,
-        "output_bytes": out_bytes,
+    stdout_payload: Dict[str, object] = {
+        "ok": True, "mode": "merge_inplace", "family_name": base_family, "added_glyphs": total_added,
+        "still_missing_count": total_missing, "base_family": base_family,
+        "out_bytes": out_bytes, "output_bytes": out_bytes,
     }
     if "fallback_instantiated_wght" in patch_meta:
         stdout_payload["fallback_instantiated_wght"] = patch_meta["fallback_instantiated_wght"]
     if args.remap_mode == "sjis_fullwidth_slots":
-        stdout_payload.update(
-            {
-                "remap_mode": args.remap_mode,
-                "remapped_count": len(char_map),
-                "remap_overflow_count": overflow_count,
-                "remap_file": remap_file_written,
-            }
-        )
+        stdout_payload.update({
+            "remap_mode": args.remap_mode, "remapped_count": len(char_map),
+            "remap_overflow_count": overflow_count, "remap_file": remap_file_written,
+        })
     sys.stdout.write(json.dumps(stdout_payload, ensure_ascii=False) + "\n")
     return 0
 

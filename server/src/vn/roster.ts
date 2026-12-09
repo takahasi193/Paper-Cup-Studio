@@ -6,13 +6,13 @@
  * Pure TypeScript, zero external npm dependencies.
  */
 
-import crypto from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { atomicWriteFile, readJsonObjectSafe, readJsonlRecords, safeIsDir, sha256Hex } from './fs-safe.js';
 import {
   CHARACTERS_REL,
   compileRosterToGlossary,
-  isSymlinkPath,
   loadProfile,
   normalizeCharacterGender,
   readCharacterRoster,
@@ -164,69 +164,13 @@ function isSafeFormId(formId: string): boolean {
   return FORM_ID_RE.test(formId) && !formId.includes('..');
 }
 
-function atomicWriteJson(targetPath: string, data: unknown): void {
-  const dir = path.dirname(targetPath);
-  fs.mkdirSync(dir, { recursive: true });
-  if (isSymlinkPath(targetPath)) {
-    throw new RosterError(`拒绝写入符号链接：${path.basename(targetPath)}`);
-  }
-  const tmp = `${targetPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', 'utf8');
-    fs.renameSync(tmp, targetPath);
-  } catch (err) {
-    if (fs.existsSync(tmp)) {
-      try {
-        fs.rmSync(tmp, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
-    throw err;
-  }
-}
-
-function readJsonSafe<T>(filePath: string): T | null {
-  try {
-    if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return null;
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size > MAX_JSON_BYTES) return null;
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? (parsed as T) : null;
-  } catch {
-    return null;
-  }
-}
-
-function readBuildJsonl(filePath: string): Array<Record<string, unknown>> {
-  try {
-    if (isSymlinkPath(filePath) || !fs.existsSync(filePath)) return [];
-    const st = fs.statSync(filePath);
-    if (!st.isFile()) return [];
-    const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
-    const out: Array<Record<string, unknown>> = [];
-    for (const line of raw.split(/\r?\n/)) {
-      const t = line.trim();
-      if (!t) continue;
-      try {
-        const obj = JSON.parse(t);
-        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-          out.push(obj as Record<string, unknown>);
-        }
-      } catch {
-        // skip malformed line
-      }
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
+const ROSTER_WRITE_OPTS = {
+  onSymlink: (p: string) => new RosterError(`拒绝写入符号链接：${path.basename(p)}`),
+};
 
 function readTextManifestMeta(workspace: string): { exists: boolean; digest: string; engine: string } {
   const manifestPath = resolveWorkspacePaths(workspace).textManifestFile;
-  const obj = readJsonSafe<Record<string, unknown>>(manifestPath);
+  const obj = readJsonObjectSafe<Record<string, unknown>>(manifestPath, MAX_JSON_BYTES);
   if (!obj) return { exists: false, digest: '', engine: '' };
   return {
     exists: true,
@@ -296,13 +240,31 @@ function normalizeSamples(raw: unknown): string[] {
 }
 
 function makeCharacterId(sourceName: string): string {
-  const hash = crypto.createHash('sha256').update(sourceName, 'utf8').digest('hex').slice(0, 8);
+  const hash = sha256Hex(sourceName).slice(0, 8);
   const ascii = sourceName
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '')
     .slice(0, 24);
   return ascii ? `ch_${ascii}_${hash}` : `ch_${hash}`;
+}
+
+function nonNegInt(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+}
+
+function formItemToRosterEntry(it: CharacterRosterFormItem): CharacterRosterEntry {
+  return {
+    id: it.id,
+    sourceName: it.sourceName,
+    targetName: it.targetName,
+    speakerIds: it.speakerIds,
+    aliases: it.aliases,
+    gender: it.gender,
+    ...(it.note ? { note: it.note } : {}),
+    occurrences: it.occurrences,
+    samples: it.samples,
+  };
 }
 
 function isPlausibleCharacterName(name: string): boolean {
@@ -315,7 +277,7 @@ function isPlausibleCharacterName(name: string): boolean {
 
 export function writeCharacterRoster(workspace: string, store: CharacterRosterStore): string {
   const filePath = resolveWorkspacePaths(workspace).charactersFile;
-  atomicWriteJson(filePath, store);
+  atomicWriteFile(filePath, JSON.stringify(store, null, 2) + '\n', ROSTER_WRITE_OPTS);
   return filePath;
 }
 
@@ -339,10 +301,6 @@ function normalizeFormRecord(raw: unknown): ChatFormRecord | null {
     const defaultTarget = cleanSingleLine(r.defaultTarget);
     const targetName = cleanSingleLine(r.targetName) || defaultTarget;
     const note = cleanSingleLine(r.note);
-    const occ =
-      typeof r.occurrences === 'number' && Number.isFinite(r.occurrences) && r.occurrences >= 0
-        ? Math.floor(r.occurrences)
-        : 0;
     items.push({
       id: cleanSingleLine(r.id) || makeCharacterId(sourceName),
       sourceName,
@@ -352,7 +310,7 @@ function normalizeFormRecord(raw: unknown): ChatFormRecord | null {
       aliases: normalizeAliases(r.aliases, sourceName),
       gender: normalizeGender(r.gender),
       ...(note ? { note } : {}),
-      occurrences: occ,
+      occurrences: nonNegInt(r.occurrences),
       samples: normalizeSamples(r.samples),
     });
   }
@@ -366,14 +324,10 @@ function normalizeFormRecord(raw: unknown): ChatFormRecord | null {
     if (!sourceName || seenExcluded.has(sourceName)) continue;
     seenExcluded.add(sourceName);
     const reason = cleanSingleLine(r.reason);
-    const occ =
-      typeof r.occurrences === 'number' && Number.isFinite(r.occurrences) && r.occurrences >= 0
-        ? Math.floor(r.occurrences)
-        : 0;
     excludedItems.push({
       sourceName,
       ...(reason ? { reason } : {}),
-      occurrences: occ,
+      occurrences: nonNegInt(r.occurrences),
       samples: normalizeSamples(r.samples),
     });
   }
@@ -414,18 +368,13 @@ export function readChatForm(workspace: string, formId: string): ChatFormRecord 
   const cleanId = formId.trim();
   if (!isSafeFormId(cleanId)) return null;
   const filePath = resolveWorkspacePaths(workspace).formFile(cleanId);
-  const raw = readJsonSafe<Record<string, unknown>>(filePath);
+  const raw = readJsonObjectSafe<Record<string, unknown>>(filePath, MAX_JSON_BYTES);
   return normalizeFormRecord(raw);
 }
 
 export function listChatForms(workspace: string): ChatFormRecord[] {
   const dir = resolveWorkspacePaths(workspace).formsDir;
-  if (isSymlinkPath(dir) || !fs.existsSync(dir)) return [];
-  try {
-    if (!fs.statSync(dir).isDirectory()) return [];
-  } catch {
-    return [];
-  }
+  if (!safeIsDir(dir)) return [];
   const out: ChatFormRecord[] = [];
   let entries: fs.Dirent[];
   try {
@@ -436,7 +385,7 @@ export function listChatForms(workspace: string): ChatFormRecord[] {
   for (const ent of entries) {
     if (!ent.isFile() || !ent.name.endsWith('.json')) continue;
     const full = path.join(dir, ent.name);
-    const parsed = normalizeFormRecord(readJsonSafe<Record<string, unknown>>(full));
+    const parsed = normalizeFormRecord(readJsonObjectSafe<Record<string, unknown>>(full, MAX_JSON_BYTES));
     if (parsed) out.push(parsed);
   }
   out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -452,7 +401,7 @@ function writeChatForm(workspace: string, record: ChatFormRecord): string {
     throw new RosterError(`非法表单 ID：${record.formId}`);
   }
   const filePath = resolveWorkspacePaths(workspace).formFile(record.formId);
-  atomicWriteJson(filePath, record);
+  atomicWriteFile(filePath, JSON.stringify(record, null, 2) + '\n', ROSTER_WRITE_OPTS);
   return filePath;
 }
 
@@ -462,7 +411,7 @@ function readOptionalGlossaryMap(workspace: string): Record<string, string> {
   const gf = loaded.profile?.glossaryFile;
   if (gf) {
     const abs = path.resolve(realpathSafe(workspace), gf);
-    const obj = readJsonSafe<Record<string, unknown>>(abs);
+    const obj = readJsonObjectSafe<Record<string, unknown>>(abs, MAX_JSON_BYTES);
     if (obj) {
       for (const [k, v] of Object.entries(obj)) {
         const ks = cleanSingleLine(k);
@@ -489,8 +438,8 @@ export function extractCharacterCandidates(
       : resolveWorkspaceControlPattern(ws, undefined, manifestMeta.engine || undefined);
 
   const wsPaths = resolveWorkspacePaths(ws);
-  const scenarioRows = readBuildJsonl(wsPaths.buildTrackFile('scenario'));
-  const uiRows = readBuildJsonl(wsPaths.buildTrackFile('ui'));
+  const scenarioRows = readJsonlRecords(wsPaths.buildTrackFile('scenario'));
+  const uiRows = readJsonlRecords(wsPaths.buildTrackFile('ui'));
 
   interface CandidateAcc {
     sourceName: string;
@@ -816,7 +765,7 @@ export function createCharacterConfirmationForm(
     }
   }
 
-  const formId = `roster-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  const formId = `roster-${Date.now().toString(36)}-${randomBytes(3).toString('hex')}`;
   const record: ChatFormRecord = {
     schema: 1,
     formId,
@@ -845,17 +794,7 @@ export function createCharacterConfirmationForm(
       classifyDigest: extracted.classifyDigest,
       updatedAt: now,
       formId,
-      characters: items.map((it) => ({
-        id: it.id,
-        sourceName: it.sourceName,
-        targetName: it.targetName,
-        speakerIds: it.speakerIds,
-        aliases: it.aliases,
-        gender: it.gender,
-        ...(it.note ? { note: it.note } : {}),
-        occurrences: it.occurrences,
-        samples: it.samples,
-      })),
+      characters: items.map(formItemToRosterEntry),
       ...(draftDismissed.length ? { dismissedNames: draftDismissed } : {}),
     });
   }
@@ -1013,17 +952,7 @@ export function submitCharacterConfirmationForm(
     updatedAt: now,
     confirmedAt: now,
     formId: existing.formId,
-    characters: finalItems.map((it) => ({
-      id: it.id,
-      sourceName: it.sourceName,
-      targetName: it.targetName,
-      speakerIds: it.speakerIds,
-      aliases: it.aliases,
-      gender: it.gender,
-      ...(it.note ? { note: it.note } : {}),
-      occurrences: it.occurrences,
-      samples: it.samples,
-    })),
+    characters: finalItems.map(formItemToRosterEntry),
     ...(dismissedNames.length ? { dismissedNames } : {}),
   };
 
