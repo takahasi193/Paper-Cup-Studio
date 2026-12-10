@@ -90,7 +90,7 @@ import {
 } from './types.js';
 import {
   createResearchGuardrailsPolicyHook,
-  isMeaningfulReverserArtifactPath,
+  isMeaningfulSubagentArtifactPath,
   requiresResearchGuardrails,
 } from './policy-hooks.js';
 import {
@@ -230,7 +230,7 @@ function detectToolArtifactProgress(
     if (!rel) return {};
     return {
       producedArtifact: rel,
-      ...(isMeaningfulReverserArtifactPath(rel) ? { progressSummary: `写入 ${rel}` } : {}),
+      ...(isMeaningfulSubagentArtifactPath(rel) ? { progressSummary: `写入 ${rel}` } : {}),
     };
   }
   if (toolName === 'vn_learn_skill' && !rawRes?.details?.rejected) {

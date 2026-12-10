@@ -13,14 +13,14 @@ import {
 
 const GUARDED_EXECUTION_TOOLS = new Set(['bash', 'vn_run_script', 'write', 'edit', 'vn_learn_skill', 'vn_patch_font']);
 
-export const REVERSER_SOFT_STALL_REMIND_INTERVAL = 18;
-export const REVERSER_NO_DELIVERABLE_REMIND_INTERVAL = 30;
-export const REVERSER_TMP_READ_REMIND_FIRST = 3;
-export const REVERSER_TMP_READ_REMIND_STEP = 6;
-export const REVERSER_SCRATCH_SCRIPT_SPRAWL_FIRST = 4;
-export const REVERSER_SCRATCH_SCRIPT_SPRAWL_STEP = 4;
+export const SUBAGENT_SOFT_STALL_REMIND_INTERVAL = 18;
+export const SUBAGENT_NO_DELIVERABLE_REMIND_INTERVAL = 30;
+export const SUBAGENT_TMP_READ_REMIND_FIRST = 3;
+export const SUBAGENT_TMP_READ_REMIND_STEP = 6;
+export const SUBAGENT_SCRATCH_SCRIPT_SPRAWL_FIRST = 4;
+export const SUBAGENT_SCRATCH_SCRIPT_SPRAWL_STEP = 4;
 
-const REVERSER_DELIVERABLE_SCRIPT_BASENAMES = new Set(['unpack.py', 'repack.py', 'extract.py', 'apply.py']);
+const SUBAGENT_DELIVERABLE_SCRIPT_BASENAMES = new Set(['unpack.py', 'repack.py', 'extract.py', 'apply.py']);
 const TMP_SCRATCH_SCRIPT_EXTS = new Set(['.py', '.js', '.mjs', '.ts', '.sh']);
 const TMP_SCRATCH_TEXT_EXTS = new Set([
   '.txt', '.log', '.out', '.md', '.tsv', '.csv', '.hex', '.asm', '.disasm', '.json', '.jsonl',
@@ -62,15 +62,15 @@ function matchesSteppedThreshold(count: number, first: number, step: number): bo
 }
 
 /**
- * Distinguishes real reverser milestones (research docs, packaged skills, or deliverable
+ * Distinguishes real subagent milestones (research docs, packaged adapters/skills, or deliverable
  * unpack/repack/extract/apply scripts) from repeated overwrites of scratch probe scripts
  * under `.papercup/tmp/`, preventing scratch rewrites from resetting stall counters.
  */
-export function isMeaningfulReverserArtifactPath(relPath: string): boolean {
+export function isMeaningfulSubagentArtifactPath(relPath: string): boolean {
   const info = inspectRelPath(relPath);
   if (!info) return false;
   if (info.isTmpRootOrChild) {
-    return !info.isReservedTmp && REVERSER_DELIVERABLE_SCRIPT_BASENAMES.has(info.base);
+    return !info.isReservedTmp && SUBAGENT_DELIVERABLE_SCRIPT_BASENAMES.has(info.base);
   }
   return true;
 }
@@ -86,13 +86,13 @@ export function isTmpScratchTextReadPath(relPath: string): boolean {
 }
 
 export function shouldEmitTmpReadStdoutNotice(tmpTextReadCount: number): boolean {
-  return matchesSteppedThreshold(tmpTextReadCount, REVERSER_TMP_READ_REMIND_FIRST, REVERSER_TMP_READ_REMIND_STEP);
+  return matchesSteppedThreshold(tmpTextReadCount, SUBAGENT_TMP_READ_REMIND_FIRST, SUBAGENT_TMP_READ_REMIND_STEP);
 }
 
 export function shouldEmitSoftStallNotice(callsSinceProgress: number, lastSoftStallRemindAt: number): boolean {
   return (
-    callsSinceProgress >= REVERSER_SOFT_STALL_REMIND_INTERVAL &&
-    callsSinceProgress % REVERSER_SOFT_STALL_REMIND_INTERVAL === 0 &&
+    callsSinceProgress >= SUBAGENT_SOFT_STALL_REMIND_INTERVAL &&
+    callsSinceProgress % SUBAGENT_SOFT_STALL_REMIND_INTERVAL === 0 &&
     lastSoftStallRemindAt !== callsSinceProgress
   );
 }
@@ -104,29 +104,29 @@ export function isTmpScratchScriptPath(relPath: string): boolean {
       info.inTmpDir &&
       !info.isReservedTmp &&
       TMP_SCRATCH_SCRIPT_EXTS.has(info.ext) &&
-      !REVERSER_DELIVERABLE_SCRIPT_BASENAMES.has(info.base)
+      !SUBAGENT_DELIVERABLE_SCRIPT_BASENAMES.has(info.base)
   );
 }
 
 export function shouldEmitScratchScriptSprawlNotice(distinctScratchScriptCount: number): boolean {
   return matchesSteppedThreshold(
     distinctScratchScriptCount,
-    REVERSER_SCRATCH_SCRIPT_SPRAWL_FIRST,
-    REVERSER_SCRATCH_SCRIPT_SPRAWL_STEP
+    SUBAGENT_SCRATCH_SCRIPT_SPRAWL_FIRST,
+    SUBAGENT_SCRATCH_SCRIPT_SPRAWL_STEP
   );
 }
 
-export function isReverserDeliverableProgressArtifact(relPath: string): boolean {
+export function isSubagentDeliverableArtifact(relPath: string): boolean {
   const info = inspectRelPath(relPath);
   if (!info) return false;
   if (DELIVERABLE_DIR_PREFIXES.some((prefix) => info.lower.startsWith(prefix))) return true;
-  return info.isTmpRootOrChild && !info.isReservedTmp && REVERSER_DELIVERABLE_SCRIPT_BASENAMES.has(info.base);
+  return info.isTmpRootOrChild && !info.isReservedTmp && SUBAGENT_DELIVERABLE_SCRIPT_BASENAMES.has(info.base);
 }
 
 export function shouldEmitNoDeliverableNotice(callsSinceDeliverable: number, lastRemindAt: number): boolean {
   return (
-    callsSinceDeliverable >= REVERSER_NO_DELIVERABLE_REMIND_INTERVAL &&
-    callsSinceDeliverable % REVERSER_NO_DELIVERABLE_REMIND_INTERVAL === 0 &&
+    callsSinceDeliverable >= SUBAGENT_NO_DELIVERABLE_REMIND_INTERVAL &&
+    callsSinceDeliverable % SUBAGENT_NO_DELIVERABLE_REMIND_INTERVAL === 0 &&
     callsSinceDeliverable > lastRemindAt
   );
 }
@@ -281,7 +281,7 @@ export function createResearchGuardrailsPolicyHook(): SubagentPolicyHook {
         ) {
           run.recallLoggedInRun = true;
         }
-        if (isDeliverableTool || (isWriteOrEdit && producedArtifact && isReverserDeliverableProgressArtifact(producedArtifact))) {
+        if (isDeliverableTool || (isWriteOrEdit && producedArtifact && isSubagentDeliverableArtifact(producedArtifact))) {
           run.deliveredSkillOrScript = true;
           deliverableProgress = true;
         }

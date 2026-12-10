@@ -7,7 +7,7 @@ import { defineTool, type ToolDefinition } from '@earendil-works/pi-coding-agent
 import { config } from '../config.js';
 import { readVnResearchConfig } from '../security/guarded-tools.js';
 import { isPathInsideWorkspace, isRestrictedSecretPath, redactSecrets } from '../security/secrets.js';
-import { resolveBuiltinReverserSkillDir } from '../subagents/roles.js';
+import { resolveBuiltinReverseEngineeringSkillDir } from '../skills/index.js';
 import { patchWorkspaceFont } from '../vn/core.js';
 import { subsetWorkspaceFont } from '../vn/fonts.js';
 import { isSymlinkPath, realpathSafe } from '../vn/profile.js';
@@ -84,7 +84,7 @@ export const RE_LOOKUP_ALLOWED_HOSTS = new Set([
 const RE_LOOKUP_CONSTRAINT_FOOTER =
   '\n[参考约束] 以上为公开参考资料，严禁直接当作已确认结论；请记为 recalled-unverified 并立即用本工作区实际字节 oracle 验证。';
 
-export interface ReverserToolOptions {
+export interface ReverseEngineeringToolOptions {
   getKnownSecrets?: () => Iterable<string>;
   fetchImpl?: typeof fetch;
   pythonPath?: string;
@@ -123,12 +123,12 @@ function resolveWorkspaceTargetFile(workspace: string, rawPath: string): { absPa
 }
 
 function resolveReScriptPath(scriptName: 're_inspect.py' | 're_trace.py'): string {
-  const skillDir = resolveBuiltinReverserSkillDir();
+  const skillDir = resolveBuiltinReverseEngineeringSkillDir();
   if (skillDir) {
     const candidate = path.join(skillDir, 'scripts', scriptName);
     if (fs.existsSync(candidate)) return candidate;
   }
-  const fallback = path.resolve(process.cwd(), 'src/subagents/vn-reverser/scripts', scriptName);
+  const fallback = path.resolve(process.cwd(), 'src/skills/vn-reverse-engineering/scripts', scriptName);
   if (fs.existsSync(fallback)) return fallback;
   throw new Error(`Helper script not found: ${scriptName}`);
 }
@@ -165,7 +165,7 @@ async function fetchBoundedText(
 
   try {
     const reqHeaders: Record<string, string> = {
-      'User-Agent': 'PaperCup-Reverser-Lookup/1.0',
+      'User-Agent': 'PaperCup-RE-Lookup/1.0',
       ...headers,
     };
     if (validated.hostname === 'api.github.com' && process.env.GITHUB_TOKEN?.trim()) {
@@ -184,7 +184,7 @@ async function fetchBoundedText(
       validateLookupUrl(nextUrl);
       const res2 = await fetchFn(nextUrl, {
         method: 'GET',
-        headers: { 'User-Agent': 'PaperCup-Reverser-Lookup/1.0' },
+        headers: { 'User-Agent': 'PaperCup-RE-Lookup/1.0' },
         redirect: 'error',
         signal: controller.signal,
       });
@@ -478,9 +478,9 @@ function toolResult(text: string, isError = false, extraDetails?: Record<string,
   };
 }
 
-export function createReverserTools(
+export function createReverseEngineeringTools(
   getWorkspace: () => string,
-  options: ReverserToolOptions = {}
+  options: ReverseEngineeringToolOptions = {}
 ): ToolDefinition<any, any>[] {
   const fetchFn = options.fetchImpl ?? globalThis.fetch;
   const pythonExec = options.pythonPath || config.pythonPath;

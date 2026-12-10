@@ -450,19 +450,19 @@ function getDefaultHostRepoAllowRoots(hostRepoRoot: string): string[] {
   };
   addIfRealDir(path.join(hostRepoRoot, 'adapters'));
   addIfRealDir(path.join(hostRepoRoot, 'skills'));
-  for (const subagentsRel of ['server/src/subagents', 'server/dist/subagents']) {
-    const subDir = path.join(hostRepoRoot, subagentsRel);
-    if (!isRealDirectory(subDir)) continue;
+  for (const skillsRel of ['server/src/skills', 'server/dist/skills']) {
+    const skillsDir = path.join(hostRepoRoot, skillsRel);
+    if (!isRealDirectory(skillsDir)) continue;
     try {
-      for (const ent of fs.readdirSync(subDir, { withFileTypes: true })) {
+      for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
         if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
-        const skillDir = path.join(subDir, ent.name);
+        const skillDir = path.join(skillsDir, ent.name);
         if (!isSymlinkLeaf(skillDir) && fs.existsSync(path.join(skillDir, 'SKILL.md'))) {
           addIfRealDir(skillDir);
         }
       }
     } catch {
-      // ignore unreadable subagents dir
+      // ignore unreadable skills dir
     }
   }
   return roots;

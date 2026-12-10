@@ -3263,7 +3263,7 @@ describe('TODO #123 Strict read Workspace Allowlist & Unified bash Local-Script 
         /Path not found/i
       );
 
-      // 3) AgentService main session integration: wires builtin vn-reverser skillReadRoots for ls/find
+      // 3) AgentService main session integration: wires builtin vn-reverse-engineering skillReadRoots for ls/find
       const svc = new AgentService(workspace, { sessionMode: 'memory' });
       try {
         await svc.initSession();
@@ -3275,7 +3275,7 @@ describe('TODO #123 Strict read Workspace Allowlist & Unified bash Local-Script 
 
         const svcLsRef = (await mainLs.execute(
           'ls-svc-ref',
-          { path: 'vn-reverser/references' },
+          { path: 'vn-reverse-engineering/references' },
           undefined,
           undefined,
           {} as any
@@ -4246,8 +4246,8 @@ describe('P0-3: Regex Literal Guard Exemption & Host Paper Cup Source Bash Isola
     assert.ok(repoRoot && fs.existsSync(path.join(repoRoot, 'server', 'src', 'vn', 'core.ts')), `Expected valid host repo root, got: ${repoRoot}`);
     const repoAdaptersDir = resolveRepoAdaptersDir()!;
     assert.ok(repoAdaptersDir && fs.existsSync(repoAdaptersDir));
-    const uiLocalizeSkillDir = path.join(repoRoot, 'server', 'src', 'subagents', 'vn-ui-localize');
-    const reverserSkillDir = path.join(repoRoot, 'server', 'src', 'subagents', 'vn-reverser');
+    const uiLocalizeSkillDir = path.join(repoRoot, 'server', 'src', 'skills', 'vn-ui-localize');
+    const reverserSkillDir = path.join(repoRoot, 'server', 'src', 'skills', 'vn-reverse-engineering');
     const coreTs = path.join(repoRoot, 'server', 'src', 'vn', 'core.ts');
     const secretsTs = path.join(repoRoot, 'server', 'src', 'security', 'secrets.ts');
     const appTsx = path.join(repoRoot, 'web', 'src', 'App.tsx');
@@ -4314,7 +4314,7 @@ describe('P0-3: Regex Literal Guard Exemption & Host Paper Cup Source Bash Isola
         );
       }
 
-      // 3) Allowed commands: skillReadRoots (adapters/, vn-ui-localize/, vn-reverser/) and normal workspace ops
+      // 3) Allowed commands: skillReadRoots (adapters/, vn-ui-localize/, vn-reverse-engineering/) and normal workspace ops
       const allowedHostCmds = [
         `cat "${artemisManifest.replace(/\\/g, '/')}"`,
         `cat "${uiSkillMd.replace(/\\/g, '/')}"`,

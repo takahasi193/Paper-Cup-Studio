@@ -8,8 +8,8 @@ import zlib from 'node:zlib';
 import { serve } from '@hono/node-server';
 import { createAssistantMessageEventStream, createFauxCore, fauxAssistantMessage, fauxText, fauxThinking, fauxToolCall, getSystemMessageText } from '@earendil-works/pi-ai';
 import { AgentService } from '../src/agent/agent-service.js';
-import { computeCompactionThresholds } from '../src/agent/compaction.js';
-import { buildRestoredDraft } from '../src/agent/message-queue.js';
+import { computeCompactionThresholds } from '../src/runtime/compaction.js';
+import { buildRestoredDraft } from '../src/runtime/message-queue.js';
 import {
   DEFAULT_LOCAL_TRANSLATOR_CONFIG,
   LOCAL_ENDPOINT_PRESETS,

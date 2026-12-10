@@ -401,7 +401,7 @@ import {
   planToolResultPruneEdits,
   readPaperCupCompactionConfig,
   resolveSessionContextUsage,
-} from '../src/agent/compaction.js';
+} from '../src/runtime/compaction.js';
 import {
   discoverProviderAndModels,
   extractModelInputModalities,
@@ -509,11 +509,11 @@ import { runBuildPersona, runPostQaParallel, runTranslateBatches } from '../src/
 import { DEFAULT_LOCAL_TRANSLATOR_CONFIG } from '../src/agent/local-translator.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
+import { BUILTIN_SUBAGENTS } from '../src/subagents/roles.js';
 import {
-  BUILTIN_SUBAGENTS,
-  resolveBuiltinReverserSkillDir,
+  resolveBuiltinReverseEngineeringSkillDir,
   resolveBuiltinUiLocalizeSkillDir,
-} from '../src/subagents/roles.js';
+} from '../src/skills/index.js';
 import {
   REASONING_OFF_FALLBACK_LADDER,
   applyReasoningOffCandidateToModel,
@@ -524,18 +524,18 @@ import {
   shouldProbeReasoningEffortOff,
   wrapModelRuntimeWithReasoningOffFallback,
   type ReasoningOffCandidate,
-} from '../src/agent/reasoning-effort-fallback.js';
+} from '../src/runtime/reasoning-effort-fallback.js';
 import {
   DYNAMIC_SUBAGENT_ALLOWED_TOOLS,
   DYNAMIC_SUBAGENT_FORBIDDEN_TOOLS,
   MAX_RESUMES_PER_TASK,
-  MAX_REVERSER_NO_DELIVERABLE_ROUNDS,
-  REVERSER_NO_DELIVERABLE_REMIND_INTERVAL,
-  REVERSER_SCRATCH_SCRIPT_SPRAWL_FIRST,
-  REVERSER_SCRATCH_SCRIPT_SPRAWL_STEP,
-  REVERSER_SOFT_STALL_REMIND_INTERVAL,
-  REVERSER_TMP_READ_REMIND_FIRST,
-  REVERSER_TMP_READ_REMIND_STEP,
+  MAX_SUBAGENT_NO_DELIVERABLE_ROUNDS,
+  SUBAGENT_NO_DELIVERABLE_REMIND_INTERVAL,
+  SUBAGENT_SCRATCH_SCRIPT_SPRAWL_FIRST,
+  SUBAGENT_SCRATCH_SCRIPT_SPRAWL_STEP,
+  SUBAGENT_SOFT_STALL_REMIND_INTERVAL,
+  SUBAGENT_TMP_READ_REMIND_FIRST,
+  SUBAGENT_TMP_READ_REMIND_STEP,
   SubagentManager,
   TRANSLATOR_PROGRESS_EMIT_INTERVAL_MS,
   classifySubagentError,
@@ -545,8 +545,8 @@ import {
   formatSubagentFailureText,
   formatTranslatorProgressSummary,
   hasResearchRecallHypotheses,
-  isMeaningfulReverserArtifactPath,
-  isReverserDeliverableProgressArtifact,
+  isMeaningfulSubagentArtifactPath,
+  isSubagentDeliverableArtifact,
   isTmpScratchScriptPath,
   isTmpScratchTextReadPath,
   requiresResearchGuardrails,
@@ -575,10 +575,10 @@ import {
 import {
   CURATED_VN_RE_REPOS,
   RE_LOOKUP_ALLOWED_HOSTS,
-  createReverserTools,
+  createReverseEngineeringTools,
   formatTraceOutput,
   validateLookupUrl,
-} from '../src/agent/reverser-tools.js';
+} from '../src/agent/reverse-engineering-tools.js';
 import { createApiRouter } from '../src/api/routes.js';
 import {
   DEFAULT_IMAGE_ONLY_PROMPT,
@@ -589,11 +589,11 @@ import {
   inferCustomModelInputModalities,
   modelSupportsImageInput,
   validateAndNormalizeImageAttachments,
-} from '../src/agent/image-attachments.js';
+} from '../src/runtime/image-attachments.js';
 import {
   SessionQueueController,
   type QueueCapableSession,
-} from '../src/agent/message-queue.js';
+} from '../src/runtime/message-queue.js';
 import { config, resolvePython } from '../src/config.js';
 import {
   CURATED_VN_TOOLS,
@@ -4724,7 +4724,7 @@ describe('7. Batches 1-3 contracts: smoke sandbox/vision/direct staging, ruby/gl
 /* ========================= Suite 8: Reverser Stall-Progress & Stdout-First Guardrails ========================= */
 
 describe('8. Reverser stall-progress separation & stdout-first efficiency guardrails', () => {
-  it('8.1 isMeaningfulReverserArtifactPath separates scratch .papercup/tmp/ probes from deliverables & research docs', () => {
+  it('8.1 isMeaningfulSubagentArtifactPath separates scratch .papercup/tmp/ probes from deliverables & research docs', () => {
     const nonMeaningfulScratchPaths = [
       '',
       '   ',
@@ -4740,7 +4740,7 @@ describe('8. Reverser stall-progress separation & stdout-first efficiency guardr
     ];
     for (const p of nonMeaningfulScratchPaths) {
       assert.equal(
-        isMeaningfulReverserArtifactPath(p),
+        isMeaningfulSubagentArtifactPath(p),
         false,
         `Expected scratch path ${JSON.stringify(p)} NOT to count as a meaningful milestone artifact`
       );
@@ -4764,7 +4764,7 @@ describe('8. Reverser stall-progress separation & stdout-first efficiency guardr
     ];
     for (const p of meaningfulDeliverablePaths) {
       assert.equal(
-        isMeaningfulReverserArtifactPath(p),
+        isMeaningfulSubagentArtifactPath(p),
         true,
         `Expected deliverable/research path ${JSON.stringify(p)} to count as a meaningful milestone artifact`
       );
@@ -4815,8 +4815,8 @@ describe('8. Reverser stall-progress separation & stdout-first efficiency guardr
       );
     }
 
-    assert.equal(REVERSER_TMP_READ_REMIND_FIRST, 3);
-    assert.equal(REVERSER_TMP_READ_REMIND_STEP, 6);
+    assert.equal(SUBAGENT_TMP_READ_REMIND_FIRST, 3);
+    assert.equal(SUBAGENT_TMP_READ_REMIND_STEP, 6);
 
     for (const count of [3, 9, 15, 21]) {
       assert.equal(
@@ -4835,7 +4835,7 @@ describe('8. Reverser stall-progress separation & stdout-first efficiency guardr
   });
 
   it('8.3 shouldEmitSoftStallNotice fires at 18/36/54 when not yet emitted and deduplicates repeats', () => {
-    assert.equal(REVERSER_SOFT_STALL_REMIND_INTERVAL, 18);
+    assert.equal(SUBAGENT_SOFT_STALL_REMIND_INTERVAL, 18);
 
     assert.equal(shouldEmitSoftStallNotice(18, 0), true);
     assert.equal(shouldEmitSoftStallNotice(36, 18), true);
@@ -8134,7 +8134,7 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
     assert.equal(dedupHints.some((h) => h.engine === 'artemis'), true, 'Non-hit artemis unknown must still surface');
   });
 
-  it('14.2 isTmpScratchScriptPath, shouldEmitScratchScriptSprawlNotice & isReverserDeliverableProgressArtifact enforce path & cadence contracts', () => {
+  it('14.2 isTmpScratchScriptPath, shouldEmitScratchScriptSprawlNotice & isSubagentDeliverableArtifact enforce path & cadence contracts', () => {
     const scratchTruePaths = [
       '.papercup/tmp/siglus/probe1.py',
       '.papercup/tmp/siglus/probe2.py',
@@ -8166,8 +8166,8 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
       assert.equal(isTmpScratchScriptPath(p), false, `Expected isTmpScratchScriptPath(${JSON.stringify(p)}) === false`);
     }
 
-    assert.equal(REVERSER_SCRATCH_SCRIPT_SPRAWL_FIRST, 4);
-    assert.equal(REVERSER_SCRATCH_SCRIPT_SPRAWL_STEP, 4);
+    assert.equal(SUBAGENT_SCRATCH_SCRIPT_SPRAWL_FIRST, 4);
+    assert.equal(SUBAGENT_SCRATCH_SCRIPT_SPRAWL_STEP, 4);
     for (const count of [0, 1, 2, 3, 5, 6, 7, 9, 10, 11]) {
       assert.equal(
         shouldEmitScratchScriptSprawlNotice(count),
@@ -8192,9 +8192,9 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
     ];
     for (const p of deliverableTruePaths) {
       assert.equal(
-        isReverserDeliverableProgressArtifact(p),
+        isSubagentDeliverableArtifact(p),
         true,
-        `Expected isReverserDeliverableProgressArtifact(${JSON.stringify(p)}) === true`
+        `Expected isSubagentDeliverableArtifact(${JSON.stringify(p)}) === true`
       );
     }
 
@@ -8205,9 +8205,9 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
     ];
     for (const p of deliverableFalsePaths) {
       assert.equal(
-        isReverserDeliverableProgressArtifact(p),
+        isSubagentDeliverableArtifact(p),
         false,
-        `Expected isReverserDeliverableProgressArtifact(${JSON.stringify(p)}) === false`
+        `Expected isSubagentDeliverableArtifact(${JSON.stringify(p)}) === false`
       );
     }
   });
@@ -8393,7 +8393,7 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
 
   it('14.4 SubagentManager.runSubagentWithMetrics + delegate_task enforce MAX_RESUMES_PER_TASK, omit legacy reverser notices, and reject removed built-in reverser', async () => {
     assert.equal(MAX_RESUMES_PER_TASK, 3);
-    assert.equal(MAX_REVERSER_NO_DELIVERABLE_ROUNDS, 3);
+    assert.equal(MAX_SUBAGENT_NO_DELIVERABLE_ROUNDS, 3);
 
     const extractToolText = (res: any): string =>
       Array.isArray(res?.content)
@@ -8491,7 +8491,7 @@ describe('14. Known-Engine Recall, Fingerprint Hints, Scratch-Script Sprawl & No
 describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compaction & Budget Guardrails', () => {
   it('15.1 resolveSkillReadFallbackPath & guarded read tool resolve skill docs safely without escaping or bypassing secret guards', async () => {
     await withTempWorkspace(async ({ root, ws }) => {
-      const skillDir = resolveBuiltinReverserSkillDir();
+      const skillDir = resolveBuiltinReverseEngineeringSkillDir();
       assert.ok(skillDir && fs.existsSync(skillDir), `Expected builtin vn-reverser skillDir, got: ${skillDir}`);
 
       const realSkillMd = fs.realpathSync(path.join(skillDir, 'SKILL.md'));
@@ -8500,7 +8500,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
 
       // Mis-spelled or relative skill paths fall back to real files inside skillReadRoots
       assert.equal(
-        resolveSkillReadFallbackPath('../server/src/subagents/vn-reverser/SKILL.md', ws, [skillDir]),
+        resolveSkillReadFallbackPath('../server/src/skills/vn-reverse-engineering/SKILL.md', ws, [skillDir]),
         realSkillMd
       );
       assert.equal(
@@ -8524,7 +8524,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
 
       for (const badPath of [
         '../secret.txt',
-        'vn-reverser/../secret.txt',
+        'vn-reverse-engineering/../secret.txt',
         'references/../../.env',
         'fake-skill/.env',
         '',
@@ -8552,7 +8552,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
 
       const resSkill: any = await readTool.execute(
         'read-skill-1',
-        { path: '../server/src/subagents/vn-reverser/SKILL.md' },
+        { path: '../server/src/skills/vn-reverse-engineering/SKILL.md' },
         undefined,
         undefined,
         {} as any
@@ -8771,7 +8771,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
 
         // 3a. allow_re_lookup = false -> disabled message & zero HTTP requests
         process.env.PAPERCUP_RE_LOOKUP_ENABLED = 'false';
-        const disabledTools = createReverserTools(() => ws, {
+        const disabledTools = createReverseEngineeringTools(() => ws, {
           fetchImpl: mockFetch,
           getKnownSecrets: () => ['ghp_secret_123'],
         });
@@ -8790,7 +8790,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
 
         // 3b. Enabled -> search, tree, fetch (HTML->text + slicing + 64 KB cap + secret redaction)
         process.env.PAPERCUP_RE_LOOKUP_ENABLED = 'true';
-        const tools = createReverserTools(() => ws, {
+        const tools = createReverseEngineeringTools(() => ws, {
           fetchImpl: mockFetch,
           getKnownSecrets: () => ['ghp_secret_123'],
         });
@@ -8896,7 +8896,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
       fakeExe.write('MZ', 0, 'ascii');
       fs.writeFileSync(path.join(ws, 'Game.exe'), fakeExe);
 
-      const tools = createReverserTools(() => ws);
+      const tools = createReverseEngineeringTools(() => ws);
       const inspectTool = tools.find((t) => t.name === 'vn_re_inspect')!;
       const traceTool = tools.find((t) => t.name === 'vn_re_trace')!;
       const getText = (res: any): string =>
@@ -8999,7 +8999,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
       }
 
       // 5. re_inspect.py KEY_WIN32_APIS includes font/encoding/locale APIs
-      const skillDir = resolveBuiltinReverserSkillDir();
+      const skillDir = resolveBuiltinReverseEngineeringSkillDir();
       assert.ok(skillDir, 'Expected builtin vn-reverser skillDir');
       const reInspectPy = fs.readFileSync(path.join(skillDir, 'scripts', 're_inspect.py'), 'utf8');
       const keyApiBlock = /KEY_WIN32_APIS\s*=\s*\{([\s\S]*?)\}/.exec(reInspectPy)?.[1] ?? '';
@@ -9058,7 +9058,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
     assert.deepEqual(BUILTIN_SUBAGENTS['role-checker'].allowedTools, []);
     assert.equal(requiresResearchGuardrails('font-worker', ['vn_patch_font']), true);
     assert.equal(requiresResearchGuardrails('read-only-worker', ['read', 'ls']), false);
-    assert.equal(isReverserDeliverableProgressArtifact('.papercup/data/vn/fonts/manifest.json'), true);
+    assert.equal(isSubagentDeliverableArtifact('.papercup/data/vn/fonts/manifest.json'), true);
 
     await withTempWorkspace(async ({ ws, homeDir }) => {
       const vnTools = createVnTools(() => ws, { getHomeDir: () => homeDir });
@@ -9070,10 +9070,10 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
         assert.equal(vnToolNames.has(revOnly), false, `createVnTools must NOT expose ${revOnly}`);
       }
 
-      const reverserTools = createReverserTools(() => ws);
+      const reverserTools = createReverseEngineeringTools(() => ws);
       const reverserToolNames = new Set(reverserTools.map((t) => t.name));
       for (const revTool of ['vn_re_inspect', 'vn_re_lookup', 'vn_re_trace', 'vn_patch_font']) {
-        assert.equal(reverserToolNames.has(revTool), true, `createReverserTools must expose ${revTool}`);
+        assert.equal(reverserToolNames.has(revTool), true, `createReverseEngineeringTools must expose ${revTool}`);
       }
 
       const webToolboxTools = createWebAndToolboxToolDefinitions(ws, { homeDir });
@@ -9198,7 +9198,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
     }
 
     // 2. Pure helpers + wrapSubagentTool RECALL-FIRST & 30-call NO-DELIVERABLE tracking
-    assert.equal(REVERSER_NO_DELIVERABLE_REMIND_INTERVAL, 30);
+    assert.equal(SUBAGENT_NO_DELIVERABLE_REMIND_INTERVAL, 30);
     assert.equal(detectKnownEngineHintInText('unknown  .pck  Scene.pck\nhint  siglus (SiglusEngine)  confidence=high'), true);
     assert.equal(detectKnownEngineHintInText('unknown  .bin  blob.bin'), false);
     assert.equal(shouldEmitNoDeliverableNotice(29, 0), false);
@@ -9629,7 +9629,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
           return new Response('Not Found', { status: 404 });
         };
 
-        const tools = createReverserTools(() => ws, { fetchImpl: mockFetch });
+        const tools = createReverseEngineeringTools(() => ws, { fetchImpl: mockFetch });
         const lookupTool = tools.find((t) => t.name === 'vn_re_lookup')!;
         const inspectTool = tools.find((t) => t.name === 'vn_re_inspect')!;
         const getText = (res: any): string =>
@@ -9837,7 +9837,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
         fs.writeFileSync(pe32Path, buildMinimalPe(false));
         fs.writeFileSync(pe64Path, buildMinimalPe(true));
 
-        const skillDir = resolveBuiltinReverserSkillDir();
+        const skillDir = resolveBuiltinReverseEngineeringSkillDir();
         assert.ok(skillDir, 'Expected builtin vn-reverser skillDir');
         const scriptsDir = path.join(skillDir, 'scripts');
 
@@ -12853,10 +12853,10 @@ describe('18. Smoke Benign Exit, Font Inspection/Patching/Writeback & Roster/Sta
       assert.equal(fontManifest.entries[0].install_rel, baseFontRel);
       assert.equal(fontManifest.entries[0].base_family, 'SubsetDemo');
       assert.equal(fontManifest.entries[0].still_missing_count, 0);
-      assert.equal(isReverserDeliverableProgressArtifact('.papercup/data/vn/fonts/manifest.json'), true);
+      assert.equal(isSubagentDeliverableArtifact('.papercup/data/vn/fonts/manifest.json'), true);
       assert.equal(requiresResearchGuardrails('font-worker', ['vn_patch_font']), true);
       assert.equal(createVnTools(() => ws).some((t) => t.name === 'vn_patch_font'), false);
-      assert.equal(createReverserTools(() => ws).some((t) => t.name === 'vn_patch_font'), true);
+      assert.equal(createReverseEngineeringTools(() => ws).some((t) => t.name === 'vn_patch_font'), true);
       assert.equal('reverser' in BUILTIN_SUBAGENTS, false);
       assert.equal(DYNAMIC_SUBAGENT_ALLOWED_TOOLS.has('vn_patch_font'), true);
 
@@ -16923,7 +16923,7 @@ describe('23. v2 Toolbox & SSRF-Safe Web Fetch (toolbox.ts, web-and-toolbox-tool
           fetchImpl: mockFetch,
           onKnowledgeLookup,
         });
-        const revTools = createReverserTools(() => ws, {
+        const revTools = createReverseEngineeringTools(() => ws, {
           fetchImpl: mockFetch,
           onKnowledgeLookup,
         });
@@ -18411,7 +18411,7 @@ describe('26. Smoke hardening, visionModel fallback, manifest format contract, f
 
   it('26.5 re_trace.py is_os_noise_path & record_io_event filter OS noise while keeping workspace files', async () => {
     await withTempWorkspace(async ({ ws }) => {
-      const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+      const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'skills', 'vn-reverse-engineering', 'scripts', 're_trace.py');
       const pyTest = [
         'import importlib.util, json, os, sys, types',
         'script_path, ws_dir = sys.argv[1], sys.argv[2]',
@@ -19325,7 +19325,7 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
   it('27.4 re_trace.py probe/OS noise path filters and extract-distill-trace.mjs failed smoke screenshot capture', async () => {
     await withTempWorkspace(async ({ root, ws }) => {
       // 1) re_trace.py is_relative_or_sandbox_probe_path & is_os_noise_path & record_io_event via Python subprocess
-      const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+      const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'skills', 'vn-reverse-engineering', 'scripts', 're_trace.py');
       const pyTest = [
         'import importlib.util, json, os, sys, types',
         'script_path, ws_dir = sys.argv[1], sys.argv[2]',
@@ -21582,7 +21582,7 @@ describe('28. XP3/archive inner_profile, additive overlay alignment, unconfirmed
       const xp3Path = path.join(ws, 'data.xp3');
       fs.writeFileSync(xp3Path, xp3Buf);
 
-      const skillDir = resolveBuiltinReverserSkillDir();
+      const skillDir = resolveBuiltinReverseEngineeringSkillDir();
       const reInspectPath = path.join(skillDir, 'scripts', 're_inspect.py');
 
       for (const [label, filePath, expectedContainer, expectedSkipped] of [
@@ -21621,7 +21621,7 @@ describe('28. XP3/archive inner_profile, additive overlay alignment, unconfirmed
         );
       }
 
-      const tools = createReverserTools(() => ws);
+      const tools = createReverseEngineeringTools(() => ws);
       const inspectTool = tools.find((t) => t.name === 'vn_re_inspect')!;
       const getText = (res: any): string =>
         Array.isArray(res?.content)
@@ -23683,7 +23683,7 @@ describe('30. OSS Toolbox, GARbro Priority, VNTextPatch Insert, Structured Class
 
 describe('31. vn_re_trace va_snapshot & re_trace pure helpers', () => {
   it('31.1 re_trace.py pure helpers: parse_va_spec, resolve_va_spec, eval_mem_expr, decode_mem_preview', () => {
-    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'skills', 'vn-reverse-engineering', 'scripts', 're_trace.py');
     const pyTest = [
       'import importlib.util, sys',
       'spec = importlib.util.spec_from_file_location("re_trace", sys.argv[1])',
@@ -23844,9 +23844,9 @@ describe('31. vn_re_trace va_snapshot & re_trace pure helpers', () => {
 
   it('31.3 vn_re_trace rejects va_snapshot when vas is missing/empty/>16/invalid or memExprs is invalid/unsafe', async () => {
     await withTempWorkspace(async ({ ws }) => {
-      const tools = createReverserTools(() => ws);
+      const tools = createReverseEngineeringTools(() => ws);
       const traceTool = tools.find((t) => t.name === 'vn_re_trace')!;
-      assert.ok(traceTool, 'Expected createReverserTools to expose vn_re_trace');
+      assert.ok(traceTool, 'Expected createReverseEngineeringTools to expose vn_re_trace');
 
       const missingVas = (await traceTool.execute(
         '31-3-missing-vas',
@@ -24336,7 +24336,7 @@ describe('32. Overlay smoke fuse, vn_re_trace overlayPath/unlock & probe un-trun
   });
 
   it('32.3 re_trace.py pure helpers: normalize_win_path, resolve_against_cwd, build_overlay_watch_map, record_loose_probe_bucket', () => {
-    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'skills', 'vn-reverse-engineering', 'scripts', 're_trace.py');
     const pyTest = [
       'import argparse, importlib.util, sys',
       'spec = importlib.util.spec_from_file_location("re_trace", sys.argv[1])',
@@ -24627,7 +24627,7 @@ describe('33. Artemis AST inline tag merging & re_inspect STL noise hints', () =
   });
 
   it('33.2 re_inspect.py detect_stl_noise_hint identifies MSVC x64/x86 SSO and _Tree _Isnil patterns without false positives', () => {
-    const scriptsDir = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts');
+    const scriptsDir = path.resolve(TEST_DIR, '..', 'src', 'skills', 'vn-reverse-engineering', 'scripts');
     const pyTest = [
       'import sys',
       'sys.path.insert(0, sys.argv[1])',
@@ -28822,7 +28822,7 @@ describe('40. Branch A (loose-override trace), Branch B (UI-localize erasure/pla
     );
 
     // 2) Python unit test importing re_trace.py: PROBE_APIS / TARGET_APIS & CreateFileW/A:miss recording vs OS noise filtering
-    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'subagents', 'vn-reverser', 'scripts', 're_trace.py');
+    const reTraceScript = path.resolve(TEST_DIR, '..', 'src', 'skills', 'vn-reverse-engineering', 'scripts', 're_trace.py');
     const pyTest = [
       'import argparse, importlib.util, sys, types',
       'spec = importlib.util.spec_from_file_location("re_trace", sys.argv[1])',
@@ -36350,9 +36350,9 @@ describe('49. P1 Composable `extends` Adapters, Subset CJK Font Fallback Chain (
       );
 
       // 1) Invoke real vn_patch_font tool with mode="subset", familyName="PaperCupZh", omitting baseFont & installRel
-      const reverserTools = createReverserTools(() => ws);
+      const reverserTools = createReverseEngineeringTools(() => ws);
       const patchFontTool = reverserTools.find((t) => t.name === 'vn_patch_font')!;
-      assert.ok(patchFontTool, 'createReverserTools must expose vn_patch_font');
+      assert.ok(patchFontTool, 'createReverseEngineeringTools must expose vn_patch_font');
 
       const toolRes = (await patchFontTool.execute('tc-subset-font', {
         mode: 'subset',
@@ -46504,7 +46504,7 @@ describe('59. Cross-game audit hardening: Smoke/Vision UI stop-loss, CatSystem2 
     });
 
     // Part B (#8): re_trace.py WOW64 0x4000001F, on_load_dll bitness filter & multithreaded ret_addr refcounting
-    const reTraceScript = path.join(resolveBuiltinReverserSkillDir(), 'scripts', 're_trace.py');
+    const reTraceScript = path.join(resolveBuiltinReverseEngineeringSkillDir(), 'scripts', 're_trace.py');
     const verifyReTracePy = [
       'import importlib.util, inspect, sys, types',
       'sys.dont_write_bytecode = True',

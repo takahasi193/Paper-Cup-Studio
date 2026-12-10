@@ -11,13 +11,9 @@ import {
   loadSkills,
 } from '@earendil-works/pi-coding-agent';
 import { createVnTools } from './vn-tools.js';
-import { createReverserTools } from './reverser-tools.js';
+import { createReverseEngineeringTools } from './reverse-engineering-tools.js';
 import { createWebAndToolboxToolDefinitions } from './web-and-toolbox-tools.js';
-import {
-  resolveBuiltinOssToolboxSkillDir,
-  resolveBuiltinReverserSkillDir,
-  resolveBuiltinUiLocalizeSkillDir,
-} from '../subagents/roles.js';
+import { listBuiltinSkillDirs } from '../skills/index.js';
 import {
   SubagentManager,
   type SubagentQueueRestoredEvent,
@@ -28,12 +24,12 @@ import {
 import {
   applyCompactionSettingsForModel,
   createPaperCupCompactionExtension,
-} from './compaction.js';
+} from '../runtime/compaction.js';
 import {
   applyPaperCupQueueModes,
   type RestoredDraftPayload,
-} from './message-queue.js';
-import { modelSupportsImageInput } from './image-attachments.js';
+} from '../runtime/message-queue.js';
+import { modelSupportsImageInput } from '../runtime/image-attachments.js';
 import type { LiveSmokeDriverFactory } from '../vn/smoke-live.js';
 import { resolveExtraAdapterDirs, resolveRepoAdaptersDir } from '../vn/adapter.js';
 import { collectDeduplicatedSkillDirs } from '../vn/skill-registry.js';
@@ -697,11 +693,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
   private collectSkillPaths(): string[] {
     const globalConfigDir = this.resolveGlobalConfigDir();
     const skillDirs = collectDeduplicatedSkillDirs(this.activeWorkspace, { homeDir: globalConfigDir });
-    const builtinSkillDirs = [
-      resolveBuiltinReverserSkillDir(),
-      resolveBuiltinOssToolboxSkillDir(),
-      resolveBuiltinUiLocalizeSkillDir(),
-    ];
+    const builtinSkillDirs = listBuiltinSkillDirs();
     for (const builtinSkillDir of builtinSkillDirs) {
       if (builtinSkillDir) {
         const canonicalBuiltin = realpathSafe(builtinSkillDir);
@@ -1480,7 +1472,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
           () => this.sessionEpoch
         );
 
-      const reverserTools = createReverserTools(() => this.activeWorkspace, {
+      const reverseEngineeringTools = createReverseEngineeringTools(() => this.activeWorkspace, {
         getKnownSecrets: () => this.getAllKnownSecrets(),
         onKnowledgeLookup: markKnowledgeLookup,
       });
@@ -1493,7 +1485,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
         () => this.activeWorkspace,
         emitSubagentActivity,
         () => this.currentSession?.model,
-        () => [...vnTools, ...reverserTools, ...webAndToolboxTools],
+        () => [...vnTools, ...reverseEngineeringTools, ...webAndToolboxTools],
         () => this.currentSession?.modelRuntime,
         {
           turnAbortSignalProvider: () => this.turnOrchestrator.activeTurnAbortController?.signal,
@@ -1604,7 +1596,7 @@ export class WorkspaceAgentRuntime extends EventEmitter {
       );
       const guardedCustomTools = wrapCustomToolsWithOutputSpillover(
         this.activeWorkspace,
-        [...vnTools, ...reverserTools, ...webAndToolboxTools, ...subagentTools],
+        [...vnTools, ...reverseEngineeringTools, ...webAndToolboxTools, ...subagentTools],
         { getKnownSecrets: () => this.getAllKnownSecrets() }
       );
       const customTools = [

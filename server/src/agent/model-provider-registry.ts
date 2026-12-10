@@ -21,7 +21,7 @@ import {
   type PersistedApiAuthState,
 } from './auth-store.js';
 import { AppError, type SessionMode } from './global-config-store.js';
-import { inferCustomModelInputModalities, modelSupportsImageInput } from './image-attachments.js';
+import { inferCustomModelInputModalities, modelSupportsImageInput } from '../runtime/image-attachments.js';
 import {
   DEFAULT_MAGPIE_BASE_URL,
   MAGPIE_KEYLESS_RUNTIME_TOKEN,
@@ -37,7 +37,7 @@ import {
 import {
   clearReasoningOffFallbackCache,
   wrapModelRuntimeWithReasoningOffFallback,
-} from './reasoning-effort-fallback.js';
+} from '../runtime/reasoning-effort-fallback.js';
 
 export function createKeylessFetchWrapper(baseFetch?: typeof fetch): typeof fetch {
   const targetFetch = baseFetch ?? globalThis.fetch;

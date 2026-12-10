@@ -26,7 +26,7 @@ import {
   runOverflowCompactionRecovery,
   type CompactionReason,
   type CompactionSummaryInfo,
-} from './compaction.js';
+} from '../runtime/compaction.js';
 import {
   applyPaperCupQueueModes,
   type PendingQueueState,
@@ -35,7 +35,7 @@ import {
   type QueueMutationResult,
   type RestoredDraftPayload,
   SessionQueueController,
-} from './message-queue.js';
+} from '../runtime/message-queue.js';
 import {
   type ChatImageAttachment,
   DEFAULT_IMAGE_ONLY_PROMPT,
@@ -43,7 +43,7 @@ import {
   modelSupportsImageInput,
   toPiImageContents,
   validateAndNormalizeImageAttachments,
-} from './image-attachments.js';
+} from '../runtime/image-attachments.js';
 import { detectModelFamily, estimateTextTokens } from '../vn/tokens.js';
 import {
   WORKSPACE_PERSONA_REL,

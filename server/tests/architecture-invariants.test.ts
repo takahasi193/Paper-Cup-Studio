@@ -172,6 +172,7 @@ const IMPORT_CLAUSE_BAIL_KEYWORDS = new Set([
 ]);
 
 const LAYER_FORBIDDEN_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
+  skills: new Set(['agent', 'api', 'runtime', 'security', 'subagents', 'vn']),
   security: new Set(['vn', 'agent', 'subagents', 'api']),
   subagents: new Set(['agent', 'api']),
   runtime: new Set(['agent', 'subagents', 'api']),
@@ -180,6 +181,7 @@ const LAYER_FORBIDDEN_IMPORTS: Readonly<Record<string, ReadonlySet<string>>> = {
 
 const REQUIRED_MODULAR_TS_MODULES: readonly string[] = [
   // Phase 1: L0 foundations, security split, runtime primitives, API helpers
+  'skills/index.ts',
   'vn/fs-safe.ts',
   'vn/encoding.ts',
   'vn/types.ts',
@@ -3931,7 +3933,7 @@ describe('Archive font audit, hardened smoke gates, verify hints, vision prompts
   it('ui_localize.py classifies tightly-cropped stroked buttons as multistate_transparent with zero hover corner residue and harmonizes sibling button target heights', () => {
     const uiLocalizePy = path.join(
       SERVER_SRC_ROOT,
-      'subagents',
+      'skills',
       'vn-ui-localize',
       'scripts',
       'ui_localize.py'

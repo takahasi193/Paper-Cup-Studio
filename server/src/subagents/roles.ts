@@ -1,6 +1,3 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import type { ThinkingLevel } from '@earendil-works/pi-agent-core';
 
 export interface SubagentProfile {
@@ -12,21 +9,6 @@ export interface SubagentProfile {
   model?: string;
   defaultThinkingLevel?: ThinkingLevel;
 }
-
-function resolveBuiltinSkillDir(subdir: string): string | undefined {
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.join(here, subdir),
-    path.resolve(here, `../../src/subagents/${subdir}`),
-    path.resolve(process.cwd(), `src/subagents/${subdir}`),
-    path.resolve(process.cwd(), `server/src/subagents/${subdir}`),
-  ];
-  return candidates.find((dir) => fs.existsSync(path.join(dir, 'SKILL.md')));
-}
-
-export const resolveBuiltinReverserSkillDir = (): string | undefined => resolveBuiltinSkillDir('vn-reverser');
-export const resolveBuiltinOssToolboxSkillDir = (): string | undefined => resolveBuiltinSkillDir('vn-oss-toolbox');
-export const resolveBuiltinUiLocalizeSkillDir = (): string | undefined => resolveBuiltinSkillDir('vn-ui-localize');
 
 export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
   translator: {

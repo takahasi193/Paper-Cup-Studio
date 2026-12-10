@@ -10,13 +10,13 @@ import { resolvePapercupConfigDir } from '../config.js';
 import { atomicWriteFile, readJsonSafe, sha256Hex } from '../vn/fs-safe.js';
 import { realpathSafe } from '../vn/profile.js';
 import { redactUnknownValue } from '../security/secrets.js';
-import { extractCompactionSummaryInfo, type CompactionReason } from './compaction.js';
+import { extractCompactionSummaryInfo, type CompactionReason } from '../runtime/compaction.js';
 import {
   extractImagesFromContent,
   summarizeUserMessagePreview,
   type ChatImageAttachment,
-} from './image-attachments.js';
-import type { QueuedMessageMode } from './message-queue.js';
+} from '../runtime/image-attachments.js';
+import type { QueuedMessageMode } from '../runtime/message-queue.js';
 import { AppError, type SessionMode } from './global-config-store.js';
 
 export const DELIVERY_MODE_CUSTOM_TYPE = 'papercup_user_delivery_mode';
