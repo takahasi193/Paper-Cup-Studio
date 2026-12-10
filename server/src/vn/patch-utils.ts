@@ -6,6 +6,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import {
+  CONTAINER_PATCH_PS1_NAME,
+  buildContainerPatchPowerShellScript,
+  type ContainerPatchSpec,
+} from './container-patch.js';
 import { scanWorkspace } from './archives.js';
 import { loadPatchedFontManifest, resolvePatchedFontFile } from './fonts.js';
 import { ExportCopyError, isBackupOrNonOriginalArchiveRel } from './fs-ops.js';
@@ -106,10 +111,12 @@ export interface PatchManifest {
   tracks_applied: Record<string, number>;
   changed_files: string[];
   artifacts: PatchArtifactEntry[];
+  container_patches?: ContainerPatchSpec[];
   sources: Record<string, { path: string; sha256: string; bytes: number; segments: number }>;
   install_scripts: {
     windows_install: string;
     windows_uninstall: string;
+    container_patcher?: string;
   };
   scope?: 'full' | 'partial';
   translated_count?: number;
@@ -664,15 +671,30 @@ function buildBatchHeader(promptText: string, startEcho: string): string[] {
   ];
 }
 
-export function buildInstallBatchScripts(artifacts: PatchArtifactEntry[]): {
+export function buildInstallBatchScripts(
+  artifacts: PatchArtifactEntry[],
+  options: { containerPatches?: readonly ContainerPatchSpec[] } = {}
+): {
   installBat: string;
   uninstallBat: string;
+  containerPatchPs1?: string;
 } {
   const normalizedArtifacts = artifacts.map((art) => ({
     ...art,
     patch_rel: assertSafeBatchRelPath(art.patch_rel, 'patch_rel'),
     install_rel: assertSafeBatchRelPath(art.install_rel, 'install_rel'),
   }));
+  const containerPatches = options.containerPatches ?? [];
+  for (const cp of containerPatches) {
+    assertSafeBatchRelPath(cp.target_rel, 'container_patches.target_rel');
+    if (cp.patcher_rel) assertSafeBatchRelPath(cp.patcher_rel, 'container_patches.patcher_rel');
+    for (const ent of cp.entries) {
+      assertSafeBatchRelPath(ent.patch_rel, 'container_patches.entries.patch_rel');
+      assertSafeBatchRelPath(ent.entry_path, 'container_patches.entries.entry_path');
+    }
+  }
+  const hasArtifacts = normalizedArtifacts.length > 0;
+  const hasContainers = containerPatches.length > 0;
   const allAscii = normalizedArtifacts.every(
     (a) => isSafeCmdAsciiPath(a.patch_rel) && isSafeCmdAsciiPath(a.install_rel)
   );
@@ -738,7 +760,17 @@ export function buildInstallBatchScripts(artifacts: PatchArtifactEntry[]): {
     );
   };
 
-  if (allAscii) {
+  if (hasContainers) {
+    const psRestoreContainerCmd =
+      `$ErrorActionPreference='Stop'; & ([System.IO.Path]::Combine($env:PATCH_DIR,'${CONTAINER_PATCH_PS1_NAME}')) -Action restore -PatchDir $env:PATCH_DIR -GameDir $env:GAME_DIR`;
+    pushPsStep(
+      uninstallLines,
+      psRestoreContainerCmd,
+      'Error: Container patch restoration failed.'
+    );
+  }
+
+  if (hasArtifacts && allAscii) {
     pushPsStep(
       installLines,
       psVerifyPhase,
@@ -790,7 +822,7 @@ export function buildInstallBatchScripts(artifacts: PatchArtifactEntry[]): {
       for (const sub of sortedSubdirs) uninstallLines.push(`if exist "%BACKUP_DIR%\\${sub}" rd "%BACKUP_DIR%\\${sub}" 2>nul`);
       uninstallLines.push('if exist "%BACKUP_DIR%" rd "%BACKUP_DIR%" 2>nul');
     }
-  } else {
+  } else if (hasArtifacts) {
     const psInstallCmd =
       psVerifyPhase +
       ";" +
@@ -834,11 +866,23 @@ export function buildInstallBatchScripts(artifacts: PatchArtifactEntry[]): {
     pushPsStep(uninstallLines, psUninstallCmd, 'Error: Patch uninstallation failed.');
   }
 
+  if (hasContainers) {
+    installLines.push('echo Applying in-place container delta patches into "%GAME_DIR%"...');
+    const psApplyContainerCmd =
+      `$ErrorActionPreference='Stop'; & ([System.IO.Path]::Combine($env:PATCH_DIR,'${CONTAINER_PATCH_PS1_NAME}')) -Action apply -PatchDir $env:PATCH_DIR -GameDir $env:GAME_DIR`;
+    pushPsStep(
+      installLines,
+      psApplyContainerCmd,
+      'Error: Container delta patch verification or installation failed.'
+    );
+  }
+
   installLines.push('echo Patch installation completed.', 'if "%INTERACTIVE%"=="1" pause', 'exit /b 0');
   uninstallLines.push('echo Patch uninstallation completed.', 'if "%INTERACTIVE%"=="1" pause', 'exit /b 0');
 
   return {
     installBat: installLines.join('\r\n') + '\r\n',
     uninstallBat: uninstallLines.join('\r\n') + '\r\n',
+    ...(hasContainers ? { containerPatchPs1: buildContainerPatchPowerShellScript() } : {}),
   };
 }

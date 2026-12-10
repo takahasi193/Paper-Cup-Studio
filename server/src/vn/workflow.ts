@@ -38,6 +38,10 @@ import {
   type UnknownFile,
 } from './archives.js';
 import {
+  ContainerPatchError,
+  normalizeAndValidateContainerPatches,
+} from './container-patch.js';
+import {
   TRACKS,
   TRACK_LABELS,
   applyPartial,
@@ -2051,34 +2055,48 @@ export function validateAcceptance(
         if (pm) {
           if (pm.schema !== 1 || pm.format !== 'papercup-delta-patch') {
             add('accept.patch.invalid', 'error', '补丁清单格式或 schema 版本无效（期望 schema=1, format=papercup-delta-patch）。');
-          } else if (!Array.isArray(pm.artifacts) || pm.artifacts.length === 0) {
-            add('accept.patch.empty', 'error', '补丁清单不包含任何有效产物（artifacts 为空）。');
+          } else if (!Array.isArray(pm.artifacts)) {
+            add('accept.patch.invalid', 'error', '补丁清单缺少合法的 artifacts 数组。');
           } else {
-            const codeMap: Record<PatchArtifactIssueCode, string> = {
-              invalid: 'accept.patch.artifact_invalid',
-              outside: 'accept.patch.artifact_outside',
-              missing: 'accept.patch.artifact_missing',
-              digest: 'accept.patch.artifact_digest',
-            };
-            verifyPatchManifestArtifacts(path.dirname(arch), pm.artifacts, (code, _rel, detail) => {
-              add(codeMap[code], 'error', detail);
-            });
-            patchSummary = {
-              manifest: archiveRel,
-              strategy: String(pm.strategy || ''),
-              engine: String(pm.engine || ''),
-              ...(pm.scope === 'partial' || pm.scope === 'full' ? { scope: pm.scope } : {}),
-              ...(typeof pm.translated_count === 'number' && Number.isFinite(pm.translated_count)
-                ? { translated_count: pm.translated_count }
-                : {}),
-              ...(typeof pm.total_count === 'number' && Number.isFinite(pm.total_count)
-                ? { total_count: pm.total_count }
-                : {}),
-              encoding: pm.encoding && typeof pm.encoding === 'object' ? pm.encoding : undefined,
-              hook: pm.hook && typeof pm.hook === 'object' ? pm.hook : undefined,
-              artifacts_count: pm.artifacts.length,
-              changed_files_count: Array.isArray(pm.changed_files) ? pm.changed_files.length : 0,
-            };
+            let validContainerPatches: ReturnType<typeof normalizeAndValidateContainerPatches> = [];
+            if (pm.container_patches !== undefined) {
+              try {
+                validContainerPatches = normalizeAndValidateContainerPatches(path.dirname(arch), pm.container_patches);
+              } catch (err) {
+                const detail = err instanceof ContainerPatchError ? err.message : (err as Error).message;
+                add('accept.patch.container_invalid', 'error', `容器补丁清单校验失败：${detail}`);
+              }
+            }
+            if (pm.artifacts.length === 0 && validContainerPatches.length === 0) {
+              add('accept.patch.empty', 'error', '补丁清单不包含任何有效产物（artifacts 与 container_patches 均为空）。');
+            } else {
+              const codeMap: Record<PatchArtifactIssueCode, string> = {
+                invalid: 'accept.patch.artifact_invalid',
+                outside: 'accept.patch.artifact_outside',
+                missing: 'accept.patch.artifact_missing',
+                digest: 'accept.patch.artifact_digest',
+              };
+              verifyPatchManifestArtifacts(path.dirname(arch), pm.artifacts, (code, _rel, detail) => {
+                add(codeMap[code], 'error', detail);
+              });
+              patchSummary = {
+                manifest: archiveRel,
+                strategy: String(pm.strategy || ''),
+                engine: String(pm.engine || ''),
+                ...(pm.scope === 'partial' || pm.scope === 'full' ? { scope: pm.scope } : {}),
+                ...(typeof pm.translated_count === 'number' && Number.isFinite(pm.translated_count)
+                  ? { translated_count: pm.translated_count }
+                  : {}),
+                ...(typeof pm.total_count === 'number' && Number.isFinite(pm.total_count)
+                  ? { total_count: pm.total_count }
+                  : {}),
+                encoding: pm.encoding && typeof pm.encoding === 'object' ? pm.encoding : undefined,
+                hook: pm.hook && typeof pm.hook === 'object' ? pm.hook : undefined,
+                artifacts_count: pm.artifacts.length + validContainerPatches.length,
+                ...(validContainerPatches.length > 0 ? { container_patches_count: validContainerPatches.length } : {}),
+                changed_files_count: Array.isArray(pm.changed_files) ? pm.changed_files.length : 0,
+              };
+            }
           }
         }
       } else if (isPartialScope) {

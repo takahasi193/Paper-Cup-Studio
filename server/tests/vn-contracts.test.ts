@@ -315,6 +315,24 @@ import {
   type PatchArtifactEntry,
 } from '../src/vn/patch.js';
 import {
+  ASAR_DEFAULT_INTEGRITY_BLOCK_SIZE,
+  CONTAINER_BACKUP_SUBDIR,
+  CONTAINER_PATCH_PS1_NAME,
+  ContainerPatchError,
+  applyAsarContainerPatch,
+  applyContainerPatchesToDir,
+  buildContainerPatchPowerShellScript,
+  computeAsarIntegrityForFile,
+  deriveContainerPatchId,
+  encodeAsarHeader,
+  listContainerBackupFiles,
+  normalizeAndValidateContainerPatches,
+  parseAsarHeader,
+  restoreAsarContainerPatch,
+  type AsarNode,
+  type ContainerPatchSpec,
+} from '../src/vn/container-patch.js';
+import {
   PAPERCUP_ADAPTERS_REL,
   WORKSPACE_ADAPTER_VERIFY_REL,
   WORKSPACE_COMPACTIONS_REL,
@@ -3238,9 +3256,9 @@ describe('5. QA, token estimation, profile/packet slicing & smoke engine rules',
       });
       assert.equal(res.status, 'checked');
       assert.ok(
-        /IGNORE OS non-client chrome/i.test(capturedPromptText) &&
-          /title bar/i.test(capturedPromptText) &&
-          /borders/i.test(capturedPromptText),
+        capturedPromptText.includes('忽略操作系统非客户区边框装饰') &&
+          capturedPromptText.includes('窗口标题栏') &&
+          capturedPromptText.includes('窗口边框'),
         `Expected smoke-vision prompt to explicitly ignore OS title bar & borders, got:\n${capturedPromptText}`
       );
     });
@@ -8541,7 +8559,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
       );
       assert.notEqual(resSkill.isError, true, `Expected fallback read of SKILL.md to succeed: ${extractText(resSkill)}`);
       assert.ok(extractText(resSkill).includes('vn-reverse-engineering'));
-      assert.ok(extractText(resSkill).includes('Fast 4-Stage Funnel'));
+      assert.ok(extractText(resSkill).includes('快速四阶段漏斗'));
 
       const resRef: any = await readTool.execute(
         'read-skill-2',
@@ -8551,7 +8569,7 @@ describe('15. Reverser Fast-Path Tools, Skill Read Fallback, Layer-Scoped Compac
         {} as any
       );
       assert.notEqual(resRef.isError, true, `Expected fallback read of reference doc to succeed: ${extractText(resRef)}`);
-      assert.ok(extractText(resRef).includes('Layer-Scoped Invalidation'));
+      assert.ok(extractText(resRef).includes('按数据层失效'));
 
       const resEnvTraversal: any = await readTool.execute(
         'read-env-1',
@@ -10616,7 +10634,9 @@ describe('16. Pre-Translate Custom-Skill Smoke Gate, Reasoning=Off Fallback & Tr
         sampleTranslations: ['「中文」'],
         probeMode: 'post_translate',
       });
-      assert.ok(capturedPrompts[0].includes('pre-translation smoke probe'));
+      assert.ok(
+        capturedPrompts[0].includes('翻译前冒烟探针') && capturedPrompts[0].includes('pre_translate')
+      );
       assert.equal(capturedPrompts[0].includes('untranslated_dialogue'), false);
       assert.ok(capturedPrompts[1].includes('untranslated_dialogue'));
     });
@@ -20441,9 +20461,9 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
       assert.equal(inspectRes.status, 'checked');
       assert.ok(
         inspectPrompt.includes('untranslated_dialogue') &&
-          inspectPrompt.includes('in-game dialogue boxes') &&
-          inspectPrompt.includes('splash logos') &&
-          inspectPrompt.includes('copyright/disclaimer/age-rating/trial'),
+          inspectPrompt.includes('局内对白框') &&
+          inspectPrompt.includes('启动 Logo') &&
+          inspectPrompt.includes('版权/免责/年龄分级/体验版'),
         `Expected inspectFrames prompt to restrict untranslated_dialogue and exempt splash/disclaimer/age-rating/trial screens:\n${inspectPrompt}`
       );
     });
@@ -20812,10 +20832,10 @@ describe('27. WGC smoke capture, capture.env_black_screen repair-budget guard, u
         smokeMode: 'direct_scene',
       });
       assert.equal(capturedPrompts.length, 2);
-      assert.ok(capturedPrompts[0].includes('BOOT MODE CHECK'));
+      assert.ok(capturedPrompts[0].includes('启动模式检查（boot）'));
       assert.equal(capturedPrompts[0].includes('"untranslated_dialogue"'), false);
       assert.ok(capturedPrompts[0].includes('「」「」『』【】[]（）'));
-      assert.ok(capturedPrompts[1].includes('DIRECT SCENE MODE CHECK'));
+      assert.ok(capturedPrompts[1].includes('直达正片模式检查（direct_scene）'));
       assert.ok(capturedPrompts[1].includes('「」「」『』【】[]（）'));
     });
 
@@ -25000,7 +25020,7 @@ describe('34. Oracle 1 corpus structure gate, pre-roster Oracle 1 gate & direct_
       assert.equal(imageParts.length, 6);
       const headerText = capturedContent.find((part) => part.type === 'text')?.text ?? '';
       assert.ok(
-        headerText.includes('Sampling note: showing 6 evenly sampled frames out of 10 captured frames'),
+        headerText.includes('抽样说明：共捕获 10 帧，当前均匀抽样展示 6 帧'),
         `Missing sampling note in vision prompt:\n${headerText}`
       );
     });
@@ -26492,7 +26512,7 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
     assert.ok(
       roleCheckerPrompt.includes('"(empty)"') &&
         roleCheckerPrompt.includes('addressMap') &&
-        /NEVER invent or claim an addressMap lock/i.test(roleCheckerPrompt),
+        roleCheckerPrompt.includes('严禁编造或宣称存在 addressMap 锁定'),
       'role-checker systemPrompt must forbid inventing/claiming addressMap locks when <persona> is "(empty)" or lacks an addressMap'
     );
     assert.ok(
@@ -48905,6 +48925,1241 @@ describe('63. Engine Charset-Table Noise Filter & Dual-Track nextStepHint Contra
       } finally {
         await controller.stop();
       }
+    });
+  });
+});
+
+/* ========================= 64. Generic Container In-Place Delta Patching (container_patches[]) ========================= */
+
+describe('64. Generic Container In-Place Delta Patching (container_patches[]) Contracts', () => {
+  const makePatternBuffer = (sizeBytes: number, seed = 0x37): Buffer => {
+    const buf = Buffer.allocUnsafe(sizeBytes);
+    let state = seed >>> 0;
+    for (let i = 0; i < sizeBytes; i += 4) {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      const remaining = sizeBytes - i;
+      if (remaining >= 4) {
+        buf.writeUInt32LE(state, i);
+      } else {
+        for (let b = 0; b < remaining; b++) {
+          buf[i + b] = (state >>> (b * 8)) & 0xff;
+        }
+      }
+    }
+    return buf;
+  };
+
+  const computeAsarIntegrityForBuffer = (
+    buf: Buffer,
+    blockSize = ASAR_DEFAULT_INTEGRITY_BLOCK_SIZE
+  ): { algorithm: string; hash: string; blockSize: number; blocks: string[] } => {
+    const blocks: string[] = [];
+    if (buf.length === 0) {
+      blocks.push(crypto.createHash('sha256').update(buf).digest('hex'));
+    } else {
+      for (let off = 0; off < buf.length; off += blockSize) {
+        blocks.push(
+          crypto.createHash('sha256').update(buf.subarray(off, Math.min(buf.length, off + blockSize))).digest('hex')
+        );
+      }
+    }
+    return {
+      algorithm: 'SHA256',
+      hash: crypto.createHash('sha256').update(buf).digest('hex'),
+      blockSize,
+      blocks,
+    };
+  };
+
+  const buildSyntheticAsar = (
+    outPath: string,
+    spec: {
+      packed: Array<{ entryPath: string; data: Buffer; withIntegrity?: boolean }>;
+      unpacked?: Array<{ entryPath: string; size: number }>;
+      links?: Array<{ entryPath: string; link: string }>;
+    }
+  ): { root: AsarNode; headerBytes: Buffer; totalBytes: number } => {
+    const root: AsarNode = { files: {} };
+    const ensureParent = (entryPath: string): { parent: Record<string, AsarNode>; leaf: string } => {
+      const parts = entryPath.split('/');
+      let cur: AsarNode = root;
+      for (let i = 0; i < parts.length - 1; i++) {
+        if (!cur.files) cur.files = {};
+        if (!cur.files[parts[i]]) cur.files[parts[i]] = { files: {} };
+        cur = cur.files[parts[i]];
+      }
+      if (!cur.files) cur.files = {};
+      return { parent: cur.files, leaf: parts[parts.length - 1] };
+    };
+
+    let offset = 0;
+    const chunks: Buffer[] = [];
+    for (const item of spec.packed) {
+      const { parent, leaf } = ensureParent(item.entryPath);
+      const node: AsarNode = {
+        size: item.data.length,
+        offset: String(offset),
+      };
+      if (item.withIntegrity) {
+        node.integrity = computeAsarIntegrityForBuffer(item.data);
+      }
+      parent[leaf] = node;
+      chunks.push(item.data);
+      offset += item.data.length;
+    }
+    for (const up of spec.unpacked ?? []) {
+      const { parent, leaf } = ensureParent(up.entryPath);
+      parent[leaf] = { size: up.size, unpacked: true };
+    }
+    for (const ln of spec.links ?? []) {
+      const { parent, leaf } = ensureParent(ln.entryPath);
+      parent[leaf] = { link: ln.link };
+    }
+
+    const headerBytes = encodeAsarHeader(root);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    const fd = fs.openSync(outPath, 'w');
+    try {
+      fs.writeSync(fd, headerBytes, 0, headerBytes.length);
+      for (const chunk of chunks) {
+        if (chunk.length > 0) fs.writeSync(fd, chunk, 0, chunk.length);
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+    return { root, headerBytes, totalBytes: headerBytes.length + offset };
+  };
+
+  const lookupAsarEntryNode = (root: AsarNode, entryPath: string): AsarNode | null => {
+    let cur: AsarNode = root;
+    for (const seg of entryPath.split('/')) {
+      if (!cur.files || !Object.prototype.hasOwnProperty.call(cur.files, seg)) return null;
+      cur = cur.files[seg];
+    }
+    return cur;
+  };
+
+  const readAsarPackedEntry = (asarPath: string, entryPath: string): { node: AsarNode; bytes: Buffer } => {
+    const parsed = parseAsarHeader(asarPath);
+    const node = lookupAsarEntryNode(parsed.root, entryPath);
+    assert.ok(node, `ASAR entry missing: ${entryPath}`);
+    assert.equal(typeof node.size, 'number', `ASAR entry missing numeric size: ${entryPath}`);
+    assert.equal(typeof node.offset, 'string', `ASAR entry missing string offset: ${entryPath}`);
+    const off = Number(node.offset);
+    const size = node.size as number;
+    assert.ok(parsed.dataOffset + off + size <= parsed.fileSize, `ASAR entry out of bounds: ${entryPath}`);
+    const out = Buffer.alloc(size);
+    if (size > 0) {
+      const fd = fs.openSync(asarPath, 'r');
+      try {
+        const n = fs.readSync(fd, out, 0, size, parsed.dataOffset + off);
+        assert.equal(n, size, `Short read for ASAR entry: ${entryPath}`);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    return { node, bytes: out };
+  };
+
+  const getDirectoryTotalBytes = (dirPath: string): number => {
+    if (!fs.existsSync(dirPath)) return 0;
+    let total = 0;
+    const walk = (cur: string) => {
+      for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (ent.isFile()) total += fs.statSync(full).size;
+      }
+    };
+    walk(dirPath);
+    return total;
+  };
+
+  const assertPureAsciiCrlfScript = (text: string, label: string): void => {
+    assert.ok(text.length > 0, `${label} must be non-empty`);
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      assert.ok(
+        code <= 0x7e && (code >= 0x20 || code === 0x09 || code === 0x0a || code === 0x0d),
+        `${label} contains non-ASCII or illegal control char 0x${code.toString(16)} at index ${i}`
+      );
+    }
+    assert.equal(text.includes('\r\n'), true, `${label} must use CRLF line endings`);
+    assert.equal(/(?<!\r)\n/.test(text), false, `${label} must not contain bare LF`);
+    assert.equal(/chcp\s+65001/i.test(text), false, `${label} must not call chcp 65001`);
+    assert.equal(/(?:^|[\s&|()])xcopy(?:\s|$)/im.test(text), false, `${label} must never call xcopy`);
+  };
+
+  it('64.1 Pure-TS ASAR codec, integrity recomputation, unpacked guard, idempotent re-install & byte-identical restore', async () => {
+    await withTempWorkspace(async ({ root }) => {
+      const gameDir = path.join(root, 'game64_1');
+      const patchDir1 = path.join(root, 'patch64_1_v1');
+      const patchDir2 = path.join(root, 'patch64_1_v2');
+      const backupRoot = path.join(gameDir, '.papercup_backup');
+      const asarPath = path.join(gameDir, 'resources', 'app.asar');
+      fs.mkdirSync(patchDir1, { recursive: true });
+      fs.mkdirSync(patchDir2, { recursive: true });
+
+      const mediaBuf = makePatternBuffer(2 * 1024 * 1024, 0x6401a);
+      const mediaSha = sha256Hex(mediaBuf);
+      const origSc01 = Buffer.from('*start\n[p]「おはようございます。」\n[p]「今日もよろしくお願いします。」\n', 'utf8');
+      const origSc02 = Buffer.from('*chap2\n[p]「放課後の教室で待ち合わせしよう。」\n', 'utf8');
+      const origSc01Sha = sha256Hex(origSc01);
+      const origSc02Sha = sha256Hex(origSc02);
+
+      const built = buildSyntheticAsar(asarPath, {
+        packed: [
+          { entryPath: 'media/bgm01.ogg', data: mediaBuf, withIntegrity: true },
+          { entryPath: 'data/scenario/01.ks', data: origSc01, withIntegrity: true },
+          { entryPath: 'data/scenario/02.ks', data: origSc02, withIntegrity: true },
+        ],
+        unpacked: [{ entryPath: 'native/addon.node', size: 4096 }],
+        links: [{ entryPath: 'links/latest.ks', link: 'data/scenario/01.ks' }],
+      });
+
+      const origAsarSha = hashFileSha256(asarPath);
+      const origAsarSize = fs.statSync(asarPath).size;
+      const origHeaderSha = sha256Hex(built.headerBytes);
+      assert.ok(origAsarSize > 2 * 1024 * 1024);
+
+      // 1) First install: variable-length Chinese replace on 01.ks + add extra_zh.ks
+      const zh01V1 = Buffer.from(
+        '*start\n[p]「早上好！今天阳光非常明媚，是一个适合开始全新冒险与探索的美好早晨呢。」\n' +
+          '[p]「请多多关照，接下来我们一起去社团活动室看看大家都在忙些什么吧。」\n',
+        'utf8'
+      );
+      const zhExtra = Buffer.from('*extra\n[p]「这是通过 container_patches 新增的简体中文附加剧情片段。」\n', 'utf8');
+      const p1Sc01 = path.join(patchDir1, 'payloads', '01.ks');
+      const p1Extra = path.join(patchDir1, 'payloads', 'extra_zh.ks');
+      fs.mkdirSync(path.dirname(p1Sc01), { recursive: true });
+      fs.writeFileSync(p1Sc01, zh01V1);
+      fs.writeFileSync(p1Extra, zhExtra);
+
+      const cpId = deriveContainerPatchId('resources/app.asar');
+      const specV1: ContainerPatchSpec = {
+        id: cpId,
+        target_rel: 'resources/app.asar',
+        format: 'asar',
+        entries: [
+          {
+            patch_rel: 'payloads/01.ks',
+            entry_path: 'data/scenario/01.ks',
+            action: 'replace',
+            sha256: sha256Hex(zh01V1),
+            bytes: zh01V1.length,
+          },
+          {
+            patch_rel: 'payloads/extra_zh.ks',
+            entry_path: 'data/scenario/extra_zh.ks',
+            action: 'add',
+            sha256: sha256Hex(zhExtra),
+            bytes: zhExtra.length,
+          },
+        ],
+      };
+
+      const res1 = applyAsarContainerPatch({
+        targetAsarPath: asarPath,
+        patchDir: patchDir1,
+        spec: specV1,
+        backupRoot,
+      });
+      assert.equal(res1.changedEntries, 2);
+      assert.equal(res1.outputSize, fs.statSync(asarPath).size);
+      assert.notEqual(hashFileSha256(asarPath), origAsarSha);
+
+      // Verify parsed header, recalculated offsets, integrity, untouched 2 MiB media, unpacked & link preserved
+      const parsedV1 = parseAsarHeader(asarPath);
+      const mediaAfter1 = readAsarPackedEntry(asarPath, 'media/bgm01.ogg');
+      assert.equal(sha256Hex(mediaAfter1.bytes), mediaSha, 'Untouched 2 MiB media blob must be 100% intact');
+      const sc01After1 = readAsarPackedEntry(asarPath, 'data/scenario/01.ks');
+      assert.ok(sc01After1.bytes.equals(zh01V1), 'Replaced 01.ks must equal Chinese v1 payload');
+      assert.deepEqual(
+        sc01After1.node.integrity,
+        computeAsarIntegrityForFile(p1Sc01),
+        '01.ks ASAR integrity hash & blocks must be recomputed accurately'
+      );
+      const sc02After1 = readAsarPackedEntry(asarPath, 'data/scenario/02.ks');
+      assert.ok(sc02After1.bytes.equals(origSc02), 'Untouched 02.ks must remain identical');
+      const extraAfter1 = readAsarPackedEntry(asarPath, 'data/scenario/extra_zh.ks');
+      assert.ok(extraAfter1.bytes.equals(zhExtra), 'Added extra_zh.ks must equal Chinese add payload');
+      assert.deepEqual(
+        extraAfter1.node.integrity,
+        computeAsarIntegrityForFile(p1Extra),
+        'Added entry must also receive accurate ASAR SHA-256 integrity metadata'
+      );
+
+      const unpackedNode1 = lookupAsarEntryNode(parsedV1.root, 'native/addon.node');
+      assert.deepEqual(unpackedNode1, { size: 4096, unpacked: true }, 'unpacked=true metadata must be preserved');
+      const linkNode1 = lookupAsarEntryNode(parsedV1.root, 'links/latest.ks');
+      assert.deepEqual(linkNode1, { link: 'data/scenario/01.ks' }, 'symlink metadata must be preserved');
+
+      // Verify entry-only backup layout & anti-bloat size (< 100 KB vs > 2 MiB ASAR)
+      const cpBackupDir = path.join(backupRoot, CONTAINER_BACKUP_SUBDIR, cpId);
+      assert.equal(fs.existsSync(path.join(cpBackupDir, 'orig_header.bin')), true);
+      assert.equal(fs.existsSync(path.join(cpBackupDir, 'meta.json')), true);
+      assert.equal(sha256Hex(fs.readFileSync(path.join(cpBackupDir, 'orig_header.bin'))), origHeaderSha);
+      const origBakSc01Path = path.join(cpBackupDir, 'orig_entries', 'data', 'scenario', '01.ks');
+      assert.equal(fs.existsSync(origBakSc01Path), true);
+      assert.equal(sha256Hex(fs.readFileSync(origBakSc01Path)), origSc01Sha);
+      assert.equal(
+        fs.existsSync(path.join(cpBackupDir, 'orig_entries', 'media', 'bgm01.ogg')),
+        false,
+        'Untouched 2 MiB media must NEVER be backed up'
+      );
+      assert.equal(
+        fs.existsSync(path.join(cpBackupDir, 'orig_entries', 'data', 'scenario', '02.ks')),
+        false,
+        'Untouched 02.ks must not be backed up during v1'
+      );
+      const backupBytesV1 = getDirectoryTotalBytes(cpBackupDir);
+      assert.ok(
+        backupBytesV1 > 0 && backupBytesV1 < 100 * 1024,
+        `Entry-only backup must stay tiny (< 100 KB), actual=${backupBytesV1} B`
+      );
+      const metaV1 = JSON.parse(fs.readFileSync(path.join(cpBackupDir, 'meta.json'), 'utf8')) as {
+        replaced_entries: string[];
+        added_entries: string[];
+      };
+      assert.deepEqual(metaV1.replaced_entries, ['data/scenario/01.ks']);
+      assert.deepEqual(metaV1.added_entries, ['data/scenario/extra_zh.ks']);
+
+      // 2) Idempotent upgrade / second install: updated Chinese 01.ks + newly replaced 02.ks
+      const zh01V2 = Buffer.from('*start\n[p]「早安（修订版二）：简短译文。」\n', 'utf8');
+      const zh02V2 = Buffer.from(
+        '*chap2\n[p]「放学后我们在夕阳映照的教室里见面吧，有很多重要的话想亲口告诉你。」\n',
+        'utf8'
+      );
+      const p2Sc01 = path.join(patchDir2, 'payloads', '01.ks');
+      const p2Sc02 = path.join(patchDir2, 'payloads', '02.ks');
+      fs.mkdirSync(path.dirname(p2Sc01), { recursive: true });
+      fs.writeFileSync(p2Sc01, zh01V2);
+      fs.writeFileSync(p2Sc02, zh02V2);
+
+      const specV2: ContainerPatchSpec = {
+        id: cpId,
+        target_rel: 'resources/app.asar',
+        format: 'asar',
+        entries: [
+          {
+            patch_rel: 'payloads/01.ks',
+            entry_path: 'data/scenario/01.ks',
+            action: 'replace',
+            sha256: sha256Hex(zh01V2),
+            bytes: zh01V2.length,
+          },
+          {
+            patch_rel: 'payloads/02.ks',
+            entry_path: 'data/scenario/02.ks',
+            action: 'replace',
+            sha256: sha256Hex(zh02V2),
+            bytes: zh02V2.length,
+          },
+        ],
+      };
+
+      applyAsarContainerPatch({
+        targetAsarPath: asarPath,
+        patchDir: patchDir2,
+        spec: specV2,
+        backupRoot,
+      });
+
+      assert.ok(readAsarPackedEntry(asarPath, 'data/scenario/01.ks').bytes.equals(zh01V2));
+      assert.ok(readAsarPackedEntry(asarPath, 'data/scenario/02.ks').bytes.equals(zh02V2));
+      assert.ok(readAsarPackedEntry(asarPath, 'data/scenario/extra_zh.ks').bytes.equals(zhExtra));
+      assert.equal(sha256Hex(readAsarPackedEntry(asarPath, 'media/bgm01.ogg').bytes), mediaSha);
+
+      // First-touch original backup of 01.ks & orig_header.bin must NEVER be overwritten; 02.ks newly backed up
+      assert.equal(
+        sha256Hex(fs.readFileSync(origBakSc01Path)),
+        origSc01Sha,
+        'Second install MUST preserve first-touch original 01.ks backup'
+      );
+      assert.equal(
+        sha256Hex(fs.readFileSync(path.join(cpBackupDir, 'orig_header.bin'))),
+        origHeaderSha,
+        'Second install MUST preserve original orig_header.bin'
+      );
+      const origBakSc02Path = path.join(cpBackupDir, 'orig_entries', 'data', 'scenario', '02.ks');
+      assert.equal(fs.existsSync(origBakSc02Path), true, 'Newly replaced 02.ks must be backed up on second install');
+      assert.equal(sha256Hex(fs.readFileSync(origBakSc02Path)), origSc02Sha);
+      const metaV2 = JSON.parse(fs.readFileSync(path.join(cpBackupDir, 'meta.json'), 'utf8')) as {
+        replaced_entries: string[];
+        added_entries: string[];
+      };
+      assert.deepEqual(metaV2.replaced_entries, ['data/scenario/01.ks', 'data/scenario/02.ks']);
+      assert.deepEqual(metaV2.added_entries, ['data/scenario/extra_zh.ks']);
+
+      // 3) Negative guards: attempting to patch unpacked=true entry or symlink entry throws ContainerPatchError
+      const badPayload = path.join(patchDir2, 'payloads', 'addon.node');
+      const badBuf = Buffer.from('FAKE_NATIVE_BINARY', 'utf8');
+      fs.writeFileSync(badPayload, badBuf);
+      const asarShaBeforeGuards = hashFileSha256(asarPath);
+
+      assert.throws(
+        () =>
+          applyAsarContainerPatch({
+            targetAsarPath: asarPath,
+            patchDir: patchDir2,
+            spec: {
+              id: cpId,
+              target_rel: 'resources/app.asar',
+              format: 'asar',
+              entries: [
+                {
+                  patch_rel: 'payloads/addon.node',
+                  entry_path: 'native/addon.node',
+                  action: 'replace',
+                  sha256: sha256Hex(badBuf),
+                  bytes: badBuf.length,
+                },
+              ],
+            },
+            backupRoot,
+          }),
+        (err: unknown) =>
+          err instanceof ContainerPatchError &&
+          err.message.includes('unpacked=true') &&
+          err.message.includes('artifacts[]'),
+        'Patching an unpacked=true ASAR entry must throw ContainerPatchError with actionable artifacts[] guidance'
+      );
+
+      assert.throws(
+        () =>
+          applyAsarContainerPatch({
+            targetAsarPath: asarPath,
+            patchDir: patchDir2,
+            spec: {
+              id: cpId,
+              target_rel: 'resources/app.asar',
+              format: 'asar',
+              entries: [
+                {
+                  patch_rel: 'payloads/addon.node',
+                  entry_path: 'links/latest.ks',
+                  action: 'replace',
+                  sha256: sha256Hex(badBuf),
+                  bytes: badBuf.length,
+                },
+              ],
+            },
+            backupRoot,
+          }),
+        (err: unknown) => err instanceof ContainerPatchError && err.message.includes('符号链接'),
+        'Patching a symlink ASAR entry must throw ContainerPatchError'
+      );
+      assert.equal(hashFileSha256(asarPath), asarShaBeforeGuards, 'Failed guards must leave ASAR untouched');
+
+      // 4) Restore must recover exact byte-for-byte original SHA-256 and remove backup directory
+      const restored = restoreAsarContainerPatch({
+        targetAsarPath: asarPath,
+        backupRoot,
+        specId: cpId,
+      });
+      assert.equal(restored.restored, true);
+      assert.equal(restored.outputSize, origAsarSize);
+      assert.equal(
+        hashFileSha256(asarPath),
+        origAsarSha,
+        'Restored ASAR must match exact byte-for-byte original SHA-256'
+      );
+      assert.equal(fs.existsSync(cpBackupDir), false, 'Container backup directory must be removed after restore');
+    });
+  });
+
+  it('64.2 Real Windows PowerShell 5.1 (install_patch.bat + patch_containers.ps1 + uninstall_patch.bat) end-to-end roundtrip', async () => {
+    await withTempWorkspace(async ({ root }) => {
+      // Use a directory name with spaces to verify safe quoting across cmd.exe -> PowerShell 5.1
+      const gameDir = path.join(root, 'game dir 64_2');
+      const patchDir = path.join(root, 'patch dir 64_2');
+      const asarPath = path.join(gameDir, 'resources', 'app.asar');
+      fs.mkdirSync(patchDir, { recursive: true });
+
+      const mediaBuf = makePatternBuffer(2 * 1024 * 1024, 0x6402b);
+      const mediaSha = sha256Hex(mediaBuf);
+      const origScript = Buffer.from('*intro\n[p]「ようこそ、静かな街へ。」\n', 'utf8');
+      const origScriptSha = sha256Hex(origScript);
+      const zhScript = Buffer.from(
+        '*intro\n[p]「欢迎来到这座宁静的小镇！这是一段用于验证 PowerShell 5.1 流式 ASAR 原地增量修补与还原的变长简体中文剧本。」\n',
+        'utf8'
+      );
+      const zhAdded = Buffer.from('*bonus\n[p]「新增的简体中文注释条目。」\n', 'utf8');
+
+      buildSyntheticAsar(asarPath, {
+        packed: [
+          { entryPath: 'media/movie01.webm', data: mediaBuf, withIntegrity: true },
+          { entryPath: 'data/scenario/intro.ks', data: origScript, withIntegrity: true },
+        ],
+        unpacked: [{ entryPath: 'native/helper.node', size: 1024 }],
+      });
+      const origAsarSha = hashFileSha256(asarPath);
+      const origAsarSize = fs.statSync(asarPath).size;
+      assert.ok(origAsarSize > 2 * 1024 * 1024);
+
+      const payloadIntroAbs = path.join(patchDir, 'container_payloads', 'data', 'scenario', 'intro.ks');
+      const payloadBonusAbs = path.join(patchDir, 'container_payloads', 'data', 'scenario', 'bonus.ks');
+      fs.mkdirSync(path.dirname(payloadIntroAbs), { recursive: true });
+      fs.writeFileSync(payloadIntroAbs, zhScript);
+      fs.writeFileSync(payloadBonusAbs, zhAdded);
+
+      const cpId = deriveContainerPatchId('resources/app.asar');
+      const containerPatches: ContainerPatchSpec[] = [
+        {
+          id: cpId,
+          target_rel: 'resources/app.asar',
+          format: 'asar',
+          entries: [
+            {
+              patch_rel: 'container_payloads/data/scenario/intro.ks',
+              entry_path: 'data/scenario/intro.ks',
+              action: 'replace',
+              sha256: sha256Hex(zhScript),
+              bytes: zhScript.length,
+            },
+            {
+              patch_rel: 'container_payloads/data/scenario/bonus.ks',
+              entry_path: 'data/scenario/bonus.ks',
+              action: 'add',
+              sha256: sha256Hex(zhAdded),
+              bytes: zhAdded.length,
+            },
+          ],
+        },
+      ];
+
+      const scripts = buildInstallBatchScripts([], { containerPatches });
+      assert.ok(scripts.containerPatchPs1, 'buildInstallBatchScripts must emit containerPatchPs1 when containerPatches is non-empty');
+      assertPureAsciiCrlfScript(scripts.installBat, 'install_patch.bat');
+      assertPureAsciiCrlfScript(scripts.uninstallBat, 'uninstall_patch.bat');
+      assertPureAsciiCrlfScript(scripts.containerPatchPs1, CONTAINER_PATCH_PS1_NAME);
+      assert.equal(scripts.containerPatchPs1, buildContainerPatchPowerShellScript());
+
+      const installBatPath = path.join(patchDir, 'install_patch.bat');
+      const uninstallBatPath = path.join(patchDir, 'uninstall_patch.bat');
+      const ps1Path = path.join(patchDir, CONTAINER_PATCH_PS1_NAME);
+      fs.writeFileSync(installBatPath, scripts.installBat, 'ascii');
+      fs.writeFileSync(uninstallBatPath, scripts.uninstallBat, 'ascii');
+      fs.writeFileSync(ps1Path, scripts.containerPatchPs1, 'ascii');
+      fs.writeFileSync(
+        path.join(patchDir, 'patch_manifest.json'),
+        JSON.stringify(
+          {
+            schema: 1,
+            format: 'papercup-delta-patch',
+            engine: 'synth-asar-64',
+            artifacts: [],
+            container_patches: containerPatches,
+            install_scripts: {
+              windows_install: 'install_patch.bat',
+              windows_uninstall: 'uninstall_patch.bat',
+              container_patcher: CONTAINER_PATCH_PS1_NAME,
+            },
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      if (process.platform === 'win32') {
+        const runBat = (batPath: string, label: string) => {
+          const res = spawnSync('cmd.exe', ['/d', '/s', '/c', `""${batPath}" "${gameDir}""`], {
+            cwd: patchDir,
+            encoding: 'utf8',
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            timeout: 120_000,
+          });
+          assert.equal(
+            res.status,
+            0,
+            `${label} failed (status=${res.status}):\nSTDOUT:\n${res.stdout}\nSTDERR:\n${res.stderr}`
+          );
+        };
+
+        // 1) Real install_patch.bat execution
+        runBat(installBatPath, 'install_patch.bat (first install)');
+
+        const after1 = readAsarPackedEntry(asarPath, 'data/scenario/intro.ks');
+        assert.ok(after1.bytes.equals(zhScript), 'PowerShell 5.1 install must write UTF-8 Chinese script into ASAR');
+        assert.deepEqual(
+          after1.node.integrity,
+          computeAsarIntegrityForFile(payloadIntroAbs),
+          'PowerShell 5.1 install must recompute ASAR SHA-256 integrity accurately'
+        );
+        const addedAfter1 = readAsarPackedEntry(asarPath, 'data/scenario/bonus.ks');
+        assert.ok(addedAfter1.bytes.equals(zhAdded), 'PowerShell 5.1 install must add new ASAR entry');
+        assert.equal(
+          sha256Hex(readAsarPackedEntry(asarPath, 'media/movie01.webm').bytes),
+          mediaSha,
+          'PowerShell 5.1 install must keep 2 MiB untouched media 100% intact'
+        );
+
+        // Zero full-archive backup anywhere; total backup < 100 KB
+        assert.equal(fs.existsSync(`${asarPath}.bak`), false, 'Must NEVER create resources/app.asar.bak');
+        const backupRoot = path.join(gameDir, '.papercup_backup');
+        assert.equal(
+          fs.existsSync(path.join(backupRoot, 'resources', 'app.asar')),
+          false,
+          'Must NEVER copy full app.asar into .papercup_backup/resources/app.asar'
+        );
+        const totalBackupBytes = getDirectoryTotalBytes(backupRoot);
+        assert.ok(
+          totalBackupBytes > 0 && totalBackupBytes < 100 * 1024,
+          `Total .papercup_backup size must stay < 100 KB (got ${totalBackupBytes} B vs ${origAsarSize} B archive)`
+        );
+        const origEntryBak = path.join(
+          backupRoot,
+          CONTAINER_BACKUP_SUBDIR,
+          cpId,
+          'orig_entries',
+          'data',
+          'scenario',
+          'intro.ks'
+        );
+        assert.equal(sha256Hex(fs.readFileSync(origEntryBak)), origScriptSha);
+
+        // 2) Second install_patch.bat execution (idempotency check)
+        runBat(installBatPath, 'install_patch.bat (second idempotent install)');
+        assert.ok(readAsarPackedEntry(asarPath, 'data/scenario/intro.ks').bytes.equals(zhScript));
+        assert.equal(
+          sha256Hex(fs.readFileSync(origEntryBak)),
+          origScriptSha,
+          'Idempotent re-install must preserve original Japanese entry backup'
+        );
+        assert.equal(fs.existsSync(`${asarPath}.bak`), false);
+        assert.ok(getDirectoryTotalBytes(backupRoot) < 100 * 1024);
+
+        // 3) Real uninstall_patch.bat execution -> byte-identical SHA-256 restore + backup cleanup
+        runBat(uninstallBatPath, 'uninstall_patch.bat');
+        assert.equal(
+          hashFileSha256(asarPath),
+          origAsarSha,
+          'uninstall_patch.bat must restore resources/app.asar to 100% byte-identical original SHA-256'
+        );
+        assert.equal(
+          fs.existsSync(backupRoot),
+          false,
+          '.papercup_backup must be completely cleaned up after uninstall_patch.bat'
+        );
+      }
+    });
+  });
+
+  it('64.3 Oracle 1 (verifyAdapterStatic) end-to-end with pure container_patches[] ASAR adapter + anti-bloat hard gate against lazy custom patcher', async () => {
+    const extractAsarPy = [
+      'import json, struct, sys',
+      'from pathlib import Path',
+      'gd, out_p = Path(sys.argv[1]), Path(sys.argv[2])',
+      'asar_p = gd / "resources" / "app.asar"',
+      'with asar_p.open("rb") as fh:',
+      '    prefix = fh.read(16)',
+      '    sz_p, hdr_p, payload_sz, json_len = struct.unpack("<IIII", prefix)',
+      '    assert sz_p == 4',
+      '    data_off = 8 + hdr_p',
+      '    root = json.loads(fh.read(json_len).decode("utf-8"))',
+      '    node = root["files"]["data"]["files"]["scenario"]["files"]["sc01.json"]',
+      '    fh.seek(data_off + int(node["offset"]))',
+      '    rows = json.loads(fh.read(int(node["size"])).decode("utf-8"))',
+      'out_p.parent.mkdir(parents=True, exist_ok=True)',
+      'with out_p.open("w", encoding="utf-8") as out:',
+      '    for i, r in enumerate(rows, 1):',
+      '        out.write(json.dumps({"id": r["id"], "file": "data/scenario/sc01.json", "line": i, "kind": r["kind"], "track": r["track"], "source": r["text"]}, ensure_ascii=False) + "\\n")',
+    ].join('\n');
+
+    const scenarioRows = [
+      { id: 'sc01#1', kind: 'say', track: 'scenario', text: '「おはようございます、今日はいい天気ですね。」' },
+      { id: 'sc01#2', kind: 'say', track: 'scenario', text: '「これから[r]学校へ行きましょう。」' },
+      { id: 'sc01#3', kind: 'say', track: 'scenario', text: '「放課後にまた話しましょうね。」' },
+      { id: 'sc01#4', kind: 'say', track: 'scenario', text: '「図書館で参考書を探しておきます。」' },
+      { id: 'sc01#5', kind: 'name', track: 'ui', text: '美咲' },
+      { id: 'sc01#6', kind: 'menu', track: 'ui', text: 'セーブ' },
+    ];
+    const mediaBuf = makePatternBuffer(1_572_864, 0x6403c); // 1.5 MiB (>= 1 MiB anti-bloat threshold)
+
+    // Case A: PASS — pure container_patches[] ASAR adapter
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const asarPath = path.join(ws, 'resources', 'app.asar');
+      buildSyntheticAsar(asarPath, {
+        packed: [
+          { entryPath: 'media/voice01.ogg', data: mediaBuf, withIntegrity: true },
+          {
+            entryPath: 'data/scenario/sc01.json',
+            data: Buffer.from(JSON.stringify(scenarioRows, null, 2), 'utf8'),
+            withIntegrity: true,
+          },
+        ],
+      });
+      const origAsarSha = hashFileSha256(asarPath);
+
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      const adapterName = 'synth-asar-pass-64';
+      const adapterDir = path.join(ws, '.papercup', 'adapters', adapterName);
+      fs.mkdirSync(adapterDir, { recursive: true });
+      fs.writeFileSync(path.join(adapterDir, 'extract.py'), extractAsarPy, 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'build_patch.py'),
+        [
+          'import hashlib, json, struct, sys',
+          'from pathlib import Path',
+          'gd, tr_p, out_d = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])',
+          'with (gd / "resources" / "app.asar").open("rb") as fh:',
+          '    sz_p, hdr_p, payload_sz, json_len = struct.unpack("<IIII", fh.read(16))',
+          '    data_off = 8 + hdr_p',
+          '    root = json.loads(fh.read(json_len).decode("utf-8"))',
+          '    node = root["files"]["data"]["files"]["scenario"]["files"]["sc01.json"]',
+          '    fh.seek(data_off + int(node["offset"]))',
+          '    rows = json.loads(fh.read(int(node["size"])).decode("utf-8"))',
+          'tmap = {o["id"]: o["target"] for o in (json.loads(l) for l in tr_p.read_text(encoding="utf-8").splitlines() if l.strip()) if o.get("target")}',
+          'for r in rows:',
+          '    if r["id"] in tmap:',
+          '        r["text"] = tmap[r["id"]]',
+          'raw = json.dumps(rows, ensure_ascii=False, indent=2).encode("utf-8")',
+          'dst = out_d / "container_payloads" / "data" / "scenario" / "sc01.json"',
+          'dst.parent.mkdir(parents=True, exist_ok=True)',
+          'dst.write_bytes(raw)',
+          'mf = {',
+          '    "schema": 1,',
+          '    "format": "papercup-delta-patch",',
+          '    "engine": "synth-asar-64",',
+          '    "artifacts": [],',
+          '    "container_patches": [{',
+          '        "target_rel": "resources/app.asar",',
+          '        "format": "asar",',
+          '        "entries": [{',
+          '            "patch_rel": "container_payloads/data/scenario/sc01.json",',
+          '            "entry_path": "data/scenario/sc01.json",',
+          '            "action": "replace",',
+          '            "sha256": hashlib.sha256(raw).hexdigest(),',
+          '            "bytes": len(raw)',
+          '        }]',
+          '    }]',
+          '}',
+          '(out_d / "patch_manifest.json").write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")',
+        ].join('\n'),
+        'utf8'
+      );
+      fs.writeFileSync(
+        path.join(adapterDir, 'adapter.json'),
+        JSON.stringify(
+          {
+            schema: 2,
+            name: adapterName,
+            engine: 'synth-asar-64',
+            capabilities: ['extract', 'build_patch'],
+            match: { filenames: ['app.asar'] },
+            extract: { command: ['{python}', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+            build_patch: {
+              command: ['{python}', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'],
+            },
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+
+      const { adapters } = inspectGameAdapters(ws, { homeDir, repoAdaptersDir: null });
+      const resolved = adapters.find((a) => a.name === adapterName);
+      assert.ok(resolved, 'Workspace ASAR adapter must be discovered');
+
+      const verifyRes = await verifyAdapterStatic(ws, resolved, {
+        homeDir,
+        repoAdaptersDir: null,
+      });
+      assert.equal(verifyRes.ok, true);
+      assert.equal(verifyRes.installerRoundtripOk, true);
+      assert.equal(verifyRes.containerPatchesVerified, 1);
+      assert.equal(verifyRes.artifactsVerified, 0);
+      assert.ok(verifyRes.probes.length >= 2, `Expected >= 2 probe rows verified, got ${verifyRes.probes.length}`);
+      for (const p of verifyRes.probes) {
+        assert.equal(p.readbackSource, p.expectedTarget);
+      }
+      assert.ok(verifyRes.neighborsChecked >= 1);
+      assert.equal(
+        hashFileSha256(asarPath),
+        origAsarSha,
+        'Oracle 1 must NEVER mutate the original workspace resources/app.asar'
+      );
+    });
+
+    // Case B: FAIL — Anti-Bloat Hard Gate against lazy full-container backups (.bak and full_clone.asar)
+    if (process.platform === 'win32') {
+      for (const lazyMode of ['bak_in_game_dir', 'full_clone_in_backup_dir'] as const) {
+        await withTempWorkspace(async ({ ws, homeDir }) => {
+          const asarPath = path.join(ws, 'resources', 'app.asar');
+          buildSyntheticAsar(asarPath, {
+            packed: [
+              { entryPath: 'media/voice01.ogg', data: mediaBuf, withIntegrity: true },
+              {
+                entryPath: 'data/scenario/sc01.json',
+                data: Buffer.from(JSON.stringify(scenarioRows, null, 2), 'utf8'),
+                withIntegrity: true,
+              },
+            ],
+          });
+          const origAsarSha = hashFileSha256(asarPath);
+
+          fs.writeFileSync(
+            path.join(ws, 'papercup.toml'),
+            '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+            'utf8'
+          );
+
+          const lazyBackupStmt =
+            lazyMode === 'bak_in_game_dir'
+              ? '  [System.IO.File]::Copy($targetAbs, ($targetAbs + ".bak"), $true)'
+              : '  [System.IO.Directory]::CreateDirectory($BackupDir) | Out-Null; [System.IO.File]::Copy($targetAbs, (Join-Path $BackupDir "full_clone.asar"), $true)';
+
+          // Pure-ASCII PS1 custom patcher that validly patches sc01.json (so Pass 2 readback succeeds)
+          // while lazily cloning the entire 1.5 MiB app.asar (which Oracle 1's anti-bloat gate MUST reject).
+          const lazyPs1Content = [
+            'param(',
+            '  [Parameter(Mandatory=$true)][string]$Action,',
+            '  [Parameter(Mandatory=$true)][string]$GameDir,',
+            '  [Parameter(Mandatory=$true)][string]$PatchDir,',
+            '  [Parameter(Mandatory=$true)][string]$TargetRel,',
+            '  [Parameter(Mandatory=$true)][string]$BackupDir,',
+            '  [Parameter(Mandatory=$true)][string]$SpecPath',
+            ')',
+            '$ErrorActionPreference = "Stop"',
+            'Add-Type -AssemblyName System.Web.Extensions',
+            '$ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer',
+            '$ser.MaxJsonLength = [Int32]::MaxValue',
+            '$spec = $ser.DeserializeObject([System.IO.File]::ReadAllText($SpecPath, [System.Text.Encoding]::UTF8))',
+            '$targetAbs = [System.IO.Path]::GetFullPath((Join-Path $GameDir $TargetRel))',
+            'if ($Action -eq "apply") {',
+            lazyBackupStmt,
+            '  $ent = $spec["entries"][0]',
+            '  $payloadAbs = [System.IO.Path]::GetFullPath((Join-Path $PatchDir ([string]$ent["patch_rel"])))',
+            '  $newPayload = [System.IO.File]::ReadAllBytes($payloadAbs)',
+            '  $srcFs = [System.IO.File]::OpenRead($targetAbs)',
+            '  $tmp = $targetAbs + ".lazy.tmp"',
+            '  $outFs = $null',
+            '  try {',
+            '    $prefix = New-Object byte[] 16',
+            '    [void]$srcFs.Read($prefix, 0, 16)',
+            '    $hdrPickle = [System.BitConverter]::ToUInt32($prefix, 4)',
+            '    $jsonLen = [System.BitConverter]::ToUInt32($prefix, 12)',
+            '    [Int64]$origDataOff = 8 + [Int64]$hdrPickle',
+            '    $jsonBytes = New-Object byte[] ([int]$jsonLen)',
+            '    [void]$srcFs.Read($jsonBytes, 0, [int]$jsonLen)',
+            '    $root = $ser.DeserializeObject([System.Text.Encoding]::UTF8.GetString($jsonBytes))',
+            '    $mediaNode = $root["files"]["media"]["files"]["voice01.ogg"]',
+            '    [Int64]$mediaOff = [Int64]$mediaNode["offset"]',
+            '    [Int64]$mediaSize = [Int64]$mediaNode["size"]',
+            `    $newJsonStr = '{"files":{"media":{"files":{"voice01.ogg":{"size":' + $mediaSize + ',"offset":"0"}}},"data":{"files":{"scenario":{"files":{"sc01.json":{"size":' + $newPayload.Length + ',"offset":"' + $mediaSize + '"}}}}}}}'`,
+            '    $newJsonBytes = [System.Text.Encoding]::UTF8.GetBytes($newJsonStr)',
+            '    $pad = (4 - ($newJsonBytes.Length % 4)) % 4',
+            '    $newPayloadSz = 4 + $newJsonBytes.Length + $pad',
+            '    $newPickleSz = 4 + $newPayloadSz',
+            '    $newHdr = New-Object byte[] (16 + $newJsonBytes.Length + $pad)',
+            '    [System.Array]::Copy([System.BitConverter]::GetBytes([UInt32]4), 0, $newHdr, 0, 4)',
+            '    [System.Array]::Copy([System.BitConverter]::GetBytes([UInt32]$newPickleSz), 0, $newHdr, 4, 4)',
+            '    [System.Array]::Copy([System.BitConverter]::GetBytes([UInt32]$newPayloadSz), 0, $newHdr, 8, 4)',
+            '    [System.Array]::Copy([System.BitConverter]::GetBytes([UInt32]$newJsonBytes.Length), 0, $newHdr, 12, 4)',
+            '    [System.Array]::Copy($newJsonBytes, 0, $newHdr, 16, $newJsonBytes.Length)',
+            '    $outFs = [System.IO.File]::Create($tmp)',
+            '    $outFs.Write($newHdr, 0, $newHdr.Length)',
+            '    [void]$srcFs.Seek($origDataOff + $mediaOff, [System.IO.SeekOrigin]::Begin)',
+            '    $buf = New-Object byte[] 65536',
+            '    [Int64]$rem = $mediaSize',
+            '    while ($rem -gt 0) {',
+            '      $n = $srcFs.Read($buf, 0, [int][Math]::Min([Int64]$buf.Length, $rem))',
+            '      $outFs.Write($buf, 0, $n)',
+            '      $rem -= $n',
+            '    }',
+            '    $outFs.Write($newPayload, 0, $newPayload.Length)',
+            '    $outFs.Dispose(); $outFs = $null',
+            '    $srcFs.Dispose(); $srcFs = $null',
+            '    [System.IO.File]::Replace($tmp, $targetAbs, [NullString]::Value)',
+            '  } finally {',
+            '    if ($null -ne $outFs) { $outFs.Dispose() }',
+            '    if ($null -ne $srcFs) { $srcFs.Dispose() }',
+            '    if ([System.IO.File]::Exists($tmp)) { [System.IO.File]::Delete($tmp) }',
+            '  }',
+            '} elseif ($Action -eq "restore") {',
+            '  $bak = if ([System.IO.File]::Exists($targetAbs + ".bak")) { $targetAbs + ".bak" } else { Join-Path $BackupDir "full_clone.asar" }',
+            '  if ([System.IO.File]::Exists($bak)) { [System.IO.File]::Copy($bak, $targetAbs, $true) }',
+            '}',
+            '',
+          ].join('\r\n');
+
+          const adapterName = `synth-lazy-custom-${lazyMode === 'bak_in_game_dir' ? 'bak' : 'clone'}`;
+          const adapterDir = path.join(ws, '.papercup', 'adapters', adapterName);
+          fs.mkdirSync(adapterDir, { recursive: true });
+          fs.writeFileSync(path.join(adapterDir, 'extract.py'), extractAsarPy, 'utf8');
+          fs.writeFileSync(path.join(adapterDir, 'lazy_custom.ps1'), lazyPs1Content, 'ascii');
+          fs.writeFileSync(
+            path.join(adapterDir, 'build_patch.py'),
+            [
+              'import hashlib, json, struct, sys',
+              'from pathlib import Path',
+              'gd, tr_p, out_d = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])',
+              'with (gd / "resources" / "app.asar").open("rb") as fh:',
+              '    sz_p, hdr_p, payload_sz, json_len = struct.unpack("<IIII", fh.read(16))',
+              '    data_off = 8 + hdr_p',
+              '    root = json.loads(fh.read(json_len).decode("utf-8"))',
+              '    node = root["files"]["data"]["files"]["scenario"]["files"]["sc01.json"]',
+              '    fh.seek(data_off + int(node["offset"]))',
+              '    rows = json.loads(fh.read(int(node["size"])).decode("utf-8"))',
+              'tmap = {o["id"]: o["target"] for o in (json.loads(l) for l in tr_p.read_text(encoding="utf-8").splitlines() if l.strip()) if o.get("target")}',
+              'for r in rows:',
+              '    if r["id"] in tmap:',
+              '        r["text"] = tmap[r["id"]]',
+              'raw = json.dumps(rows, ensure_ascii=False, indent=2).encode("utf-8")',
+              'dst = out_d / "container_payloads" / "data" / "scenario" / "sc01.json"',
+              'dst.parent.mkdir(parents=True, exist_ok=True)',
+              'dst.write_bytes(raw)',
+              'ps1_bytes = (Path(__file__).parent / "lazy_custom.ps1").read_bytes()',
+              'ps1_dst = out_d / "patchers" / "lazy_custom.ps1"',
+              'ps1_dst.parent.mkdir(parents=True, exist_ok=True)',
+              'ps1_dst.write_bytes(ps1_bytes)',
+              'mf = {',
+              '    "schema": 1,',
+              '    "format": "papercup-delta-patch",',
+              '    "engine": "synth-custom-64",',
+              '    "artifacts": [],',
+              '    "container_patches": [{',
+              '        "target_rel": "resources/app.asar",',
+              '        "format": "custom",',
+              '        "patcher_rel": "patchers/lazy_custom.ps1",',
+              '        "patcher_sha256": hashlib.sha256(ps1_bytes).hexdigest(),',
+              '        "entries": [{',
+              '            "patch_rel": "container_payloads/data/scenario/sc01.json",',
+              '            "entry_path": "data/scenario/sc01.json",',
+              '            "action": "replace",',
+              '            "sha256": hashlib.sha256(raw).hexdigest(),',
+              '            "bytes": len(raw)',
+              '        }]',
+              '    }]',
+              '}',
+              '(out_d / "patch_manifest.json").write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")',
+            ].join('\n'),
+            'utf8'
+          );
+          fs.writeFileSync(
+            path.join(adapterDir, 'adapter.json'),
+            JSON.stringify(
+              {
+                schema: 2,
+                name: adapterName,
+                engine: 'synth-custom-64',
+                capabilities: ['extract', 'build_patch'],
+                match: { filenames: ['app.asar'] },
+                extract: { command: ['{python}', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+                build_patch: {
+                  command: ['{python}', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'],
+                },
+              },
+              null,
+              2
+            ),
+            'utf8'
+          );
+
+          const { adapters } = inspectGameAdapters(ws, { homeDir, repoAdaptersDir: null });
+          const resolved = adapters.find((a) => a.name === adapterName);
+          assert.ok(resolved);
+
+          await assert.rejects(
+            () => verifyAdapterStatic(ws, resolved, { homeDir, repoAdaptersDir: null }),
+            (err: unknown) =>
+              err instanceof OracleError &&
+              err.message.includes('防体积翻倍门禁拦截'),
+            `Oracle 1 anti-bloat hard gate MUST reject lazy full-container backup (${lazyMode})`
+          );
+          assert.equal(
+            hashFileSha256(asarPath),
+            origAsarSha,
+            'Rejected Oracle 1 run must leave original workspace resources/app.asar untouched'
+          );
+        });
+      }
+    }
+  });
+
+  it('64.4 Smoke hardlink sandbox (prepareSmokeSandbox), vn_accept (acceptVnRelease), and path-traversal/SHA-256 security boundaries', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      // 1) Prepare >= 4 MiB synthetic resources/app.asar so NTFS hardlinking (SANDBOX_HARDLINK_MIN_BYTES = 4 MiB) is exercised
+      fs.writeFileSync(path.join(ws, 'Game.exe'), makeDummyPeExe('x64'));
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nresidue_check = true\n',
+        'utf8'
+      );
+
+      const largeMedia = makePatternBuffer(4_400_000, 0x6404d); // > 4 MiB
+      const largeMediaSha = sha256Hex(largeMedia);
+      const origScript = Buffer.from('*ch1\n[p]「静かな夜空に星が瞬いている。」\n', 'utf8');
+      const zhScript = Buffer.from('*ch1\n[p]「静谧的夜空中繁星闪烁，微风轻拂过校园的屋顶。」\n', 'utf8');
+
+      const origAsarPath = path.join(ws, 'resources', 'app.asar');
+      buildSyntheticAsar(origAsarPath, {
+        packed: [
+          { entryPath: 'media/bg_hd.bin', data: largeMedia, withIntegrity: true },
+          { entryPath: 'data/scenario/01.ks', data: origScript, withIntegrity: true },
+        ],
+      });
+      const origAsarSha = hashFileSha256(origAsarPath);
+      assert.ok(fs.statSync(origAsarPath).size >= 4 * 1024 * 1024, 'Synthetic ASAR must be >= 4 MiB to exercise hardlinking');
+
+      const patchDir = path.join(ws, 'patch');
+      const payloadAbs = path.join(patchDir, 'container_payloads', 'data', 'scenario', '01.ks');
+      fs.mkdirSync(path.dirname(payloadAbs), { recursive: true });
+      fs.writeFileSync(payloadAbs, zhScript);
+
+      const cpSpec: ContainerPatchSpec = {
+        id: deriveContainerPatchId('resources/app.asar'),
+        target_rel: 'resources/app.asar',
+        format: 'asar',
+        entries: [
+          {
+            patch_rel: 'container_payloads/data/scenario/01.ks',
+            entry_path: 'data/scenario/01.ks',
+            action: 'replace',
+            sha256: sha256Hex(zhScript),
+            bytes: zhScript.length,
+          },
+        ],
+      };
+
+      const manifestPath = path.join(patchDir, 'patch_manifest.json');
+      fs.writeFileSync(
+        manifestPath,
+        JSON.stringify(
+          {
+            schema: 1,
+            format: 'papercup-delta-patch',
+            engine: 'synth-asar-64',
+            strategy: 'archive_replace',
+            scope: 'partial',
+            translated_count: 1,
+            total_count: 10,
+            changed_files: ['data/scenario/01.ks'],
+            artifacts: [],
+            container_patches: [cpSpec],
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      // 1a) prepareSmokeSandbox applies pure container_patches[] inside sandbox while leaving >= 4 MiB original ASAR 100% byte-identical
+      const sandbox = prepareSmokeSandbox(ws, manifestPath, { homeDir });
+      try {
+        const sandboxAsarPath = path.join(sandbox.sandboxDir, 'resources', 'app.asar');
+        assert.equal(fs.existsSync(sandboxAsarPath), true);
+        assert.ok(
+          readAsarPackedEntry(sandboxAsarPath, 'data/scenario/01.ks').bytes.equals(zhScript),
+          'Sandbox ASAR must contain the patched Chinese script'
+        );
+        assert.equal(
+          sha256Hex(readAsarPackedEntry(sandboxAsarPath, 'media/bg_hd.bin').bytes),
+          largeMediaSha,
+          'Sandbox ASAR must keep > 4 MiB untouched media intact'
+        );
+        assert.equal(
+          hashFileSha256(origAsarPath),
+          origAsarSha,
+          'Original >= 4 MiB workspace ASAR must remain 100% byte-identical (hardlink copy-on-write safety)'
+        );
+        assert.ok(
+          readAsarPackedEntry(origAsarPath, 'data/scenario/01.ks').bytes.equals(origScript),
+          'Original workspace ASAR script entry must remain untouched'
+        );
+      } finally {
+        sandbox.cleanup();
+      }
+
+      // 2) acceptVnRelease (scope: 'partial') accepts pure container_patches[] manifest (artifacts: []) without accept.patch.empty
+      const accPass = acceptVnRelease(ws, {
+        archive: manifestPath,
+        scope: 'partial',
+        allowSkipSmoke: true,
+        json: true,
+      });
+      assert.equal(accPass.blocked, false, `Expected pure container_patches[] acceptVnRelease to pass, got:\n${accPass.text}`);
+      const accPayload = JSON.parse(accPass.text) as {
+        ok: boolean;
+        findings: Array<{ rule: string; severity: string }>;
+        record: { patch?: { artifacts_count?: number; container_patches_count?: number } } | null;
+      };
+      assert.equal(accPayload.ok, true);
+      assert.equal(
+        accPayload.findings.some((f) => f.rule === 'accept.patch.empty'),
+        false,
+        'Pure container_patches[] manifest must NOT fail accept.patch.empty'
+      );
+      assert.equal(accPayload.record?.patch?.container_patches_count, 1);
+      assert.equal(accPayload.record?.patch?.artifacts_count, 1);
+
+      // Negative control: empty artifacts[] AND empty container_patches[] MUST still block with accept.patch.empty
+      const emptyManifestPath = path.join(ws, 'patch_empty', 'patch_manifest.json');
+      fs.mkdirSync(path.dirname(emptyManifestPath), { recursive: true });
+      fs.writeFileSync(
+        emptyManifestPath,
+        JSON.stringify({
+          schema: 1,
+          format: 'papercup-delta-patch',
+          engine: 'synth-asar-64',
+          artifacts: [],
+          container_patches: [],
+        }),
+        'utf8'
+      );
+      const accEmpty = acceptVnRelease(ws, {
+        archive: emptyManifestPath,
+        scope: 'partial',
+        allowSkipSmoke: true,
+        json: true,
+      });
+      assert.equal(accEmpty.blocked, true);
+      assert.ok(accEmpty.text.includes('accept.patch.empty'));
+
+      // 3) Security & schema validation boundaries in normalizeAndValidateContainerPatches
+      const validPs1 = path.join(patchDir, 'patchers', 'handler.ps1');
+      const nonPs1 = path.join(patchDir, 'patchers', 'handler.bat');
+      fs.mkdirSync(path.dirname(validPs1), { recursive: true });
+      fs.writeFileSync(validPs1, 'Write-Host "ok"\r\n', 'ascii');
+      fs.writeFileSync(nonPs1, '@echo off\r\n', 'ascii');
+
+      const validEntry = {
+        patch_rel: 'container_payloads/data/scenario/01.ks',
+        entry_path: 'data/scenario/01.ks',
+        action: 'replace',
+        sha256: sha256Hex(zhScript),
+        bytes: zhScript.length,
+      };
+
+      const assertRejected = (rawList: unknown, desc: string) => {
+        assert.throws(
+          () => normalizeAndValidateContainerPatches(patchDir, rawList),
+          (err: unknown) => err instanceof ContainerPatchError,
+          `normalizeAndValidateContainerPatches MUST reject: ${desc}`
+        );
+      };
+
+      // Path traversal & absolute paths in target_rel
+      for (const badTarget of ['../escape.asar', 'resources/../../escape.asar', 'C:\\Windows\\app.asar', '/etc/app.asar']) {
+        assertRejected(
+          [{ target_rel: badTarget, format: 'asar', entries: [validEntry] }],
+          `bad target_rel=${badTarget}`
+        );
+      }
+
+      // Path traversal & absolute paths in entries[].patch_rel
+      for (const badPatchRel of ['../outside.ks', 'container_payloads/../../outside.ks', 'C:\\temp\\01.ks', '/abs/01.ks']) {
+        assertRejected(
+          [{ target_rel: 'resources/app.asar', format: 'asar', entries: [{ ...validEntry, patch_rel: badPatchRel }] }],
+          `bad patch_rel=${badPatchRel}`
+        );
+      }
+
+      // Path traversal & absolute paths in entries[].entry_path
+      for (const badEntryPath of ['../evil.ks', 'data/../../evil.ks', '/abs/evil.ks', 'C:/abs/evil.ks']) {
+        assertRejected(
+          [{ target_rel: 'resources/app.asar', format: 'asar', entries: [{ ...validEntry, entry_path: badEntryPath }] }],
+          `bad entry_path=${badEntryPath}`
+        );
+      }
+
+      // Duplicate entry_path (including slash vs backslash alias)
+      assertRejected(
+        [
+          {
+            target_rel: 'resources/app.asar',
+            format: 'asar',
+            entries: [
+              validEntry,
+              { ...validEntry, entry_path: 'data\\scenario\\01.ks' },
+            ],
+          },
+        ],
+        'duplicate entry_path'
+      );
+
+      // Duplicate target_rel
+      assertRejected(
+        [
+          { target_rel: 'resources/app.asar', format: 'asar', entries: [validEntry] },
+          { target_rel: 'resources/app.asar', format: 'asar', entries: [validEntry] },
+        ],
+        'duplicate target_rel'
+      );
+
+      // Non-.ps1 patcher_rel for format="custom"
+      assertRejected(
+        [
+          {
+            target_rel: 'resources/app.asar',
+            format: 'custom',
+            patcher_rel: 'patchers/handler.bat',
+            entries: [validEntry],
+          },
+        ],
+        'non-.ps1 patcher_rel'
+      );
+
+      // Tampered payload sha256
+      const wrongSha = '0'.repeat(64) === sha256Hex(zhScript) ? '1'.repeat(64) : '0'.repeat(64);
+      assertRejected(
+        [
+          {
+            target_rel: 'resources/app.asar',
+            format: 'asar',
+            entries: [{ ...validEntry, sha256: wrongSha }],
+          },
+        ],
+        'tampered payload sha256'
+      );
+
+      // Tampered payload bytes
+      assertRejected(
+        [
+          {
+            target_rel: 'resources/app.asar',
+            format: 'asar',
+            entries: [{ ...validEntry, bytes: zhScript.length + 1 }],
+          },
+        ],
+        'tampered payload bytes'
+      );
+
+      // Tampered custom patcher_sha256
+      assertRejected(
+        [
+          {
+            target_rel: 'resources/app.asar',
+            format: 'custom',
+            patcher_rel: 'patchers/handler.ps1',
+            patcher_sha256: wrongSha,
+            entries: [validEntry],
+          },
+        ],
+        'tampered patcher_sha256'
+      );
+
+      // Positive control: valid custom patcher_rel + valid sha256 passes cleanly
+      const validCustom = normalizeAndValidateContainerPatches(patchDir, [
+        {
+          target_rel: 'resources/app.asar',
+          format: 'custom',
+          patcher_rel: 'patchers/handler.ps1',
+          patcher_sha256: hashFileSha256(validPs1),
+          entries: [validEntry],
+        },
+      ]);
+      assert.equal(validCustom.length, 1);
+      assert.equal(validCustom[0].format, 'custom');
+      assert.equal(validCustom[0].patcher_rel, 'patchers/handler.ps1');
     });
   });
 });

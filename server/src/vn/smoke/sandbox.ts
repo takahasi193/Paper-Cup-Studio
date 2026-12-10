@@ -7,6 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { scanWorkspace } from '../archives.js';
 import {
+  ContainerPatchError,
+  applyContainerPatchesToDir,
+  normalizeAndValidateContainerPatches,
+} from '../container-patch.js';
+import {
   displayRel,
   isSymlinkPath,
   readJsonSafe,
@@ -473,6 +478,22 @@ export function prepareSmokeSandbox(
           },
           (msg) => new SmokeError(msg)
         );
+      }
+    }
+
+    if (manifest.container_patches !== undefined) {
+      try {
+        const containerPatches = normalizeAndValidateContainerPatches(patchDir, manifest.container_patches);
+        if (containerPatches.length > 0) {
+          applyContainerPatchesToDir({
+            patchDir,
+            targetDir: sandboxDir,
+            containerPatches,
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof ContainerPatchError ? err.message : (err as Error).message;
+        throw new SmokeError(`沙箱应用容器原地增量补丁失败：${msg}`);
       }
     }
 

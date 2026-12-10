@@ -185,14 +185,14 @@ export function createSmokeVisionBridge(options: {
 
       const context: Context = {
         systemPrompt:
-          'You inspect a visual novel Title screen screenshot to locate the Settings / Config / Options / CONFIG / 環境設定 / コンフィグ / 设置 / 环境设置 menu button. If this is a title menu with a visible Config/Settings button, return {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} where xNorm and yNorm are normalized [0.05..0.95] coordinates of the Config/Settings button center. Otherwise return {"found": false, "screenType": "splash"|"title"|"dialogue"}. Reply ONLY with a single JSON object.',
+          '你负责查看视觉小说标题画面截图，定位设置菜单按钮（Settings / Config / Options / CONFIG / 環境設定 / コンフィグ / 设置 / 环境设置）。如果当前是标题菜单且可见 Config/设置按钮，返回 {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string}，其中 xNorm 与 yNorm 为按钮中心归一化坐标 [0.05..0.95]。否则返回 {"found": false, "screenType": "splash"|"title"|"dialogue"}。仅回复单个 JSON 对象。',
         messages: [
           {
             role: 'user',
             content: [
               {
                 type: 'text',
-                text: 'Locate the Config / Settings / Options / CONFIG / 環境設定 / コンフィグ / 设置 / 环境设置 button on this visual novel Title screen. Return ONLY JSON: {"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} or {"found": false, "screenType": "splash"|"title"|"dialogue"}.',
+                text: '请在这张视觉小说标题画面截图中定位设置按钮（Config / Settings / Options / CONFIG / 環境設定 / コンフィグ / 设置 / 环境设置）。仅返回 JSON：{"found": true, "screenType": "title", "xNorm": number, "yNorm": number, "label": string} 或 {"found": false, "screenType": "splash"|"title"|"dialogue"}。',
               },
               img,
             ],
@@ -257,56 +257,56 @@ export function createSmokeVisionBridge(options: {
         {
           type: 'text',
           text: [
-            `Inspect these ${sampledFrames.length} visual novel patch smoke-test screenshot(s) (target language: ${ctx.targetLang}, smokeMode: ${smokeMode}${verifyUiLocalization ? ', verifyUiLocalization: true' : ''}).`,
+            `请检查以下 ${sampledFrames.length} 张视觉小说补丁冒烟测试截图（目标语言：${ctx.targetLang}，smokeMode：${smokeMode}${verifyUiLocalization ? '，verifyUiLocalization: true' : ''}）。`,
             ...(frames.length > sampledFrames.length
               ? [
-                  `Sampling note: showing ${sampledFrames.length} evenly sampled frames out of ${frames.length} captured frames (keeping first and last).`,
+                  `抽样说明：共捕获 ${frames.length} 帧，当前均匀抽样展示 ${sampledFrames.length} 帧（已保留首帧与末帧）。`,
                 ]
               : []),
             ...(isPreTranslateProbe
               ? [
-                  'NOTE: This is a pre-translation smoke probe (only a small sample of target lines was modified to verify engine loading/repacking/encoding/fonts). Remaining original Japanese dialogue is EXPECTED and NOT a defect.',
+                  '注意：本次为翻译前冒烟探针（pre_translate：仅修改了少量目标行用于验证引擎加载/回包/编码/字体）。画面中仍残留未翻译的原始日文对白属于正常预期，不是缺陷。',
                 ]
               : []),
             ...(isBootMode
               ? [
                   verifyUiLocalization
-                    ? 'BOOT + UI LOCALIZATION CHECK: Verify boot health (no crash popup, not stuck on black screen) AND verify that BOTH Title menu buttons ("title" frame) AND Config/Settings screen UI labels/tabs/buttons ("config" frame, if present) have been localized into the target language without mojibake, tofu_boxes, clipped text, overlapping/broken layout, broken transparent cutouts, or un-erased residual border/stroke fragments around localized button text. Grade untranslated UI severity proportionally: use "error" ONLY for primary/structural UI omissions (untranslated main Title menu buttons, >15-20% of primary Config option labels/controls still Japanese, or visual corruption/garbled text/tofu/broken cutout border debris/clipped text); use "warning" when the main UI controls/options are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes (e.g. text-speed / auto-mode / font preview sample sentences) remain untranslated. Do NOT flag stylized/hand-drawn game title logos, pure numbers (0%/100%), standard English decorative headers accompanied by localized Chinese text (e.g. START + 开始游戏, CONFIG, BGM, MUTE, ON/OFF, Space/Ctrl/Esc/F1-F12), or text embedded inside complex character portrait cards.'
-                    : 'BOOT MODE CHECK: Focus on boot health & Main Title screen rendering — verify a real title/boot screen rendered (no crash popup, not stuck on black screen) and inspect visible Title/UI text for mojibake, tofu_boxes, or text_overflow. Do NOT flag the absence of in-game dialogue or baked image title/menu buttons.',
+                    ? '启动 + UI 汉化检查（boot）：核验启动健康度（无崩溃弹窗、未卡死在黑屏），并核验标题菜单按钮（"title" 帧）以及设置界面标签/选项卡/按钮（"config" 帧，若存在）均已本地化为目标语言，且无乱码（mojibake）、豆腐块（tofu_boxes）、文字裁切、排版重叠/错乱、透明抠图破损，或汉化按钮文字周围残留未擦净的原边框/描边碎屑。按比例分级未翻译 UI 的严重程度：仅对主要/结构性 UI 遗漏（主标题菜单按钮未翻、超过 >15-20% 的主要设置项标签/控件仍为日文，或存在视觉损坏/乱码/豆腐块/抠图边框碎屑/文字裁切）标为 "error"；当主要 UI 控件/选项已绝大多数汉化（~85-90%+），仅零星次要装饰副标题、微小角落/状态微标签或动态预览/示例文本框（如文字速度/自动播放/字体预览示例句）未翻译时，标为 "warning"。切勿误报艺术/手绘标题 Logo、纯数字（0%/100%）、已有中文配对的标准英文装饰标题（如 START + 开始游戏、CONFIG、BGM、MUTE、ON/OFF、Space/Ctrl/Esc/F1-F12）或叠画在复杂角色立绘卡上的文字。'
+                    : '启动模式检查（boot）：聚焦启动健康度与主标题画面渲染——确认真实渲染出标题/启动画面（无崩溃弹窗、未卡死在黑屏），并检查可见标题/UI 文本是否存在 mojibake、tofu_boxes 或 text_overflow。切勿因缺少局内对白或图片写死的标题/菜单按钮而报错。',
                 ]
               : isDirectSceneMode
                 ? [
                     isPreTranslateProbe
-                      ? 'DIRECT SCENE MODE CHECK (PRE-TRANSLATE PROBE): Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog). Also verify that AT LEAST ONE submitted dialogue frame clearly renders target-language translated text (if EVERY dialogue frame still shows 100% untranslated original source Japanese with zero translated probe text visible, report kind "visual_issue" with severity "error").'
-                      : 'DIRECT SCENE MODE CHECK: Focus on direct-scene in-game dialogue rendering (mojibake, tofu_boxes, text_overflow, error_dialog, and untranslated_dialogue).',
+                      ? '直达正片模式检查（direct_scene，翻译前探针）：聚焦局内正片对白渲染质量（mojibake、tofu_boxes、text_overflow、error_dialog）。同时必须确认至少有一帧提交的对白截图清晰渲染出了目标语言译文（若全部对白帧仍 100% 显示未翻译原版日文、完全看不到中文探针译文，须报告 kind 为 "visual_issue"、severity 为 "error"）。'
+                      : '直达正片模式检查（direct_scene）：聚焦局内正片对白渲染质量（mojibake、tofu_boxes、text_overflow、error_dialog 以及 untranslated_dialogue）。',
                   ]
                 : verifyUiLocalization
                   ? [
-                      'UI LOCALIZATION CHECK ENABLED: In addition to dialogue rendering, verify that visible Title menu buttons ("title" frame) and Config/Settings screen UI ("config" frame, if present) have been localized into the target language. Grade untranslated UI severity proportionally: use "error" ONLY for primary/structural UI omissions (untranslated main Title buttons or >15-20% of primary Config option labels/controls still Japanese) or visual corruption; use "warning" when primary UI controls are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes remain untranslated (ignore stylized title logos, pure numbers, standard English decorative headers paired with Chinese labels, and complex character portrait cards).',
+                      '已开启 UI 汉化检查：除对白渲染外，还须核验可见标题菜单按钮（"title" 帧）与设置界面 UI（"config" 帧，若存在）已本地化为目标语言。按比例分级未翻译 UI 严重程度：仅对主要/结构性 UI 遗漏（主标题按钮未翻或超过 >15-20% 的主要设置项标签/控件仍为日文）或视觉损坏标为 "error"；当主要 UI 控件已绝大多数汉化（~85-90%+），仅零星次要装饰副标题、微小角落/状态微标签或动态预览/示例文本框未翻译时标为 "warning"（忽略艺术标题 Logo、纯数字、带中文配对的标准英文装饰标题及复杂角色立绘卡）。',
                     ]
                   : []),
-            'Inspect ONLY the in-game canvas / client area; IGNORE OS non-client chrome (Windows window title bar, window borders, or native Win32 top menu bars if visible).',
-            'Check ONLY for in-game localization/rendering defects:',
-            '1. "error_dialog" (severity: "error"): engine crash popup or error dialog visible.',
-            '2. "mojibake" (severity: "error"): garbled/corrupted characters or half-width katakana gibberish in in-game dialogue or in-game UI (ignore OS window title bar text).',
+            '仅检查游戏内画布/客户区画面；忽略操作系统非客户区边框装饰（若截图中可见 Windows 窗口标题栏、窗口边框或原生 Win32 顶部菜单栏，一律忽略）。',
+            '仅排查以下局内本地化/渲染缺陷：',
+            '1. "error_dialog" (severity: "error")：画面中出现引擎崩溃弹窗或错误对话框。',
+            '2. "mojibake" (severity: "error")：局内对白或局内 UI 出现乱码/损坏字符或半角片假名胡乱拼接（忽略操作系统窗口标题栏文字）。',
             ...(!isPreTranslateProbe && !isBootMode
               ? [
-                  '3. "untranslated_dialogue" (severity: "error"): applies ONLY to in-game dialogue boxes or interactive choice prompts that clearly still display untranslated Japanese sentences (explicitly IGNORE brand/engine splash logos, copyright/disclaimer/age-rating/trial notice screens, and baked image title/menu buttons).',
+                  '3. "untranslated_dialogue" (severity: "error")：仅适用于局内对白框或交互选项明显仍显示未翻译日文句子的情况（明确忽略品牌/引擎启动 Logo、版权/免责/年龄分级/体验版提示画面及图片写死的标题/菜单按钮）。',
                 ]
               : []),
             ...(verifyUiLocalization
               ? [
-                  '- "untranslated_ui_title" (severity: "error" | "warning"): on the Title screen ("title" frame), use severity "error" ONLY for primary/structural UI omissions where main interactive menu buttons (Start/Continue/Load/Config/Extra/Exit etc.) still display untranslated Japanese text (kanji/kana) instead of the target language, or when buttons/text suffer visual corruption, broken cutout border debris (un-erased residual black/white stroke fragments around localized text), or severe clipping. Use severity "warning" when the main Title menu buttons are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or secondary notices remain untranslated. IGNORE stylized title logos and purely English decorative headers when accompanied by localized Chinese text.',
-                  '- "untranslated_ui_config" (severity: "error" | "warning"): on the Config/Settings screen ("config" frame), use severity "error" ONLY for primary/structural UI omissions where >15-20% of primary option labels, tabs, switches, or buttons still display untranslated Japanese text, or when text has visual corruption, broken cutout border debris, or severe clipping. Use severity "warning" when primary Config controls/options/tabs are overwhelmingly localized (~85-90%+) and only isolated minor decorative sub-captions, tiny corner/status micro-labels, or dynamic preview/sample text boxes (e.g. text-speed / auto-mode / font preview sample sentences) remain untranslated. IGNORE pure numbers (0%/100%), English/key labels (CONFIG/BGM/MUTE/ON/OFF/Space/Ctrl/Esc/F1-F12), and text overlaid on complex illustrated character portrait cards.',
+                  '- "untranslated_ui_title" (severity: "error" | "warning")：针对标题画面（"title" 帧），仅在主要/结构性 UI 遗漏——主交互菜单按钮（开始/继续/读档/设置/特典/退出等）仍显示未翻译日文（汉字/假名）而非目标语言，或按钮/文字出现视觉损坏、抠图边框碎屑（汉化文字周围残留未擦净的黑白描边碎片）或严重裁切时使用 severity "error"。当主标题菜单按钮已绝大多数汉化（~85-90%+），仅零星次要装饰副标题、微小角落/状态微标签或次级提示未翻译时，使用 severity "warning"。忽略艺术标题 Logo 及已配对中文译文的纯英文装饰标题。',
+                  '- "untranslated_ui_config" (severity: "error" | "warning")：针对设置画面（"config" 帧），仅在主要/结构性 UI 遗漏——超过 >15-20% 的主要选项标签、选项卡、开关或按钮仍显示未翻译日文，或文字存在视觉损坏、抠图边框碎屑或严重裁切时使用 severity "error"。当主要设置控件/选项/选项卡已绝大多数汉化（~85-90%+），仅零星次要装饰副标题、微小角落/状态微标签或动态预览/示例文本框（如文字速度/自动播放/字体预览示例句）未翻译时，使用 severity "warning"。忽略纯数字（0%/100%）、英文/按键标签（CONFIG/BGM/MUTE/ON/OFF/Space/Ctrl/Esc/F1-F12）以及叠画在复杂插画角色立绘卡上的文字。',
                 ]
               : []),
-            `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "error"): missing font glyphs shown as empty boxes/squares/question marks/missing-glyph middots ("·"), OR horizontally overlapping/colliding glyphs caused by GDI font fallback metrics mismatch (check carefully in both pre_translate and post_translate modes). IMPORTANT: IGNORE valid CJK fullwidth punctuation and corner brackets (「」「」『』【】[]（）) — never misflag closing brackets like 』 as missing-glyph boxes.`,
-            `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (severity: "error" for severe clipping/broken layout/broken cutout border debris/unreadable overlap; "warning" for minor edge tightness): text clipping, broken borders, un-erased original glyph/outline fragments around localized UI buttons, or overflowing outside the textbox/button.`,
-            `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error"): ONLY when all or nearly all captured frames are solid black, solid white, or completely blank/unrendered (game stuck on black screen or failed to render title/dialogue). Do NOT flag a dark/black intro frame OR a gameplay/dialogue scene with a bright/white CG background or fade-in transition as "blank_or_black_screen" when visible UI chrome, textboxes, buttons, or logos are rendered around it.`,
+            `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "error")：缺字导致显示空白方块/方框/问号/缺字中点（"·"），或因 GDI 字体回退度量失配造成字形横向重叠/挤压（在 pre_translate 与 post_translate 模式下均需仔细核查）。重要：忽略合法的 CJK 全角标点与直角引号（「」「」『』【】[]（））——绝不可把 』 等右引号误判为缺字方块。`,
+            `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (严重裁切/排版破损/抠图边框碎屑/不可读重叠标为 severity: "error"；轻微边缘偏紧标为 "warning")：文字裁切、边框破损、汉化 UI 按钮周围残留未擦净的原字形/描边碎片，或文字溢出文本框/按钮边界。`,
+            `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error")：仅当全部或几乎全部捕获帧均为纯黑、纯白或完全空白/未渲染（游戏卡死黑屏或未能渲染出标题/对白画面）时触发。若画面周围已清晰渲染出可见 UI 边框、文本框、按钮或 Logo，绝不可把深色/黑色过场帧或亮白 CG 背景/淡入过渡的对白场景误报为 "blank_or_black_screen"。`,
             ctx.sampleTranslations.length
-              ? `Sample expected translated lines: ${ctx.sampleTranslations.slice(0, 4).join(' | ')}`
+              ? `预期译文示例行：${ctx.sampleTranslations.slice(0, 4).join(' | ')}`
               : '',
-            'Reply ONLY with strict JSON: {"defects": [{"severity": "error"|"warning", "kind": "...", "description": "简体中文简短说明", "frame": "<label>"}]}. Return {"defects": []} if no defects.',
+            '仅回复严格 JSON：{"defects": [{"severity": "error"|"warning", "kind": "...", "description": "简体中文简短说明", "frame": "<label>"}]}。无缺陷时返回 {"defects": []}。',
           ]
             .filter(Boolean)
             .join('\n'),
@@ -317,7 +317,7 @@ export function createSmokeVisionBridge(options: {
       for (const f of sampledFrames) {
         const img = loadPngImageContent(f.path);
         if (!img) continue;
-        contentParts.push({ type: 'text', text: `Frame label: ${f.label} (${path.basename(f.path)})` });
+        contentParts.push({ type: 'text', text: `截图帧标签：${f.label}（${path.basename(f.path)}）` });
         contentParts.push(img);
         loadedCount++;
       }
@@ -327,7 +327,7 @@ export function createSmokeVisionBridge(options: {
 
       const context: Context = {
         systemPrompt:
-          'You are a strict visual novel localization QA inspector. Report concrete rendering or localization defects in JSON only; never hallucinate defects when frames look clean.',
+          '你是一名严格的视觉小说本地化视觉 QA 检查员。仅以 JSON 报告确凿的渲染或本地化缺陷；当截图画面干净正常时，绝不凭空编造缺陷。',
         messages: [
           {
             role: 'user',

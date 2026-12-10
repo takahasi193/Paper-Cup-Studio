@@ -1,45 +1,45 @@
 ---
 name: artemis-pfs
-description: Artemis Engine (.pfs pf2/pf6/pf8 + UTF-8 Lua .ast) streaming extractor and incremental overlay patch builder.
+description: Artemis Engine（.pfs pf2/pf6/pf8 + UTF-8 Lua .ast）流式提取器与增量覆盖补丁构建器。
 ---
 
-# Artemis Engine (`artemis-pfs`) v2 GameAdapter
+# Artemis Engine（`artemis-pfs`）v2 GameAdapter
 
-## Supported Formats
+## 支持格式
 
-- **Archives**: Artemis `.pfs` (`pf2`, `pf6`, `pf8`, and multi-volume overlays `root.pfs.000`, `root.pfs.001`, ...).
-  - `pf6` / `pf2`: unencrypted payload streams.
-  - `pf8`: 20-byte XOR key derived from `SHA-1(index_bytes)` (`file[7 : 7 + index_size]`).
-- **Scripts**: UTF-8 Lua table `.ast` scripts (`astver = 2.0` block layout, legacy v1 `ast.text` layout, and multilingual externalized `ast.text[N].ja` / `name.ja` / `select.ja` layout with top-level positional `savetitle` blocks).
-- **Load Precedence**: `other *.pfs` < `root.pfs` < `root.pfs.000` < `root.pfs.001` < ... < loose disk `.ast` files.
+- **封包**：Artemis `.pfs`（`pf2`、`pf6`、`pf8` 以及多卷增量覆盖包 `root.pfs.000`、`root.pfs.001`……）。
+  - `pf6` / `pf2`：无加密载荷流。
+  - `pf8`：由 `SHA-1(index_bytes)`（`file[7 : 7 + index_size]`）派生的 20 字节 XOR 密钥。
+- **脚本**：UTF-8 Lua 表 `.ast` 脚本（支持 `astver = 2.0` 块布局、旧版 v1 `ast.text` 布局，以及带顶层位置 `savetitle` 块的多语言外置 `ast.text[N].ja` / `name.ja` / `select.ja` 布局）。
+- **加载优先级**：`other *.pfs` < `root.pfs` < `root.pfs.000` < `root.pfs.001` < ... < 磁盘散落 `.ast` 文件。
 
-## Extraction & Patch Strategy
+## 提取与补丁策略
 
-1. **Streaming Extraction (`extract.py`)**:
-   - Reads only the `.pfs` index table and streams `.ast` script entries on demand — never unpacks multi-GB voice/CG media assets.
-   - Extracts dialogue (`say`), choices (`choice`), deduplicated unique speaker names (`name`), and save titles (`savetitle` as `system`).
-   - Serializes `{"rt2"}` line breaks as `\\n` and inline Lua command tables (`{"ruby", text="..."}`, `{"/ruby"}`, `{"exfont", ...}`) as `[cmd attr="val"]`.
-2. **Incremental Delta Patching (`build_patch.py`)**:
-   - Splices only modified text spans back into the original UTF-8 `.ast` source, preserving comments, indentation, and non-text Lua commands losslessly.
-   - Packs modified archive-backed `.ast` scripts into the next free incremental overlay (`root.pfs.000` / `root.pfs.001`, matching the base archive's `pf6`/`pf8` version) instead of repacking multi-GB archives.
-   - Emits loose replacements for any script already overridden by a loose file on disk, and merges patched fonts from `.papercup/data/vn/fonts/manifest.json`.
-3. **Encoding & Font Guidance**:
-   - Artemis `.ast` scripts are natively UTF-8 — no Shift-JIS byte-shell remapping or Win32 codepage hook is required for text encoding.
-   - If the game ships a Japanese-only bundled font, run `vn_patch_font` to transplant missing CJK glyphs; `build_patch.py` bundles the patched font automatically into the `.pfs.NNN` overlay.
-4. **Direct-Scene Smoke Jump Pattern (`.papercup/tmp/scene-jump/`, Zero-Click Boot-to-Dialogue)**:
-   - **Never** rely solely on overriding `script/gamestart.ast` (which only runs AFTER clicking "New Game" on the Title screen and traps Track 2 on logos/warnings/title buttons). Your jump overlay MUST intercept the **boot startup route** so the game lands directly in the target dialogue scene with **zero clicks**.
-   - Do **not** unpack full `.pfs` archives or attach `io_trace` to unrelated `.tbl` tables. Use `pfs_codec.py` directly on the archive index to read `system/init.lua`, `system/table/list_windows.tbl`, and pick a mid-scene `.ast` under `script/` that immediately renders a visible background + speaker dialogue (avoiding fade-to-black/movie/monologue prologue blocks).
-   - Stage only minimal jump files under `.papercup/tmp/scene-jump/`:
-     - **Modern Artemis (`system/init.lua` calls `getScriptStartup()` -> `title_start2(fl)`)**:
-       1. `system/table/list_windows.tbl`: keep original `init = { ... }` fields, set `startup_script="gamestart",`, clear/remove `startup_flag` and `startui_flag` if present, and when `trial="on"` also set `trial_script="gamestart",` (because `title_start2` checks `init.trial and init.trial_script or nm`).
-       2. `script/gamestart.ast`: minimal `astver = 2.0` block calling `{"excall", file="<target_stem>"}` (add `label="<label>"` to jump to a mid-file label).
-     - **Legacy Artemis (no `getScriptStartup()` in `system/init.lua`)**:
-       1. Stage `script/gamestart.ast` (and set `start_script`/`trial_script` in `list_windows.tbl` if needed) plus a minimal `system/init.lua` override in `system_starting()` changing `eqtag{"jump", file="system/first.iet", label="game_start"}` to `eqtag{"jump", file="system/ui.asb", label="game_start"}` so boot bypasses logos and Title completely.
-   - Start Track 2 directly via `vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, probeFile="script/<target_stem>.ast", sceneJumpOverlay=".papercup/tmp/scene-jump")`: `build_patch.py` automatically packs `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` into the smoke-only `.pfs.NNN` overlay (`scene_jump_overlay_handled=true`) — never bundle jump triggers into formal `patch/` builds.
+1. **流式提取（`extract.py`）**：
+   - 仅读取 `.pfs` 索引表并按需流式读取 `.ast` 脚本条目——绝不解包数 GB 的语音/CG 媒体资产。
+   - 提取对白（`say`）、选项（`choice`）、去重后的唯一说话人名（`name`）与存档标题（`savetitle`，归类为 `system`）。
+   - 将 `{"rt2"}` 换行序列化为 `\\n`，并将内联 Lua 命令表（`{"ruby", text="..."}`、`{"/ruby"}`、`{"exfont", ...}`）序列化为 `[cmd attr="val"]`。
+2. **增量差量补丁（`build_patch.py`）**：
+   - 仅将修改后的文本片段无损拼接回原始 UTF-8 `.ast` 源码，完整保留注释、缩进与非文本 Lua 命令。
+   - 将修改后的封包内 `.ast` 脚本打入下一个空闲增量覆盖包（`root.pfs.000` / `root.pfs.001`，版本与基础封包的 `pf6`/`pf8` 一致），无需重打包数 GB 原始封包。
+   - 对磁盘上已被散文件覆盖的脚本输出散文件替换，并自动合并 `.papercup/data/vn/fonts/manifest.json` 中暂存的修补字体。
+3. **编码与字体指南**：
+   - Artemis `.ast` 脚本原生为 UTF-8——文本编码无需 Shift-JIS 字节壳重映射或 Win32 代码页 Hook。
+   - 若游戏捆绑了仅含日文字形的字体，运行 `vn_patch_font` 移植缺失的 CJK 字形；`build_patch.py` 会自动把修补后的字体打入 `.pfs.NNN` 增量覆盖包。
+4. **直达正片冒烟跳转模式（`.papercup/tmp/scene-jump/`，开机零点击直达对白）**：
+   - **严禁**仅覆盖 `script/gamestart.ast`（它只在标题画面点击“开始游戏 / New Game”后才执行，会导致轨 2 卡在 Logo/警告声明/标题按钮上）。直跳覆盖文件必须拦截**开机启动路由**，让游戏**零点击**直达目标对白场景。
+   - **切勿**整包解包 `.pfs`，也不要对无关 `.tbl` 表挂 `io_trace`。直接用 `pfs_codec.py` 从封包索引读取 `system/init.lua`、`system/table/list_windows.tbl`，并在 `script/` 下挑选一个立即可见背景 + 说话人对白的中段 `.ast`（避开黑屏淡入/开场视频/纯独白序章）。
+   - 仅在 `.papercup/tmp/scene-jump/` 下暂存最小直跳文件：
+     - **现代 Artemis（`system/init.lua` 调用 `getScriptStartup()` -> `title_start2(fl)`）**：
+       1. `system/table/list_windows.tbl`：保留原有 `init = { ... }` 字段，设置 `startup_script="gamestart",`，若存在 `startup_flag` 和 `startui_flag` 则清除/删除；当 `trial="on"` 时同时设置 `trial_script="gamestart",`（因为 `title_start2` 会优先检查 `init.trial and init.trial_script or nm`）。
+       2. `script/gamestart.ast`：最小 `astver = 2.0` 脚本块，调用 `{"excall", file="<target_stem>"}`（如需跳至文件中间标签，加 `label="<label>"`）。
+     - **旧版 Artemis（`system/init.lua` 中无 `getScriptStartup()`）**：
+       1. 暂存 `script/gamestart.ast`（必要时在 `list_windows.tbl` 设置 `start_script`/`trial_script`），并附带最小 `system/init.lua` 覆盖：在 `system_starting()` 中将 `eqtag{"jump", file="system/first.iet", label="game_start"}` 改为 `eqtag{"jump", file="system/ui.asb", label="game_start"}`，使开机完全跳过 Logo 与标题画面。
+   - 直接通过 `vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, probeFile="script/<target_stem>.ast", sceneJumpOverlay=".papercup/tmp/scene-jump")` 启动轨 2：`build_patch.py` 会自动把 `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` 打入仅限冒烟的 `.pfs.NNN` 增量包（`scene_jump_overlay_handled=true`）——绝不可把直跳触发文件打入正式 `patch/` 构建产物。
 
-## Verification
+## 验证
 
-Run the zero-copyright synthetic roundtrip fixture:
+运行零版权合成回环夹具测试：
 
 ```bash
 python adapters/artemis-pfs/test_fixture.py

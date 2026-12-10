@@ -3905,8 +3905,8 @@ describe('Archive font audit, hardened smoke gates, verify hints, vision prompts
       assert.equal(bootRes.status, 'checked');
       assert.equal(capturedPrompts.length, 1);
       assert.ok(
-        capturedPrompts[0].includes('broken cutout border debris') &&
-          capturedPrompts[0].includes('un-erased residual border/stroke fragments'),
+        capturedPrompts[0].includes('抠图边框碎屑') &&
+          capturedPrompts[0].includes('残留未擦净的原边框/描边碎屑'),
         `Boot UI prompt missing cutout debris check: ${capturedPrompts[0]}`
       );
 
@@ -3919,7 +3919,7 @@ describe('Archive font audit, hardened smoke gates, verify hints, vision prompts
       assert.equal(directRes.status, 'checked');
       assert.equal(capturedPrompts.length, 2);
       assert.ok(
-        capturedPrompts[1].includes('AT LEAST ONE submitted dialogue frame clearly renders target-language translated text') &&
+        capturedPrompts[1].includes('至少有一帧提交的对白截图清晰渲染出了目标语言译文') &&
           capturedPrompts[1].includes('visual_issue'),
         `direct_scene pre_translate prompt missing translated dialogue requirement: ${capturedPrompts[1]}`
       );

@@ -327,7 +327,7 @@ async function runTests() {
       const translatorSub = await subagentManager.createSubagentSession('translator', { cwd: coreWs });
       try {
         assert(
-          translatorSub.session.systemPrompt.includes('You translate visual-novel text into Chinese'),
+          translatorSub.session.systemPrompt.includes('你负责将视觉小说文本翻译为简体中文'),
           'translator systemPrompt did not apply via DefaultResourceLoader'
         );
         assert(
@@ -341,7 +341,7 @@ async function runTests() {
       const checkerSub = await subagentManager.createSubagentSession('role-checker', { cwd: coreWs });
       try {
         assert(
-          checkerSub.session.systemPrompt.includes('You review visual-novel translations'),
+          checkerSub.session.systemPrompt.includes('审校视觉小说译文'),
           'role-checker systemPrompt did not apply'
         );
         assert(
@@ -568,7 +568,7 @@ async function runTests() {
       }
 
       assert(
-        capturedSubSystemPrompt.includes('You translate visual-novel text into Chinese'),
+        capturedSubSystemPrompt.includes('你负责将视觉小说文本翻译为简体中文'),
         `Subagent LLM context did not receive translator prompt: ${capturedSubSystemPrompt}`
       );
       assert(

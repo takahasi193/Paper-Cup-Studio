@@ -1,0 +1,48 @@
+{
+  "schema": 2,
+  "name": "nscripter-dat",
+  "engine": "nscripter",
+  "version": "0.1.0",
+  "license": "MIT",
+  "capabilities": [
+    "extract",
+    "build_patch"
+  ],
+  "script_overlay_mode": "loose_files",
+  "ui_asset_mode": "platform_loose",
+  "description": "NScripter / ONScripter (nscript.dat XOR 0x84 & loose 0.txt/00.txt) script extractor and minimal delta patch builder.",
+  "match": {
+    "filenames": [
+      "nscript.dat",
+      "0.txt",
+      "00.txt"
+    ],
+    "priority": 5
+  },
+  "control_pattern": "(?:\\\\n|!w\\d+|!d\\d+|!s\\d+|!sd|#[0-9a-fA-F]{6})",
+  "extract": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/extract.py",
+      "{game_dir}",
+      "{out_corpus}"
+    ]
+  },
+  "build_patch": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/build_patch.py",
+      "{game_dir}",
+      "{translated_jsonl}",
+      "{out_patch_dir}"
+    ]
+  },
+  "notes": "Decodes standard XOR 0x84 nscript.dat and loose 0.txt/00.txt scripts without unpacking arc.nsa media archives, supporting both Shift-JIS Path A (GBK + Win32 proxy) and Path B (SJIS slot remap via PAPERCUP_CHAR_REMAP_PATH).",
+  "sha256_files": {
+    "build_patch.py": "65d4450da5ff881f66970540d71c4075ded9e79861064c42bc35e74263a2faf1",
+    "extract.py": "e797ad9f56925da480e360eac17bd54ec17fec5e403780dd0a912d2b21a1b2c6",
+    "nscr_codec.py": "e632781468895fec7764cdd6f256d5aeabd8b956cc8732fae02fc134829c09a7",
+    "SKILL.md": "a0114ac5ebcc954c938ae851fd472870ba4cdc97fdddecad0c73378d7b1f36f9",
+    "test_fixture.py": "edc8e2f145cded5d576d7f7208ad30631d8827e779e870b39c5ed6d759d7b809"
+  }
+}

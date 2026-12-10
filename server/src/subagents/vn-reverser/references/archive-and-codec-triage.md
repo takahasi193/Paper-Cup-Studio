@@ -1,58 +1,58 @@
-# Archive Structure, Entropy, Layered Codecs, and Writeback Safety
+# 封包结构、熵值、分层编解码与写回安全
 
-Use this workflow when analyzing unknown VN archives, compressed entry streams, or obfuscated inner script tables.
+分析未知 VN 封包、压缩条目流或混淆后的内层脚本表时，遵循本工作流。
 
-## 1. Header, Magic & EOF Trailer Triage (`vn_re_inspect`)
+## 1. 头部、魔数与 EOF 尾部分诊（`vn_re_inspect`）
 
-- Run `vn_re_inspect(action="archive")` first to inspect **both** the first `<= 64 KB` and last `<= 64 KB`, 4 KB entropy chunks, periodic lag autocorrelation (`16/32/64/128/256`), and common resource signatures:
-  - Images: `PNG` (`89 50 4E 47`), `BMP` (`42 4D`), `JPG` (`FF D8 FF`), `WEBP` (`RIFF....WEBP`)
-  - Audio: `OGG` (`OggS`), `WAV` (`RIFF....WAVE`)
-  - Streams: `ZLIB` (`78 01/5E/9C/DA`), `ZIP` (`PK\x03\x04`), `ZSTD` (`28 B5 2F FD`), `LZMA` (`5D 00 00`), `GZIP` (`1F 8B`)
-- Check offset arithmetic early:
-  - Do `header_size + toc_tables + sum(entry_csize) == file_size`, or is there a trailing payload after `data_end`?
-  - Does a header/footer integer match `entry_count`, `toc_offset`, `toc_size`, `data_offset`, or an original-source trailer size?
-- **Unresolved TOC Trailer vs Verified Non-Runtime Payload**:
-  - If a trailer's size scales with `entry_count` or holds encoded offsets/sizes consumed at runtime, **you must reverse and rebuild it**.
-  - If the header/TOC explicitly accounts for all runtime entry offsets and sizes AND declares a separate non-runtime trailing payload (or `vn_re_trace` / consumer disassembly proves runtime script loading stops at `data_end`), verify that invariant and carry the trailing payload cleanly after repacked runtime data instead of burning turns trying to extract dialogue from it.
+- 优先运行 `vn_re_inspect(action="archive")`，**同时**检查头部 `<= 64 KB` 与尾部 `<= 64 KB`、4 KB 分块熵值、周期滞后自相关（`16/32/64/128/256`）及常见资源签名：
+  - 图片：`PNG`（`89 50 4E 47`）、`BMP`（`42 4D`）、`JPG`（`FF D8 FF`）、`WEBP`（`RIFF....WEBP`）
+  - 音频：`OGG`（`OggS`）、`WAV`（`RIFF....WAVE`）
+  - 压缩流：`ZLIB`（`78 01/5E/9C/DA`）、`ZIP`（`PK\x03\x04`）、`ZSTD`（`28 B5 2F FD`）、`LZMA`（`5D 00 00`）、`GZIP`（`1F 8B`）
+- 尽早核对偏移算术闭合关系：
+  - `header_size + toc_tables + sum(entry_csize) == file_size` 是否成立，还是在 `data_end` 之后存在尾部载荷？
+  - 头部/尾部的整数是否对应 `entry_count`、`toc_offset`、`toc_size`、`data_offset` 或原始源码尾块大小？
+- **未解析 TOC 尾部 vs 已证实的非运行时尾部载荷**：
+  - 若尾部大小随 `entry_count` 线性增长，或存放着运行时消费的编码偏移/大小，**必须逆向并完整重建**。
+  - 若头部/TOC 已明确覆盖全部运行时条目的偏移与大小，且显式声明了一段独立的非运行时尾部载荷（或 `vn_re_trace` / 消费端反汇编证实运行时加载止于 `data_end`），验证该不变量后，在回包后的运行时数据之后原样附带该尾部载荷即可，无需耗费轮次试图从中提取对白。
 
-## 2. Byte Entropy, Layer Boundaries & Layer-Scoped Invalidation
+## 2. 字节熵值、层边界与按数据层失效
 
-- **Flat ~7.9+ entropy with zero multi-byte repeats**: strong compression (`zlib`/`zstd`/`LZMA`) or stream cipher / encrypted block.
-- **Cross-entry same-offset equality or periodic autocorrelation (`lag = k`)**: repeating-key XOR of period `k` (often 16, 32, 256, or header-derived) whose phase resets per entry.
-  - Attack via per-lane (`offset % k`) frequency analysis or `vn_re_trace(read_watch)`, verified against constant header fields (`csize == table_csize`).
-- **Layer-Scoped Invalidation (MANDATORY)**:
-  - Tag every observation and every disproven hypothesis with its layer (`[layer: raw]`, `[layer: post-xor]`, `[layer: post-decompress]`).
-  - Once an outer XOR/encryption layer is stripped, **ALL header-size guesses (e.g. "24-byte header"), entropy claims, and LZSS/deflate rejections measured on `[layer: raw]` are INVALID**. Never carry them over as `DO NOT RETRY`.
-- **Check exact layer boundaries**: after stripping an outer XOR layer, inspect bytes immediately at offset `0`, `4`, `8`, `12`... Never misread the first flag byte + literal bytes of a compressed stream as part of a "constant plaintext header" and then search only from offset `16+` or `24+`.
+- **约 `7.9+` 的平坦高熵且无多字节重复**：强压缩（`zlib`/`zstd`/`LZMA`）或流密码 / 加密块。
+- **跨条目同偏移字节相等或呈现周期自相关（`lag = k`）**：周期为 `k`（常见 `16`、`32`、`256` 或由头部派生）且按条目重置相位的循环密钥 XOR。
+  - 可通过按通道（`offset % k`）频率分析或 `vn_re_trace(read_watch)` 攻破，并用已知常量头字段（如 `csize == table_csize`）校验。
+- **按数据层失效（强制）**：
+  - 每一条观测事实与被证伪的假设都必须标注数据层标签（`[layer: raw]`、`[layer: post-xor]`、`[layer: post-decompress]`）。
+  - 一旦剥离外层 XOR/加密层，**在 `[layer: raw]` 上测得的所有头部大小猜测（如“24 字节头”）、熵值判断和 LZSS/deflate 否决结论全部自动失效**。严禁将它们带入新层当作 `DO NOT RETRY`。
+- **紧贴精确层边界检查**：剥离外层 XOR 后，立即从偏移 `0`、`4`、`8`、`12`……逐位检视字节。切勿把压缩流开头紧跟的标志字节 + 字面量字节误判为“常量明文头”，进而只从偏移 `16+` 或 `24+` 往后探测。
 
-## 3. Layered Decoding Order & Exact Length Oracles
+## 3. 分层解码顺序与精确长度 Oracle
 
-Peel transformations strictly outside-in: **outer archive obfuscation -> per-entry compression -> inner script/string encoding**.
+严格按由外向内顺序逐层剥离：**外层封包混淆 -> 单条目压缩 -> 内层脚本/字符串编码**。
 
-1. **Test standard codecs at exact boundaries**: `zlib`, raw `deflate`, `gzip`, `zstd`, `LZMA`/`xz`, `LZ4`.
-2. **Parameterize custom LZSS cleanly in one probe**:
-   - Start immediately after verified fixed header fields (e.g., offset `8` after `[u32 packedSize][u32 unpackedSize]`, or offset `12`/`16`).
-   - Vary **flag bit order** (`LSB-first` vs `MSB-first`), **literal polarity** (`bit == 1` vs `bit == 0`), **offset/length bit split** (`12/4`, `11/5`, `13/3`), **length bias** (`+2` vs `+3`), and **relative lookback (`out[-off]`) vs ring-buffer (`N-F`)**.
-   - **Exact Oracle Rule**: use **`len(decompressed) == declared_usize` across `N/N` entries** — NEVER subtract guessed/unverified header lengths (`declared_usize - 24`) as the target length.
-   - Beware mistaking LZSS flag bytes (`0xFF`, `0x3F`) interspersed before UTF-16 literals for a custom 2-bit-per-character string codec.
-3. **Never dismiss inner bodies via raw `0x30`/kana frequency alone**:
-   - Compiled VN scripts often obfuscate UTF-16LE/CP932 string tables with a per-string index XOR (`c ^ ((K * i) & 0xFFFF)`), rotation, or half-width katakana compression.
-   - Locate the decompressed script's section header and `(string_offset, string_length)` table first, then inspect repeated patterns (like `"none"` or short ASCII IDs) to recover the per-string transform.
+1. **在精确边界测试标准编解码器**：`zlib`、原始 `deflate`、`gzip`、`zstd`、`LZMA`/`xz`、`LZ4`。
+2. **在单次探针中系统参数化测试自定义 LZSS**：
+   - 紧接已验证的固定头字段起始探测（如 `[u32 packedSize][u32 unpackedSize]` 之后的偏移 `8`，或偏移 `12`/`16`）。
+   - 系统枚举：**标志位顺序**（`LSB-first` vs `MSB-first`）、**字面量极性**（`bit == 1` vs `bit == 0`）、**偏移/长度位宽切分**（`12/4`、`11/5`、`13/3`）、**长度偏置**（`+2` vs `+3`）以及**相对回溯（`out[-off]`）vs 环形缓冲区（`N-F`）**。
+   - **精确 Oracle 铁律**：以 **`N/N` 全部条目满足 `len(decompressed) == declared_usize`** 为唯一判准——**绝不**拿“减去猜测/未验证头部长度后的值（如 `declared_usize - 24`）”凑目标长度。
+   - 警惕把夹在 UTF-16 字面量前面的 LZSS 标志字节（`0xFF`、`0x3F`）误判成某种自定义的“每字符 2-bit”字符串编码。
+3. **切勿仅凭原始 `0x30`/假名出现频率否定内层正文**：
+   - 编译型 VN 脚本常对 UTF-16LE/CP932 字符串表做按字符串索引的 XOR（`c ^ ((K * i) & 0xFFFF)`）、循环移位或半角片假名压缩混淆。
+   - 先定位解压后脚本的节头与 `(string_offset, string_length)` 索引表，再观察重复出现的短串（如 `"none"` 或短 ASCII 标识符）反推出单串变换算法。
 
-## 4. Pragmatic Repack Ladder & Variable-Length Writeback
+## 4. 务实回包阶梯与变长写回
 
-- **Identity repack (`repack(unpack(arc)) == original`) proves ONLY structural reversibility — NEVER variable-length safety.**
-- When translated strings expand or shrink relative to Japanese:
-  1. **Check loose-file override first** (`vn_re_trace(io_trace)`): if the engine checks disk before reading the archive, loose localized scripts can bypass archive repacking entirely.
-     - **Priority & activation modes**: verify whether loose files outrank the archive directly, lose to the archive unless the original pack is renamed/removed, or require a config flag / path convention (empty pack argument, trailing slash) to enter the loose-file branch.
-     - **Codec-layer trap**: many engines short-circuit only *container lookup* on loose files and still run inner script decryption/decompression — never drop already-decrypted bytes into a loose-file path without verifying which codec layer the loose-file reader expects.
-     - **Loose large-media lead**: if the game keeps large videos or media unarchived outside packs, trace how the binary opens them with `vn_re_trace(io_trace)` — it often leads straight to the engine's generic loose-file / VFS branch.
-  2. **Prefer uncompressed / literal-only framing next**: if the engine's exact decompressor accepts an uncompressed flag or literal-only framing (e.g. LZSS `0xFF` flag byte + 8 literal bytes) within `csize`/`usize` limits, verify it in a roundtrip check instead of writing a fragile compressor from scratch.
-  3. **Full re-encoding / re-packing**: recalculate **every** inner script string `(offset, length)` entry, shift downstream section offsets inside the script header, re-apply entry XOR phase from 0, and update outer TOC `(offset, csize)` for every subsequent entry.
-  4. **Hash-indexed archives & fallback hooks**: when a modified archive TOC stores only filename hashes (no plaintext names), cross-reference the original open-source engine call chain (`vn_re_lookup`) and collide candidate names extracted from scripts against the recovered hash function. If static repacking remains infeasible, prefer file-level semi-dynamic buffer replacement over text-level display hooks.
+- **恒等回包（`repack(unpack(arc)) == original`）仅证明结构可逆——绝不能证明变长安全。**
+- 当中文译文相对日文原文发生伸长或缩短时：
+  1. **优先检查散文件覆盖**（`vn_re_trace(io_trace)`）：若引擎先查磁盘再读封包，直接投放散落汉化脚本即可彻底跳过封包回包。
+     - **优先级与激活模式**：核实散文件是直接高于封包优先级、仅在重命名/移除原包后生效，还是需要特定配置标志/路径约定（如空封包参数、尾部斜杠）才进入散文件分支。
+     - **编解码层陷阱**：许多引擎对散文件仅跳过*容器索引查找*，仍会对散文件执行内层脚本解密/解压——切勿未经核实散文件读取器所期望的编解码层级就直接投放明文解密字节。
+     - **散落大媒体线索**：如果游戏将大型视频或媒体文件置于封包外单独存放，用 `vn_re_trace(io_trace)` 追踪主程序如何打开它们——往往能直达引擎通用的散文件/VFS 分支。
+  2. **其次优选无压缩 / 纯字面量封装**：如果引擎的精确解压器接受无压缩标志或纯字面量封装（如 LZSS `0xFF` 标志字节 + 8 个字面量字节）且在 `csize`/`usize` 上限内，优先通过回环验证该方案，而不要从零手写脆弱的压缩器。
+  3. **完整重编码与重打包**：重算内层脚本中**每一条**字符串的 `(offset, length)` 表项，顺移脚本头部内所有下游节区偏移，将条目 XOR 相位归零重加，并更新外层 TOC 中后续所有条目的 `(offset, csize)`。
+  4. **哈希索引封包与兜底 Hook**：当需修改的封包 TOC 仅存文件名哈希（无明文文件名）时，先通过 `vn_re_lookup` 对照开源引擎原始调用链，并将脚本中提取的候选文件名送入恢复出的哈希函数碰撞匹配。若静态回包确实不可行，优先使用文件级半动态 Buffer 替换 Hook，而非文本显示级 Hook。
 
-## 5. VM Bytecode Text-Modification Dichotomy
+## 5. VM 字节码文本修改二分法
 
-- **Separated `.code` + `.str` sections (offset-referenced pool)**: instead of shifting the entire string pool in place when translations expand, **append modified strings to the end** of `.str` / the script body and patch only the referencing opcode/table offsets so untouched references stay valid.
-- **Interleaved `[instr][text]` bytecode**: never grow inline strings blindly — doing so corrupts every downstream relative/absolute jump offset and label. Either decode every opcode length and relocate jumps, fit translations within existing slot lengths, or redirect execution via a VM `JMP` trampoline / VM dispatch hook.
-- **Serialized block/object scripts**: many binary scripts are serialized object records loaded directly into runtime structs rather than bytecode; rebuild each length-prefixed block cleanly in order.
+- **分离式 `.code` + `.str` 节区（偏移引用字符串池）**：译文变长时不必原地挪动整个字符串池，可将**修改后的字符串追加到 `.str` / 脚本正文末尾**，仅修补引用它的操作码或表项偏移，确保其余未改引用保持有效。
+- **交错式 `[instr][text]` 字节码**：严禁盲目原地拉长内联字符串——这会破坏下游所有相对/绝对跳转偏移和标签。必须三选一：完整解析每条操作码长度并重定位全部跳转、将译文控制在原槽位字节长度内，或通过 VM `JMP` 跳板 / VM 分发 Hook 重定向执行。
+- **序列化块/对象脚本**：许多二进制脚本并非指令字节码，而是直接反序列化进运行时结构体的对象记录；按顺序干净重建每个带长度前缀的数据块即可。

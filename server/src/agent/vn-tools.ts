@@ -2381,6 +2381,9 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               '检测到 fontWarnings（静态字体文件扫描提示）：请结合游戏实际字体加载链评估中文缺字风险，可按需采用 CSS/插件字体回退、子集替换或调用 vn_patch_font 补字；若选用 vn_patch_font，请确认 build_patch 按 .papercup/data/vn/fonts/manifest.json 中 data["entries"][].install_rel 与 patched_rel（相对 .papercup/data/vn/fonts/）打包后复验。'
             );
           }
+          if (staticRes.ok && staticRes.patchWarnings && staticRes.patchWarnings.length > 0) {
+            hints.push(staticRes.patchWarnings.join(' '));
+          }
           const uiLocalizeCfg = getUiLocalizeConfigState(ws, homeDir).effective;
           const uiLocalizeReady = hasPopulatedUiLocalizeManifest(ws);
           if (staticRes.ok && uiLocalizeCfg.enabled && !uiLocalizeReady.ready) {

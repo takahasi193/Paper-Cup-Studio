@@ -19,6 +19,9 @@ Self-contained `schema: 2` visual novel localization plugins (`extract` + `build
 | `catsystem2-kif` | CatSystem2 | Experimental | `.int` (plain & Blowfish+MT KIF with PE `V_CODE2` auto-discovery) + `.cst` + `.fes` + multi-frame `HG-3` | Streaming script-only `.cst`/`.fes` extract + delta script `.int` rebuild + Path A GB18030 Win32 proxy / Path B CP932 slot remap + lossless `HG-3` PNG codec |
 | `qlie-pack` | QLIE / IMOSURUME | Experimental | `.pack` (`FilePackVer3.1` / `HashVer1.4`, obf 0/1/2 + 1PC/BPE) + UTF-16LE `.s` & KV configs | Streaming `.s`/KV extract + non-colliding additive `dataN.pack` overlay (with UI assets) + loose `System/etc/Game.txt` font/caption override |
 | `nexas-pacf` | NeXAS PACF | Experimental | `.pac` (`PACF`/`PAC\0`, zstd/zlib/raw + XOR `0xFF` Huffman TOC) + `.binu8`/`.bin` `0x1C` text pools & `.lngt` tables | Streaming TOC extract with jump-target guard + minimal-delta `.pac` rebuild via raw-copy of untouched entries |
+| `tyranoscript-asar` | TyranoScript / TyranoBuilder | Experimental | Electron `resources/app.asar` & loose `data/scenario/*.ks` + `data/system/config.tjs` | Streaming `.ks`/`config.tjs` extract + zero-bloat `container_patches[]` (`format: "asar"`) in-place patching & entry-only backup (loose fallback for unpacked games) |
+| `bgi-arc` | BGI / Ethornell | Experimental | `.arc` (`PackFile` v1 / `BURIKO ARC20` v2) + `BurikoCompiledScriptVer1.00` bytecode | Streaming script-only extract + Dir-A lossless tail-append offset writeback + KB-level loose overrides (Path A GBK proxy / Path B CP932 slot remap) |
+| `nscripter-dat` | NScripter / ONScripter | Experimental | `nscript.dat` (XOR `0x84`) & loose `0.txt` / `00.txt` | Zero-media-unpack script extract (`caption` / `select` / dialogue) + Path A GBK proxy / Path B CP932 slot remap |
 
 ## Plugin Package Structure
 

@@ -15,6 +15,13 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { config } from '../config.js';
 import {
+  CONTAINER_PATCH_PS1_NAME,
+  ContainerPatchError,
+  deriveContainerPatchId,
+  normalizeAndValidateContainerPatches,
+  type ContainerPatchSpec,
+} from './container-patch.js';
+import {
   BUILTIN_ARCHIVE_KINDS,
   scanWorkspace,
   skillBinding,
@@ -221,6 +228,7 @@ export interface AdapterBuildPatchResult {
   manifestPath: string;
   manifest: PatchManifest | Record<string, unknown>;
   artifacts: PatchArtifactEntry[];
+  containerPatches?: ContainerPatchSpec[];
   installScript: string;
   uninstallScript: string;
   lastPatchPath: string;
@@ -924,10 +932,32 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
       required_fields: ['schema', 'format', 'artifacts'],
       artifact_fields: ['kind', 'patch_rel', 'install_rel', 'action', 'sha256', 'bytes'],
       compatible_artifact_fields: ['size_bytes'],
-      optional_manifest_fields: ['scene_jump_overlay_handled', 'scene_jump_overlay_consumed'],
+      optional_manifest_fields: [
+        'container_patches',
+        'scene_jump_overlay_handled',
+        'scene_jump_overlay_consumed',
+      ],
+      container_patches_contract: {
+        purpose:
+          'Preferred zero-bloat mechanism for monolithic archives without native overlay loading (e.g. Electron resources/app.asar or large proprietary containers). Distributes only KB-level modified entries and patches the container in-place at install time while backing up ONLY original header + replaced entries (zero full-archive .bak disk doubling).',
+        supported_formats: ['asar', 'custom'],
+        item_fields: {
+          id: 'Optional safe identifier (auto-derived from target_rel if omitted)',
+          target_rel: 'Game-root-relative path to target container (e.g. resources/app.asar)',
+          format: '"asar" (built-in streaming TS + zero-dependency PS 5.1 engine) | "custom" (adapter-bundled PS1 handler)',
+          entries: 'Non-empty array of { patch_rel, entry_path, action: "replace"|"add", sha256, bytes }',
+          patcher_rel: 'Required for format="custom": patch-relative path to self-contained .ps1 script implementing -Action apply|restore -GameDir -PatchDir -TargetRel -BackupDir -SpecPath',
+          patcher_sha256: 'Optional/verified 64-hex SHA-256 of patcher_rel',
+        },
+        rules: [
+          'When container_patches is non-empty, artifacts may be empty ([]).',
+          'NEVER bundle multi-GB repacked app.asar into patch/files/ or back up a full copy (.bak) of the target container; Oracle 1 enforces an anti-bloat gate rejecting full-container backups.',
+          'For ASAR entries marked "unpacked": true in the original header, patch <target>.unpacked/<entry_path> as a regular artifacts[] replace_file entry instead.',
+        ],
+      },
       action_rule:
         'Use action="replace" ONLY when the target file already exists as a loose file on disk at install_rel; use action="add" for newly added files or loose-file overrides of files that originally live inside an archive.',
-      note: 'format must be "papercup-delta-patch" (omitted format is normalized; mismatched non-empty strings are rejected). patch_rel must point inside out_patch_dir (e.g. files/...); install_rel is relative to game root; "bytes" is canonical ("size_bytes" also accepted). Unless custom_installer=true, Paper Cup automatically generates safe SHA-256-verified install_patch.bat and uninstall_patch.bat.',
+      note: 'format must be "papercup-delta-patch" (omitted format is normalized; mismatched non-empty strings are rejected). patch_rel must point inside out_patch_dir (e.g. files/...); install_rel is relative to game root; "bytes" is canonical ("size_bytes" also accepted). Unless custom_installer=true, Paper Cup automatically generates safe SHA-256-verified install_patch.bat, uninstall_patch.bat, and (when container_patches is non-empty) patch_containers.ps1.',
     },
     patched_fonts_manifest: {
       path: '.papercup/data/vn/fonts/manifest.json',
@@ -2141,7 +2171,56 @@ export async function runComposedAdapterBuildPatch(params: {
     if (baseValidated) addLayer(basePatchDir, baseValidated.artifacts);
     if (extValidated) addLayer(extPatchDir, extValidated.artifacts);
 
-    if (orderedKeys.length === 0) {
+    interface StagedContainerPatch {
+      id: string;
+      target_rel: string;
+      format: ContainerPatchSpec['format'];
+      patcherSourceDir?: string;
+      patcher_rel?: string;
+      entriesByPath: Map<string, { sourceDir: string; entry: ContainerPatchSpec['entries'][number] }>;
+      orderedEntries: string[];
+    }
+    const mergedContainers = new Map<string, StagedContainerPatch>();
+    const orderedContainerKeys: string[] = [];
+    const addContainerLayer = (layerDir: string, layerContainers: readonly ContainerPatchSpec[]) => {
+      for (const cp of layerContainers) {
+        const key = normInstallRelKey(cp.target_rel);
+        let group = mergedContainers.get(key);
+        if (!group) {
+          group = {
+            id: cp.id,
+            target_rel: cp.target_rel,
+            format: cp.format,
+            patcherSourceDir: cp.patcher_rel ? layerDir : undefined,
+            patcher_rel: cp.patcher_rel,
+            entriesByPath: new Map(),
+            orderedEntries: [],
+          };
+          mergedContainers.set(key, group);
+          orderedContainerKeys.push(key);
+        } else {
+          if (group.format !== cp.format) {
+            throw new AdapterError(
+              `组合适配器对同一容器「${cp.target_rel}」声明了冲突的 format（${group.format} vs ${cp.format}）`
+            );
+          }
+          if (cp.patcher_rel) {
+            group.patcherSourceDir = layerDir;
+            group.patcher_rel = cp.patcher_rel;
+          }
+        }
+        for (const ent of cp.entries) {
+          if (!group.entriesByPath.has(ent.entry_path)) {
+            group.orderedEntries.push(ent.entry_path);
+          }
+          group.entriesByPath.set(ent.entry_path, { sourceDir: layerDir, entry: ent });
+        }
+      }
+    };
+    if (baseValidated) addContainerLayer(basePatchDir, baseValidated.containerPatches);
+    if (extValidated) addContainerLayer(extPatchDir, extValidated.containerPatches);
+
+    if (orderedKeys.length === 0 && orderedContainerKeys.length === 0) {
       throw new AdapterError('组合适配器未产生任何补丁产物');
     }
 
@@ -2161,6 +2240,39 @@ export async function runComposedAdapterBuildPatch(params: {
         patch_rel: canonicalPatchRel,
         sha256: sha256Hex(buf),
         bytes: buf.length,
+      });
+    }
+
+    const finalContainerPatches: ContainerPatchSpec[] = [];
+    for (const key of orderedContainerKeys) {
+      const group = mergedContainers.get(key)!;
+      const stagedEntries: ContainerPatchSpec['entries'] = [];
+      for (const ep of group.orderedEntries) {
+        const item = group.entriesByPath.get(ep)!;
+        const srcAbs = staysInside(item.sourceDir, item.entry.patch_rel);
+        const dstAbs = staysInside(params.outPatchDir, item.entry.patch_rel);
+        const buf = fs.readFileSync(srcAbs);
+        atomicWriteFile(dstAbs, buf, ADAPTER_WRITE_OPTS);
+        stagedEntries.push({
+          ...item.entry,
+          sha256: sha256Hex(buf),
+          bytes: buf.length,
+        });
+      }
+      let patcherSha256: string | undefined;
+      if (group.patcher_rel && group.patcherSourceDir) {
+        const pSrc = staysInside(group.patcherSourceDir, group.patcher_rel);
+        const pDst = staysInside(params.outPatchDir, group.patcher_rel);
+        const pBuf = fs.readFileSync(pSrc);
+        atomicWriteFile(pDst, pBuf, ADAPTER_WRITE_OPTS);
+        patcherSha256 = sha256Hex(pBuf);
+      }
+      finalContainerPatches.push({
+        id: group.id,
+        target_rel: group.target_rel,
+        format: group.format,
+        entries: stagedEntries,
+        ...(group.patcher_rel ? { patcher_rel: group.patcher_rel, patcher_sha256: patcherSha256 } : {}),
       });
     }
 
@@ -2220,6 +2332,7 @@ export async function runComposedAdapterBuildPatch(params: {
             ? baseManifestMeta.created_at
             : new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')),
       artifacts: finalArtifacts,
+      ...(finalContainerPatches.length > 0 ? { container_patches: finalContainerPatches } : {}),
     };
     atomicWriteFile(
       path.join(params.outPatchDir, 'patch_manifest.json'),
@@ -2409,6 +2522,7 @@ export function validatePatchManifestBundle(patchDir: string): {
   manifestPath: string;
   manifest: Record<string, unknown>;
   artifacts: PatchArtifactEntry[];
+  containerPatches: ContainerPatchSpec[];
 } {
   const absPatchDir = path.resolve(patchDir);
   if (isSymlinkPath(absPatchDir) || !fs.existsSync(absPatchDir) || !fs.statSync(absPatchDir).isDirectory()) {
@@ -2438,8 +2552,17 @@ export function validatePatchManifestBundle(patchDir: string): {
       `patch_manifest.json format 无效（期望 "papercup-delta-patch"，实际 ${JSON.stringify(manifest.format)}）`
     );
   }
-  if (manifest.artifacts.length === 0) {
-    throw new AdapterError('patch_manifest.json artifacts 为空，拒绝空补丁');
+  let containerPatches: ContainerPatchSpec[] = [];
+  if (manifest.container_patches !== undefined) {
+    try {
+      containerPatches = normalizeAndValidateContainerPatches(absPatchDir, manifest.container_patches);
+    } catch (err) {
+      const msg = err instanceof ContainerPatchError ? err.message : (err as Error).message;
+      throw new AdapterError(`patch_manifest.json container_patches 校验失败：${msg}`);
+    }
+  }
+  if (manifest.artifacts.length === 0 && containerPatches.length === 0) {
+    throw new AdapterError('patch_manifest.json artifacts 与 container_patches 均为空，拒绝空补丁');
   }
 
   const artifacts: PatchArtifactEntry[] = [];
@@ -2486,7 +2609,11 @@ export function validatePatchManifestBundle(patchDir: string): {
     });
   }
 
-  return { manifestPath, manifest, artifacts };
+  if (containerPatches.length > 0) {
+    manifest.container_patches = containerPatches;
+  }
+
+  return { manifestPath, manifest, artifacts, containerPatches };
 }
 
 function resolveWorkspaceTranslatedJsonl(ws: string, rawInput: string): string {
@@ -3554,6 +3681,13 @@ export async function runAdapterBuildPatchForWorkspace(
         prefixedArtifactCount += 1;
       }
     }
+    for (const cp of validated.containerPatches) {
+      if (!hasLeadingRelPrefix(cp.target_rel, sourceGameRel)) {
+        cp.target_rel = prependRelPrefixIfMissing(cp.target_rel, sourceGameRel);
+        cp.id = deriveContainerPatchId(cp.target_rel);
+        prefixedArtifactCount += 1;
+      }
+    }
     prefixManifestHookPathsForGameRel(validated.manifest, sourceGameRel, ws, gameDir);
   }
   const { addedCount: addedAssetsCount } = mergePostBuildPatchAssets({
@@ -3568,8 +3702,11 @@ export async function runAdapterBuildPatchForWorkspace(
     homeDir,
   });
   const addedMergedCount = addedAssetsCount + prefixedArtifactCount;
-  // Always persist normalized artifacts (with sha256 & bytes) and format so install_patch.bat verification is guaranteed consistent.
+  // Always persist normalized artifacts/container_patches (with sha256 & bytes) and format so install_patch.bat verification is guaranteed consistent.
   validated.manifest.artifacts = validated.artifacts;
+  if (validated.containerPatches.length > 0) {
+    validated.manifest.container_patches = validated.containerPatches;
+  }
   if (isPartial) {
     validated.manifest.scope = 'partial';
     validated.manifest.translated_count = trackRows.length;
@@ -3580,29 +3717,38 @@ export async function runAdapterBuildPatchForWorkspace(
 
   const installPath = path.join(outPatchDir, 'install_patch.bat');
   const uninstallPath = path.join(outPatchDir, 'uninstall_patch.bat');
+  const containerPs1Path = path.join(outPatchDir, CONTAINER_PATCH_PS1_NAME);
 
-  if (isSymlinkPath(installPath) || isSymlinkPath(uninstallPath)) {
-    throw new AdapterError('install_patch.bat / uninstall_patch.bat 不能是符号链接');
+  if (isSymlinkPath(installPath) || isSymlinkPath(uninstallPath) || isSymlinkPath(containerPs1Path)) {
+    throw new AdapterError('install_patch.bat / uninstall_patch.bat / patch_containers.ps1 不能是符号链接');
   }
   const useCustomInstaller = adapter.manifest?.custom_installer === true;
+  const hasContainers = validated.containerPatches.length > 0;
   if (
     !useCustomInstaller ||
     addedMergedCount > 0 ||
     !fs.existsSync(installPath) ||
-    !fs.existsSync(uninstallPath)
+    !fs.existsSync(uninstallPath) ||
+    (hasContainers && !fs.existsSync(containerPs1Path))
   ) {
-    const { installBat, uninstallBat } = buildInstallBatchScripts(validated.artifacts);
+    const { installBat, uninstallBat, containerPatchPs1 } = buildInstallBatchScripts(validated.artifacts, {
+      containerPatches: validated.containerPatches,
+    });
     if (!useCustomInstaller || addedMergedCount > 0 || !fs.existsSync(installPath)) {
       atomicWriteFile(installPath, installBat, ADAPTER_WRITE_ASCII_OPTS);
     }
     if (!useCustomInstaller || addedMergedCount > 0 || !fs.existsSync(uninstallPath)) {
       atomicWriteFile(uninstallPath, uninstallBat, ADAPTER_WRITE_ASCII_OPTS);
     }
+    if (containerPatchPs1 && (!useCustomInstaller || addedMergedCount > 0 || !fs.existsSync(containerPs1Path))) {
+      atomicWriteFile(containerPs1Path, containerPatchPs1, ADAPTER_WRITE_ASCII_OPTS);
+    }
   }
   if (!useCustomInstaller || !validated.manifest.install_scripts) {
     validated.manifest.install_scripts = {
       windows_install: 'install_patch.bat',
       windows_uninstall: 'uninstall_patch.bat',
+      ...(hasContainers ? { container_patcher: CONTAINER_PATCH_PS1_NAME } : {}),
     };
   }
 
@@ -3618,6 +3764,7 @@ export async function runAdapterBuildPatchForWorkspace(
     manifestPath: validated.manifestPath,
     manifest: validated.manifest,
     artifacts: validated.artifacts,
+    ...(hasContainers ? { containerPatches: validated.containerPatches } : {}),
     installScript: installPath,
     uninstallScript: uninstallPath,
     lastPatchPath: wsPaths.lastPatchFile,

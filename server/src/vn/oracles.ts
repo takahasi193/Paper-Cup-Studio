@@ -33,6 +33,15 @@ import {
   type ResolvedGameAdapter,
 } from './adapter.js';
 import {
+  CONTAINER_BACKUP_SUBDIR,
+  CONTAINER_PATCH_PS1_NAME,
+  applyContainerPatchesToDir,
+  deriveContainerPatchId,
+  listContainerBackupFiles,
+  restoreAsarContainerPatch,
+  type ContainerPatchSpec,
+} from './container-patch.js';
+import {
   loadProjectHarnessEngineJson,
   projectHarnessDir,
 } from './archives.js';
@@ -92,6 +101,7 @@ const FONT_BRIDGE_JS_CONTENT_RE =
 const CSS_FONT_FALLBACK_CONTENT_RE = /(?:@font-face|font-family\s*:|url\s*\()/i;
 const MAX_FONT_STRATEGY_INSPECT_BYTES = 256 * 1024;
 const INSTALLER_SANDBOX_MAX_DIRECT_COPY_BYTES = 64 * 1024 * 1024;
+const LARGE_REPLACE_ARCHIVE_WARN_BYTES = 100 * 1024 * 1024;
 const XCOPY_HAZARD_RE = /(?:^|[\s&|()])xcopy(?:\s|$)/im;
 
 function readBoundedPatchArtifactText(probePatchDir: string, patchRel: string): string | null {
@@ -247,18 +257,31 @@ async function verifyPatchInstallerRoundtrip(params: {
   cleanViewDir: string;
   probePatchDir: string;
   artifacts: readonly PatchArtifactEntry[];
+  containerPatches?: readonly ContainerPatchSpec[];
   tmpRoot: string;
   isCustomInstaller: boolean;
   /** Optional subdirectory prefix when artifacts are already prefixed relative to a parent root above cleanViewDir. */
   mountSubdirRel?: string;
   signal?: AbortSignal;
 }): Promise<void> {
-  const { cleanViewDir, probePatchDir, artifacts, tmpRoot, isCustomInstaller, mountSubdirRel, signal } = params;
+  const {
+    cleanViewDir,
+    probePatchDir,
+    artifacts,
+    containerPatches = [],
+    tmpRoot,
+    isCustomInstaller,
+    mountSubdirRel,
+    signal,
+  } = params;
   const installBatPath = path.join(probePatchDir, 'install_patch.bat');
   const uninstallBatPath = path.join(probePatchDir, 'uninstall_patch.bat');
 
   assertSafeInstallerBatchFile(installBatPath, 'install_patch.bat');
   assertSafeInstallerBatchFile(uninstallBatPath, 'uninstall_patch.bat');
+  if (containerPatches.length > 0 && !isCustomInstaller) {
+    assertSafeInstallerBatchFile(path.join(probePatchDir, CONTAINER_PATCH_PS1_NAME), CONTAINER_PATCH_PS1_NAME);
+  }
 
   const installerSandboxDir = path.join(tmpRoot, 'installer_sandbox');
   fs.mkdirSync(installerSandboxDir, { recursive: true });
@@ -272,6 +295,13 @@ async function verifyPatchInstallerRoundtrip(params: {
     art: PatchArtifactEntry;
     existedBefore: boolean;
     origSha: string | null;
+  }
+
+  interface ContainerBaselineRecord {
+    spec: ContainerPatchSpec;
+    origSha: string;
+    origSize: number;
+    sumEntryBytes: number;
   }
 
   const baselines: BaselineRecord[] = [];
@@ -315,6 +345,25 @@ async function verifyPatchInstallerRoundtrip(params: {
     baselines.push({ art, existedBefore, origSha });
   }
 
+  const containerBaselines: ContainerBaselineRecord[] = [];
+  for (const spec of containerPatches) {
+    const relInClean =
+      cleanMountPrefix && hasOracleRelPrefix(spec.target_rel, cleanMountPrefix)
+        ? stripOracleRelPrefix(spec.target_rel, cleanMountPrefix)
+        : spec.target_rel;
+    const origInClean = relInClean ? staysInside(realClean, relInClean) : '';
+    if (!origInClean || !safeIsFile(origInClean)) {
+      throw new OracleError(`Oracle 1 安装器校验失败：原始目标容器不存在 ${spec.target_rel}`);
+    }
+    const dstInSandbox = staysInside(realSandbox, spec.target_rel);
+    fs.mkdirSync(path.dirname(dstInSandbox), { recursive: true });
+    fs.copyFileSync(origInClean, dstInSandbox);
+    const origSize = fs.statSync(dstInSandbox).size;
+    const origSha = hashFileSha256(dstInSandbox);
+    const sumEntryBytes = spec.entries.reduce((acc, e) => acc + e.bytes, 0);
+    containerBaselines.push({ spec, origSha, origSize, sumEntryBytes });
+  }
+
   const backupDir = path.join(realSandbox, '.papercup_backup');
   const assertInstalledAndBackedUp = () => {
     for (const rec of baselines) {
@@ -338,6 +387,65 @@ async function verifyPatchInstallerRoundtrip(params: {
         }
       }
     }
+
+    if (containerBaselines.length > 0) {
+      const allContainerBackups = listContainerBackupFiles(backupDir);
+      for (const rec of containerBaselines) {
+        const dst = staysInside(realSandbox, rec.spec.target_rel);
+        if (!safeIsFile(dst)) {
+          throw new OracleError(`Oracle 1 失败：install_patch.bat 执行后目标容器缺失 ${rec.spec.target_rel}`);
+        }
+        const afterSha = hashFileSha256(dst);
+        if (afterSha === rec.origSha) {
+          throw new OracleError(`Oracle 1 失败：install_patch.bat 执行后目标容器 ${rec.spec.target_rel} 内容未发生任何变化`);
+        }
+
+        // Anti-bloat hard gate: reject full-container .bak copies anywhere in sandbox or .papercup_backup/
+        const forbiddenBak = `${dst}.bak`;
+        if (fs.existsSync(forbiddenBak)) {
+          throw new OracleError(
+            `Oracle 1 防体积翻倍门禁拦截：禁止在游戏目录生成整包备份 ${rec.spec.target_rel}.bak；请仅备份被修改的原始条目至 .papercup_backup/${CONTAINER_BACKUP_SUBDIR}/${rec.spec.id}/`
+          );
+        }
+        const forbiddenFullBackup = staysInside(backupDir, rec.spec.target_rel);
+        if (fs.existsSync(forbiddenFullBackup)) {
+          throw new OracleError(
+            `Oracle 1 防体积翻倍门禁拦截：禁止将完整容器复制到 .papercup_backup/${rec.spec.target_rel}；请仅备份变更条目至 .papercup_backup/${CONTAINER_BACKUP_SUBDIR}/${rec.spec.id}/`
+          );
+        }
+
+        const entryPrefix = `${rec.spec.id}/`;
+        const cpBackups = allContainerBackups.filter(
+          (f) => f.rel === rec.spec.id || f.rel.toLowerCase().startsWith(entryPrefix.toLowerCase())
+        );
+        if (cpBackups.length === 0) {
+          throw new OracleError(
+            `Oracle 1 失败：容器原地修补未在 .papercup_backup/${CONTAINER_BACKUP_SUBDIR}/${rec.spec.id}/ 生成条目级还原备份`
+          );
+        }
+        let cpBackupTotalBytes = 0;
+        for (const f of cpBackups) {
+          cpBackupTotalBytes += f.bytes;
+          if (f.bytes === rec.origSize && hashFileSha256(f.fullPath) === rec.origSha) {
+            throw new OracleError(
+              `Oracle 1 防体积翻倍门禁拦截：检测到整包克隆备份 .papercup_backup/${CONTAINER_BACKUP_SUBDIR}/${f.rel}（与原容器 ${rec.spec.target_rel} 逐字节相同）；严禁整包备份，请仅备份被替换的原始条目`
+            );
+          }
+        }
+        if (rec.origSize >= 1024 * 1024) {
+          if (cpBackupTotalBytes >= rec.origSize) {
+            throw new OracleError(
+              `Oracle 1 防体积翻倍门禁拦截：容器 ${rec.spec.target_rel} 备份总大小（${cpBackupTotalBytes} B）不小于原容器（${rec.origSize} B），违反条目级最小备份原则`
+            );
+          }
+          if (rec.sumEntryBytes < rec.origSize * 0.25 && cpBackupTotalBytes >= rec.origSize * 0.5) {
+            throw new OracleError(
+              `Oracle 1 防体积翻倍门禁拦截：容器 ${rec.spec.target_rel} 备份总大小（${cpBackupTotalBytes} B）超过原容器体积 50%（${rec.origSize} B），请勿备份未改动资源`
+            );
+          }
+        }
+      }
+    }
   };
   const assertUninstalledCleanly = () => {
     for (const rec of baselines) {
@@ -355,6 +463,23 @@ async function verifyPatchInstallerRoundtrip(params: {
         }
       }
     }
+    for (const rec of containerBaselines) {
+      const dst = staysInside(realSandbox, rec.spec.target_rel);
+      if (!safeIsFile(dst)) {
+        throw new OracleError(`Oracle 1 失败：uninstall_patch.bat 卸载后丢失原容器 ${rec.spec.target_rel}`);
+      }
+      if (hashFileSha256(dst) !== rec.origSha) {
+        throw new OracleError(
+          `Oracle 1 失败：uninstall_patch.bat 还原后的容器 ${rec.spec.target_rel} SHA-256 与安装前原版不一致`
+        );
+      }
+      const cpBackupDir = path.join(backupDir, CONTAINER_BACKUP_SUBDIR, rec.spec.id);
+      if (fs.existsSync(cpBackupDir)) {
+        throw new OracleError(
+          `Oracle 1 失败：uninstall_patch.bat 未清理容器条目备份目录 .papercup_backup/${CONTAINER_BACKUP_SUBDIR}/${rec.spec.id}`
+        );
+      }
+    }
   };
 
   if (process.platform === 'win32') {
@@ -362,7 +487,7 @@ async function verifyPatchInstallerRoundtrip(params: {
       try {
         await execFileAsync('cmd.exe', ['/d', '/s', '/c', `""${batPath}" "${realSandbox}""`], {
           cwd: realPatch,
-          timeout: 60_000,
+          timeout: 120_000,
           signal,
           windowsHide: true,
           windowsVerbatimArguments: true,
@@ -376,25 +501,54 @@ async function verifyPatchInstallerRoundtrip(params: {
     };
     await runSandboxBatch(installBatPath, 'install_patch.bat');
     assertInstalledAndBackedUp();
+    if (containerBaselines.length > 0) {
+      // Idempotency check: re-installing must succeed and never overwrite first-touch original entry backups
+      await runSandboxBatch(installBatPath, 'install_patch.bat (re-install idempotency)');
+      assertInstalledAndBackedUp();
+    }
     await runSandboxBatch(uninstallBatPath, 'uninstall_patch.bat');
     assertUninstalledCleanly();
   } else {
-    // Non-Windows fallback: verify artifact checksums & sandbox apply/restore mechanics deterministically
-    for (const rec of baselines) {
-      const src = staysInside(realPatch, rec.art.patch_rel);
-      const dst = staysInside(realSandbox, rec.art.install_rel);
-      if (hashFileSha256(src) !== rec.art.sha256.toLowerCase()) {
-        throw new OracleError(`Oracle 1 失败：补丁产物 ${rec.art.patch_rel} SHA-256 不匹配`);
+    // Non-Windows fallback: verify artifact & container patch apply/idempotent-reapply/restore deterministically
+    const applyNonWin = () => {
+      for (const rec of baselines) {
+        const src = staysInside(realPatch, rec.art.patch_rel);
+        const dst = staysInside(realSandbox, rec.art.install_rel);
+        if (hashFileSha256(src) !== rec.art.sha256.toLowerCase()) {
+          throw new OracleError(`Oracle 1 失败：补丁产物 ${rec.art.patch_rel} SHA-256 不匹配`);
+        }
+        if (rec.art.action === 'replace' && rec.existedBefore) {
+          const bk = staysInside(backupDir, rec.art.install_rel);
+          fs.mkdirSync(path.dirname(bk), { recursive: true });
+          if (!fs.existsSync(bk)) fs.copyFileSync(dst, bk);
+        }
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(src, dst);
       }
-      if (rec.art.action === 'replace' && rec.existedBefore) {
-        const bk = staysInside(backupDir, rec.art.install_rel);
-        fs.mkdirSync(path.dirname(bk), { recursive: true });
-        if (!fs.existsSync(bk)) fs.copyFileSync(dst, bk);
+      if (containerPatches.length > 0) {
+        applyContainerPatchesToDir({
+          patchDir: realPatch,
+          targetDir: realSandbox,
+          containerPatches,
+          backupRoot: backupDir,
+        });
       }
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst);
-    }
+    };
+    applyNonWin();
     assertInstalledAndBackedUp();
+    if (containerBaselines.length > 0) {
+      applyNonWin();
+      assertInstalledAndBackedUp();
+    }
+    for (const rec of containerBaselines) {
+      if (rec.spec.format === 'asar') {
+        restoreAsarContainerPatch({
+          targetAsarPath: staysInside(realSandbox, rec.spec.target_rel),
+          backupRoot: backupDir,
+          specId: rec.spec.id,
+        });
+      }
+    }
     for (const rec of baselines) {
       const dst = staysInside(realSandbox, rec.art.install_rel);
       if (rec.art.action === 'add' && !rec.existedBefore) {
@@ -491,8 +645,10 @@ export interface AdapterVerifyStaticResult {
   probes: AdapterStaticProbeCheck[];
   neighborsChecked: number;
   artifactsVerified: number;
+  containerPatchesVerified?: number;
   installerRoundtripOk?: boolean;
   digest: string;
+  patchWarnings?: string[];
   adapterFilesDigest?: string;
   verifyReportPath: string;
   gameDirRel?: string;
@@ -1758,21 +1914,49 @@ export async function verifyAdapterStatic(
     }
 
     const validatedPatch = validatePatchManifestBundle(probePatchDir);
-    // Consistently resolve & validate install_rel against the active verification root (cleanViewDir):
-    // - When options.gameDir was explicitly passed as a subdirectory (`sourceGameRel`), cleanViewDir mirrors
-    //   sourceGameDir directly (and PAPERCUP_GAME_ROOT_REL was passed as optional hint). Never reject an adapter
-    //   for omitting the stripped `sourceGameRel` prefix; validate against cleanViewDir (supporting either
-    //   cleanViewDir-relative or `sourceGameRel`-prefixed artifacts).
-    // - Always catch genuine missing nested-directory prefixes inside the verification root (especially when
-    //   options.gameDir was NOT passed and the real game lives in a nested subdirectory).
+    const hasPrefixedTargets =
+      validatedPatch.artifacts.length > 0 || validatedPatch.containerPatches.length > 0;
     const artifactsAlreadyPrefixedWithSourceGameRel =
       Boolean(sourceGameRel) &&
-      validatedPatch.artifacts.length > 0 &&
-      validatedPatch.artifacts.every((art) => hasOracleRelPrefix(art.install_rel, sourceGameRel));
+      hasPrefixedTargets &&
+      validatedPatch.artifacts.every((art) => hasOracleRelPrefix(art.install_rel, sourceGameRel)) &&
+      validatedPatch.containerPatches.every((cp) => hasOracleRelPrefix(cp.target_rel, sourceGameRel));
 
+    const patchWarnings: string[] = [];
     for (const art of validatedPatch.artifacts) {
       if (art.action !== 'replace') continue;
       const rawRel = toPosix(art.install_rel);
+      const relInClean = artifactsAlreadyPrefixedWithSourceGameRel
+        ? stripOracleRelPrefix(rawRel, sourceGameRel)
+        : rawRel;
+      if (!relInClean) continue;
+      const origCleanAbs = path.join(cleanViewDir, ...relInClean.split('/'));
+      if (safeIsFile(origCleanAbs)) {
+        if (art.kind === 'replace_archive') {
+          const origBytes = fs.statSync(origCleanAbs).size;
+          if (origBytes >= LARGE_REPLACE_ARCHIVE_WARN_BYTES) {
+            patchWarnings.push(
+              `检测到超大整包替换产物 ${rawRel}（原包 ${(origBytes / (1024 * 1024)).toFixed(1)} MiB）；建议后续迁移至 patch_manifest.json 的 container_patches[] 以实现 KB 级补丁分发与零整包备份体积翻倍。`
+            );
+          }
+        }
+        continue;
+      }
+      const matchedNestedInClean = findNestedMatchingFileRel(cleanViewDir, relInClean);
+      if (matchedNestedInClean) {
+        const expectedDisplay =
+          sourceGameRel && artifactsAlreadyPrefixedWithSourceGameRel
+            ? `${sourceGameRel}/${matchedNestedInClean}`
+            : matchedNestedInClean;
+        throw new OracleError(
+          `Oracle 1 失败（嵌套目录 install_rel 前缀不一致）：补丁产物「${rawRel}」标记为 replace，不存在于验证根目录，但检测到同名原文件位于子目录「${expectedDisplay}」；` +
+            `请修正适配器输出带完整嵌套前缀「${expectedDisplay}」的 install_rel，确保冒烟沙箱与 install_patch.bat 路径一致。`
+        );
+      }
+    }
+
+    for (const cp of validatedPatch.containerPatches) {
+      const rawRel = toPosix(cp.target_rel);
       const relInClean = artifactsAlreadyPrefixedWithSourceGameRel
         ? stripOracleRelPrefix(rawRel, sourceGameRel)
         : rawRel;
@@ -1785,10 +1969,10 @@ export async function verifyAdapterStatic(
             ? `${sourceGameRel}/${matchedNestedInClean}`
             : matchedNestedInClean;
         throw new OracleError(
-          `Oracle 1 失败（嵌套目录 install_rel 前缀不一致）：补丁产物「${rawRel}」标记为 replace，不存在于验证根目录，但检测到同名原文件位于子目录「${expectedDisplay}」；` +
-            `请修正适配器输出带完整嵌套前缀「${expectedDisplay}」的 install_rel，确保冒烟沙箱与 install_patch.bat 路径一致。`
+          `Oracle 1 失败（嵌套目录 target_rel 前缀不一致）：container_patches 目标「${rawRel}」不存在于验证根目录，但检测到同名容器位于子目录「${expectedDisplay}」；请修正适配器输出的 target_rel 前缀。`
         );
       }
+      throw new OracleError(`Oracle 1 失败：container_patches 指定的目标容器不存在：${rawRel}`);
     }
 
     const { addedCount: addedMergedCount } = mergePostBuildPatchAssets({
@@ -1804,25 +1988,43 @@ export async function verifyAdapterStatic(
       stripInstallPrefix: sourceGameRel && !artifactsAlreadyPrefixedWithSourceGameRel ? sourceGameRel : undefined,
     });
     validatedPatch.manifest.artifacts = validatedPatch.artifacts;
+    if (validatedPatch.containerPatches.length > 0) {
+      validatedPatch.manifest.container_patches = validatedPatch.containerPatches;
+    }
     const useCustomInstaller = adapter.kind === 'v2' && adapter.manifest?.custom_installer === true;
+    const hasContainerPatches = validatedPatch.containerPatches.length > 0;
     const probeInstallBatPath = path.join(probePatchDir, 'install_patch.bat');
     const probeUninstallBatPath = path.join(probePatchDir, 'uninstall_patch.bat');
-    if (isSymlinkPath(probeInstallBatPath) || isSymlinkPath(probeUninstallBatPath)) {
-      throw new OracleError('Oracle 1 失败：install_patch.bat / uninstall_patch.bat 不能是符号链接');
+    const probeContainerPs1Path = path.join(probePatchDir, CONTAINER_PATCH_PS1_NAME);
+    if (
+      isSymlinkPath(probeInstallBatPath) ||
+      isSymlinkPath(probeUninstallBatPath) ||
+      isSymlinkPath(probeContainerPs1Path)
+    ) {
+      throw new OracleError('Oracle 1 失败：install_patch.bat / uninstall_patch.bat / patch_containers.ps1 不能是符号链接');
     }
     if (
       (adapter.kind === 'v2' && !useCustomInstaller) ||
       addedMergedCount > 0 ||
-      (!useCustomInstaller && (!fs.existsSync(probeInstallBatPath) || !fs.existsSync(probeUninstallBatPath)))
+      (!useCustomInstaller &&
+        (!fs.existsSync(probeInstallBatPath) ||
+          !fs.existsSync(probeUninstallBatPath) ||
+          (hasContainerPatches && !fs.existsSync(probeContainerPs1Path))))
     ) {
-      const { installBat, uninstallBat } = buildInstallBatchScripts(validatedPatch.artifacts);
+      const { installBat, uninstallBat, containerPatchPs1 } = buildInstallBatchScripts(validatedPatch.artifacts, {
+        containerPatches: validatedPatch.containerPatches,
+      });
       fs.writeFileSync(probeInstallBatPath, installBat, 'ascii');
       fs.writeFileSync(probeUninstallBatPath, uninstallBat, 'ascii');
+      if (containerPatchPs1) {
+        fs.writeFileSync(probeContainerPs1Path, containerPatchPs1, 'ascii');
+      }
     }
     if (!useCustomInstaller || !validatedPatch.manifest.install_scripts) {
       validatedPatch.manifest.install_scripts = {
         windows_install: 'install_patch.bat',
         windows_uninstall: 'uninstall_patch.bat',
+        ...(hasContainerPatches ? { container_patcher: CONTAINER_PATCH_PS1_NAME } : {}),
       };
     }
     fs.writeFileSync(validatedPatch.manifestPath, JSON.stringify(validatedPatch.manifest, null, 2) + '\n', 'utf8');
@@ -1850,6 +2052,13 @@ export async function verifyAdapterStatic(
       stageLegacySkillForOracleDir(ws, options.homeDir, adapter, sandboxExtractRoot, oracleHomeDir);
     }
     overlayPatchIntoSandbox(probePatchDir, sandboxDir, validatedPatch.artifacts);
+    if (validatedPatch.containerPatches.length > 0) {
+      applyContainerPatchesToDir({
+        patchDir: probePatchDir,
+        targetDir: sandboxDir,
+        containerPatches: validatedPatch.containerPatches,
+      });
+    }
 
     let targetEncodingCfg = '';
     try {
@@ -1860,9 +2069,16 @@ export async function verifyAdapterStatic(
     } catch {
       targetEncodingCfg = '';
     }
+    const verifyPatchedFiles = new Set<string>(validatedPatch.artifacts.map((a) => a.install_rel));
+    for (const cp of validatedPatch.containerPatches) {
+      verifyPatchedFiles.add(cp.target_rel);
+      for (const ent of cp.entries) {
+        verifyPatchedFiles.add(ent.entry_path);
+      }
+    }
     const pass2ExtraEnv: Record<string, string> = {
       PAPERCUP_EXTRACT_MODE: 'verify_readback',
-      PAPERCUP_VERIFY_PATCHED_FILES: JSON.stringify(validatedPatch.artifacts.map((a) => a.install_rel)),
+      PAPERCUP_VERIFY_PATCHED_FILES: JSON.stringify(Array.from(verifyPatchedFiles)),
       ...(targetEncodingCfg ? { PAPERCUP_TARGET_ENCODING: targetEncodingCfg } : {}),
       ...gameRootEnv,
     };
@@ -1944,6 +2160,7 @@ export async function verifyAdapterStatic(
       cleanViewDir,
       probePatchDir,
       artifacts: validatedPatch.artifacts,
+      containerPatches: validatedPatch.containerPatches,
       tmpRoot,
       isCustomInstaller: useCustomInstaller,
       mountSubdirRel: artifactsAlreadyPrefixedWithSourceGameRel ? sourceGameRel : undefined,
@@ -1968,6 +2185,16 @@ export async function verifyAdapterStatic(
               install_rel: prependOracleRelPrefix(art.install_rel, sourceGameRel),
             }))
           : validatedPatch.artifacts;
+        const prefixedContainerPatches = needsArtifactPrefix
+          ? validatedPatch.containerPatches.map((cp) => {
+              const targetRel = prependOracleRelPrefix(cp.target_rel, sourceGameRel);
+              return {
+                ...cp,
+                target_rel: targetRel,
+                id: deriveContainerPatchId(targetRel),
+              };
+            })
+          : validatedPatch.containerPatches;
         const savedHook =
           validatedPatch.manifest.hook &&
           typeof validatedPatch.manifest.hook === 'object' &&
@@ -1978,13 +2205,19 @@ export async function verifyAdapterStatic(
           ...validatedPatch.manifest,
           ...(savedHook !== undefined ? { hook: savedHook } : {}),
           artifacts: prefixedArtifacts,
+          ...(prefixedContainerPatches.length > 0 ? { container_patches: prefixedContainerPatches } : {}),
         };
         prefixManifestHookPathsForGameRel(savedManifest, sourceGameRel, ws, sourceGameDir);
         fs.writeFileSync(savedManifestPath, JSON.stringify(savedManifest, null, 2) + '\n', 'utf8');
         if (needsArtifactPrefix && !useCustomInstaller) {
-          const { installBat, uninstallBat } = buildInstallBatchScripts(prefixedArtifacts);
+          const { installBat, uninstallBat, containerPatchPs1 } = buildInstallBatchScripts(prefixedArtifacts, {
+            containerPatches: prefixedContainerPatches,
+          });
           fs.writeFileSync(path.join(destProbeDir, 'install_patch.bat'), installBat, 'ascii');
           fs.writeFileSync(path.join(destProbeDir, 'uninstall_patch.bat'), uninstallBat, 'ascii');
+          if (containerPatchPs1) {
+            fs.writeFileSync(path.join(destProbeDir, CONTAINER_PATCH_PS1_NAME), containerPatchPs1, 'ascii');
+          }
         }
       }
       savedProbePatchDir = displayRel(destProbeDir, ws);
@@ -1997,6 +2230,7 @@ export async function verifyAdapterStatic(
       probes: probeResults,
       neighborsChecked,
       artifactsVerified: validatedPatch.artifacts.length,
+      containerPatchesVerified: validatedPatch.containerPatches.length,
     });
     const digest = sha256Hex(Buffer.from(digestPayload, 'utf8'));
     const adapterFilesDigest =
@@ -2020,6 +2254,9 @@ export async function verifyAdapterStatic(
       probes: probeResults,
       neighborsChecked,
       artifactsVerified: validatedPatch.artifacts.length,
+      ...(validatedPatch.containerPatches.length > 0
+        ? { containerPatchesVerified: validatedPatch.containerPatches.length }
+        : {}),
       installerRoundtripOk: true,
       digest,
       ...(adapterFilesDigest ? { adapterFilesDigest } : {}),
@@ -2033,6 +2270,7 @@ export async function verifyAdapterStatic(
         ? { structureWarnings: structureAudit.warnings }
         : {}),
       ...(fontWarnings.length > 0 ? { fontWarnings } : {}),
+      ...(patchWarnings.length > 0 ? { patchWarnings } : {}),
       ...(uiAudit.warnings.length > 0 ? { uiAuditWarnings: uiAudit.warnings } : {}),
     };
 

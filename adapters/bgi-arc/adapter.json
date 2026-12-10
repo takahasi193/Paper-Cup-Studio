@@ -1,0 +1,52 @@
+{
+  "schema": 2,
+  "name": "bgi-arc",
+  "engine": "bgi",
+  "version": "0.1.0",
+  "license": "MIT",
+  "capabilities": [
+    "extract",
+    "build_patch"
+  ],
+  "script_overlay_mode": "loose_files",
+  "ui_asset_mode": "platform_loose",
+  "description": "BGI / Ethornell (PackFile v1 & BURIKO ARC20 v2 + BurikoCompiledScriptVer1.00 bytecode) streaming extractor and Dir-A tail-append loose override patch builder.",
+  "match": {
+    "extensions": [
+      ".arc"
+    ],
+    "magic_hex_any": [
+      "5061636b46696c65",
+      "425552494b4f204152433230"
+    ],
+    "magic_offset": 0,
+    "priority": 5
+  },
+  "control_pattern": "(?:\\\\n|<[^>\\r\\n]+>)",
+  "extract": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/extract.py",
+      "{game_dir}",
+      "{out_corpus}"
+    ]
+  },
+  "build_patch": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/build_patch.py",
+      "{game_dir}",
+      "{translated_jsonl}",
+      "{out_patch_dir}"
+    ]
+  },
+  "notes": "Streams only BurikoCompiledScriptVer1.00 script entries from PackFile/BURIKO ARC20 .arc archives (never unpacks multi-GB media) and emits KB-level loose override files using lossless tail-append string-offset writeback.",
+  "sha256_files": {
+    "arc_codec.py": "232ed70afefc429339456ac198959c6e819d7bcc8d68633004d12a37431137e0",
+    "bgi_script.py": "f4e51868e05e8b2063833fa905579df72f6b52744c20aef718d48210d2e81ddf",
+    "build_patch.py": "516604fa516f2c1ae30b5402420ff7920ba48d27cadfa54148fa31a0de58e94d",
+    "extract.py": "9db3b6699ecaa27a8a3045c3bd0ede0418e3147178958c200e1c476d72b80a35",
+    "SKILL.md": "6a96158904effd0b90a6da7849d2165e7ab0f5fda5738e28e53b5dd76fc26f48",
+    "test_fixture.py": "74e7a8c4c68b604966b345708aaaf54275c4e2c302b8c32602375be9b3cff179"
+  }
+}

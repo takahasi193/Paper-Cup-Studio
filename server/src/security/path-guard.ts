@@ -389,7 +389,6 @@ const HOST_REPO_PROTECTED_REL_DIRS = [
   'server/src',
   'server/dist',
   'server/tests',
-  'server/bench',
   'server/native',
   'web/src',
   'web/tests',

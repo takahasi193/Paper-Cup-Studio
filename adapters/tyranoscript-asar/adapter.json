@@ -1,0 +1,50 @@
+{
+  "schema": 2,
+  "name": "tyranoscript-asar",
+  "engine": "tyrano",
+  "version": "0.1.0",
+  "license": "MIT",
+  "capabilities": [
+    "extract",
+    "build_patch",
+    "container_patch"
+  ],
+  "script_overlay_mode": "replace_archive",
+  "ui_asset_mode": "adapter_packed",
+  "description": "TyranoScript / TyranoBuilder (Electron resources/app.asar & loose data/scenario/*.ks) streaming UTF-8 extractor and zero-bloat ASAR in-place delta patch builder.",
+  "match": {
+    "filenames": [
+      "app.asar"
+    ],
+    "magic_hex": "04000000",
+    "magic_offset": 0,
+    "priority": 10
+  },
+  "control_pattern": "(?:\\\\n|\\[(?:[^\\[\\]\\r\\n]|\\[[^\\[\\]\\r\\n]*\\])+\\])",
+  "extract": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/extract.py",
+      "{game_dir}",
+      "{out_corpus}"
+    ]
+  },
+  "build_patch": {
+    "command": [
+      "{python}",
+      "{adapter_dir}/build_patch.py",
+      "{game_dir}",
+      "{translated_jsonl}",
+      "{out_patch_dir}"
+    ]
+  },
+  "notes": "Streams only data/scenario/*.ks and data/system/config.tjs from Electron app.asar (or loose tyrano/ directories) without unpacking multi-GB media, and emits KB-level container_patches[] (format=asar) for zero-bloat in-place patching and entry-only backup/restore.",
+  "sha256_files": {
+    "asar_codec.py": "5636118a95fe35123fa855fe26cb84d8e007fba4a5d17549aab6a0dd9e5004d7",
+    "build_patch.py": "496dd39dc1ce800c02f49254f698719a3a81225f5ad48293bb0febfc3a71ac6f",
+    "extract.py": "da5042a56f1b2194ee3fc1914d52664a5467ab2e05bb72254380e85a1e603da3",
+    "ks_parser.py": "808b2fbf8ac141fc7fc76770ec800ad654bdcac88e9c365bfa5c0f3eaa72d715",
+    "SKILL.md": "089b1888b537de1e13049841732be4f64fbc894c57be06e9581d5f21bc4e3fe4",
+    "test_fixture.py": "38af85c4e95d13d4262d4b90b215fe44eb5c337018e761e42037d117d551f310"
+  }
+}
