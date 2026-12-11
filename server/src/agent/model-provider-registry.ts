@@ -128,6 +128,7 @@ export interface CustomOpenAIProviderSpec {
   baseUrl: string;
   catalogUrl: string;
   thinkingFormat: 'qwen' | 'deepseek' | 'openai';
+  inferThinkingFormat?: (id: string) => 'qwen' | 'deepseek' | 'openai';
   supportsReasoningEffort?: boolean;
   supportsBaseUrl?: boolean;
   apiKeyOptional?: boolean;
@@ -244,6 +245,8 @@ export const CUSTOM_OPENAI_PROVIDERS: Record<CustomOpenAIProviderId, CustomOpenA
     baseUrl: DEFAULT_MAGPIE_BASE_URL,
     catalogUrl: `${DEFAULT_MAGPIE_BASE_URL}/models`,
     thinkingFormat: 'openai',
+    inferThinkingFormat: (id) =>
+      /(?:^|[-_./])(?:deepseek|glm-(?:4\.[5-9]|5|z1)|doubao-seed)/i.test(id) ? 'deepseek' : 'openai',
     supportsReasoningEffort: true,
     supportsBaseUrl: true,
     apiKeyOptional: true,
@@ -325,7 +328,7 @@ export function buildCustomOpenAIModelDefinition(
       ...(spec.requiresToolsWithToolHistory?.(id) ? { requiresToolsWithToolHistory: true } : {}),
       maxTokensField: 'max_tokens' as const,
       supportsStrictMode: false,
-      thinkingFormat: spec.thinkingFormat,
+      thinkingFormat: spec.inferThinkingFormat ? spec.inferThinkingFormat(id) : spec.thinkingFormat,
     },
   };
 }

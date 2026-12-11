@@ -80,6 +80,7 @@ import {
 import { isRestrictedSecretPath, redactSecrets } from '../security/secrets.js';
 import {
   DEFAULT_LOCAL_TRANSLATOR_CONFIG,
+  MAX_LOCAL_CONCURRENCY,
   LocalTranslatorClient,
   LocalTranslatorEndpointError,
   mergeTranslatorConfig,
@@ -247,6 +248,7 @@ export interface PostQaParallelSummary {
   roleCheckerPendingChunks?: number;
   roleCheckerErrors: number;
   roleCheckerSkipped?: boolean;
+  roleCheckerDeferredForDeterministicFix?: boolean;
   roleCheckerModel?: string;
   semanticQaComplete?: boolean;
   semanticFindings: Array<{
@@ -1006,7 +1008,7 @@ export async function runTranslateBatches(
   );
   const concurrency =
     activeMode === 'local_mt'
-      ? Math.max(1, Math.min(8, Math.floor(params.concurrency ?? effectiveTranslatorConfig.concurrency)))
+      ? Math.max(1, Math.min(MAX_LOCAL_CONCURRENCY, Math.floor(params.concurrency ?? effectiveTranslatorConfig.concurrency)))
       : resolveCloudConcurrency(planConfig, params.concurrency);
   const checkpointInterval = params.checkpointInterval === undefined ? 10 : Math.max(0, Math.floor(params.checkpointInterval));
 
@@ -1947,7 +1949,7 @@ export async function runBuildPersona(
   const sceneSummarizerThinkingOverride = resolveRoleThinkingOverride(subagentModelsCfg, 'scene-summarizer');
   const modelLabel = formatModelLabel(storyAnalystModel);
 
-  const maxChunkLines = Math.max(1, Math.min(500, Math.floor(params.maxChunkLines ?? qaEnhanceCfg.maxMapChunkLines)));
+  const maxChunkLines = Math.max(1, Math.min(800, Math.floor(params.maxChunkLines ?? qaEnhanceCfg.maxMapChunkLines)));
   const planConfig = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile)?.config;
   const concurrency = resolveCloudConcurrency(planConfig, params.concurrency);
 
@@ -2455,7 +2457,7 @@ export async function runBuildPersona(
 
   try {
     if (holisticPrompt.length <= maxPersonaPromptChars) {
-      const res = await runStoryAnalyst(holisticPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'medium' });
+      const res = await runStoryAnalyst(holisticPrompt);
       rawPersonaMap = extractRawPersonaPayload(res.text);
 
       if (Object.keys(rawPersonaMap).length === 0 && !deps.signal?.aborted) {
@@ -2463,7 +2465,7 @@ export async function runBuildPersona(
           holisticPrompt,
           '<retry_notice>\nPrevious Stage 3 response was truncated or invalid JSON (likely hit output token limit). Output ULTRA-COMPACT strict JSON ONLY: keep every "minor" character strictly to {"base":"...","roleTier":"minor"}, keep "main"/"supporting" descriptions concise (1 sentence each, <=2 sampleLines, only essential stages/twists), minimize reasoning, and ensure the JSON object is completely closed.\n</retry_notice>',
         ].join('\n\n');
-        const retryRes = await runStoryAnalyst(retryPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'low' });
+        const retryRes = await runStoryAnalyst(retryPrompt);
         rawPersonaMap = extractRawPersonaPayload(retryRes.text);
 
         if (Object.keys(rawPersonaMap).length === 0) {
@@ -2494,7 +2496,7 @@ export async function runBuildPersona(
         personaSchemaHint,
       ].join('\n\n');
 
-      const baseRes = await runStoryAnalyst(commonPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'medium' });
+      const baseRes = await runStoryAnalyst(commonPrompt);
       rawPersonaMap = extractRawPersonaPayload(baseRes.text);
       if (Object.keys(rawPersonaMap).length === 0) {
         const rescuedBase = rescueTruncatedTopLevelJsonObject(baseRes.text);
@@ -2519,7 +2521,7 @@ export async function runBuildPersona(
           .filter(Boolean)
           .join('\n\n');
 
-        const branchRes = await runStoryAnalyst(branchPrompt, { thinkingLevel: storyAnalystThinkingOverride ?? 'medium' });
+        const branchRes = await runStoryAnalyst(branchPrompt);
         let branchDelta = extractRawPersonaPayload(branchRes.text);
         if (Object.keys(branchDelta).length === 0) branchDelta = rescueTruncatedTopLevelJsonObject(branchRes.text);
         mergeBranchPersonaDelta(rawPersonaMap, child.branchId, branchDelta);
@@ -2685,7 +2687,7 @@ export async function runPostQaParallel(
 
   const planConfig = readJsonFileSafe<{ config?: Record<string, any> }>(wsPaths.planFile)?.config;
   const concurrency = resolveCloudConcurrency(planConfig, params.concurrency);
-  const chunkSize = Math.max(1, Math.min(200, Math.floor(params.batchMaxLines ?? DEFAULT_POST_QA_CHUNK_LINES)));
+  const chunkSize = Math.max(1, Math.min(400, Math.floor(params.batchMaxLines ?? DEFAULT_POST_QA_CHUNK_LINES)));
 
   const qaEnhanceCfg = getQaEnhanceConfigState(cwd, deps.homeDir ?? null).effective;
   const qaFallbackModel = resolveQaEnhanceEffectiveModel(deps, qaEnhanceCfg, { requireEnabled: true });
@@ -2723,56 +2725,63 @@ export async function runPostQaParallel(
     contentHash: string;
   }
 
-  const allChunks: QaReviewChunk[] = [];
-  const trackChunkCounts = new Map<string, number>();
-  for (const item of mergedTracks) {
-    const slices = sliceRowsBySceneBoundary(item.rows, chunkSize);
-    for (let idx = 0; idx < slices.length; idx++) {
-      const slice = slices[idx];
-      const batchIds = Array.from(new Set(slice.map((r) => idToBatch.get(rowIdOf(r))).filter((v): v is string => Boolean(v))));
-      const storyCtx = resolveStoryContextForQaRows(storyTree, slice);
-      const storyContextParts: string[] = [];
-      if (storyTree?.worldPrimer?.trim()) storyContextParts.push(`世界观：${storyTree.worldPrimer.trim()}`);
-      if (storyCtx.branchId || storyCtx.branchName) {
-        const label = storyCtx.branchName
-          ? storyCtx.branchId && storyCtx.branchName !== storyCtx.branchId
-            ? `${storyCtx.branchName} (${storyCtx.branchId})`
-            : storyCtx.branchName
-          : storyCtx.branchId!;
-        storyContextParts.push(`当前分支：${label}`);
-      }
-      if (storyCtx.precedingSummaries.length > 0) {
-        storyContextParts.push(`前情提要：\n${storyCtx.precedingSummaries.map((s, i) => `${i + 1}. ${s}`).join('\n')}`);
-      }
+  const buildQaReviewChunks = (
+    tracks: Array<{ track: string; rows: Array<Record<string, any>> }>
+  ): { chunks: QaReviewChunk[]; trackChunkCounts: Map<string, number> } => {
+    const chunks: QaReviewChunk[] = [];
+    const counts = new Map<string, number>();
+    for (const item of tracks) {
+      const slices = sliceRowsBySceneBoundary(item.rows, chunkSize);
+      for (let idx = 0; idx < slices.length; idx++) {
+        const slice = slices[idx];
+        const batchIds = Array.from(new Set(slice.map((r) => idToBatch.get(rowIdOf(r))).filter((v): v is string => Boolean(v))));
+        const storyCtx = resolveStoryContextForQaRows(storyTree, slice);
+        const storyContextParts: string[] = [];
+        if (storyTree?.worldPrimer?.trim()) storyContextParts.push(`世界观：${storyTree.worldPrimer.trim()}`);
+        if (storyCtx.branchId || storyCtx.branchName) {
+          const label = storyCtx.branchName
+            ? storyCtx.branchId && storyCtx.branchName !== storyCtx.branchId
+              ? `${storyCtx.branchName} (${storyCtx.branchId})`
+              : storyCtx.branchName
+            : storyCtx.branchId!;
+          storyContextParts.push(`当前分支：${label}`);
+        }
+        if (storyCtx.precedingSummaries.length > 0) {
+          storyContextParts.push(`前情提要：\n${storyCtx.precedingSummaries.map((s, i) => `${i + 1}. ${s}`).join('\n')}`);
+        }
 
-      const personaPromptText =
-        Object.keys(safeLoc.memory.persona).length > 0
-          ? formatPersonaForPrompt(safeLoc.memory.persona, {
-              activeSpeakers: slice.map((r) => String(r.speaker ?? '').trim()).filter(Boolean),
-              activeText: slice.map((r) => `${String(r.source ?? '')}\n${String(r.target ?? '')}`).join('\n'),
-              characters: loc.characters,
-              branch: storyCtx.branchId,
-              maxChars: MAX_CONTEXT_CHARS,
-            })
-          : loc.personaText;
+        const personaPromptText =
+          Object.keys(safeLoc.memory.persona).length > 0
+            ? formatPersonaForPrompt(safeLoc.memory.persona, {
+                activeSpeakers: slice.map((r) => String(r.speaker ?? '').trim()).filter(Boolean),
+                activeText: slice.map((r) => `${String(r.source ?? '')}\n${String(r.target ?? '')}`).join('\n'),
+                characters: loc.characters,
+                branch: storyCtx.branchId,
+                maxChars: MAX_CONTEXT_CHARS,
+              })
+            : loc.personaText;
 
-      const rowSig = slice
-        .map((r) => `${rowIdOf(r)}\0${String(r.file ?? '')}\0${String(r.speaker ?? '')}\0${String(r.scene ?? '')}\0${String(r.source ?? '')}\0${String(r.target ?? '')}`)
-        .join('\n');
-      allChunks.push({
-        key: `${item.track}:${idx}`,
-        track: item.track,
-        chunkIndex: idx,
-        rows: slice,
-        batchIds,
-        ...(storyCtx.branchId ? { branchId: storyCtx.branchId } : {}),
-        storyContextText: storyContextParts.join('\n'),
-        personaPromptText,
-        contentHash: sha256Text(`${item.track}\0${locHash}\0${storyTreeHash}\0${storyCtx.branchId ?? ''}\0${sha256Text(personaPromptText)}\0${rowSig}`),
-      });
+        const rowSig = slice
+          .map((r) => `${rowIdOf(r)}\0${String(r.file ?? '')}\0${String(r.speaker ?? '')}\0${String(r.scene ?? '')}\0${String(r.source ?? '')}\0${String(r.target ?? '')}`)
+          .join('\n');
+        chunks.push({
+          key: `${item.track}:${idx}`,
+          track: item.track,
+          chunkIndex: idx,
+          rows: slice,
+          batchIds,
+          ...(storyCtx.branchId ? { branchId: storyCtx.branchId } : {}),
+          storyContextText: storyContextParts.join('\n'),
+          personaPromptText,
+          contentHash: sha256Text(`${item.track}\0${locHash}\0${storyTreeHash}\0${storyCtx.branchId ?? ''}\0${sha256Text(personaPromptText)}\0${rowSig}`),
+        });
+      }
+      counts.set(item.track, slices.length);
     }
-    trackChunkCounts.set(item.track, slices.length);
-  }
+    return { chunks, trackChunkCounts: counts };
+  };
+
+  const { chunks: allChunks, trackChunkCounts } = buildQaReviewChunks(mergedTracks);
 
   const stateAbs = wsPaths.postQaStateFile;
   const existingState = readJsonFileSafe<PostQaStateFile>(stateAbs);
@@ -2835,11 +2844,27 @@ export async function runPostQaParallel(
   };
   if (stateMutated) enqueuePersistState();
 
+  const initialDeterministicFailed = Number(mergeJson.total_failed || 0);
+  const deferredForDeterministicFix =
+    !params.skipRoleChecker && initialDeterministicFailed > 0 && todoChunks.length > 0;
+
   let roleCheckerErrors = 0;
   let newlySucceeded = 0;
+  const emitPostQaChunkProgress = () => {
+    const completed = reusedCount + newlySucceeded;
+    deps.onBatchProgress?.({
+      type: 'post_qa',
+      completed,
+      total: allChunks.length,
+      status: 'running',
+      summary: `语义审校进行中 ${completed}/${allChunks.length}${roleCheckerErrors > 0 ? `（异常 ${roleCheckerErrors}）` : ''}`,
+      timestamp: new Date().toISOString(),
+    });
+  };
   const poolTracker = await (async () => {
     try {
-      if (!params.skipRoleChecker && todoChunks.length > 0) {
+      if (!params.skipRoleChecker && !deferredForDeterministicFix && todoChunks.length > 0) {
+        emitPostQaChunkProgress();
         return await runConcurrentItems(
           todoChunks,
           concurrency,
@@ -2903,6 +2928,7 @@ export async function runPostQaParallel(
               };
               void enqueuePersistState();
               semanticFindings.push(finding);
+              emitPostQaChunkProgress();
             } catch (err: any) {
               const cls = classifyTrackedError(err, deps);
               roleCheckerErrors++;
@@ -2913,6 +2939,7 @@ export async function runPostQaParallel(
                 summary: `ERROR (${cls.kind}): ${cls.safeErr}`,
                 ...(chunk.branchId ? { branchId: chunk.branchId } : {}),
               });
+              emitPostQaChunkProgress();
               if (deps.signal?.aborted || cls.fatalForPool) {
                 tracker.trigger(deps.signal?.aborted ? 'aborted' : cls.kind, cls.safeErr || 'Post-QA review interrupted.');
               }
@@ -3008,6 +3035,42 @@ export async function runPostQaParallel(
       if (anyBatchUpdated) {
         mergeJson = mergeVnBatches(cwd, { track: params.track?.trim() || undefined });
         ({ affectedBatchSet, sampleDeterministicIssues, mergedTracks } = collectMergedSnapshot(mergeJson));
+        // Sync persisted chunk contentHash after autoApplyFixes mutates batch_out so subsequent
+        // resumes only re-review failed or externally edited chunks instead of self-invalidating.
+        const appliedRowIds = new Set(appliedFixes.map((f) => f.rowId));
+        const { chunks: refreshedChunks } = buildQaReviewChunks(mergedTracks);
+        let refreshedState = false;
+        for (const updatedChunk of refreshedChunks) {
+          const cached = persistedChunks[updatedChunk.key];
+          if (
+            cached &&
+            cached.status === 'ok' &&
+            cached.contentHash !== updatedChunk.contentHash &&
+            updatedChunk.rows.some((r) => appliedRowIds.has(rowIdOf(r)))
+          ) {
+            const remainingIssues = Array.isArray(cached.issues)
+              ? cached.issues.filter((iss) => !appliedRowIds.has(String(iss.id ?? iss.rowId ?? '').trim()))
+              : undefined;
+            persistedChunks[updatedChunk.key] = {
+              ...cached,
+              contentHash: updatedChunk.contentHash,
+              ...(remainingIssues !== undefined ? { issues: remainingIssues } : {}),
+              updatedAt: new Date().toISOString(),
+            };
+            refreshedState = true;
+          }
+        }
+        if (refreshedState) {
+          await enqueuePersistState();
+        }
+        deps.onBatchProgress?.({
+          type: 'post_qa',
+          completed: reusedCount + newlySucceeded,
+          total: allChunks.length,
+          status: 'running',
+          summary: `已自动应用 ${appliedFixes.length} 条审校修复并重新合并语料`,
+          timestamp: new Date().toISOString(),
+        });
       }
     }
   }
@@ -3034,6 +3097,7 @@ export async function runPostQaParallel(
     roleCheckerPendingChunks: pendingChunks,
     roleCheckerErrors,
     ...(params.skipRoleChecker ? { roleCheckerSkipped: true } : {}),
+    ...(deferredForDeterministicFix ? { roleCheckerDeferredForDeterministicFix: true } : {}),
     ...(roleCheckerModelLabel ? { roleCheckerModel: roleCheckerModelLabel } : {}),
     semanticQaComplete: totalChunks === 0 || (!interrupted && pendingChunks === 0 && roleCheckerErrors === 0),
     semanticFindings: semanticFindings.sort((a, b) =>

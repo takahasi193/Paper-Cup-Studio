@@ -36,10 +36,63 @@ export function isReflowableRpgMakerRowId(
   const s = String(id ?? '').trim();
   return s.endsWith('.msg') || s.endsWith('.msg401') || s.endsWith('.scroll');
 }
+
+function endsWithLiteralNewline(text: string): boolean {
+  return text.endsWith('\\n') && !text.endsWith('\\\\n');
+}
+
+/**
+ * Deterministically restore a missing trailing escaped literal `\n` when `source` ends with one
+ * (common VN line/page terminator such as Artemis `{"rt2"}`) and the translator omitted it.
+ */
+export function normalizeTrailingLiteralNewline(source: string, target: string): string {
+  if (!target || !endsWithLiteralNewline(source) || endsWithLiteralNewline(target)) return target;
+  return `${target}\\n`;
+}
+
+/**
+ * General invariant for LLM JSONL translation ingress:
+ * LLMs emitting JSON frequently single-escape `\n` instead of double-escaping `\\n`,
+ * causing `JSON.parse` to yield raw LF/CRLF characters inside `target`.
+ * Normalize raw line breaks deterministically to literal `\n` (stripping stray leading/trailing
+ * raw line breaks when `source` does not start/end with literal `\n`), then align any missing
+ * trailing literal `\n`.
+ */
+export function normalizeTargetNewlines(source: string, target: string): string {
+  if (!target) return target;
+  let next = target;
+  if (/[\r\n]/.test(next)) {
+    const srcStartsLiteral = source.startsWith('\\n');
+    const srcEndsLiteral = endsWithLiteralNewline(source);
+    let normalized = next.replace(/\r\n|\r/g, '\n');
+    if (!srcStartsLiteral) normalized = normalized.replace(/^\n+/, '');
+    if (!srcEndsLiteral) normalized = normalized.replace(/\n+$/, '');
+    next = normalized.replace(/\n/g, '\\n');
+  }
+  return normalizeTrailingLiteralNewline(source, next);
+}
 const PLACEHOLDER_PATTERN = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧/g;
 const PLACEHOLDER_TEST_RE = /⟦(?:CTRL_\d+|\s*_?\d+(?:_\d+)*\s*)⟧/;
 const KANA_PATTERN = /[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF66-\uFF9F]/;
 const PURE_FONT_TAG_RE = /^<(?:face|faceruby|f\d+)[^>]*>[^<>]*<\/(?:face|faceruby|f\d+)>$/i;
+const RUBY_OPEN_TAG_RE = /^\[ruby(?:\s+[^\]]*)?\]$/i;
+const RUBY_CLOSE_TAG_RE = /^\[\/ruby\]$/i;
+
+function isRubyTag(tok: string): boolean {
+  return RUBY_OPEN_TAG_RE.test(tok) || RUBY_CLOSE_TAG_RE.test(tok);
+}
+
+function hasBalancedRubyTags(tokens: readonly string[]): boolean {
+  let depth = 0;
+  for (const tok of tokens) {
+    if (RUBY_OPEN_TAG_RE.test(tok)) depth += 1;
+    else if (RUBY_CLOSE_TAG_RE.test(tok)) {
+      if (depth === 0) return false;
+      depth -= 1;
+    }
+  }
+  return depth === 0;
+}
 
 export function buildControlPattern(customPattern?: string | null): RegExp {
   const custom = typeof customPattern === 'string' ? customPattern.trim() : '';
@@ -165,11 +218,50 @@ export function qaReport(
     srcControls.length !== tgtControls.length ||
     srcControls.some((tok, idx) => tgtControls[idx] !== tok)
   ) {
-    add(
-      'control.mismatch',
-      'error',
-      `控制符不一致：原文 [${srcControls.join(' ')}]，译文 [${tgtControls.join(' ')}]。`
-    );
+    const srcNonNl = rawSrcControls.filter((tok) => tok !== '\\n');
+    const tgtNonNl = rawTgtControls.filter((tok) => tok !== '\\n');
+    const nonNlIdentical =
+      srcNonNl.length === tgtNonNl.length && srcNonNl.every((tok, idx) => tgtNonNl[idx] === tok);
+    const trailingNlPreserved =
+      Boolean(options?.allowLineReflow) ||
+      endsWithLiteralNewline(source) === endsWithLiteralNewline(target);
+    const tgtHasAtLeastOneNl = rawTgtControls.some((tok) => tok === '\\n');
+    const nlReflowSafe =
+      Boolean(options?.allowLineReflow) ||
+      (trailingNlPreserved && (tgtHasAtLeastOneNl || !endsWithLiteralNewline(source)));
+
+    const isZhTarget = profile.targetLang.toLowerCase().startsWith('zh');
+    const srcWithoutRuby = srcNonNl.filter((tok) => !isRubyTag(tok));
+    const tgtWithoutRuby = tgtNonNl.filter((tok) => !isRubyTag(tok));
+    const nonRubyIdentical =
+      srcWithoutRuby.length === tgtWithoutRuby.length &&
+      srcWithoutRuby.every((tok, idx) => tgtWithoutRuby[idx] === tok);
+    const rubySafelyOmitted =
+      isZhTarget &&
+      srcNonNl.some(isRubyTag) &&
+      nonRubyIdentical &&
+      hasBalancedRubyTags(tgtNonNl) &&
+      tgtNonNl.filter(isRubyTag).length <= srcNonNl.filter(isRubyTag).length;
+
+    if (nonNlIdentical && nlReflowSafe) {
+      add(
+        'control.newline_reflow',
+        'warning',
+        `句中换行重排（非阻塞）：原文 [${srcControls.join(' ')}]，译文 [${tgtControls.join(' ')}]。`
+      );
+    } else if (rubySafelyOmitted && nlReflowSafe) {
+      add(
+        'control.ruby_omitted',
+        'warning',
+        `中文译文省略了成对日文注音标签（非阻塞）：原文 [${srcControls.join(' ')}]，译文 [${tgtControls.join(' ')}]。`
+      );
+    } else {
+      add(
+        'control.mismatch',
+        'error',
+        `控制符不一致：原文 [${srcControls.join(' ')}]，译文 [${tgtControls.join(' ')}]。`
+      );
+    }
   }
 
   const srcPlain = stripControls(source, customPattern);
@@ -221,7 +313,7 @@ export function qaReport(
         profile.residueCheck &&
         profile.targetLang.toLowerCase().startsWith('zh') &&
         KANA_PATTERN.test(expectedTgt);
-      if (!contradictsResidue && !target.includes(expectedTgt)) {
+      if (!contradictsResidue && !target.includes(expectedTgt) && !tgtPlain.includes(expectedTgt)) {
         add('glossary.missing', 'error', `术语「${srcTerm}」未按术语表译为「${expectedTgt}」。`);
       }
     }

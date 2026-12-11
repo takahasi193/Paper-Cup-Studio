@@ -19,7 +19,7 @@ import {
 } from './profile.js';
 
 export const QA_ENHANCE_MIN_MAP_CHUNK_LINES = 80;
-export const QA_ENHANCE_MAX_MAP_CHUNK_LINES = 500;
+export const QA_ENHANCE_MAX_MAP_CHUNK_LINES = 800;
 
 export interface QaEnhanceConfig {
   enabled: boolean;
@@ -40,7 +40,7 @@ export const DEFAULT_QA_ENHANCE_CONFIG: QaEnhanceConfig = {
   enabled: false,
   model: '',
   autoApplyFixes: true,
-  maxMapChunkLines: 260,
+  maxMapChunkLines: 520,
 };
 
 function clampInt(raw: unknown, fallback: number, min: number, max: number): number {

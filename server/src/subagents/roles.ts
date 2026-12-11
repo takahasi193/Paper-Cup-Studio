@@ -71,7 +71,7 @@ export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
 - 准确使用 <character_roster> 中的角色名；严禁编造分块中不存在的剧情事件。
 - 你没有任何工具：严禁输出 <tool_call> 标签，且严禁读取或打印任何密钥凭据。`,
     allowedTools: [],
-    defaultThinkingLevel: 'medium',
+    defaultThinkingLevel: 'off',
   },
 
   'story-analyst': {
@@ -89,6 +89,6 @@ export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
 - 始终立足于提供的原文证据，严禁杜撰未经证实的剧情反转。
 - 你没有任何工具：严禁输出 <tool_call> 标签，且严禁读取或打印任何密钥凭据。`,
     allowedTools: [],
-    defaultThinkingLevel: 'medium',
+    defaultThinkingLevel: 'off',
   },
 };

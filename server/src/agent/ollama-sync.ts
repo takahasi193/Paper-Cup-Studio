@@ -323,7 +323,7 @@ export async function getLocalOllamaStatus(input: {
 }
 
 function clampConcurrency(raw: number): number {
-  return Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : 1;
+  return Number.isFinite(raw) ? Math.max(1, Math.min(16, Math.round(raw))) : 1;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));

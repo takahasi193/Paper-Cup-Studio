@@ -67,6 +67,7 @@ import {
 } from '@/lib/subagentTaskCache.js';
 import {
   applyOffsetDeltaChunk,
+  collectUnseenLiveOverlays,
   LiveMessageOverlay,
   PreBaselineMessageBuffer,
   reconcileBufferedChunks,
@@ -93,6 +94,8 @@ export interface SubagentTaskViewProps {
   onShowToast?: (toast: Omit<ToastItem, 'id'>) => void;
   onBackToChat: () => void;
   onSelectTask: (taskId: string) => void;
+  isFollowingRole?: boolean;
+  onResumeFollowRole?: () => void;
   onAbortTurn: () => Promise<void> | void;
   onAbortSubagentTask?: (taskId: string) => Promise<RestoredDraftPayload | null | void> | void;
 }
@@ -209,7 +212,9 @@ function toDisplayMessages(
           : []),
       ];
 
-  return source.map((m) => {
+  const seenIds = new Set<string>();
+  const entries: DisplayEntry[] = source.map((m) => {
+    seenIds.add(m.id);
     const live = overlays[m.id];
     const snapThinking = m.thinking ?? '';
     const snapContent = m.content ?? '';
@@ -234,6 +239,22 @@ function toDisplayMessages(
       },
     };
   });
+
+  for (const liveEntry of collectUnseenLiveOverlays(snapshot.taskId, snapshot.status, seenIds, overlays)) {
+    entries.push({
+      origin: undefined,
+      turnTaskId: snapshot.taskId,
+      chatMessage: {
+        id: liveEntry.id,
+        role: 'assistant',
+        content: liveEntry.content,
+        ...(liveEntry.thinking ? { thinking: liveEntry.thinking } : {}),
+        timestamp: '',
+      },
+    });
+  }
+
+  return entries;
 }
 
 function StopButton({
@@ -279,6 +300,8 @@ export function SubagentTaskView({
   onShowToast,
   onBackToChat,
   onSelectTask,
+  isFollowingRole = false,
+  onResumeFollowRole,
   onAbortTurn,
   onAbortSubagentTask,
 }: SubagentTaskViewProps) {
@@ -365,6 +388,8 @@ export function SubagentTaskView({
   const lastStructuralKeyRef = React.useRef<string | null>(null);
   const initialScrolledTaskRef = React.useRef<string | null>(null);
   const gapReloadTimerRef = React.useRef<number | null>(null);
+  const overlayOrderSeqRef = React.useRef(0);
+  const missingSnapMsgRequestedRef = React.useRef<Set<string>>(new Set());
   const resolvedTaskIdRef = React.useRef<string | null>(resolvedTaskId);
   resolvedTaskIdRef.current = resolvedTaskId;
 
@@ -457,8 +482,11 @@ export function SubagentTaskView({
 
       let needGapReload = false;
       setOverlays((prev) => {
+        if (mergedSnap.status !== 'running') return {};
         const next: Record<string, LiveMessageOverlay> = firstForTask ? {} : { ...prev };
+        const snapMsgIds = new Set<string>();
         for (const m of mergedSnap.messages ?? []) {
+          snapMsgIds.add(m.id);
           if (m.role !== 'assistant') continue;
           const snapThinking = m.thinking ?? '';
           const snapContent = m.content ?? '';
@@ -468,14 +496,28 @@ export function SubagentTaskView({
             const recT = reconcileBufferedChunks(snapThinking, m.thinkingOffset, buf.thinking);
             const recC = reconcileBufferedChunks(snapContent, m.contentOffset, buf.content);
             if (recT.gapDetected || recC.gapDetected) needGapReload = true;
-            if (recT.aheadOfSnapshot || recC.aheadOfSnapshot) next[m.id] = { thinking: recT.field, content: recC.field };
+            if (recT.aheadOfSnapshot || recC.aheadOfSnapshot) {
+              next[m.id] = { thinking: recT.field, content: recC.field, firstSeenSeq: ++overlayOrderSeqRef.current };
+            }
           } else {
             const existing = next[m.id];
             if (!existing) continue;
             const recT = reconcileOverlayWithSnapshot(snapThinking, m.thinkingOffset, existing.thinking);
             const recC = reconcileOverlayWithSnapshot(snapContent, m.contentOffset, existing.content);
             if (!recT.aheadOfSnapshot && !recC.aheadOfSnapshot) delete next[m.id];
-            else next[m.id] = { thinking: recT.field, content: recC.field };
+            else next[m.id] = { ...existing, thinking: recT.field, content: recC.field };
+          }
+        }
+        if (firstForTask) {
+          const taskPrefix = `${mergedSnap.taskId}-`;
+          for (const [msgId, buf] of Object.entries(preBuf)) {
+            if (snapMsgIds.has(msgId) || !msgId.startsWith(taskPrefix)) continue;
+            const recT = reconcileBufferedChunks('', 0, buf.thinking);
+            const recC = reconcileBufferedChunks('', 0, buf.content);
+            if (recT.aheadOfSnapshot || recC.aheadOfSnapshot) {
+              next[msgId] = { thinking: recT.field, content: recC.field, firstSeenSeq: ++overlayOrderSeqRef.current };
+              needGapReload = true;
+            }
           }
         }
         return next;
@@ -632,6 +674,7 @@ export function SubagentTaskView({
     trailingRefreshTaskRef.current = null;
     initialScrolledTaskRef.current = null;
     preBaselineBufferRef.current = {};
+    missingSnapMsgRequestedRef.current = new Set();
     setOverlays({});
     resetQueueUi();
     setCompactingSubagent(false);
@@ -710,22 +753,27 @@ export function SubagentTaskView({
         return;
       }
 
-      let detectedGap = false;
+      let needReload = false;
+      const snapMsg = detailRef.current?.messages?.find((m) => m.id === ev.messageId);
+      if (!snapMsg && !missingSnapMsgRequestedRef.current.has(ev.messageId)) {
+        missingSnapMsgRequestedRef.current.add(ev.messageId);
+        needReload = true;
+      }
       setOverlays((prev) => {
-        const snapMsg = detailRef.current?.messages?.find((m) => m.id === ev.messageId);
         const snapThinking = snapMsg?.thinking ?? '';
         const snapContent = snapMsg?.content ?? '';
         const base: LiveMessageOverlay = prev[ev.messageId] ?? {
           thinking: { text: snapThinking, offset: snapMsg?.thinkingOffset ?? snapThinking.length },
           content: { text: snapContent, offset: snapMsg?.contentOffset ?? snapContent.length },
+          firstSeenSeq: ++overlayOrderSeqRef.current,
         };
         const fieldKey = ev.kind === 'thinking' ? 'thinking' : 'content';
         const applied = applyOffsetDeltaChunk(base[fieldKey], chunk, { allowLegacyAppend: true });
-        if (applied.gapDetected) detectedGap = true;
+        if (applied.gapDetected) needReload = true;
         if (!applied.changed) return prev;
         return { ...prev, [ev.messageId]: { ...base, [fieldKey]: applied.next } };
       });
-      if (detectedGap) scheduleGapReloadRef.current(resolvedTaskId);
+      if (needReload) scheduleGapReloadRef.current(resolvedTaskId);
     });
   }, [subscribeSubagentStream, resolvedTaskId]);
 
@@ -1069,6 +1117,18 @@ export function SubagentTaskView({
   }, [subagentContextUsage]);
   const artifacts = currentSnap?.artifacts ?? [];
   const pivotWarnings = currentSnap?.pivotWarnings ?? [];
+  const otherRunningSameRole = React.useMemo(() => {
+    if (!activeRole || isFollowingRole) return null;
+    return (
+      tasks.find(
+        (t) =>
+          t.role === activeRole &&
+          t.status === 'running' &&
+          t.taskId !== resolvedTaskId &&
+          (!currentSessionId || !t.sessionId || t.sessionId === currentSessionId)
+      ) ?? null
+    );
+  }, [activeRole, isFollowingRole, tasks, resolvedTaskId, currentSessionId]);
 
   return (
     <section
@@ -1149,6 +1209,18 @@ export function SubagentTaskView({
                     })}
                   </select>
                 </label>
+              )}
+
+              {otherRunningSameRole && onResumeFollowRole && (
+                <button
+                  type="button"
+                  onClick={onResumeFollowRole}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-xl border border-string/40 bg-string-soft px-2.5 text-xs font-medium text-string-ink transition-colors hover:bg-string/20 cursor-pointer"
+                  title="切回自动跟随该角色最新运行中的分片"
+                >
+                  <span className="size-1.5 rounded-full bg-string animate-pulse" aria-hidden="true" />
+                  <span>跟随运行中分片</span>
+                </button>
               )}
 
               {resolvedTaskId && (

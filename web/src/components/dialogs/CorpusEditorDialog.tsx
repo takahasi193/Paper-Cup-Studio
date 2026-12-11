@@ -25,9 +25,12 @@ interface CorpusEditorDialogProps {
   onClose: () => void;
   onCorpusUpdated?: () => void;
   onShowToast?: (toast: Omit<ToastItem, 'id'>) => void;
+  syncVersion?: number;
+  isBackgroundUpdating?: boolean;
 }
 
 const PAGE_SIZE = 30;
+const SILENT_SYNC_THROTTLE_MS = 800;
 const TRACK_OPTIONS = [['all', '全部轨道'], ['scenario', '剧情轨'], ['ui', '界面轨']] as const;
 const FILTER_OPTIONS = [['all', '全部'], ['untranslated', '未译'], ['translated', '已译'], ['qa_issue', 'QA 告警']] as const;
 const PAGE_BTN_CLS = 'inline-flex items-center gap-1 rounded-lg border border-line bg-sheet px-2.5 py-1 disabled:opacity-45 cursor-pointer';
@@ -39,6 +42,8 @@ export function CorpusEditorDialog({
   onClose,
   onCorpusUpdated,
   onShowToast,
+  syncVersion = 0,
+  isBackgroundUpdating = false,
 }: CorpusEditorDialogProps) {
   const [track, setTrack] = React.useState<'all' | 'scenario' | 'ui'>('all');
   const [filter, setFilter] = React.useState<'all' | 'untranslated' | 'translated' | 'qa_issue'>('all');
@@ -47,11 +52,27 @@ export function CorpusEditorDialog({
   const [page, setPage] = React.useState(1);
   const [corpus, setCorpus] = React.useState<WorkbenchCorpusResponse | null>(null);
   const [loading, setLoading] = React.useState(false);
+  const [syncing, setSyncing] = React.useState(false);
   const [loadError, setLoadError] = React.useState('');
   const [draftTargets, setDraftTargets] = React.useState<Record<string, string>>({});
   const [savingRowKey, setSavingRowKey] = React.useState<string | null>(null);
   const reqSeqRef = React.useRef(0);
+  const savingRowKeyRef = React.useRef<string | null>(null);
+  savingRowKeyRef.current = savingRowKey;
+  const silentSyncTimerRef = React.useRef<number | null>(null);
+  const lastSilentSyncAtRef = React.useRef(0);
+  const lastHandledSyncVersionRef = React.useRef(syncVersion);
+  const deferredSyncRef = React.useRef(false);
   const searchInputId = React.useId();
+
+  const clearSilentSyncTimer = React.useCallback(() => {
+    if (silentSyncTimerRef.current !== null) {
+      window.clearTimeout(silentSyncTimerRef.current);
+      silentSyncTimerRef.current = null;
+    }
+  }, []);
+
+  React.useEffect(() => clearSilentSyncTimer, [clearSilentSyncTimer]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -66,24 +87,82 @@ export function CorpusEditorDialog({
     [debouncedSearch, filter, page, track]
   );
 
-  const loadCorpus = React.useCallback(async () => {
+  const loadCorpus = React.useCallback(
+    async (opts?: { silent?: boolean }) => {
+      if (!isOpen) return;
+      const silent = Boolean(opts?.silent);
+      const seq = ++reqSeqRef.current;
+      if (silent) {
+        setSyncing(true);
+      } else {
+        setLoading(true);
+        setLoadError('');
+      }
+      try {
+        const data = await fetchCurrentPage();
+        if (reqSeqRef.current === seq) {
+          setCorpus(data);
+          setLoadError('');
+        }
+      } catch (err: unknown) {
+        if (reqSeqRef.current === seq && !silent) {
+          setLoadError(err instanceof Error ? err.message : '加载双语语料失败');
+        }
+      } finally {
+        if (reqSeqRef.current === seq) {
+          if (silent) setSyncing(false);
+          else setLoading(false);
+        }
+      }
+    },
+    [fetchCurrentPage, isOpen]
+  );
+
+  const scheduleSilentRefresh = React.useCallback(() => {
     if (!isOpen) return;
-    const seq = ++reqSeqRef.current;
-    setLoading(true);
-    setLoadError('');
-    try {
-      const data = await fetchCurrentPage();
-      if (reqSeqRef.current === seq) setCorpus(data);
-    } catch (err: unknown) {
-      if (reqSeqRef.current === seq) setLoadError(err instanceof Error ? err.message : '加载双语语料失败');
-    } finally {
-      if (reqSeqRef.current === seq) setLoading(false);
+    if (savingRowKeyRef.current !== null) {
+      deferredSyncRef.current = true;
+      return;
     }
-  }, [fetchCurrentPage, isOpen]);
+    const now = Date.now();
+    const elapsed = now - lastSilentSyncAtRef.current;
+    if (elapsed >= SILENT_SYNC_THROTTLE_MS) {
+      clearSilentSyncTimer();
+      lastSilentSyncAtRef.current = now;
+      void loadCorpus({ silent: true });
+      return;
+    }
+    if (silentSyncTimerRef.current === null) {
+      const delay = Math.max(50, SILENT_SYNC_THROTTLE_MS - elapsed);
+      silentSyncTimerRef.current = window.setTimeout(() => {
+        silentSyncTimerRef.current = null;
+        if (savingRowKeyRef.current !== null) {
+          deferredSyncRef.current = true;
+          return;
+        }
+        lastSilentSyncAtRef.current = Date.now();
+        void loadCorpus({ silent: true });
+      }, delay);
+    }
+  }, [clearSilentSyncTimer, isOpen, loadCorpus]);
 
   React.useEffect(() => {
-    if (isOpen) void loadCorpus();
+    if (!isOpen) {
+      clearSilentSyncTimer();
+      deferredSyncRef.current = false;
+      return;
+    }
+    lastHandledSyncVersionRef.current = syncVersion;
+    void loadCorpus({ silent: false });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, loadCorpus]);
+
+  React.useEffect(() => {
+    if (!isOpen) return;
+    if (syncVersion === lastHandledSyncVersionRef.current) return;
+    lastHandledSyncVersionRef.current = syncVersion;
+    scheduleSilentRefresh();
+  }, [isOpen, syncVersion, scheduleSilentRefresh]);
 
   const handleSaveRow = async (row: WorkbenchCorpusRow) => {
     const key = rowKey(row);
@@ -120,7 +199,12 @@ export function CorpusEditorDialog({
       setLoadError(msg);
       onShowToast?.({ tone: 'error', title: '保存译文失败', message: msg });
     } finally {
+      savingRowKeyRef.current = null;
       setSavingRowKey(null);
+      if (deferredSyncRef.current) {
+        deferredSyncRef.current = false;
+        scheduleSilentRefresh();
+      }
     }
   };
 
@@ -197,7 +281,7 @@ export function CorpusEditorDialog({
               title="刷新双语语料与 QA 状态"
               className="inline-flex items-center gap-1 rounded-xl border border-line-strong bg-sheet px-2.5 py-1.5 text-xs font-medium text-ink-2 transition-colors hover:border-string hover:text-ink disabled:opacity-50 cursor-pointer"
             >
-              <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} aria-hidden="true" />
+              <RefreshCw className={cn('size-3.5', (loading || syncing) && 'animate-spin')} aria-hidden="true" />
               <span>刷新</span>
             </button>
           </div>
@@ -205,10 +289,18 @@ export function CorpusEditorDialog({
 
         {corpus?.stats && (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-sheet px-3.5 py-2 text-xs text-ink-2">
-            <span>
-              已译 <strong className="font-mono text-ink">{corpus.stats.translated}</strong> /{' '}
-              <span className="font-mono">{corpus.stats.total}</span> · 未译{' '}
-              <span className="font-mono text-ink">{corpus.stats.untranslated}</span>
+            <span className="flex flex-wrap items-center gap-2">
+              <span>
+                已译 <strong className="font-mono text-ink">{corpus.stats.translated}</strong> /{' '}
+                <span className="font-mono">{corpus.stats.total}</span> · 未译{' '}
+                <span className="font-mono text-ink">{corpus.stats.untranslated}</span>
+              </span>
+              {(isBackgroundUpdating || syncing) && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-string/35 bg-string-soft px-2 py-0.5 text-[10.5px] font-medium text-string-ink">
+                  <span className="size-1.5 rounded-full bg-string animate-pulse" aria-hidden="true" />
+                  <span>{syncing ? '同步中' : '实时同步'}</span>
+                </span>
+              )}
             </span>
             <span>
               QA 告警{' '}

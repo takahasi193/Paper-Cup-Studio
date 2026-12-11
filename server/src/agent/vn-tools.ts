@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import path from 'node:path';
 import { Type, type TLiteral, type TUnion } from '@sinclair/typebox';
 import type { Usage } from '@earendil-works/pi-ai';
 import { defineTool } from '@earendil-works/pi-coding-agent';
@@ -238,6 +239,22 @@ export interface VnToolOptions {
 export function createVnTools(cwdProvider: () => string, options?: VnToolOptions) {
   const observedCorpusStructureFailures = new Set<string>();
   const sanitize = (text: string) => redactSecrets(text, options?.getKnownSecrets?.());
+  const resolveAdapterSkillInfo = (ws: string, adapterName?: string): { directory?: string; skillPath?: string } => {
+    try {
+      const resolved = resolveWorkspaceGameAdapter(ws, {
+        adapterName: adapterName?.trim() || undefined,
+        homeDir: options?.getHomeDir?.(),
+      });
+      if (!resolved?.directory) return {};
+      const candidate = path.join(resolved.directory, 'SKILL.md');
+      return {
+        directory: resolved.directory,
+        ...(fs.existsSync(candidate) ? { skillPath: candidate } : {}),
+      };
+    } catch {
+      return {};
+    }
+  };
   const emitProgress = (type: BatchProgressEvent['type'], summary: string, extra?: Partial<BatchProgressEvent>) => {
     options?.onBatchProgress?.({ type, summary, timestamp: new Date().toISOString(), ...extra });
   };
@@ -360,7 +377,9 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                   ? `  gameRoot=${entry.match.gameRootRel}`
                   : '';
                 const exeSuffix = entry.match.defaultExe ? `  exe=${entry.match.defaultExe}` : '';
-                return `- ${entry.match.name}  provider=${entry.provider.id}  kind=${entry.match.kind}  engine=${entry.match.engine}  verified=${entry.match.verified}  scriptOverlayMode=${caps.scriptOverlayMode}  uiAssetMode=${caps.uiAssetMode}${rootSuffix}${exeSuffix}`;
+                const skillInfo = resolveAdapterSkillInfo(ws, entry.match.name);
+                const skillSuffix = skillInfo.skillPath ? `  skill=${skillInfo.skillPath}` : '';
+                return `- ${entry.match.name}  provider=${entry.provider.id}  kind=${entry.match.kind}  engine=${entry.match.engine}  verified=${entry.match.verified}  scriptOverlayMode=${caps.scriptOverlayMode}  uiAssetMode=${caps.uiAssetMode}${rootSuffix}${exeSuffix}${skillSuffix}`;
               }),
             ];
             body = `${body}\n\n${registryLines.join('\n')}`;
@@ -372,10 +391,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             adapterReport.matches.length > 0 ||
             (!/^未识别到封包。?(?:\r?\n|$)/.test(engineSection) &&
               /\bready\b|v2\s+GameAdapter|v2 adapter|\bbuiltin\b/i.test(engineSection));
+          const topSkillInfo =
+            adapterReport.matches.length > 0 ? resolveAdapterSkillInfo(ws, adapterReport.matches[0].match.name) : {};
+          const skillReadDirective = topSkillInfo.skillPath
+            ? `请务必先用 read 读取该适配器手册 "${topSkillInfo.skillPath}"（内含封包读取、编码字体与开机直跳 scene-jump 现成方法；需读封包内脚本时直接复用目录 "${topSkillInfo.directory}" 内的编解码器，严禁自行手写解析封包头、偏移或推算 XOR 密钥），再`
+            : '可直接';
           const hint = /uncovered_custom_json/i.test(body)
             ? '[下一步指引] 检测到标准引擎存在未覆盖自定义文件：优先在 .papercup/adapters/<name>/ 编写轻量 extends 适配器补齐（参考 vn_adapter_run(action="schema")），保留已验证基础产出。'
             : hasReadyAdapter
-              ? '[下一步指引] 已识别可用引擎/适配器：可直接运行 vn_adapter_verify（或 vn_adapter_run(action="extract") / vn_classify）进入验证与提取；若命中结果异常可随时绕过改用开源工具或自定义 schema: 2 适配器。'
+              ? `[下一步指引] 已识别可用引擎/适配器：${skillReadDirective}运行 vn_adapter_verify（或 vn_adapter_run(action="extract") / vn_classify）进入验证与提取；若命中结果异常可随时绕过改用开源工具或自定义 schema: 2 适配器。`
               : '[下一步指引] 尚未命中现成适配器：请按 Stage 0 Knowledge-First 先调 vn_oss_tool(action="list") / web_search / vn_re_lookup / tool_cache 调研，再做本地字节验证并编写 .papercup/adapters/<name>/ 适配器（按需读取 vn-reverse-engineering 技能）。';
           return `${body}\n\n${hint}`;
         },
@@ -1089,14 +1113,20 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     parameters: Type.Object({
       model: Type.Optional(Type.String({ description: 'Target translation model name' })),
       family: Type.Optional(Type.String({ description: 'Model family (qwen/deepseek/gemini/claude/openai/generic)' })),
-      batchMaxLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 500, description: 'Max rows/batch (1..500)' })),
+      batchMaxLines: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          maximum: 500,
+          description: 'Max rows/batch (1..500; omit to use default 60; avoid >60 for cloud models to reduce retry cost)',
+        })
+      ),
       batchMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Max source tokens/batch (>=100)' })),
       sessionMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Max source tokens/session (>=batchMaxSourceTokens)' })),
       concurrency: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY}; omit unless hitting explicit 429 rate limits)`,
         })
       ),
       marginRatio: Type.Optional(Type.Number({ minimum: 0, maximum: 0.5, description: 'Safety margin (default 0.10)' })),
@@ -1244,8 +1274,11 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       track: Type.Optional(Type.String({ description: 'Track filter (scenario|ui)' })),
       allowPartial: Type.Optional(Type.Boolean({ description: 'Allow partial merge before all batches finish' })),
     }),
-    execute: async (_toolCallId, params, signal) =>
-      runJson('Merge completed.', (ws) => mergeVnBatches(ws, params), signal, true),
+    execute: async (_toolCallId, params, signal) => {
+      const res = await runJson('Merge completed.', (ws) => mergeVnBatches(ws, params), signal, true);
+      if (!res.isError) emitProgress('post_qa', 'Merged batches and ran deterministic QA');
+      return res;
+    },
   });
 
   const vnWritebackTool = defineTool({
@@ -1923,9 +1956,15 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             committed.report.ok &&
             committed.report.smokeMode === 'boot' &&
             !committed.report.stages?.direct_scene?.ok;
+          const bootAdapterSkill = committedIsBootOnly
+            ? resolveAdapterSkillInfo(cwdProvider(), params.adapterName)
+            : {};
+          const bootSkillPrefix = bootAdapterSkill.skillPath
+            ? `请务必先用 read 读取适配器手册 "${bootAdapterSkill.skillPath}"，并直接复用目录 "${bootAdapterSkill.directory}" 内现成编解码器读取启动脚本与路由表（严禁自行手写解析封包头、偏移或重算 XOR 密钥），再`
+            : '请立即';
           const commitNextStepHint = committed.report.ok
             ? committedIsBootOnly
-              ? 'Track 1（boot）冒烟报告已通过：下一步请立即构造能开机 0 点击跳过 Logo/声明/Title 直达目标对白场景的 .papercup/tmp/scene-jump/（切勿只改 New Game 入口让游戏先落标题再手动点击），并执行 Track 2（vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump")）验证正片中文对白。'
+              ? `Track 1（boot）冒烟报告已通过：下一步${bootSkillPrefix}构造能开机 0 点击跳过 Logo/声明/Title 直达目标对白场景的 .papercup/tmp/scene-jump/（切勿只改 New Game 入口让游戏先落标题再手动点击），并执行 Track 2（vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump")）验证正片中文对白。`
               : committed.report.phase === 'pre_translate'
                 ? '双轨前置冒烟报告已全部通过：请立即收敛并执行 vn_adapter_run(action="extract")（若尚未提取）-> vn_extract_roster -> vn_request_character_confirmation；严禁再启动额外冒烟或自发编写未请求的 UI/配置表扩展适配器。'
                 : '最终补丁冒烟报告已通过：请立即调用 vn_accept -> vn_release 收敛交付，勿做冗余复检。'
@@ -2046,7 +2085,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY}; omit unless hitting explicit 429 rate limits)`,
         })
       ),
       sessionMaxSourceTokens: Type.Optional(Type.Integer({ minimum: 100, description: 'Session rotation token cap' })),
@@ -2091,7 +2130,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY}; omit unless hitting explicit 429 rate limits)`,
         })
       ),
       maxChunkLines: Type.Optional(
@@ -2118,21 +2157,21 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
     name: 'vn_post_qa_parallel',
     label: 'VN Post-Translation Merge, Deterministic QA & Parallel Role Check',
     description:
-      'Merge batches into .papercup/data/results/*.jsonl with deterministic QA, then run resumable parallel role-checker semantic review.',
+      'Merge batches into .papercup/data/results/*.jsonl with deterministic QA (failing fast before LLM review if deterministic errors exist), then run resumable parallel role-checker semantic review with per-chunk cache reuse.',
     parameters: Type.Object({
       track: Type.Optional(Type.String({ description: 'Track filter (scenario|ui)' })),
       concurrency: Type.Optional(
         Type.Integer({
           minimum: 1,
           maximum: MAX_CLOUD_CONCURRENCY,
-          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY})`,
+          description: `Worker lanes (1..${MAX_CLOUD_CONCURRENCY}, default ${DEFAULT_CLOUD_CONCURRENCY}; omit unless hitting explicit 429 rate limits)`,
         })
       ),
       batchMaxLines: Type.Optional(
         Type.Integer({
           minimum: 1,
-          maximum: 200,
-          description: `Max lines/chunk (1..200, default ${DEFAULT_POST_QA_CHUNK_LINES})`,
+          maximum: 400,
+          description: `Max lines/chunk (1..400, default ${DEFAULT_POST_QA_CHUNK_LINES})`,
         })
       ),
       skipRoleChecker: Type.Optional(Type.Boolean({ description: 'Deterministic merge+QA only (user-requested only)' })),
@@ -2150,9 +2189,11 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
         const hasSubagentFailure = Boolean(summary.interrupted || summary.roleCheckerErrors > 0);
         const resumeHint = hasSubagentFailure
           ? 'role-checker interrupted/errored; completed chunks are persisted in .papercup/data/vn/post_qa_state.json. Report interruption & progress upward first, then re-run vn_post_qa_parallel (without skipRoleChecker=true) to resume remaining chunks — do NOT manually replace role-checker.'
-          : params.skipRoleChecker && (summary.roleCheckerPendingChunks ?? 0) > 0
-            ? `Semantic QA still has ${summary.roleCheckerPendingChunks} pending chunks; run vn_post_qa_parallel without skipRoleChecker=true before writeback/release.`
-            : undefined;
+          : summary.roleCheckerDeferredForDeterministicFix
+            ? `Deterministic QA found ${summary.deterministicFailed} failing row(s) in [${summary.affectedBatchIds.join(', ')}]; role-checker semantic review was deferred to avoid wasted LLM passes. Fix ONLY the failing rows/batches first, then re-run vn_post_qa_parallel to run semantic review on uncached/changed chunks only.`
+            : params.skipRoleChecker && (summary.roleCheckerPendingChunks ?? 0) > 0
+              ? `Semantic QA still has ${summary.roleCheckerPendingChunks} pending chunks; run vn_post_qa_parallel without skipRoleChecker=true before writeback/release.`
+              : undefined;
         return {
           summary,
           payload: resumeHint ? { ...summary, resumeHint } : { ...summary },
@@ -2399,10 +2440,14 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             const bootVerifyTarget = uiLocalizeCfg.enabled
               ? '启动、标题与设置页 UI'
               : '干净启动与标题画面（未启用 UI 汉化，无需进入 Config 或额外扩写 UI 适配器）';
+            const verifySkillInfo = resolveAdapterSkillInfo(ws, adapter.name);
+            const verifySkillNote = verifySkillInfo.skillPath
+              ? `（构造 scene-jump 前务必先 read 适配器手册 "${verifySkillInfo.skillPath}" 并直接复用 "${verifySkillInfo.directory}" 内现成编解码器，严禁自行手写解析封包或推算 XOR 密钥）`
+              : '';
             hints.push(
               verifyCaps.scriptOverlayMode !== 'loose_files'
-                ? `尚未执行前置真机冒烟：当前适配器 scriptOverlayMode="${verifyCaps.scriptOverlayMode}"（封包覆盖型引擎），发送角色确认表前请严格按双轨流程完成验收：① Track 1（boot）：vn_smoke_live(action="start", smokeMode="boot", preTranslateProbe=true) 核验${bootVerifyTarget}；② Track 2（direct_scene）：构造直跳入口目录（如 .papercup/tmp/scene-jump）后调用 vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump")（适配器将自动打包进增量覆写封包，切勿从 Title 手动盲点进正片），核验含纯简体独有字的正片中文对白。`
-                : `尚未执行前置真机冒烟：发送角色确认表前请按双轨流程完成验收：① Track 1（boot）：vn_smoke_live(action="start", smokeMode="boot", preTranslateProbe=true) 核验${bootVerifyTarget}；② Track 2（direct_scene）：构造直跳入口目录后调用 vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump") 核验含纯简体独有字的正片中文对白。`
+                ? `尚未执行前置真机冒烟：当前适配器 scriptOverlayMode="${verifyCaps.scriptOverlayMode}"（封包覆盖型引擎），发送角色确认表前请严格按双轨流程完成验收：① Track 1（boot）：vn_smoke_live(action="start", smokeMode="boot", preTranslateProbe=true) 核验${bootVerifyTarget}；② Track 2（direct_scene）：构造直跳入口目录（如 .papercup/tmp/scene-jump）${verifySkillNote}后调用 vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump")（适配器将自动打包进增量覆写封包，切勿从 Title 手动盲点进正片），核验含纯简体独有字的正片中文对白。`
+                : `尚未执行前置真机冒烟：发送角色确认表前请按双轨流程完成验收：① Track 1（boot）：vn_smoke_live(action="start", smokeMode="boot", preTranslateProbe=true) 核验${bootVerifyTarget}；② Track 2（direct_scene）：构造直跳入口目录${verifySkillNote}后调用 vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, sceneJumpOverlay=".papercup/tmp/scene-jump") 核验含纯简体独有字的正片中文对白。`
             );
           }
           if (staticRes.ok && (!smokeRes || smokeRes.ok) && hints.length === 0) {
@@ -2410,6 +2455,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               '适配器校验已通过：下一步调用 vn_adapter_run(action="extract") 落盘双轨语料，随后进入 vn_extract_roster -> vn_request_character_confirmation。'
             );
           }
+          const verifiedSkillInfo = resolveAdapterSkillInfo(ws, adapter.name);
           return {
             ok,
             adapter: {
@@ -2417,6 +2463,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               engine: adapter.engine,
               tier: adapter.tier,
               kind: adapter.kind,
+              ...(verifiedSkillInfo.directory ? { directory: verifiedSkillInfo.directory } : {}),
+              ...(verifiedSkillInfo.skillPath ? { skillPath: verifiedSkillInfo.skillPath } : {}),
             },
             static: staticRes,
             ...(smokeRes ? { smoke: smokeRes } : {}),
@@ -2500,23 +2548,25 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
       }
 
       if (params.action === 'extract') {
-        return runJson(
+        const res = await runJson(
           'Adapter extraction completed.',
           async (ws, abortSig) => {
             const homeDir = options?.getHomeDir?.();
             const adapter = requireWorkspaceAdapter(ws, homeDir, params.adapterName);
             const gameDir = params.gameDir?.trim() || undefined;
-            const res = await runAdapterExtractToWorkspace(ws, adapter, { gameDir, homeDir, signal: abortSig });
+            const extracted = await runAdapterExtractToWorkspace(ws, adapter, { gameDir, homeDir, signal: abortSig });
             let readinessAudit: ExtractReadinessAuditResult | undefined;
             try {
               readinessAudit = auditExtractedWorkspaceReadiness(ws, { gameDir, adapterName: adapter.name, homeDir });
             } catch {
               // Best-effort non-blocking readiness audit
             }
-            return { ok: true, ...res, ...(readinessAudit ? { readinessAudit } : {}) };
+            return { ok: true, ...extracted, ...(readinessAudit ? { readinessAudit } : {}) };
           },
           signal
         );
+        if (!res.isError) emitProgress('plan', 'Extracted workspace corpus via adapter');
+        return res;
       }
 
       const res = await runJson(

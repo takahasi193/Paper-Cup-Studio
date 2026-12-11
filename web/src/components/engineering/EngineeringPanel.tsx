@@ -29,6 +29,7 @@ import {
   EngineeringPostQaSummary,
   EngineeringStatus,
   EngineeringTranslatorInfo,
+  LivePostQaProgress,
   WorkbenchState,
   buildWorkbenchReleaseZip,
   fetchWorkbenchState,
@@ -41,6 +42,8 @@ import { cn } from '@/lib/utils.js';
 interface EngineeringPanelProps {
   status: EngineeringStatus | null;
   workbenchState?: WorkbenchState | null;
+  corpusVersion?: number;
+  livePostQaProgress?: LivePostQaProgress | null;
   onRefresh: () => void | Promise<void>;
   onClose: () => void;
   closeDataAutofocus?: boolean;
@@ -61,8 +64,15 @@ type StageState = 'done' | 'pending' | 'info';
 
 function computeQaStage(
   postQa: EngineeringPostQaSummary | null,
-  batchProgress: EngineeringBatchProgress | null
+  batchProgress: EngineeringBatchProgress | null,
+  livePostQaProgress?: LivePostQaProgress | null
 ): { state: StageState; label: string } {
+  if (livePostQaProgress && livePostQaProgress.total > 0) {
+    return {
+      state: 'info',
+      label: `审校中 ${livePostQaProgress.completed}/${livePostQaProgress.total} 片`,
+    };
+  }
   if (postQa) {
     const label = postQa.ok
       ? `已通过 ${postQa.deterministicPassed} 段`
@@ -159,6 +169,8 @@ const TOOL_HALF_BTN_CLS =
 export function EngineeringPanel({
   status,
   workbenchState,
+  corpusVersion = 0,
+  livePostQaProgress = null,
   onRefresh,
   onClose,
   closeDataAutofocus = false,
@@ -201,7 +213,7 @@ export function EngineeringPanel({
   const plan = status?.plan ?? null;
   const checkpoints = status?.checkpoints ?? null;
   const postQa = status?.postQa ?? null;
-  const qaStage = computeQaStage(postQa, batchProgress);
+  const qaStage = computeQaStage(postQa, batchProgress, livePostQaProgress);
 
   useStaggerReveal(pipelineRef, { y: 7, duration: 0.3, stagger: 0.055 });
 
@@ -711,6 +723,8 @@ export function EngineeringPanel({
         onClose={() => setCorpusDialogOpen(false)}
         onCorpusUpdated={() => void handleRefresh()}
         onShowToast={onShowToast}
+        syncVersion={corpusVersion}
+        isBackgroundUpdating={Boolean(busy || wb?.translateJob.status === 'running' || livePostQaProgress)}
       />
 
       <Dialog

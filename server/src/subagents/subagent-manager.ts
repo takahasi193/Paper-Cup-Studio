@@ -408,7 +408,7 @@ The subagent runs in an isolated context and returns its final answer without po
             description: 'Optional default model for this role (e.g. "provider/model-id" or "model-id").',
           })
         ),
-        thinkingLevel: makeThinkingLevelSchema('Optional default thinking level for this role'),
+        thinkingLevel: makeThinkingLevelSchema('Optional default thinking level for this role (defaults to "off").'),
       }),
       execute: async (_toolCallId, params, _signal, _onUpdate, _ctx) => {
         const validated = validateDynamicSubagentInput(params.name, params.allowedTools);

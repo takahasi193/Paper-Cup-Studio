@@ -13,6 +13,7 @@ export interface LiveFieldOverlay {
 export interface LiveMessageOverlay {
   thinking: LiveFieldOverlay;
   content: LiveFieldOverlay;
+  firstSeenSeq?: number;
 }
 
 export interface PreBaselineMessageBuffer {
@@ -126,4 +127,95 @@ export function reconcileOverlayWithSnapshot(
     return { field: existing, aheadOfSnapshot: true };
   }
   return { field: { text: snapText, offset: baseOffset }, aheadOfSnapshot: false };
+}
+
+/**
+ * Collect streaming assistant overlays whose messageId has not yet landed in
+ * `snapshot.messages`, ordered deterministically by `firstSeenSeq` (then id),
+ * so newly started messages render immediately without waiting for snapshot reload.
+ */
+export function collectUnseenLiveOverlays(
+  taskId: string,
+  status: string,
+  seenMessageIds: ReadonlySet<string>,
+  overlays: Readonly<Record<string, LiveMessageOverlay>>
+): Array<{ id: string; thinking: string; content: string }> {
+  if (status !== 'running' || !taskId) return [];
+  const taskPrefix = `${taskId}-`;
+  const unseen: Array<{ id: string; seq: number; thinking: string; content: string }> = [];
+  for (const [msgId, live] of Object.entries(overlays)) {
+    if (seenMessageIds.has(msgId)) continue;
+    if (!msgId.startsWith(taskPrefix)) continue;
+    const thinking = live.thinking.text;
+    const content = live.content.text;
+    if (!thinking && !content) continue;
+    unseen.push({
+      id: msgId,
+      seq:
+        typeof live.firstSeenSeq === 'number' && Number.isFinite(live.firstSeenSeq)
+          ? live.firstSeenSeq
+          : Number.POSITIVE_INFINITY,
+      thinking,
+      content,
+    });
+  }
+  unseen.sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.id.localeCompare(b.id)));
+  return unseen.map(({ id, thinking, content }) => ({ id, thinking, content }));
+}
+
+export interface AutoFollowTaskLike {
+  taskId: string;
+  role: string;
+  status: string;
+  sessionId?: string | null;
+  startedAt: string;
+}
+
+/**
+ * Determine which taskId a role-following subagent view should display next.
+ * - Never switches when `followRole` is false or `roleFilter` is missing.
+ * - Stays pinned while the currently displayed task is still `running` (avoids
+ *   jumping back and forth across concurrent chunks).
+ * - Switches to a running task of the same role once the current task finishes
+ *   (or none is selected), or to a newer task if one started after the current one.
+ */
+export function resolveAutoFollowSubagentTaskId(params: {
+  tasks: readonly AutoFollowTaskLike[];
+  roleFilter?: string | null;
+  currentTaskId: string | null;
+  followRole?: boolean;
+  activeSessionId?: string | null;
+}): string | null {
+  const { tasks, roleFilter, currentTaskId, followRole, activeSessionId } = params;
+  if (!followRole || !roleFilter) return currentTaskId;
+
+  const roleMatches = tasks.filter((t) => t.role === roleFilter);
+  if (roleMatches.length === 0) return currentTaskId;
+
+  const sessionScoped = activeSessionId
+    ? roleMatches.filter((t) => !t.sessionId || t.sessionId === activeSessionId)
+    : roleMatches;
+  const pool = sessionScoped.length > 0 ? sessionScoped : roleMatches;
+  const sorted = [...pool].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+
+  const current = currentTaskId ? sorted.find((t) => t.taskId === currentTaskId) : undefined;
+  if (current && current.status === 'running') {
+    return current.taskId;
+  }
+
+  const runningCandidate = sorted.find((t) => t.status === 'running');
+  if (runningCandidate) {
+    return runningCandidate.taskId;
+  }
+
+  if (!currentTaskId) {
+    return sorted[0]?.taskId ?? null;
+  }
+
+  const newest = sorted[0];
+  if (current && newest && newest.taskId !== current.taskId && newest.startedAt > current.startedAt) {
+    return newest.taskId;
+  }
+
+  return currentTaskId;
 }

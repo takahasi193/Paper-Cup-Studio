@@ -165,7 +165,7 @@ export interface GlobalConfigStoreOptions {
 }
 
 const clampConcurrencyOpt = (raw: number | undefined, fallback: number): number =>
-  typeof raw === 'number' && Number.isFinite(raw) ? Math.max(1, Math.min(8, Math.round(raw))) : fallback;
+  typeof raw === 'number' && Number.isFinite(raw) ? Math.max(1, Math.min(16, Math.round(raw))) : fallback;
 
 const skippedOllamaSync = (concurrency: number, reason: string, origin?: string): OllamaSyncResult => ({
   attempted: false,

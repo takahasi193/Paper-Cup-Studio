@@ -38,7 +38,14 @@ import {
   type TranslatorMode,
 } from './types.js';
 export { TRACKS, TRACK_LABELS, type Classification, type TextLine, type TrackName };
-import { checkCrossRowNameConsistency, isReflowableRpgMakerRowId, qaReport, type QaFinding } from './qa.js';
+import {
+  checkCrossRowNameConsistency,
+  isReflowableRpgMakerRowId,
+  normalizeTargetNewlines,
+  normalizeTrailingLiteralNewline,
+  qaReport,
+  type QaFinding,
+} from './qa.js';
 import type { BatchRouteStats } from './translation-packet.js';
 import {
   estimateRecordTokens,
@@ -66,9 +73,9 @@ export const COUNTS_REL = WORKSPACE_COUNTS_REL;
 export const SCENARIO_NAME = 'scenario.jsonl';
 export const UI_NAME = 'ui.jsonl';
 
-export const DEFAULT_CLOUD_CONCURRENCY = 8;
-export const MAX_CLOUD_CONCURRENCY = 32;
-export const DEFAULT_POST_QA_CHUNK_LINES = 120;
+export const DEFAULT_CLOUD_CONCURRENCY = 16;
+export const MAX_CLOUD_CONCURRENCY = 64;
+export const DEFAULT_POST_QA_CHUNK_LINES = 260;
 
 const MAX_FILES = 4096;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -1202,8 +1209,8 @@ export function defaultPlanConfig(): PlanConfig {
   return {
     model: '',
     model_family: '',
-    batch_max_lines: 30,
-    batch_max_source_tokens: 4000,
+    batch_max_lines: 60,
+    batch_max_source_tokens: 8000,
     session_max_source_tokens: 40000,
     concurrency: DEFAULT_CLOUD_CONCURRENCY,
     margin_ratio: 0.1,
@@ -1356,10 +1363,13 @@ export function generateBatches(
 
     for (const row of rows) {
       const rowTokens = estimateRecordTokens(row, family);
+      const prevFile = chunk.length > 0 ? String(chunk[chunk.length - 1].file || '') : '';
+      const curFile = String(row.file || '');
+      const prevScene = chunk.length > 0 ? String(chunk[chunk.length - 1].scene || '') : '';
+      const curScene = String(row.scene || '');
+      const isPerBlockScene = /#block_\d+$/i.test(prevScene) && /#block_\d+$/i.test(curScene);
       const boundaryChanged =
-        chunk.length > 0 &&
-        (String(chunk[chunk.length - 1].file || '') !== String(row.file || '') ||
-          String(chunk[chunk.length - 1].scene || '') !== String(row.scene || ''));
+        chunk.length > 0 && (prevFile !== curFile || (!isPerBlockScene && prevScene !== curScene));
       if (
         chunk.length > 0 &&
         (chunk.length >= cfg.batch_max_lines ||
@@ -1537,13 +1547,14 @@ export function checkinBatch(
     }
     const tgt = typeof outRow.target === 'string' ? outRow.target : '';
     if (!tgt.trim()) throw new BatchCheckinError(`批次 ${batchId} 第 ${i + 1} 行 (${expectedId}) target 为空。`);
-    if (tgt.includes('\n') || tgt.includes('\r')) {
-      throw new BatchCheckinError(`批次 ${batchId} (${expectedId}) target 包含未转义换行。`);
+    const normalizedTgt = normalizeTargetNewlines(String(srcRow.source ?? ''), tgt);
+    if (!normalizedTgt.trim()) {
+      throw new BatchCheckinError(`批次 ${batchId} 第 ${i + 1} 行 (${expectedId}) target 为空。`);
     }
     outRows.push({
       ...srcRow,
       track,
-      target: tgt,
+      target: normalizedTgt,
       ok: true,
     });
   }

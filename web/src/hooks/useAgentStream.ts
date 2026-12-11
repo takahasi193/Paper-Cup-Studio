@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback, type MutableRefObject } from 'react';
 import {
   ActiveTurnSnapshot,
+  BatchProgressEvent,
   ChatFormRecord,
   ChatImageAttachment,
   CompactionMessageMeta,
@@ -66,7 +67,7 @@ export interface CompactionEndEvent {
 export interface UseAgentStreamOptions {
   workspace?: string;
   onReconnect?: () => void;
-  onBatchProgress?: () => void;
+  onBatchProgress?: (event?: BatchProgressEvent | null) => void;
   onSkillsUpdated?: (skills: string[]) => void;
   onSmokeConfigUpdated?: (config: SmokeConfigState) => void;
   onWorkspaceChanged?: (workspace: string) => void;
@@ -599,7 +600,9 @@ export function useAgentStream(options?: UseAgentStreamOptions) {
       }
     });
 
-    es.addEventListener('batch_progress', () => optionsRef.current?.onBatchProgress?.());
+    onJson<BatchProgressEvent | null>('batch_progress', (data) => {
+      optionsRef.current?.onBatchProgress?.(data ?? null);
+    }, { allowEmpty: true });
 
     onJson<WorkbenchTranslateJobState>('workbench_translate_state', (data) => {
       optionsRef.current?.onWorkbenchTranslateState?.(data);

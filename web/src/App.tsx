@@ -64,6 +64,7 @@ import {
   WorkspaceRuntimeStatus,
 } from '@/lib/api.js';
 import { getActiveSubagentRoles } from '@/lib/toolLabels.js';
+import { resolveAutoFollowSubagentTaskId } from '@/lib/subagentStreamReconcile.js';
 import { gsap, prefersReducedMotion } from '@/lib/gsap.js';
 import { cn, isAbortError } from '@/lib/utils.js';
 
@@ -128,9 +129,12 @@ export function App() {
   const {
     engineeringStatus,
     workbenchState,
+    corpusVersion,
+    livePostQaProgress,
     workspaceFetchEpochRef,
     beginWorkspaceFetchBatch,
     clearWorkbenchState,
+    clearLivePostQaProgress,
     fetchWorkbenchForEpoch,
     refreshEngineeringStatus,
     handleBatchProgress,
@@ -157,6 +161,7 @@ export function App() {
   const [activeSubagentView, setActiveSubagentView] = React.useState<{
     taskId: string | null;
     roleFilter?: string;
+    followRole?: boolean;
   } | null>(null);
   const [isStoppingTurn, setIsStoppingTurn] = React.useState(false);
   const [mainDraftInjection, setMainDraftInjection] = React.useState<DraftInjectionRequest | null>(null);
@@ -467,10 +472,11 @@ export function App() {
     if (wasStreamingRef.current && !isStreaming) {
       const key = makeSessionCacheKey(activeWorkspaceRef.current, activeSessionId ?? '');
       if (key) sessionHistoryCacheRef.current.delete(key);
+      clearLivePostQaProgress();
       void refreshEngineeringStatus(false);
     }
     wasStreamingRef.current = isStreaming;
-  }, [isStreaming, refreshEngineeringStatus, activeSessionId, activeWorkspaceRef]);
+  }, [isStreaming, clearLivePostQaProgress, refreshEngineeringStatus, activeSessionId, activeWorkspaceRef]);
 
   const seenSyncSeqsRef = React.useRef<Set<number>>(new Set());
   const markSyncSeqHandled = React.useCallback((seq: number | undefined) => {
@@ -809,10 +815,22 @@ export function App() {
   }, [messages, currentThinking, currentResponse, currentTools, isCompacting]);
 
   React.useEffect(() => {
-    if (!activeSubagentView || activeSubagentView.taskId || !activeSubagentView.roleFilter) return;
-    const match = subagentTasks.find((t) => t.role === activeSubagentView.roleFilter);
-    if (match) setActiveSubagentView({ taskId: match.taskId, roleFilter: activeSubagentView.roleFilter });
-  }, [activeSubagentView, subagentTasks]);
+    if (!activeSubagentView || !activeSubagentView.roleFilter) return;
+    const nextTaskId = resolveAutoFollowSubagentTaskId({
+      tasks: subagentTasks,
+      roleFilter: activeSubagentView.roleFilter,
+      currentTaskId: activeSubagentView.taskId,
+      followRole: activeSubagentView.followRole === true,
+      activeSessionId,
+    });
+    if (nextTaskId && nextTaskId !== activeSubagentView.taskId) {
+      setActiveSubagentView((prev) =>
+        prev && prev.roleFilter === activeSubagentView.roleFilter
+          ? { ...prev, taskId: nextTaskId }
+          : prev
+      );
+    }
+  }, [activeSubagentView, subagentTasks, activeSessionId]);
 
   const scrollToBottom = () => {
     const el = scrollRef.current;
@@ -834,13 +852,18 @@ export function App() {
   };
 
   const handleOpenSubagentTask = React.useCallback((taskId: string, role?: string) => {
-    setActiveSubagentView({ taskId, roleFilter: role });
+    setActiveSubagentView({ taskId, roleFilter: role, followRole: false });
   }, []);
 
   const handleOpenSubagentRole = (role: string) => {
-    const roleMatches = subagentTasks.filter((t) => t.role === role);
-    const preferred = roleMatches.find((t) => t.status === 'running') ?? roleMatches[0];
-    setActiveSubagentView({ taskId: preferred?.taskId ?? null, roleFilter: role });
+    const nextTaskId = resolveAutoFollowSubagentTaskId({
+      tasks: subagentTasks,
+      roleFilter: role,
+      currentTaskId: null,
+      followRole: true,
+      activeSessionId,
+    });
+    setActiveSubagentView({ taskId: nextTaskId, roleFilter: role, followRole: true });
   };
 
   const handleSend = async (prompt: string, images?: ChatImageAttachment[]): Promise<boolean> => {
@@ -1161,6 +1184,8 @@ export function App() {
   const engineeringSharedProps = {
     status: engineeringStatus,
     workbenchState,
+    corpusVersion,
+    livePostQaProgress,
     onRefresh: () => refreshEngineeringStatus(true),
     onSendPrompt: (prompt: string) => void handleSend(prompt),
     onShowToast: pushToast,
@@ -1260,7 +1285,24 @@ export function App() {
               onBackToChat={() => setActiveSubagentView(null)}
               onSelectTask={(nextId) => {
                 const matched = subagentTasks.find((t) => t.taskId === nextId);
-                setActiveSubagentView({ taskId: nextId, roleFilter: matched?.role ?? activeSubagentView.roleFilter });
+                setActiveSubagentView({
+                  taskId: nextId,
+                  roleFilter: matched?.role ?? activeSubagentView.roleFilter,
+                  followRole: false,
+                });
+              }}
+              isFollowingRole={activeSubagentView.followRole === true}
+              onResumeFollowRole={() => {
+                const role = activeSubagentView.roleFilter ?? activeSubagentRole;
+                if (!role) return;
+                const nextTaskId = resolveAutoFollowSubagentTaskId({
+                  tasks: subagentTasks,
+                  roleFilter: role,
+                  currentTaskId: null,
+                  followRole: true,
+                  activeSessionId,
+                });
+                setActiveSubagentView({ taskId: nextTaskId, roleFilter: role, followRole: true });
               }}
               onAbortTurn={handleAbort}
               onAbortSubagentTask={handleAbortSubagentTask}

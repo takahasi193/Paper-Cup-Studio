@@ -296,7 +296,7 @@ export function loadWorkspaceTranslatorOverride(workspace: string): TranslatorOv
   const packetLines = pickTomlInt(tbl, 1, 50, 'packet_lines', 'packetLines');
   if (packetLines !== undefined) out.packetLines = packetLines;
 
-  const concurrency = pickTomlInt(tbl, 1, 8, 'concurrency');
+  const concurrency = pickTomlInt(tbl, 1, 16, 'concurrency');
   if (concurrency !== undefined) out.concurrency = concurrency;
 
   const contextWindow = pickTomlInt(tbl, 0, 12, 'context_window', 'contextWindow');

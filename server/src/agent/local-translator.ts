@@ -47,6 +47,9 @@ export const LOCAL_ENDPOINT_PRESETS: readonly LocalEndpointPresetInfo[] = [
   { id: 'vllm', name: 'vLLM', baseUrl: 'http://127.0.0.1:8000/v1' },
 ];
 
+export const DEFAULT_LOCAL_CONCURRENCY = 6;
+export const MAX_LOCAL_CONCURRENCY = 16;
+
 export const DEFAULT_LOCAL_TRANSLATOR_CONFIG: LocalTranslatorConfig = {
   mode: 'cloud_subagent',
   baseUrl: 'http://127.0.0.1:11434/v1',
@@ -55,7 +58,7 @@ export const DEFAULT_LOCAL_TRANSLATOR_CONFIG: LocalTranslatorConfig = {
   apiKey: '',
   preset: 'sakura',
   packetLines: 8,
-  concurrency: 3,
+  concurrency: DEFAULT_LOCAL_CONCURRENCY,
   contextWindow: 4,
   timeoutMs: 120_000,
   escalateFailedRows: true,
@@ -117,7 +120,7 @@ export function normalizeTranslatorConfig(
     apiKey: typeof src.apiKey === 'string' ? src.apiKey.trim() : base.apiKey,
     preset,
     packetLines: clampInt(src.packetLines, base.packetLines, 1, 50),
-    concurrency: clampInt(src.concurrency, base.concurrency, 1, 8),
+    concurrency: clampInt(src.concurrency, base.concurrency, 1, MAX_LOCAL_CONCURRENCY),
     contextWindow: clampInt(src.contextWindow, base.contextWindow, 0, 12),
     timeoutMs: clampInt(src.timeoutMs, base.timeoutMs, 5_000, 600_000),
     escalateFailedRows:

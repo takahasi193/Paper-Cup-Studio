@@ -10,8 +10,12 @@ import { ToolCallBlock } from '@/components/chat/ToolCallBlock.js';
 
 import {
   applyOffsetDeltaChunk,
+  collectUnseenLiveOverlays,
   reconcileBufferedChunks,
   reconcileOverlayWithSnapshot,
+  resolveAutoFollowSubagentTaskId,
+  type AutoFollowTaskLike,
+  type LiveMessageOverlay,
 } from '@/lib/subagentStreamReconcile.js';
 import {
   isExternalUrl,
@@ -84,9 +88,11 @@ import {
 import { extractThinkingHeadline, ThinkingBlock } from '../src/components/chat/ThinkingBlock.js';
 import { ToolCallGroup } from '@/components/chat/ToolCallGroup.js';
 import { SmokeTab } from '@/components/dialogs/settings/SmokeTab.js';
+import { SubagentsTab } from '@/components/dialogs/settings/SubagentsTab.js';
 import { SmokeViewportPanel } from '@/components/smoke/SmokeViewportPanel.js';
 import { LoadEarlierBar } from '@/components/chat/LoadEarlierBar.js';
 import { CharacterRosterFormCard } from '@/components/chat/CharacterRosterFormCard.js';
+import { EngineeringPanel } from '@/components/engineering/EngineeringPanel.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1594,9 +1600,9 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
       roleDefaults: {
         translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
         'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-        'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-        'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-        custom: { role: 'custom', defaultThinkingLevel: null, fallbackModelSource: 'main' },
+        'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
+        'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
+        custom: { role: 'custom', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
       },
     };
 
@@ -1631,7 +1637,11 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
       const ac = new AbortController();
       const loaded = await fetchSubagentModelsConfig(ac.signal);
       assert.equal(loaded.effective.roles.translator.model, 'deepseek/deepseek-chat');
-      assert.equal(loaded.roleDefaults['story-analyst'].defaultThinkingLevel, 'medium');
+      assert.equal(loaded.roleDefaults.translator.defaultThinkingLevel, 'off');
+      assert.equal(loaded.roleDefaults['role-checker'].defaultThinkingLevel, 'medium');
+      assert.equal(loaded.roleDefaults['scene-summarizer'].defaultThinkingLevel, 'off');
+      assert.equal(loaded.roleDefaults['story-analyst'].defaultThinkingLevel, 'off');
+      assert.equal(loaded.roleDefaults.custom.defaultThinkingLevel, 'off');
       assert.equal(captured[0].url, '/api/config/subagents');
       assert.equal(captured[0].hasSignal, true);
 
@@ -1659,6 +1669,58 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it('SubagentsTab SSR renders default thinking level "medium" only for role-checker and "off" for all other roles (translator, scene-summarizer, story-analyst, custom)', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(SubagentsTab, {
+        isOpen: true,
+        availableModels: [],
+        translatorConfig: null,
+      })
+    );
+
+    const expectedDefaults: ReadonlyArray<{
+      role: string;
+      defaultThinking: 'off' | 'medium';
+      descriptionFragment: string;
+    }> = [
+      { role: 'translator', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
+      { role: 'role-checker', defaultThinking: 'medium', descriptionFragment: '思考强度 medium' },
+      { role: 'scene-summarizer', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
+      { role: 'story-analyst', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
+      { role: 'custom', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
+    ];
+
+    for (const item of expectedDefaults) {
+      const selectPattern = new RegExp(
+        `<select[^>]*name="subagentThinking_${item.role}"[^>]*>([\\s\\S]*?)<\\/select>`
+      );
+      const match = selectPattern.exec(html);
+      assert.ok(match, `Expected SSR <select name="subagentThinking_${item.role}"> in SubagentsTab`);
+      const defaultOptPattern = /<option value="default"[^>]*>([^<]*)<\/option>/;
+      const optMatch = defaultOptPattern.exec(match[1]);
+      assert.ok(optMatch, `Expected default <option> for role "${item.role}"`);
+      assert.equal(
+        optMatch[1],
+        `跟随默认（当前：${item.defaultThinking}）`,
+        `Role "${item.role}" default thinking option text mismatch`
+      );
+      assert.ok(
+        html.includes(`>${item.role}</code>`) && html.includes(item.descriptionFragment),
+        `Expected role badge and "${item.descriptionFragment}" copy for "${item.role}"`
+      );
+    }
+
+    const mediumOptionMatches = html.match(/跟随默认（当前：medium）/g) ?? [];
+    const offOptionMatches = html.match(/跟随默认（当前：off）/g) ?? [];
+    assert.equal(mediumOptionMatches.length, 1, 'Only role-checker should show default thinking level "medium"');
+    assert.equal(offOptionMatches.length, 4, 'Exactly 4 roles (translator, scene-summarizer, story-analyst, custom) should show default thinking level "off"');
+    assert.equal(
+      html.includes('跟随默认（当前：角色默认）'),
+      false,
+      'SubagentsTab must not render fallback "角色默认" when all 5 roles have explicit default thinking levels'
+    );
   });
 });
 
@@ -1961,5 +2023,248 @@ describe('Tracks 1–3 — messageWindow fingerprinting, pagination query builde
       })
     );
     assert.match(idleWithCharsHtml, /确认译名并开始翻译/);
+  });
+});
+
+describe('Proofreading windows real-time sync — unseen live overlays, subagent auto-follow, and live post-QA SSR badge', () => {
+  const mkOverlay = (
+    thinking: string,
+    content: string,
+    firstSeenSeq?: number
+  ): LiveMessageOverlay => ({
+    thinking: { text: thinking, offset: thinking.length },
+    content: { text: content, offset: content.length },
+    ...(firstSeenSeq !== undefined ? { firstSeenSeq } : {}),
+  });
+
+  it('collectUnseenLiveOverlays returns unseen running overlays for taskId ordered by firstSeenSeq + id tie-break, filtering seen/other-task/empty and terminal states', () => {
+    const overlays: Record<string, LiveMessageOverlay> = {
+      // Unseen overlays for target task with out-of-order insertion & seq tie
+      'task-1-msg-late': mkOverlay('', 'third', 30),
+      'task-1-msg-tie-b': mkOverlay('think-b', 'tie-b', 10),
+      'task-1-msg-tie-a': mkOverlay('think-a', '', 10),
+      'task-1-msg-noseq-z': mkOverlay('', 'no-seq-z'),
+      'task-1-msg-noseq-a': mkOverlay('no-seq-a', ''),
+      // Already present in snapshot -> must be excluded (no duplication)
+      'task-1-msg-seen': mkOverlay('seen-think', 'seen-content', 1),
+      // Empty overlay (both thinking and content empty) -> must be excluded
+      'task-1-msg-empty': mkOverlay('', '', 2),
+      // Different taskIds (including tricky prefix lookalike task-10) -> must be excluded
+      'task-10-msg-1': mkOverlay('other-think', 'other-content', 3),
+      'task-2-msg-1': mkOverlay('other-2', 'other-2', 4),
+    };
+    const seen = new Set<string>(['task-1-msg-seen']);
+
+    // a) & b) running status: deterministic ordering by firstSeenSeq then id, excluding seen/other/empty
+    const collected = collectUnseenLiveOverlays('task-1', 'running', seen, overlays);
+    assert.deepEqual(collected, [
+      { id: 'task-1-msg-tie-a', thinking: 'think-a', content: '' },
+      { id: 'task-1-msg-tie-b', thinking: 'think-b', content: 'tie-b' },
+      { id: 'task-1-msg-late', thinking: '', content: 'third' },
+      { id: 'task-1-msg-noseq-a', thinking: 'no-seq-a', content: '' },
+      { id: 'task-1-msg-noseq-z', thinking: '', content: 'no-seq-z' },
+    ]);
+
+    // c) non-running terminal states & empty taskId -> must return [] (no terminal ghosting)
+    for (const terminalStatus of ['completed', 'error', 'aborted', 'idle', '']) {
+      assert.deepEqual(
+        collectUnseenLiveOverlays('task-1', terminalStatus, seen, overlays),
+        [],
+        `Expected [] for status="${terminalStatus}"`
+      );
+    }
+    assert.deepEqual(collectUnseenLiveOverlays('', 'running', seen, overlays), []);
+  });
+
+  it('resolveAutoFollowSubagentTaskId honors opt-in guard, anti-flicker pinning, terminal handoff, fast-chunk catchup, and session preference', () => {
+    const mkTask = (
+      taskId: string,
+      status: string,
+      startedAt: string,
+      overrides?: Partial<AutoFollowTaskLike>
+    ): AutoFollowTaskLike => ({
+      taskId,
+      role: 'role-checker',
+      status,
+      sessionId: 'sess-A',
+      startedAt,
+      ...overrides,
+    });
+
+    const concurrentRunning: AutoFollowTaskLike[] = [
+      mkTask('rc-1', 'running', '2026-12-11T00:00:01.000Z'),
+      mkTask('rc-2', 'running', '2026-12-11T00:00:02.000Z'),
+      mkTask('tr-1', 'running', '2026-12-11T00:00:05.000Z', { role: 'translator' }),
+    ];
+
+    // a) Never switches when followRole is false/omitted or roleFilter is omitted/null/empty
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: concurrentRunning,
+        roleFilter: 'role-checker',
+        currentTaskId: 'rc-old',
+        followRole: false,
+      }),
+      'rc-old'
+    );
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: concurrentRunning,
+        roleFilter: 'role-checker',
+        currentTaskId: 'rc-old',
+      }),
+      'rc-old'
+    );
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: concurrentRunning,
+        roleFilter: null,
+        currentTaskId: 'rc-old',
+        followRole: true,
+      }),
+      'rc-old'
+    );
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: concurrentRunning,
+        roleFilter: '',
+        currentTaskId: 'rc-old',
+        followRole: true,
+      }),
+      'rc-old'
+    );
+
+    // b) Stays pinned on currentTaskId while still running, even when a newer concurrent same-role chunk is running
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: concurrentRunning,
+        roleFilter: 'role-checker',
+        currentTaskId: 'rc-1',
+        followRole: true,
+        activeSessionId: 'sess-A',
+      }),
+      'rc-1'
+    );
+
+    // c) Switches immediately to next running same-role chunk once currentTaskId completes / errors / aborts
+    for (const finishedStatus of ['completed', 'error', 'aborted']) {
+      const tasksAfterFinish: AutoFollowTaskLike[] = [
+        mkTask('rc-1', finishedStatus, '2026-12-11T00:00:01.000Z'),
+        mkTask('rc-2', 'running', '2026-12-11T00:00:02.000Z'),
+        mkTask('tr-1', 'running', '2026-12-11T00:00:05.000Z', { role: 'translator' }),
+      ];
+      assert.equal(
+        resolveAutoFollowSubagentTaskId({
+          tasks: tasksAfterFinish,
+          roleFilter: 'role-checker',
+          currentTaskId: 'rc-1',
+          followRole: true,
+          activeSessionId: 'sess-A',
+        }),
+        'rc-2',
+        `Expected switch to next running chunk after status="${finishedStatus}"`
+      );
+    }
+
+    // d) Switches to a newer completed task (startedAt > current.startedAt) if a fast chunk finished between renders
+    const fastCompleted: AutoFollowTaskLike[] = [
+      mkTask('rc-1', 'completed', '2026-12-11T00:00:01.000Z'),
+      mkTask('rc-2', 'completed', '2026-12-11T00:00:03.000Z'),
+      mkTask('tr-9', 'completed', '2026-12-11T00:00:09.000Z', { role: 'translator' }),
+    ];
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: fastCompleted,
+        roleFilter: 'role-checker',
+        currentTaskId: 'rc-1',
+        followRole: true,
+        activeSessionId: 'sess-A',
+      }),
+      'rc-2'
+    );
+    // Already on newest completed task -> remains pinned
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: fastCompleted,
+        roleFilter: 'role-checker',
+        currentTaskId: 'rc-2',
+        followRole: true,
+        activeSessionId: 'sess-A',
+      }),
+      'rc-2'
+    );
+
+    // e) Prefers tasks matching activeSessionId and falls back cleanly when none match
+    const multiSessionTasks: AutoFollowTaskLike[] = [
+      mkTask('rc-sess-a', 'running', '2026-12-11T00:00:01.000Z', { sessionId: 'sess-A' }),
+      mkTask('rc-sess-b', 'running', '2026-12-11T00:00:05.000Z', { sessionId: 'sess-B' }),
+    ];
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: multiSessionTasks,
+        roleFilter: 'role-checker',
+        currentTaskId: null,
+        followRole: true,
+        activeSessionId: 'sess-A',
+      }),
+      'rc-sess-a'
+    );
+    // Fallback when no task matches activeSessionId -> picks newest running from roleMatches
+    assert.equal(
+      resolveAutoFollowSubagentTaskId({
+        tasks: multiSessionTasks,
+        roleFilter: 'role-checker',
+        currentTaskId: null,
+        followRole: true,
+        activeSessionId: 'sess-Z',
+      }),
+      'rc-sess-b'
+    );
+  });
+
+  it('EngineeringPanel renders live semantic QA progress "审校中 2/5 片" via livePostQaProgress and falls back cleanly when null', () => {
+    const baseStatus: EngineeringStatus = {
+      workspace: 'E:\\Games\\Demo',
+      engine: 'RenPy',
+      engineId: 'renpy',
+      engineName: 'RenPy',
+      engineKnown: true,
+      rawStatus: 'ok',
+      hasUnpacked: true,
+      hasBuild: true,
+      postQa: {
+        ok: true,
+        deterministicPassed: 42,
+        deterministicFailed: 0,
+        roleCheckerChunksReviewed: 5,
+        roleCheckerChunksTotal: 5,
+        roleCheckerErrors: 0,
+        semanticQaComplete: true,
+      },
+    };
+
+    const liveHtml = renderToStaticMarkup(
+      React.createElement(EngineeringPanel, {
+        status: baseStatus,
+        workbenchState: null,
+        livePostQaProgress: { completed: 2, total: 5 },
+        onRefresh: () => {},
+        onClose: () => {},
+      })
+    );
+    assert.match(liveHtml, /审校中 2\/5 片/);
+    assert.doesNotMatch(liveHtml, /已通过 42 段/);
+
+    const settledHtml = renderToStaticMarkup(
+      React.createElement(EngineeringPanel, {
+        status: baseStatus,
+        workbenchState: null,
+        livePostQaProgress: null,
+        onRefresh: () => {},
+        onClose: () => {},
+      })
+    );
+    assert.doesNotMatch(settledHtml, /审校中 2\/5 片/);
+    assert.match(settledHtml, /已通过 42 段/);
   });
 });

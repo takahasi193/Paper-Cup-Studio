@@ -60,7 +60,7 @@ export class BatchWorkerPool {
     options: SubagentRunOptions,
     effectiveSignal?: AbortSignal
   ): Promise<SubagentRunResult> {
-    const thinkingLevel: ThinkingLevel | undefined = options.thinkingLevel ?? profile.defaultThinkingLevel;
+    const thinkingLevel: ThinkingLevel = options.thinkingLevel ?? profile.defaultThinkingLevel ?? 'off';
     const resolvedModelKey = formatModelKey(resolvedModel);
 
     const ctrl = new SubagentRunController(this.tracker, {
@@ -68,7 +68,7 @@ export class BatchWorkerPool {
       roleName,
       task,
       modelKey: resolvedModelKey,
-      resolvedThinking: String(thinkingLevel ?? 'medium'),
+      resolvedThinking: String(thinkingLevel),
       initialResumable: false,
     });
     const runCtx = ctrl.createRunContext({ session: null });

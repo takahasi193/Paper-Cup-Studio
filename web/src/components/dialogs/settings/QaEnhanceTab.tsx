@@ -35,7 +35,7 @@ export function QaEnhanceTab({
   const [enabled, setEnabled] = React.useState(false);
   const [model, setModel] = React.useState('');
   const [autoApplyFixes, setAutoApplyFixes] = React.useState(true);
-  const [maxChunkLinesText, setMaxChunkLinesText] = React.useState('260');
+  const [maxChunkLinesText, setMaxChunkLinesText] = React.useState('520');
   const [saving, setSaving] = React.useState(false);
   const [message, setMessage] = React.useState('');
   const [error, setError] = React.useState('');
@@ -70,9 +70,9 @@ export function QaEnhanceTab({
     e.preventDefault();
     if (saving || busy) return;
     const trimmedLines = maxChunkLinesText.trim();
-    const parsedLines = trimmedLines === '' ? 260 : Number(trimmedLines);
-    if (!Number.isFinite(parsedLines) || parsedLines < 80 || parsedLines > 500) {
-      setError('大场景切片行数上限需在 80–500 之间。');
+    const parsedLines = trimmedLines === '' ? 520 : Number(trimmedLines);
+    if (!Number.isFinite(parsedLines) || parsedLines < 80 || parsedLines > 800) {
+      setError('大场景切片行数上限需在 80–800 之间。');
       return;
     }
     setSaving(true);
@@ -204,24 +204,24 @@ export function QaEnhanceTab({
         </div>
 
         <div className="space-y-1">
-          <label htmlFor={`${uid}-chunk`} className="block text-xs font-medium text-ink">大场景切片行数上限（80–500）</label>
+          <label htmlFor={`${uid}-chunk`} className="block text-xs font-medium text-ink">大场景切片行数上限（80–800）</label>
           <input
             id={`${uid}-chunk`}
             name="qaEnhanceMaxMapChunkLines"
             type="number"
             min={80}
-            max={500}
+            max={800}
             value={maxChunkLinesText}
             disabled={disabled}
             onChange={(e) => {
               setMaxChunkLinesText(e.target.value);
               if (error) setError('');
             }}
-            placeholder="260"
+            placeholder="520"
             className="w-full rounded-xl border border-field bg-well px-3 py-1.5 font-mono text-xs text-ink outline-none focus:border-string sm:max-w-[12rem]"
           />
           <p className="text-[11px] leading-4 text-ink-3">
-            默认 260；超过该行数的长场景文件将自动按自然段落切分并附带上下文重叠行用于摘要。
+            默认 520；超过该行数的长场景文件将自动按自然段落切分并附带上下文重叠行用于摘要。
           </p>
         </div>
       </div>

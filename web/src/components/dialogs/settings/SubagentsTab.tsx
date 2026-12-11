@@ -32,9 +32,9 @@ interface SubagentRoleMeta {
 const SUBAGENT_ROLE_META_LIST: readonly SubagentRoleMeta[] = [
   { key: 'translator', title: '翻译子 Agent', description: '批量剧本与界面翻译；默认跟随主模型，思考强度 off；本地 MT 模式下仍走本地翻译设置', fallbackDefaultThinking: 'off', fallbackModelSource: 'main' },
   { key: 'role-checker', title: '人设质检', description: '译后一致性 / 术语 / 人设审查；默认跟随质检增强或主模型，思考强度 medium', fallbackDefaultThinking: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-  { key: 'scene-summarizer', title: '剧情摘要', description: '故事树分片摘要；默认跟随质检增强或主模型，思考强度 medium', fallbackDefaultThinking: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-  { key: 'story-analyst', title: '剧情分析与人设构建', description: '故事树综合与人设卡生成；默认跟随质检增强或主模型，思考强度 medium', fallbackDefaultThinking: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-  { key: 'custom', title: '自定义 / 其他子 Agent', description: '通用委派与动态创建的子 Agent；默认跟随主模型与角色默认思考强度', fallbackDefaultThinking: null, fallbackModelSource: 'main' },
+  { key: 'scene-summarizer', title: '剧情摘要', description: '故事树分片摘要；默认跟随质检增强或主模型，思考强度 off', fallbackDefaultThinking: 'off', fallbackModelSource: 'qa_enhance_or_main' },
+  { key: 'story-analyst', title: '剧情分析与人设构建', description: '故事树综合与人设卡生成；默认跟随质检增强或主模型，思考强度 off', fallbackDefaultThinking: 'off', fallbackModelSource: 'qa_enhance_or_main' },
+  { key: 'custom', title: '自定义 / 其他子 Agent', description: '通用委派与动态创建的子 Agent；默认跟随主模型，思考强度 off（创建角色时若显式指定则优先使用角色配置）', fallbackDefaultThinking: 'off', fallbackModelSource: 'main' },
 ];
 
 const SUBAGENT_THINKING_OPTIONS: ReadonlyArray<{

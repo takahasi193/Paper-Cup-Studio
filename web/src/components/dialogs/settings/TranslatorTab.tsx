@@ -48,7 +48,7 @@ function getUrlOriginSafe(rawUrl: string): string | null {
 
 function parseConcurrency(raw: string): number | undefined {
   const n = Number(raw.trim());
-  return Number.isInteger(n) && n >= 1 && n <= 8 ? n : undefined;
+  return Number.isInteger(n) && n >= 1 && n <= 16 ? n : undefined;
 }
 
 function isTargetLocalOllama(url: string, matchedStatus: OllamaStatusResult | null, customPath: string): boolean {
@@ -131,7 +131,7 @@ export function TranslatorTab({
   const [clearApiKey, setClearApiKey] = React.useState(false);
   const [preset, setPreset] = React.useState<LocalMtPreset>('sakura');
   const [packetLinesText, setPacketLinesText] = React.useState('8');
-  const [concurrencyText, setConcurrencyText] = React.useState('3');
+  const [concurrencyText, setConcurrencyText] = React.useState('6');
   const [escalateFailedRows, setEscalateFailedRows] = React.useState(true);
   const [useTmCache, setUseTmCache] = React.useState(true);
   const [disableThinking, setDisableThinking] = React.useState(true);
@@ -276,7 +276,7 @@ export function TranslatorTab({
     async (opts?: { baseUrlOverride?: string; ollamaPathOverride?: string; forceRestart?: boolean }) => {
       const targetUrl = (opts?.baseUrlOverride ?? latestRef.current.baseUrl).trim() || 'http://127.0.0.1:11434/v1';
       const targetPath = (opts?.ollamaPathOverride ?? latestRef.current.ollamaPath).trim();
-      const conc = parseConcurrency(latestRef.current.concurrencyText) ?? 3;
+      const conc = parseConcurrency(latestRef.current.concurrencyText) ?? 6;
       const restarting = Boolean(opts?.forceRestart);
       const opSeq = ++ollamaOpSeqRef.current;
 
@@ -329,7 +329,7 @@ export function TranslatorTab({
             {
               baseUrl: targetUrl,
               ollamaPath: targetPath,
-              concurrency: parseConcurrency(latestRef.current.concurrencyText) ?? 3,
+              concurrency: parseConcurrency(latestRef.current.concurrencyText) ?? 6,
               forceRestart: false,
             },
             opSeq,
@@ -441,8 +441,8 @@ export function TranslatorTab({
         nextErrors.packetLines = '单包行数需为 1 到 50 之间的整数。';
         firstInvalid ??= packetLinesInputRef.current;
       }
-      if (!Number.isInteger(parsedConcurrency) || parsedConcurrency < 1 || parsedConcurrency > 8) {
-        nextErrors.concurrency = '本地并发通道需为 1 到 8 之间的整数。';
+      if (!Number.isInteger(parsedConcurrency) || parsedConcurrency < 1 || parsedConcurrency > 16) {
+        nextErrors.concurrency = '本地并发通道需为 1 到 16 之间的整数。';
         firstInvalid ??= concurrencyInputRef.current;
       }
     }
@@ -897,7 +897,7 @@ export function TranslatorTab({
             {(
               [
                 ['packetLines', ids.packetLines, ids.packetLinesErr, 'packetLines', '单包行数（1–50）', packetLinesText, setPacketLinesText, packetLinesInputRef],
-                ['concurrency', ids.concurrency, ids.concurrencyErr, 'translatorConcurrency', '本地并发通道（1–8）', concurrencyText, setConcurrencyText, concurrencyInputRef],
+                ['concurrency', ids.concurrency, ids.concurrencyErr, 'translatorConcurrency', '本地并发通道（1–16）', concurrencyText, setConcurrencyText, concurrencyInputRef],
               ] as const
             ).map(([errKey, id, errId, name, label, val, setter, ref]) => (
               <div key={errKey} className="space-y-1">

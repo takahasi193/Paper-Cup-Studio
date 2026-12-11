@@ -112,9 +112,9 @@ export const DEFAULT_SUBAGENT_MODELS_CONFIG: SubagentModelsConfig = {
 export const SUBAGENT_ROLE_DEFAULTS: Record<SubagentRoleConfigKey, SubagentRoleDefaultInfo> = {
   translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
   'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-  'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-  'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
-  custom: { role: 'custom', defaultThinkingLevel: null, fallbackModelSource: 'main' },
+  'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
+  'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
+  custom: { role: 'custom', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
 };
 
 export function cloneSubagentModelsConfig(cfg: SubagentModelsConfig): SubagentModelsConfig {

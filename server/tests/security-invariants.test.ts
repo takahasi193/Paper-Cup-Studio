@@ -1260,7 +1260,10 @@ describe('Guarded Subagent Defaults & Budget/Thinking Contract (roles.ts, guarde
   test('built-in reverser is removed; max-thinking subagents clamp cleanly across max / xhigh / high / non-reasoning models', async () => {
     await withIsolatedSandbox(async ({ workspace }) => {
       assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'reverser must no longer be in BUILTIN_SUBAGENTS');
-      assert.equal(BUILTIN_SUBAGENTS['story-analyst'].defaultThinkingLevel, 'medium');
+      assert.equal(BUILTIN_SUBAGENTS.translator.defaultThinkingLevel, 'off');
+      assert.equal(BUILTIN_SUBAGENTS['role-checker'].defaultThinkingLevel, 'medium');
+      assert.equal(BUILTIN_SUBAGENTS['scene-summarizer'].defaultThinkingLevel, 'off');
+      assert.equal(BUILTIN_SUBAGENTS['story-analyst'].defaultThinkingLevel, 'off');
 
       const faux = createFauxCore({
         provider: 'faux-thinking-contract',
@@ -1403,6 +1406,25 @@ describe('Guarded Subagent Defaults & Budget/Thinking Contract (roles.ts, guarde
       assert.notEqual(maxRes?.isError, true, `create_subagent(thinkingLevel='max') failed: ${JSON.stringify(maxRes)}`);
       assert.equal(mgr.getProfile('deep_probe_max')?.defaultThinkingLevel, 'max');
 
+      const defaultProbeRes = (await createTool.execute(
+        'tc-create-default',
+        {
+          name: 'dynamic_probe_default',
+          description: 'Dynamic probe omitting explicit thinkingLevel',
+          instructions: 'Inspect scripts without explicit thinking override.',
+          allowedTools: ['read'],
+        },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(
+        defaultProbeRes?.isError,
+        true,
+        `create_subagent(default thinkingLevel) failed: ${JSON.stringify(defaultProbeRes)}`
+      );
+      assert.equal(mgr.getProfile('dynamic_probe_default')?.defaultThinkingLevel, undefined);
+
       const faux = createFauxCore({ provider: 'faux-dyn-think', models: [{ id: 'base', reasoning: true }] });
       const maxModel = { ...faux.getModel(), id: 'dyn-max', reasoning: true, thinkingLevelMap: { xhigh: 'xhigh', max: 'max' } };
       const highModel = { ...faux.getModel(), id: 'dyn-high', reasoning: true };
@@ -1410,14 +1432,18 @@ describe('Guarded Subagent Defaults & Budget/Thinking Contract (roles.ts, guarde
       const s1 = await mgr.createSubagentSession('deep_probe_xhigh', { cwd: workspace, model: maxModel });
       const s2 = await mgr.createSubagentSession('deep_probe_max', { cwd: workspace, model: maxModel });
       const s3 = await mgr.createSubagentSession('deep_probe_max', { cwd: workspace, model: highModel });
+      const s4 = await mgr.createSubagentSession('dynamic_probe_default', { cwd: workspace, model: maxModel });
       try {
         assert.equal(s1.session.thinkingLevel, 'xhigh');
         assert.equal(s2.session.thinkingLevel, 'max');
         assert.equal(s3.session.thinkingLevel, 'high');
+        assert.equal(s4.resolvedThinkingLevel, 'off');
+        assert.equal(s4.session.thinkingLevel, 'off');
       } finally {
         s1.session.dispose?.();
         s2.session.dispose?.();
         s3.session.dispose?.();
+        s4.session.dispose?.();
       }
     });
   });

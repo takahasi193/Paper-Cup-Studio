@@ -14,7 +14,12 @@ import {
   type LocalizationProfile,
   type ProjectMemory,
 } from './profile.js';
-import { checkCrossRowNameConsistency, isReflowableRpgMakerRowId, qaReport } from './qa.js';
+import {
+  checkCrossRowNameConsistency,
+  isReflowableRpgMakerRowId,
+  normalizeTrailingLiteralNewline,
+  qaReport,
+} from './qa.js';
 import { estimateRecordTokens, estimateTextTokens } from './tokens.js';
 import { resolveWorkspacePaths } from './workspace-paths.js';
 
@@ -1137,7 +1142,8 @@ export function validateAndPartitionQaFixes(
     }
     seenRowIds.add(rowId);
 
-    const report = qaReport(row.source, normalizedTarget, profile, memory.glossary, {
+    const alignedTarget = normalizeTrailingLiteralNewline(row.source, normalizedTarget);
+    const report = qaReport(row.source, alignedTarget, profile, memory.glossary, {
       controlPattern,
       allowLineReflow: isReflowableRpgMakerRowId(rowId, controlPattern),
     });
@@ -1148,13 +1154,13 @@ export function validateAndPartitionQaFixes(
       rejectedFixes.push({
         rowId,
         issue,
-        suggestedTarget: normalizedTarget,
+        suggestedTarget: alignedTarget,
         reasons: errorReasons.length > 0 ? errorReasons : report.lines(),
       });
       continue;
     }
 
-    stage1Passed.push({ rowId, issue, row, suggestedTarget: normalizedTarget });
+    stage1Passed.push({ rowId, issue, row, suggestedTarget: alignedTarget });
   }
 
   if (stage1Passed.length === 0) {

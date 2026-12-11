@@ -1712,29 +1712,49 @@ async function runTests() {
         );
       }
 
-      // Verify subagent role thinking defaults deterministically using the same explicit reasoning model
+      // Verify subagent role thinking defaults deterministically using the same explicit reasoning model:
+      // only role-checker defaults to 'medium'; translator, scene-summarizer, story-analyst & custom default to 'off'.
       const obsSubMgr = (obsService as any).subagentManager as SubagentManager;
-      const tCheck = await obsSubMgr.createSubagentSession('translator', {
-        cwd: obsWs,
-        model: obsReasoningFaux.getModel(),
-      });
-      try {
-        assert(tCheck.session.thinkingLevel === 'off', `Expected translator thinkingLevel 'off', got ${tCheck.session.thinkingLevel}`);
-      } finally {
-        tCheck.session.dispose?.();
+      for (const roleCheck of [
+        { role: 'translator', expected: 'off' },
+        { role: 'role-checker', expected: 'medium' },
+        { role: 'scene-summarizer', expected: 'off' },
+        { role: 'story-analyst', expected: 'off' },
+      ] as const) {
+        const checkRes = await obsSubMgr.createSubagentSession(roleCheck.role, {
+          cwd: obsWs,
+          model: obsReasoningFaux.getModel(),
+        });
+        try {
+          const avail: string[] = checkRes.session.getAvailableThinkingLevels?.() ?? [];
+          assert(
+            checkRes.resolvedThinkingLevel === roleCheck.expected &&
+              checkRes.session.thinkingLevel === roleCheck.expected &&
+              (roleCheck.expected !== 'medium' || avail.includes('medium')),
+            `Expected ${roleCheck.role} with reasoning model to select thinkingLevel='${roleCheck.expected}', avail=${JSON.stringify(avail)}, resolved=${checkRes.resolvedThinkingLevel}, session=${checkRes.session.thinkingLevel}`
+          );
+        } finally {
+          checkRes.session.dispose?.();
+        }
       }
-      const rCheck = await obsSubMgr.createSubagentSession('role-checker', {
+      const customThinkMgr = new SubagentManager();
+      customThinkMgr.registerProfile({
+        name: 'custom_default_probe',
+        description: 'Custom role without explicit defaultThinkingLevel',
+        systemPrompt: 'Inspect text.',
+        allowedTools: [],
+      });
+      const cCheck = await customThinkMgr.createSubagentSession('custom_default_probe', {
         cwd: obsWs,
         model: obsReasoningFaux.getModel(),
       });
       try {
-        const rAvail: string[] = rCheck.session.getAvailableThinkingLevels?.() ?? [];
         assert(
-          rAvail.includes('medium') && rCheck.session.thinkingLevel === 'medium',
-          `Expected role-checker with reasoning model to select thinkingLevel='medium', avail=${JSON.stringify(rAvail)}, got=${rCheck.session.thinkingLevel}`
+          cCheck.resolvedThinkingLevel === 'off' && cCheck.session.thinkingLevel === 'off',
+          `Expected custom role without explicit thinkingLevel to default to 'off', got resolved=${cCheck.resolvedThinkingLevel}, session=${cCheck.session.thinkingLevel}`
         );
       } finally {
-        rCheck.session.dispose?.();
+        cCheck.session.dispose?.();
       }
 
       const obsMainFaux = createFauxCore({ tokensPerSecond: 10000 });
@@ -13674,11 +13694,11 @@ async function runTests() {
           defBody.roleDefaults?.translator?.fallbackModelSource === 'main' &&
           defBody.roleDefaults?.['role-checker']?.defaultThinkingLevel === 'medium' &&
           defBody.roleDefaults?.['role-checker']?.fallbackModelSource === 'qa_enhance_or_main' &&
-          defBody.roleDefaults?.['scene-summarizer']?.defaultThinkingLevel === 'medium' &&
+          defBody.roleDefaults?.['scene-summarizer']?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.['scene-summarizer']?.fallbackModelSource === 'qa_enhance_or_main' &&
-          defBody.roleDefaults?.['story-analyst']?.defaultThinkingLevel === 'medium' &&
+          defBody.roleDefaults?.['story-analyst']?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.['story-analyst']?.fallbackModelSource === 'qa_enhance_or_main' &&
-          defBody.roleDefaults?.custom?.defaultThinkingLevel === null &&
+          defBody.roleDefaults?.custom?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.custom?.fallbackModelSource === 'main',
         `Unexpected default /api/config/subagents payload: ${JSON.stringify(defBody)}`
       );

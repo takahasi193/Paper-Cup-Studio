@@ -505,7 +505,12 @@ import {
   createSmokeVisionBridge,
   selectVisionSampleFrames,
 } from '../src/agent/smoke-vision.js';
-import { runBuildPersona, runPostQaParallel, runTranslateBatches } from '../src/agent/batch-orchestrator.js';
+import {
+  runBuildPersona,
+  runPostQaParallel,
+  runTranslateBatches,
+  type BatchProgressEvent,
+} from '../src/agent/batch-orchestrator.js';
 import { DEFAULT_LOCAL_TRANSLATOR_CONFIG } from '../src/agent/local-translator.js';
 import { createVnTools } from '../src/agent/vn-tools.js';
 import { createFauxCore, fauxAssistantMessage, fauxToolCall } from '@earendil-works/pi-ai';
@@ -26994,7 +26999,7 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
       assert.equal(stage2TreeCalls, 2);
 
       // 4) Stage 3 thinkingLevel budget, retry, truncation rescue & no-empty-{} persistence
-      // --- Scenario A: first Stage 3 truncated -> auto retry with thinkingLevel='low' + <retry_notice> succeeds ---
+      // --- Scenario A: first Stage 3 truncated -> auto retry with <retry_notice> succeeds; unconfigured thinkingLevel stays undefined (falls back to story-analyst default 'off') ---
       fs.rmSync(wsPaths.personaFile, { force: true });
       const scenarioACalls: Array<{ prompt: string; thinkingLevel: unknown }> = [];
       const resA = await runBuildPersona(
@@ -27015,7 +27020,11 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
       assert.equal(resA.stage2Cached, true);
       assert.equal(resA.stage3CharacterCount, 3);
       assert.equal(scenarioACalls.length, 2, 'Truncated Stage 3 must trigger exactly 1 automatic retry');
-      assert.equal(scenarioACalls[0].thinkingLevel, 'medium', 'First Stage 3 holistic call must use thinkingLevel="medium"');
+      assert.equal(
+        scenarioACalls[0].thinkingLevel,
+        undefined,
+        'Unconfigured first Stage 3 holistic call must omit thinkingLevel override so story-analyst defaults to "off"'
+      );
       assert.ok(
         scenarioACalls[0].prompt.includes('exact original source speaker name'),
         'Stage 3 prompt must guide using original source speaker name as JSON key'
@@ -27024,7 +27033,11 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
         scenarioACalls[0].prompt.includes('ONLY TWO FIELDS') && scenarioACalls[0].prompt.includes('"roleTier": "minor"'),
         'Stage 3 prompt must enforce 2-field compact schema for minor characters'
       );
-      assert.equal(scenarioACalls[1].thinkingLevel, 'low', 'Stage 3 retry call must downgrade to thinkingLevel="low"');
+      assert.equal(
+        scenarioACalls[1].thinkingLevel,
+        undefined,
+        'Unconfigured Stage 3 retry call must omit thinkingLevel override instead of forcing "low"/"medium"'
+      );
       assert.ok(scenarioACalls[1].prompt.includes('<retry_notice>'), 'Stage 3 retry prompt must include <retry_notice>');
       assert.equal(hasPopulatedWorkspacePersonaFile(ws), true);
 
@@ -27053,8 +27066,8 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
       assert.equal(resB.ok, true);
       assert.equal(resB.stage3CharacterCount, 2);
       assert.equal(scenarioBCalls.length, 2);
-      assert.equal(scenarioBCalls[0].thinkingLevel, 'medium');
-      assert.equal(scenarioBCalls[1].thinkingLevel, 'low');
+      assert.equal(scenarioBCalls[0].thinkingLevel, undefined);
+      assert.equal(scenarioBCalls[1].thinkingLevel, undefined);
       assert.ok(
         Array.isArray(resB.personaErrors) && resB.personaErrors.some((e) => e.includes('截断') && e.includes('抢救')),
         `Expected truncation rescue warning in personaErrors, got: ${JSON.stringify(resB.personaErrors)}`
@@ -27078,6 +27091,8 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
         { concurrency: 1 }
       );
       assert.equal(scenarioCCalls.length, 2);
+      assert.equal(scenarioCCalls[0].thinkingLevel, undefined);
+      assert.equal(scenarioCCalls[1].thinkingLevel, undefined);
       assert.equal(resC.ok, false);
       assert.equal(resC.stage3CharacterCount, 0);
       assert.equal(resC.resumable, true);
@@ -27087,6 +27102,30 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
         false,
         'When Stage 3 produces 0 valid character cards, empty {} persona.json MUST NOT be written to disk'
       );
+
+      // --- Scenario D: explicit story-analyst thinkingLevel override is strictly honored across Stage 3 initial & retry ---
+      const scenarioDCalls: Array<{ thinkingLevel: unknown }> = [];
+      const resD = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: makeBaseHandlers((_prompt, opts) => {
+            scenarioDCalls.push({ thinkingLevel: opts?.thinkingLevel });
+            if (scenarioDCalls.length === 1) {
+              return '{ "アリス": { "base": "被截断的输出...';
+            }
+            return validStage3Json;
+          }),
+          subagentModelsConfig: normalizeSubagentModelsConfig({
+            roles: { 'story-analyst': { thinkingLevel: 'high' } },
+          }),
+          homeDir,
+        },
+        { concurrency: 1 }
+      );
+      assert.equal(resD.ok, true);
+      assert.equal(scenarioDCalls.length, 2);
+      assert.equal(scenarioDCalls[0].thinkingLevel, 'high');
+      assert.equal(scenarioDCalls[1].thinkingLevel, 'high');
     });
   });
 });
@@ -47360,16 +47399,24 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
       'scene-summarizer': {
         role: 'scene-summarizer',
-        defaultThinkingLevel: 'medium',
+        defaultThinkingLevel: 'off',
         fallbackModelSource: 'qa_enhance_or_main',
       },
       'story-analyst': {
         role: 'story-analyst',
-        defaultThinkingLevel: 'medium',
+        defaultThinkingLevel: 'off',
         fallbackModelSource: 'qa_enhance_or_main',
       },
-      custom: { role: 'custom', defaultThinkingLevel: null, fallbackModelSource: 'main' },
+      custom: { role: 'custom', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
     });
+    // Cross-check BUILTIN_SUBAGENTS profiles stay 100% aligned with SUBAGENT_ROLE_DEFAULTS
+    for (const builtinRole of ['translator', 'role-checker', 'scene-summarizer', 'story-analyst'] as const) {
+      assert.equal(
+        BUILTIN_SUBAGENTS[builtinRole].defaultThinkingLevel,
+        SUBAGENT_ROLE_DEFAULTS[builtinRole].defaultThinkingLevel,
+        `BUILTIN_SUBAGENTS['${builtinRole}'].defaultThinkingLevel must match SUBAGENT_ROLE_DEFAULTS`
+      );
+    }
 
     const clonedCfg = cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG);
     clonedCfg.roles.translator.model = 'mutated/model';
@@ -47629,6 +47676,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: string;
         modelKey: string | null;
         thinkingLevel: string | undefined;
+        sessionThinkingLevel: string | undefined;
       }> = [];
       const origCreate = mgr.createSubagentSession.bind(mgr);
       mgr.createSubagentSession = async (roleName, opts) => {
@@ -47645,6 +47693,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
           role: roleName,
           modelKey: key,
           thinkingLevel: res.resolvedThinkingLevel,
+          sessionThinkingLevel: res.session.thinkingLevel,
         });
         return res;
       };
@@ -47661,7 +47710,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       const createSubagent = tools.find((t) => t.name === 'create_subagent')!;
       assert.ok(delegateTask && createSubagent);
 
-      // 1) Unconfigured defaults: 100% unchanged parity for all 4 built-in roles
+      // 1) Unconfigured defaults: only role-checker defaults to 'medium'; translator, scene-summarizer & story-analyst default to 'off'
       const execDelegate = async (id: string, params: Record<string, unknown>) =>
         (await delegateTask.execute(id, params as any, undefined, undefined, {} as any)) as any;
 
@@ -47675,15 +47724,21 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       assert.equal(ssDef.isError, undefined, `scene-summarizer failed: ${JSON.stringify(ssDef)}`);
       assert.equal(saDef.isError, undefined, `story-analyst failed: ${JSON.stringify(saDef)}`);
       assert.deepEqual(observedSessions.slice(0, 4), [
-        { role: 'translator', modelKey: 'main-prov/main-model', thinkingLevel: 'off' },
-        { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
-        { role: 'scene-summarizer', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
-        { role: 'story-analyst', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
+        { role: 'translator', modelKey: 'main-prov/main-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
+        { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium', sessionThinkingLevel: 'medium' },
+        { role: 'scene-summarizer', modelKey: 'qa-prov/qa-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
+        { role: 'story-analyst', modelKey: 'qa-prov/qa-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
       ]);
       // Snapshot & metrics record resolved model & active session thinkingLevel
+      const trDefSnap = mgr.getTask(ws, trDef.details.taskId);
+      assert.equal(trDefSnap?.model, 'main-prov/main-model');
+      assert.equal(trDefSnap?.thinkingLevel, 'off');
+      const ssDefSnap = mgr.getTask(ws, ssDef.details.taskId);
+      assert.equal(ssDefSnap?.model, 'qa-prov/qa-model');
+      assert.equal(ssDefSnap?.thinkingLevel, 'off');
       const saSnap = mgr.getTask(ws, saDef.details.taskId);
       assert.equal(saSnap?.model, 'qa-prov/qa-model');
-      assert.equal(saSnap?.thinkingLevel, 'medium');
+      assert.equal(saSnap?.thinkingLevel, 'off');
       const rcDefSnap = mgr.getTask(ws, rcDef.details.taskId);
       assert.equal(rcDefSnap?.model, 'qa-prov/qa-model');
       assert.equal(rcDefSnap?.thinkingLevel, 'medium');
@@ -47695,6 +47750,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: 'role-checker',
         modelKey: 'main-prov/main-model',
         thinkingLevel: 'medium',
+        sessionThinkingLevel: 'medium',
       });
       currentQaFallback = qaFaux.getModel();
 
@@ -47712,6 +47768,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: 'role-checker',
         modelKey: 'role-prov/role-model',
         thinkingLevel: 'high',
+        sessionThinkingLevel: 'high',
       });
       assert.equal(mgr.getTask(ws, rcCfgRes.details.taskId)?.model, 'role-prov/role-model');
       assert.equal(mgr.getTask(ws, rcCfgRes.details.taskId)?.thinkingLevel, 'high');
@@ -47726,11 +47783,12 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: 'role-checker',
         modelKey: 'call-prov/call-model',
         thinkingLevel: 'medium',
+        sessionThinkingLevel: 'medium',
       });
       assert.equal(mgr.getTask(ws, rcCallRes.details.taskId)?.model, 'call-prov/call-model');
       assert.equal(mgr.getTask(ws, rcCallRes.details.taskId)?.thinkingLevel, 'medium');
 
-      // 3) Dynamic custom role precedence: call > profile > custom config > mainModel
+      // 3) Dynamic custom role precedence: call > profile > custom config > default 'off' (and model: call > profile > custom config > mainModel)
       const createdWithProfile: any = await createSubagent.execute(
         't-create-1',
         {
@@ -47756,9 +47814,10 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: 'custom_with_profile',
         modelKey: 'prof-prov/prof-model',
         thinkingLevel: 'high',
+        sessionThinkingLevel: 'high',
       });
 
-      // delegate_task call override beats profile
+      // delegate_task call override beats profile (including explicit 'minimal' and explicit 'off')
       await execDelegate('t-dyn-call', {
         role: 'custom_with_profile',
         task: 'use call override',
@@ -47769,6 +47828,39 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: 'custom_with_profile',
         modelKey: 'call-prov/call-model',
         thinkingLevel: 'minimal',
+        sessionThinkingLevel: 'minimal',
+      });
+      await execDelegate('t-dyn-call-off', {
+        role: 'custom_with_profile',
+        task: 'use explicit off call override',
+        thinkingLevel: 'off',
+      });
+      assert.deepEqual(observedSessions.at(-1), {
+        role: 'custom_with_profile',
+        modelKey: 'prof-prov/prof-model',
+        thinkingLevel: 'off',
+        sessionThinkingLevel: 'off',
+      });
+
+      // Custom role with explicit profile thinkingLevel='off' beats custom config thinkingLevel='low'
+      await createSubagent.execute(
+        't-create-prof-off',
+        {
+          name: 'custom_profile_off',
+          description: 'Custom role explicitly pinning profile thinkingLevel off',
+          instructions: 'Inspect scripts.',
+          thinkingLevel: 'off',
+        },
+        undefined,
+        undefined,
+        {} as any
+      );
+      await execDelegate('t-dyn-prof-off', { role: 'custom_profile_off', task: 'profile off beats custom config' });
+      assert.deepEqual(observedSessions.at(-1), {
+        role: 'custom_profile_off',
+        modelKey: 'role-prov/role-model',
+        thinkingLevel: 'off',
+        sessionThinkingLevel: 'off',
       });
 
       // Custom role WITHOUT profile model/thinking inherits custom config
@@ -47788,16 +47880,20 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         role: 'custom_plain',
         modelKey: 'role-prov/role-model',
         thinkingLevel: 'low',
+        sessionThinkingLevel: 'low',
       });
 
-      // Custom role with unconfigured custom config falls back to mainModel and leaves thinkingLevel undefined
+      // Custom role with unconfigured custom config falls back to mainModel and runtime thinkingLevel='off'
       currentCfg = cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG);
-      await execDelegate('t-dyn-main', { role: 'custom_plain', task: 'fallback main' });
+      const dynDefaultRes = await execDelegate('t-dyn-main', { role: 'custom_plain', task: 'fallback main' });
+      assert.equal(dynDefaultRes.isError, undefined);
       assert.deepEqual(observedSessions.at(-1), {
         role: 'custom_plain',
         modelKey: 'main-prov/main-model',
-        thinkingLevel: undefined,
+        thinkingLevel: 'off',
+        sessionThinkingLevel: 'off',
       });
+      assert.equal(mgr.getTask(ws, dynDefaultRes.details.taskId)?.thinkingLevel, 'off');
 
       // 4) Unknown/unresolvable configured model warns & falls back safely without throwing
       const warnings: string[] = [];
@@ -47817,8 +47913,8 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         assert.equal(fbRc.isError, undefined);
         assert.equal(fbTr.isError, undefined);
         assert.deepEqual(observedSessions.slice(-2), [
-          { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
-          { role: 'translator', modelKey: 'main-prov/main-model', thinkingLevel: 'off' },
+          { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium', sessionThinkingLevel: 'medium' },
+          { role: 'translator', modelKey: 'main-prov/main-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
         ]);
         assert.ok(
           warnings.some((w) => w.includes('nonexistent-prov/ghost-model')),
@@ -47831,6 +47927,49 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       } finally {
         console.warn = origWarn;
       }
+
+      // 5) BatchWorkerPool stateless fast-path also enforces default thinkingLevel ('medium' only for role-checker, 'off' for translator/scene-summarizer/story-analyst)
+      const poolMgr = new SubagentManager();
+      const poolCaptured: Array<{ role: string; reasoning: unknown; snapshotThinking: string | undefined }> = [];
+      const poolModel = { provider: 'pool-prov', id: 'pool-reasoning', api: 'openai-completions', reasoning: true };
+      for (const role of ['translator', 'role-checker', 'scene-summarizer', 'story-analyst'] as const) {
+        let seenReasoning: unknown;
+        const poolRuntime = {
+          streamSimple: (_m: unknown, _ctx: unknown, streamOpts: Record<string, unknown>) => {
+            seenReasoning = streamOpts?.reasoning;
+            async function* gen() {
+              yield {
+                type: 'done',
+                message: {
+                  role: 'assistant',
+                  provider: 'pool-prov',
+                  model: 'pool-reasoning',
+                  stopReason: 'stop',
+                  content: [{ type: 'text', text: '{"ok":true}' }],
+                  usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 },
+                },
+              };
+            }
+            return gen();
+          },
+        };
+        const poolRes = await poolMgr.runSubagentWithMetrics(role, `probe ${role}`, {
+          cwd: ws,
+          model: poolModel,
+          modelRuntime: poolRuntime,
+        });
+        poolCaptured.push({
+          role,
+          reasoning: seenReasoning,
+          snapshotThinking: poolRes.snapshot.thinkingLevel,
+        });
+      }
+      assert.deepEqual(poolCaptured, [
+        { role: 'translator', reasoning: 'off', snapshotThinking: 'off' },
+        { role: 'role-checker', reasoning: 'medium', snapshotThinking: 'medium' },
+        { role: 'scene-summarizer', reasoning: 'off', snapshotThinking: 'off' },
+        { role: 'story-analyst', reasoning: 'off', snapshotThinking: 'off' },
+      ]);
     });
   });
 
@@ -48055,7 +48194,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         },
       } as unknown as SubagentManager;
 
-      // 1) Unconfigured runBuildPersona -> qaModel for both roles; Stage 0/1/2 omit thinkingLevel override, Stage 3 keeps default 'medium'
+      // 1) Unconfigured runBuildPersona -> qaModel for both roles; Stage 0/1/2/3 all omit thinkingLevel override (falling back to role default 'off')
       const bpDef = await runBuildPersona(
         {
           cwd: ws,
@@ -48073,7 +48212,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         { role: 'story-analyst', stage: 'stage0', modelKey: 'qa-prov/qa-model', thinkingLevel: undefined },
         { role: 'scene-summarizer', stage: 'stage1', modelKey: 'qa-prov/qa-model', thinkingLevel: undefined },
         { role: 'story-analyst', stage: 'stage2', modelKey: 'qa-prov/qa-model', thinkingLevel: undefined },
-        { role: 'story-analyst', stage: 'stage3', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium' },
+        { role: 'story-analyst', stage: 'stage3', modelKey: 'qa-prov/qa-model', thinkingLevel: undefined },
       ]);
 
       // 2) Configured story-analyst + scene-summarizer beat qaModel & override all stages including Stage 3
@@ -48101,6 +48240,148 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         { role: 'scene-summarizer', stage: 'stage1', modelKey: 'ss-prov/ss-model', thinkingLevel: 'minimal' },
         { role: 'story-analyst', stage: 'stage2', modelKey: 'sa-prov/sa-model', thinkingLevel: 'high' },
         { role: 'story-analyst', stage: 'stage3', modelKey: 'sa-prov/sa-model', thinkingLevel: 'high' },
+      ]);
+
+      // 2b) Stage 3 multi-pass (common + child branch): omits thinkingLevel when unconfigured & strictly honors story-analyst override when configured
+      const multiPassCalls: Array<{ stage: string; thinkingLevel: string | undefined }> = [];
+      let mpSeq = 0;
+      const multiPassMgr = {
+        runSubagentWithMetrics: async (role: string, prompt: string, opts: any) => {
+          const stage = prompt.includes('STAGE_0_WORLD_PRIMER')
+            ? 'stage0'
+            : role === 'scene-summarizer'
+              ? 'stage1'
+              : prompt.includes('STAGE_2_STORY_TREE')
+                ? 'stage2'
+                : prompt.includes('STAGE_3_COMMON_BASE_PERSONA')
+                  ? 'stage3_common'
+                  : prompt.includes('STAGE_3_BRANCH_PERSONA_DELTA')
+                    ? 'stage3_branch'
+                    : 'stage3_other';
+          multiPassCalls.push({ stage, thinkingLevel: opts.thinkingLevel });
+          if (stage === 'stage0') {
+            return {
+              taskId: `mp0-${++mpSeq}`,
+              text: JSON.stringify({
+                worldPrimer: '学园物语背景设定。' + '设定详述。'.repeat(700),
+                initialTiers: { 'アリス': 'main', 'ボブ': 'supporting' },
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (stage === 'stage1') {
+            return {
+              taskId: `mp1-${++mpSeq}`,
+              text: JSON.stringify({
+                events: ['共通开场与分歧伏笔'],
+                entryState: '清晨',
+                exitState: '分歧',
+                activeCharacters: ['アリス', 'ボブ'],
+                characterMoments: [{ character: 'アリス', moment: '元气满满' }],
+                addressingCues: [],
+                speechCues: [{ character: 'アリス', firstPerson: '私', style: '元气', sample: 'おはよう！' }],
+                branchOrTwistHints: ['存在爱丽丝个人线'],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (stage === 'stage2') {
+            return {
+              taskId: `mp2-${++mpSeq}`,
+              text: JSON.stringify({
+                rootBranch: 'common',
+                branches: [
+                  {
+                    branchId: 'common',
+                    name: '共通线',
+                    parentBranchId: null,
+                    forkAfterChunkId: null,
+                    summary: '日常开场',
+                    chunkIds: ['chunk_0001'],
+                    files: ['ch01.ks'],
+                  },
+                  {
+                    branchId: 'route_alice',
+                    name: '爱丽丝线',
+                    parentBranchId: 'common',
+                    forkAfterChunkId: 'chunk_0001',
+                    summary: '爱丽丝专属剧情',
+                    chunkIds: [],
+                    files: ['ch01.ks'],
+                  },
+                ],
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          if (stage === 'stage3_common') {
+            return {
+              taskId: `mp3c-${++mpSeq}`,
+              text: JSON.stringify({
+                'アリス': { base: '元气少女', roleTier: 'main', stages: [], twists: [] },
+                'ボブ': { base: '爽朗同伴', roleTier: 'supporting', stages: [], twists: [] },
+              }),
+              metrics: { usage: makeUsage() },
+            };
+          }
+          return {
+            taskId: `mp3b-${++mpSeq}`,
+            text: JSON.stringify({
+              'アリス': {
+                stages: [{ fromScene: 'sc1', voice: '温柔认真', branch: 'route_alice' }],
+                twists: [],
+              },
+            }),
+            metrics: { usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const mpDef = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: multiPassMgr,
+          model: mainModel,
+          modelOverride: qaModel,
+          resolveModelById,
+          subagentModelsConfig: cloneSubagentModelsConfig(DEFAULT_SUBAGENT_MODELS_CONFIG),
+          homeDir,
+        },
+        { force: true, concurrency: 1, personaMaxPromptChars: 4000 }
+      );
+      assert.equal(mpDef.ok, true);
+      assert.equal(mpDef.stage3MultiPass, true);
+      assert.deepEqual(multiPassCalls, [
+        { stage: 'stage0', thinkingLevel: undefined },
+        { stage: 'stage1', thinkingLevel: undefined },
+        { stage: 'stage2', thinkingLevel: undefined },
+        { stage: 'stage3_common', thinkingLevel: undefined },
+        { stage: 'stage3_branch', thinkingLevel: undefined },
+      ]);
+
+      multiPassCalls.length = 0;
+      const mpCfg = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: multiPassMgr,
+          model: mainModel,
+          modelOverride: qaModel,
+          resolveModelById,
+          subagentModelsConfig: normalizeSubagentModelsConfig({
+            roles: { 'story-analyst': { model: 'sa-prov/sa-model', thinkingLevel: 'high' } },
+          }),
+          homeDir,
+        },
+        { force: true, concurrency: 1, personaMaxPromptChars: 4000 }
+      );
+      assert.equal(mpCfg.ok, true);
+      assert.equal(mpCfg.stage3MultiPass, true);
+      assert.deepEqual(multiPassCalls, [
+        { stage: 'stage0', thinkingLevel: 'high' },
+        { stage: 'stage1', thinkingLevel: undefined },
+        { stage: 'stage2', thinkingLevel: 'high' },
+        { stage: 'stage3_common', thinkingLevel: 'high' },
+        { stage: 'stage3_branch', thinkingLevel: 'high' },
       ]);
 
       // 3) runPostQaParallel: default (qaModel + undefined thinking) vs role-checker override (rcModel + 'xhigh') vs unknown fallback (qaModel)
@@ -48174,6 +48455,37 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         assert.ok(warns.some((w) => w.includes('ghost/unknown-rc')));
       } finally {
         console.warn = origWarn;
+      }
+    });
+  });
+
+  it('61.4 GET /api/config/subagents exposes roleDefaults with medium only for role-checker and off for all other 4 roles', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const svc = new AgentService(ws, { sessionMode: 'memory' });
+      try {
+        const router = createApiRouter(svc);
+        const res = await router.request('/api/config/subagents');
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as {
+          roleDefaults: Record<string, { role: string; defaultThinkingLevel: string | null; fallbackModelSource: string }>;
+        };
+        assert.deepEqual(body.roleDefaults, {
+          translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
+          'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+          'scene-summarizer': {
+            role: 'scene-summarizer',
+            defaultThinkingLevel: 'off',
+            fallbackModelSource: 'qa_enhance_or_main',
+          },
+          'story-analyst': {
+            role: 'story-analyst',
+            defaultThinkingLevel: 'off',
+            fallbackModelSource: 'qa_enhance_or_main',
+          },
+          custom: { role: 'custom', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
+        });
+      } finally {
+        (svc as any).disposeCurrentSessionState?.(true);
       }
     });
   });
@@ -50160,6 +50472,161 @@ describe('64. Generic Container In-Place Delta Patching (container_patches[]) Co
       assert.equal(validCustom.length, 1);
       assert.equal(validCustom[0].format, 'custom');
       assert.equal(validCustom[0].patcher_rel, 'patchers/handler.ps1');
+    });
+  });
+});
+
+describe('65. Proofreading Real-Time Sync: runPostQaParallel incremental progress & vn_merge progress events', () => {
+  function writeScenarioRows(ws: string, count: number): Array<Record<string, unknown>> {
+    const buildDir = path.join(ws, '.papercup', 'data', 'build');
+    fs.mkdirSync(buildDir, { recursive: true });
+    const rows: Array<Record<string, unknown>> = [];
+    for (let i = 1; i <= count; i++) {
+      rows.push({
+        id: `s#${i}`,
+        file: 'scene.ks',
+        line: i,
+        scene: 's1',
+        speaker: '',
+        kind: 'say',
+        source: `おはよう${i}`,
+      });
+    }
+    fs.writeFileSync(
+      path.join(buildDir, 'scenario.jsonl'),
+      rows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+      'utf8'
+    );
+    fs.writeFileSync(path.join(buildDir, 'ui.jsonl'), '', 'utf8');
+    fs.writeFileSync(
+      path.join(ws, 'papercup.toml'),
+      '[vn.localization]\nsource_lang = "ja"\ntarget_lang = "zh"\nnarrative_pov = "first"\n',
+      'utf8'
+    );
+    return rows;
+  }
+
+  it('65.1 runPostQaParallel emits incremental post_qa running events (0/N -> N/N) per completed role-checker chunk before terminal qa_passed', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const rows = writeScenarioRows(ws, 12);
+      const gen = generateBatches(
+        ws,
+        {
+          ...defaultPlanConfig(),
+          model: 'deepseek-chat',
+          batch_max_lines: 12,
+          batch_max_source_tokens: 40000,
+          session_max_source_tokens: 80000,
+        },
+        { force: true }
+      );
+      const batches = gen.batches as Array<{ batch_id: string }>;
+      assert.equal(batches.length, 1);
+      checkinBatch(ws, batches[0].batch_id, {
+        entries: rows.map((r) => ({ id: String(r.id), target: `早上好${String(r.line)}` })),
+      });
+
+      const progressEvents: BatchProgressEvent[] = [];
+      let taskSeq = 0;
+      const mockSubagent = {
+        runSubagentWithMetrics: async (_role: string, task: string) => {
+          const match = /Review track=scenario chunk=(\d+) \((\d+) lines\)/.exec(task);
+          assert.ok(match, `Unexpected role-checker prompt header: ${task.slice(0, 160)}`);
+          const seq = ++taskSeq;
+          // Yield across turns so concurrent chunks complete incrementally
+          await new Promise((resolve) => setTimeout(resolve, seq * 5));
+          return {
+            taskId: `qa-sync-${seq}`,
+            text: `consistent (${match![2]} lines)`,
+            metrics: { usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15 } },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const qaRes = await runPostQaParallel(
+        {
+          cwd: ws,
+          subagentManager: mockSubagent,
+          onBatchProgress: (event) => progressEvents.push(event),
+        },
+        { batchMaxLines: 4, concurrency: 2 }
+      );
+
+      assert.equal(qaRes.ok, true);
+      assert.equal(qaRes.roleCheckerChunksTotal, 3);
+      assert.equal(qaRes.roleCheckerChunksReviewed, 3);
+
+      // Expect: initial 0/3 running + 3 per-chunk running updates (1/3, 2/3, 3/3) + final terminal qa_passed
+      assert.equal(progressEvents.length, 5, `Expected 5 post_qa progress events, got ${progressEvents.length}`);
+      for (const ev of progressEvents) {
+        assert.equal(ev.type, 'post_qa');
+        assert.equal(ev.total, 3);
+        assert.ok(typeof ev.timestamp === 'string' && ev.timestamp.length > 0);
+      }
+
+      const incrementalEvents = progressEvents.slice(0, -1);
+      const terminalEvent = progressEvents[progressEvents.length - 1];
+
+      assert.deepEqual(
+        incrementalEvents.map((e) => ({ status: e.status, completed: e.completed, total: e.total })),
+        [
+          { status: 'running', completed: 0, total: 3 },
+          { status: 'running', completed: 1, total: 3 },
+          { status: 'running', completed: 2, total: 3 },
+          { status: 'running', completed: 3, total: 3 },
+        ],
+        'Incremental post_qa events must start at 0/N and increase monotonically per completed chunk before terminal qa_passed'
+      );
+
+      assert.equal(terminalEvent.status, 'qa_passed');
+      assert.equal(terminalEvent.completed, 3);
+      assert.equal(terminalEvent.total, 3);
+    });
+  });
+
+  it('65.2 vn_merge emits onBatchProgress(type="post_qa") on successful merge and stays silent on failed merge', async () => {
+    await withTempWorkspace(async ({ ws }) => {
+      const progressEvents: BatchProgressEvent[] = [];
+      const tools = createVnTools(() => ws, {
+        onBatchProgress: (event) => progressEvents.push(event),
+      });
+      const mergeTool = tools.find((t) => t.name === 'vn_merge');
+      assert.ok(mergeTool, 'vn_merge tool must be registered by createVnTools');
+
+      // Negative control: merging before any batches exist fails and must NOT emit progress
+      const failRes = (await mergeTool!.execute('merge-fail-1', {}, undefined)) as any;
+      assert.equal(failRes.isError, true, 'vn_merge without batches must return isError=true');
+      assert.equal(progressEvents.length, 0, 'Failed vn_merge must not emit onBatchProgress');
+
+      // Positive path: valid checked-in batch merges cleanly and emits post_qa progress event
+      const rows = writeScenarioRows(ws, 4);
+      const gen = generateBatches(
+        ws,
+        {
+          ...defaultPlanConfig(),
+          model: 'deepseek-chat',
+          batch_max_lines: 10,
+          batch_max_source_tokens: 40000,
+          session_max_source_tokens: 80000,
+        },
+        { force: true }
+      );
+      const batches = gen.batches as Array<{ batch_id: string }>;
+      assert.equal(batches.length, 1);
+      checkinBatch(ws, batches[0].batch_id, {
+        entries: rows.map((r) => ({ id: String(r.id), target: `你好${String(r.line)}` })),
+      });
+
+      const okRes = (await mergeTool!.execute('merge-ok-1', {}, undefined)) as any;
+      assert.notEqual(okRes.isError, true, `Expected vn_merge to succeed, got: ${okRes.content?.[0]?.text}`);
+      const payload = JSON.parse(String(okRes.content?.[0]?.text || '{}')) as { ok?: boolean; total_passed?: number };
+      assert.equal(payload.ok, true);
+      assert.equal(payload.total_passed, 4);
+
+      assert.equal(progressEvents.length, 1, 'Successful vn_merge must emit exactly one onBatchProgress event');
+      assert.equal(progressEvents[0].type, 'post_qa');
+      assert.ok(typeof progressEvents[0].summary === 'string' && progressEvents[0].summary.length > 0);
+      assert.ok(typeof progressEvents[0].timestamp === 'string' && progressEvents[0].timestamp.length > 0);
     });
   });
 });

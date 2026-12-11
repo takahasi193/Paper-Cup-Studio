@@ -848,7 +848,7 @@ export class InteractiveSubagentManager {
         ? { noTools: 'builtin' as const, customTools: combinedTools }
         : { noTools: 'all' as const, tools: [] as string[] };
 
-    const thinkingLevel = options.thinkingLevel ?? profile.defaultThinkingLevel;
+    const thinkingLevel = options.thinkingLevel ?? profile.defaultThinkingLevel ?? ('off' as const);
     const modelRuntime = options.modelRuntime ? wrapModelRuntimeWithReasoningOffFallback(options.modelRuntime) : undefined;
 
     const { session } = await createAgentSession({
@@ -901,7 +901,7 @@ export class InteractiveSubagentManager {
         resolvedThinkingLevel ??
         options.thinkingLevel ??
         profile.defaultThinkingLevel ??
-        'medium'
+        'off'
     );
     const resolvedModelKey = formatModelKey(session.model ?? resolvedModel ?? options.model);
 

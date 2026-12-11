@@ -1030,6 +1030,23 @@ export interface WorkbenchState {
   prompts: { packAndSmoke: string; releasePackage: string };
 }
 
+export interface BatchProgressEvent {
+  type?: 'plan' | 'checkin' | 'checkpoint' | 'post_qa' | 'writeback' | 'build_persona';
+  batchId?: string;
+  completed?: number;
+  total?: number;
+  status?: string;
+  commit?: string;
+  summary?: string;
+  timestamp?: string;
+}
+
+export interface LivePostQaProgress {
+  completed: number;
+  total: number;
+  summary?: string;
+}
+
 export type LiveSmokeStatus = 'idle' | 'starting' | 'running' | 'exited' | 'error';
 export type LiveSmokeSourceMode = 'auto' | 'patched' | 'raw';
 export type LiveSmokeKeyName =

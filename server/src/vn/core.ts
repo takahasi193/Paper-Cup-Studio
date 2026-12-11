@@ -1579,7 +1579,7 @@ export function planVnTranslation(
     const defaults = defaultPlanConfig();
     const isLocalMt = options.translatorConfig?.mode === 'local_mt';
     const defaultBatchMaxLines = isLocalMt ? Math.min(20, Math.max(8, (options.translatorConfig?.packetLines ?? 8) * 2)) : defaults.batch_max_lines;
-    const defaultConcurrency = isLocalMt ? (options.translatorConfig?.concurrency ?? 3) : defaults.concurrency;
+    const defaultConcurrency = isLocalMt ? (options.translatorConfig?.concurrency ?? 6) : defaults.concurrency;
     const cfg: PlanConfig = {
       model: model || String(existingCfg.model || defaults.model),
       model_family: family || (model ? '' : String(existingCfg.model_family || defaults.model_family)),
@@ -1599,14 +1599,14 @@ export function planVnTranslation(
   const out: Record<string, unknown> = { ok: true, analysis };
   if (options.translatorConfig?.mode === 'local_mt') {
     const recPacketLines = Math.max(1, Math.min(20, options.translatorConfig.packetLines ?? 8));
-    const recConcurrency = Math.max(1, Math.min(8, options.translatorConfig.concurrency ?? 3));
+    const recConcurrency = Math.max(1, Math.min(16, options.translatorConfig.concurrency ?? 6));
     out.translator_advice = {
       mode: 'local_mt',
       model: options.translatorConfig.model || '(未选择本地模型)',
       preset: options.translatorConfig.preset || 'sakura',
       recommended_packet_lines: recPacketLines,
       recommended_concurrency: recConcurrency,
-      note: '当前处于本地翻译专用模型模式：推荐按 packetLines（默认 8 行）切包并启用本地并发通道（默认 3 路；本机 Ollama 自动开启 Flash Attention + q8_0 KV Cache + 2048 上下文），程序会自动执行 TM 去重与失败行云端升舱。',
+      note: '当前处于本地翻译专用模型模式：推荐按 packetLines（默认 8 行）切包并启用本地并发通道（默认 6 路；本机 Ollama 自动开启 Flash Attention + q8_0 KV Cache + 2048 上下文），程序会自动执行 TM 去重与失败行云端升舱。',
     };
   }
   if (planPayload) out.plan = planPayload;
