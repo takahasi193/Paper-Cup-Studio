@@ -934,6 +934,77 @@ function unwrapJaQuotes(text: string): { prefix: string; core: string; suffix: s
   return { prefix: '', core: text, suffix: '' };
 }
 
+function isProbeLineBreakToken(tok: string): boolean {
+  return tok === '\\n' || tok === '\n' || tok === '\r\n';
+}
+
+const PROBE_CONTINUATION_LABELS = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'] as const;
+
+function buildProbeContinuationLabel(lineIndex: number): string {
+  const suffix = PROBE_CONTINUATION_LABELS[lineIndex - 1] ?? '续';
+  return `续行校验${suffix}`;
+}
+
+function assembleProbeCoreWithPreservedTokens(
+  body: string,
+  core: string,
+  tokens: readonly string[]
+): string {
+  if (!tokens.some(isProbeLineBreakToken)) {
+    return `${body}${tokens.join('')}`;
+  }
+
+  // Map each preserved token sequentially onto `core` so we can distinguish internal
+  // line-break tokens (followed by visible non-control text before the next line break)
+  // from trailing or blank-line break tokens.
+  let cursor = 0;
+  const spans: Array<{ tok: string; start: number; end: number }> = [];
+  for (const tok of tokens) {
+    const found = core.indexOf(tok, cursor);
+    if (found >= 0) {
+      spans.push({ tok, start: found, end: found + tok.length });
+      cursor = found + tok.length;
+    } else {
+      spans.push({ tok, start: cursor, end: cursor });
+    }
+  }
+
+  const hasVisibleTextAfterBreak = (breakIdx: number): boolean => {
+    let segStart = spans[breakIdx].end;
+    let nextBreakIdx = spans.length;
+    for (let j = breakIdx + 1; j < spans.length; j++) {
+      if (isProbeLineBreakToken(spans[j].tok)) {
+        nextBreakIdx = j;
+        break;
+      }
+    }
+    const segEnd = nextBreakIdx < spans.length ? spans[nextBreakIdx].start : core.length;
+    let visible = '';
+    for (let j = breakIdx + 1; j < nextBreakIdx; j++) {
+      if (spans[j].start > segStart) {
+        visible += core.slice(segStart, spans[j].start);
+      }
+      segStart = Math.max(segStart, spans[j].end);
+    }
+    if (segEnd > segStart) {
+      visible += core.slice(segStart, segEnd);
+    }
+    return visible.trim().length > 0;
+  };
+
+  let out = body;
+  let continuationCount = 0;
+  for (let i = 0; i < spans.length; i++) {
+    const tok = spans[i].tok;
+    out += tok;
+    if (isProbeLineBreakToken(tok) && hasVisibleTextAfterBreak(i)) {
+      continuationCount += 1;
+      out += buildProbeContinuationLabel(continuationCount);
+    }
+  }
+  return out;
+}
+
 export function buildDeterministicProbeTarget(
   source: string,
   index: number,
@@ -951,11 +1022,11 @@ export function buildDeterministicProbeTarget(
     `${marker}中文探针三：第三句边界长度探测样本`,
   ];
   const { prefix, core, suffix } = unwrapJaQuotes(source);
-  const controlTail = extractProbePreservedTokens(core, controlPattern).join('');
+  const preservedTokens = extractProbePreservedTokens(core, controlPattern);
   const body = templates[index % templates.length];
-  let candidate = `${prefix}${body}${controlTail}${suffix}`;
+  let candidate = `${prefix}${assembleProbeCoreWithPreservedTokens(body, core, preservedTokens)}${suffix}`;
   if (candidate === source || candidate.length === source.length) {
-    candidate = `${prefix}${body}（变长${index + 1}）${controlTail}${suffix}`;
+    candidate = `${prefix}${assembleProbeCoreWithPreservedTokens(`${body}（变长${index + 1}）`, core, preservedTokens)}${suffix}`;
   }
   return candidate;
 }

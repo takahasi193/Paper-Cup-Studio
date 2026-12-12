@@ -637,6 +637,7 @@ import {
   promoteGameAdapter,
   readAdapterOwnersManifest,
   resolveAdapterBase,
+  resolveAdapterMatchPriority,
   resolveExtraAdapterDirs,
   resolveWorkspaceGameAdapter,
   runAdapterBuildPatchForWorkspace,
@@ -645,6 +646,7 @@ import {
   validateAdapterManifestDetailed,
   validatePatchManifestBundle,
 } from '../src/vn/adapter.js';
+import { detectWorkspaceAdapters } from '../src/vn/adapters/registry.js';
 import {
   OracleError,
   auditAdapterFontCoverage,
@@ -34151,6 +34153,383 @@ describe('46. Community v2 adapter (artemis-pfs), validate-skills v2 audit, and 
       `validateExportEntries must allow adapters/* entries, got: ${JSON.stringify(expRes)}`
     );
   });
+
+  it('46.4 Artemis v2 trailing {"rt2"} restoration, v2 1-elem/2-elem/empty speaker ID preservation & multilingual v1 name.name/name.ja roundtrip via Oracle 1 and build_patch', async () => {
+    const AST_V2_RT2_NAMES = [
+      'astver = 2.0',
+      'astname = "ast"',
+      'ast = {',
+      '\tblock_00000 = {',
+      '\t\ttext = {',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\tname = {"宇美", "声"},',
+      '\t\t\t\t\t"誰かそこにいますか？",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '\tblock_00001 = {',
+      '\t\ttext = {',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\tname = {"モブ男B", "警察"},',
+      '\t\t\t\t\t"一行目の台詞です。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t\t"二行目の台詞です。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '\tblock_00002 = {',
+      '\t\ttext = {',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\tname = {"美咲"},',
+      '\t\t\t\t\t"段落区切りの文章です。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '\tblock_00003 = {',
+      '\t\ttext = {',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\tname = {"美咲"},',
+      '\t\t\t\t\t"未翻訳で残す台詞です。",',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '\tblock_00004 = {',
+      '\t\ttext = {',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\tname = {"宇美", ""},',
+      '\t\t\t\t\t"重複改行防止の確認。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '\tblock_00005 = {',
+      '\t\ttext = {',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\t"　",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t\t{',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '}',
+      '',
+    ].join('\n');
+
+    const AST_V1_MULTI = [
+      'ast = {',
+      '\t{',
+      '\t\t{"savetitle", text = "第一章・多言語"},',
+      '\t},',
+      '\ttext = {',
+      '\t\t[1] = {',
+      '\t\t\tname = { name = "智宏" },',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\t"初対面の挨拶です。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t\t[2] = {',
+      '\t\t\tname = { name = "妃愛", ja = "武田信玄" },',
+      '\t\t\tja = {',
+      '\t\t\t\t{',
+      '\t\t\t\t\t"戦国の世に名を馳せる。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t\t"いざ参らん。",',
+      '\t\t\t\t\t{"rt2"},',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t\t[3] = {',
+      '\t\t\tselect = {',
+      '\t\t\t\tja = {',
+      '\t\t\t\t\t"東へ進む",',
+      '\t\t\t\t\t"西へ進む",',
+      '\t\t\t\t},',
+      '\t\t\t},',
+      '\t\t},',
+      '\t},',
+      '}',
+      '',
+    ].join('\n');
+
+    const readJsonl = (p: string) =>
+      fs
+        .readFileSync(p, 'utf8')
+        .split(/\r?\n/)
+        .filter((l) => l.trim())
+        .map((l) => JSON.parse(l) as Record<string, unknown>);
+
+    const sliceBetween = (text: string, startMarker: string, endMarker?: string): string => {
+      const start = text.indexOf(startMarker);
+      assert.ok(start >= 0, `Missing marker ${startMarker} in:\n${text}`);
+      if (!endMarker) return text.slice(start);
+      const end = text.indexOf(endMarker, start + startMarker.length);
+      assert.ok(end > start, `Missing end marker ${endMarker} after ${startMarker}`);
+      return text.slice(start, end);
+    };
+
+    const countOccurrences = (text: string, needle: string): number => text.split(needle).length - 1;
+
+    await withTempWorkspace(async ({ root, ws, homeDir }) => {
+      const basePfsBuf = buildSyntheticPfsBuffer(
+        [
+          ['script/v1_multi.ast', Buffer.from(AST_V1_MULTI, 'utf8')],
+          ['script/v2_rt2_names.ast', Buffer.from(AST_V2_RT2_NAMES, 'utf8')],
+        ],
+        8
+      );
+      fs.writeFileSync(path.join(ws, 'root.pfs'), basePfsBuf);
+
+      const adapter = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(adapter && adapter.kind === 'v2' && adapter.name === 'artemis-pfs');
+
+      // 1) Oracle 1 static verification on combined v2 trailing-rt2/speaker-ID + multilingual v1 corpus
+      const verifyRes = await verifyAdapterStatic(ws, adapter, { homeDir });
+      assert.equal(verifyRes.ok, true, 'Oracle 1 verifyAdapterStatic must pass on v2 rt2/speaker + v1 multilingual workspace');
+      assert.ok(verifyRes.probes.length >= 1, 'Oracle 1 must verify at least one variable-length Chinese probe');
+      for (const p of verifyRes.probes) {
+        assert.equal(p.readbackSource, p.expectedTarget, `Oracle 1 probe readback mismatch for ${p.id}`);
+      }
+      assert.equal(verifyRes.encodingWarnings?.length ?? 0, 0, `Unexpected encoding warnings: ${JSON.stringify(verifyRes.encodingWarnings)}`);
+      assert.equal(verifyRes.structureWarnings?.length ?? 0, 0, `Unexpected structure warnings: ${JSON.stringify(verifyRes.structureWarnings)}`);
+
+      // 2) Full extract & invariant checks
+      const extracted = await runAdapterExtractToWorkspace(ws, adapter, { homeDir });
+      const scenRows = readJsonl(extracted.scenarioPath);
+      const uiRows = readJsonl(extracted.uiPath);
+
+      assert.equal(scenRows.length, 7, `Expected 7 say rows (5 v2 + 2 v1, excluding empty rt2 blocks), got ${scenRows.length}`);
+      for (const r of scenRows) {
+        const src = String(r.source);
+        assert.notEqual(src, '\\n', `Empty/whitespace rt2 block leaked bogus "\\n" row: ${JSON.stringify(r)}`);
+        assert.equal(src.endsWith('\\n'), false, `Extracted say row must omit trailing {"rt2"}: ${JSON.stringify(r)}`);
+      }
+
+      const nameRows = uiRows.filter((r) => r.kind === 'name');
+      assert.deepEqual(
+        nameRows.map((r) => r.source),
+        ['智宏', '武田信玄', '声', '警察', '美咲'],
+        'Only runtime display speaker names must be extracted (never internal IDs 宇美/モブ男B/妃愛 or empty override)'
+      );
+
+      const v2SayByScene = Object.fromEntries(
+        scenRows.filter((r) => r.file === 'script/v2_rt2_names.ast').map((r) => [String(r.scene), r])
+      );
+      assert.equal(v2SayByScene.block_00000.speaker, '声');
+      assert.equal(v2SayByScene.block_00000.source, '誰かそこにいますか？');
+      assert.equal(v2SayByScene.block_00001.speaker, '警察');
+      assert.equal(v2SayByScene.block_00001.source, '一行目の台詞です。\\n二行目の台詞です。');
+      assert.equal(v2SayByScene.block_00002.speaker, '美咲');
+      assert.equal(v2SayByScene.block_00002.source, '段落区切りの文章です。');
+      assert.equal(v2SayByScene.block_00003.speaker, '美咲');
+      assert.equal(v2SayByScene.block_00004.speaker, '');
+      assert.equal(v2SayByScene.block_00005, undefined, 'Empty/whitespace-only {"rt2"} block must not emit say rows');
+
+      const v1SayByScene = Object.fromEntries(
+        scenRows.filter((r) => r.file === 'script/v1_multi.ast').map((r) => [String(r.scene), r])
+      );
+      assert.equal(v1SayByScene['1'].speaker, '智宏');
+      assert.equal(v1SayByScene['2'].speaker, '武田信玄');
+      assert.equal(v1SayByScene['2'].source, '戦国の世に名を馳せる。\\nいざ参らん。');
+
+      const misakiNameId = String(nameRows.find((r) => r.source === '美咲')?.id ?? '');
+      const tomohiroNameId = String(nameRows.find((r) => r.source === '智宏')?.id ?? '');
+      assert.ok(misakiNameId && tomohiroNameId);
+
+      // 3) Stage translations & build Pass 1 patch
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.resultsDir, { recursive: true });
+
+      const translatePass1 = (r: Record<string, unknown>) => {
+        const src = String(r.source ?? '');
+        let target = src;
+        if (r.kind === 'name') {
+          const map: Record<string, string> = {
+            声: '声音',
+            警察: '警官',
+            美咲: '美咲（中文）',
+            智宏: '智宏中文',
+            武田信玄: '武田信玄（中文）',
+          };
+          if (map[src]) target = map[src];
+        } else if (r.kind === 'system' && src === '第一章・多言語') {
+          target = '第一章·多语言';
+        } else if (r.kind === 'choice' && src === '東へ進む') {
+          target = '向东前进';
+        } else if (r.file === 'script/v2_rt2_names.ast' && r.kind === 'say') {
+          if (r.scene === 'block_00000') target = '有人在那边吗？';
+          else if (r.scene === 'block_00001') target = '第一行中文。\\n第二行中文。';
+          else if (r.scene === 'block_00002') target = '段落分隔中文句。';
+          // block_00003 intentionally left untranslated to test fan-out name append on untouched say
+          else if (r.scene === 'block_00004') target = '自带末尾换行的译文。\\n';
+        } else if (r.file === 'script/v1_multi.ast' && r.kind === 'say') {
+          if (r.scene === '1') target = '初次见面的问候。';
+          else if (r.scene === '2') target = '扬名战国乱世。\\n出阵吧。';
+        }
+        return { ...r, target, ok: true };
+      };
+
+      const stagedScen = scenRows.map(translatePass1);
+      const stagedUi = uiRows.map(translatePass1);
+      fs.writeFileSync(wsPaths.resultsTrackFile('scenario'), stagedScen.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+      fs.writeFileSync(wsPaths.resultsTrackFile('ui'), stagedUi.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+      const patch1 = await runAdapterBuildPatchForWorkspace(ws, adapter, { homeDir });
+      const overlay1 = patch1.artifacts.find((a) => a.install_rel === 'root.pfs.000');
+      assert.ok(overlay1, `Expected root.pfs.000 artifact, got: ${JSON.stringify(patch1.artifacts)}`);
+
+      const parsed1 = parseSyntheticPfsBuffer(fs.readFileSync(path.join(patch1.patchDir, overlay1.patch_rel)));
+      const entryMap1 = new Map(parsed1.entries.map((e) => [e.name, e.decodedPayload.toString('utf8')]));
+      const patchedV2 = entryMap1.get('script/v2_rt2_names.ast') ?? '';
+      const patchedV1 = entryMap1.get('script/v1_multi.ast') ?? '';
+      assert.ok(patchedV2 && patchedV1, 'Both v2 and v1 scripts must be emitted into root.pfs.000');
+
+      // Inspect exact Lua output per v2 block
+      const b0 = sliceBetween(patchedV2, 'block_00000 =', 'block_00001 =');
+      assert.match(b0, /name\s*=\s*\{\s*"宇美"\s*,\s*"声音"\s*\}/, `block_00000 must preserve name[1]="宇美":\n${b0}`);
+      assert.equal(countOccurrences(b0, '{"rt2"}'), 1, `block_00000 must restore exactly 1 trailing {"rt2"}:\n${b0}`);
+
+      const b1 = sliceBetween(patchedV2, 'block_00001 =', 'block_00002 =');
+      assert.match(b1, /name\s*=\s*\{\s*"モブ男B"\s*,\s*"警官"\s*\}/, `block_00001 must preserve name[1]="モブ男B":\n${b1}`);
+      assert.equal(countOccurrences(b1, '{"rt2"}'), 2, `block_00001 must keep mid {"rt2"} + 1 trailing {"rt2"}:\n${b1}`);
+
+      const b2 = sliceBetween(patchedV2, 'block_00002 =', 'block_00003 =');
+      assert.match(b2, /name\s*=\s*\{\s*"美咲"\s*,\s*"美咲（中文）"\s*\}/, `block_00002 must preserve name[1]="美咲" & append name[2]:\n${b2}`);
+      assert.equal(countOccurrences(b2, '{"rt2"}'), 2, `block_00002 must restore exact 2 trailing {"rt2"}:\n${b2}`);
+
+      const b3 = sliceBetween(patchedV2, 'block_00003 =', 'block_00004 =');
+      assert.match(b3, /name\s*=\s*\{\s*"美咲"\s*,\s*"美咲（中文）"\s*\}/, `block_00003 fan-out must append name[2] without breaking untouched say:\n${b3}`);
+      assert.equal(countOccurrences(b3, '{"rt2"}'), 0, `block_00003 originally had 0 trailing {"rt2"}:\n${b3}`);
+
+      const b4 = sliceBetween(patchedV2, 'block_00004 =', 'block_00005 =');
+      assert.match(b4, /name\s*=\s*\{\s*"宇美"\s*,\s*""\s*\}/, `block_00004 must preserve empty display override:\n${b4}`);
+      assert.equal(
+        countOccurrences(b4, '{"rt2"}'),
+        1,
+        `block_00004 target ending with \\n must not emit duplicate trailing {"rt2"}:\n${b4}`
+      );
+
+      // Inspect exact Lua output per multilingual v1 entry
+      const v1e1 = sliceBetween(patchedV1, '[1] =', '[2] =');
+      assert.match(
+        v1e1,
+        /name\s*=\s*\{\s*name\s*=\s*"智宏"\s*,\s*ja\s*=\s*"智宏中文"\s*\}/,
+        `v1 [1] must preserve name="智宏" and insert ja="智宏中文":\n${v1e1}`
+      );
+      assert.equal(countOccurrences(v1e1, '{"rt2"}'), 1, `v1 [1] must preserve 1 trailing {"rt2"}:\n${v1e1}`);
+
+      const v1e2 = sliceBetween(patchedV1, '[2] =', '[3] =');
+      assert.match(
+        v1e2,
+        /name\s*=\s*\{\s*name\s*=\s*"妃愛"\s*,\s*ja\s*=\s*"武田信玄（中文）"\s*\}/,
+        `v1 [2] must preserve name="妃愛" and replace only ja:\n${v1e2}`
+      );
+      assert.equal(countOccurrences(v1e2, '{"rt2"}'), 2, `v1 [2] must keep mid + trailing {"rt2"}:\n${v1e2}`);
+
+      // 4) Install root.pfs.000 into clean sandbox & verify full re-extract readback + 2nd-pass update
+      const sandboxWs = path.join(root, 'patched-sandbox');
+      fs.mkdirSync(sandboxWs, { recursive: true });
+      fs.writeFileSync(path.join(sandboxWs, 'root.pfs'), basePfsBuf);
+      fs.copyFileSync(path.join(patch1.patchDir, overlay1.patch_rel), path.join(sandboxWs, 'root.pfs.000'));
+
+      const rbExtracted = await runAdapterExtractToWorkspace(sandboxWs, adapter, { homeDir });
+      const rbScen = readJsonl(rbExtracted.scenarioPath);
+      const rbUi = readJsonl(rbExtracted.uiPath);
+      const rbById = new Map([...rbScen, ...rbUi].map((r) => [String(r.id), r]));
+
+      for (const orig of [...stagedScen, ...stagedUi]) {
+        const id = String(orig.id);
+        const expected =
+          orig.file === 'script/v2_rt2_names.ast' && orig.scene === 'block_00004' && orig.kind === 'say'
+            ? '自带末尾换行的译文。'
+            : String(orig.target);
+        assert.equal(rbById.get(id)?.source, expected, `Sandbox readback mismatch for ${id}`);
+      }
+      assert.equal(rbById.get(misakiNameId)?.source, '美咲（中文）');
+      assert.equal(rbById.get(tomohiroNameId)?.source, '智宏中文');
+
+      const rbV2Say = Object.fromEntries(
+        rbScen.filter((r) => r.file === 'script/v2_rt2_names.ast').map((r) => [String(r.scene), r])
+      );
+      assert.equal(rbV2Say.block_00000.speaker, '声音');
+      assert.equal(rbV2Say.block_00001.speaker, '警官');
+      assert.equal(rbV2Say.block_00002.speaker, '美咲（中文）');
+      assert.equal(rbV2Say.block_00003.speaker, '美咲（中文）');
+      assert.equal(rbV2Say.block_00004.speaker, '');
+
+      const rbV1Say = Object.fromEntries(
+        rbScen.filter((r) => r.file === 'script/v1_multi.ast').map((r) => [String(r.scene), r])
+      );
+      assert.equal(rbV1Say['1'].speaker, '智宏中文');
+      assert.equal(rbV1Say['2'].speaker, '武田信玄（中文）');
+
+      // 5) Pass 2 update: "美咲（中文）" -> "小美" & "智宏中文" -> "智宏（新）" keeps internal IDs intact
+      const sbPaths = resolveWorkspacePaths(sandboxWs);
+      fs.mkdirSync(sbPaths.resultsDir, { recursive: true });
+      fs.writeFileSync(
+        sbPaths.resultsTrackFile('scenario'),
+        rbScen.map((r) => JSON.stringify({ ...r, target: String(r.source), ok: true })).join('\n') + '\n',
+        'utf8'
+      );
+      fs.writeFileSync(
+        sbPaths.resultsTrackFile('ui'),
+        rbUi
+          .map((r) => {
+            let target = String(r.source);
+            if (r.kind === 'name' && target === '美咲（中文）') target = '小美';
+            else if (r.kind === 'name' && target === '智宏中文') target = '智宏（新）';
+            return JSON.stringify({ ...r, target, ok: true });
+          })
+          .join('\n') + '\n',
+        'utf8'
+      );
+
+      const patch2 = await runAdapterBuildPatchForWorkspace(sandboxWs, adapter, { homeDir });
+      const overlay2 = patch2.artifacts.find((a) => a.install_rel === 'root.pfs.001');
+      assert.ok(overlay2, `Expected root.pfs.001 on 2nd pass, got: ${JSON.stringify(patch2.artifacts)}`);
+
+      const parsed2 = parseSyntheticPfsBuffer(fs.readFileSync(path.join(patch2.patchDir, overlay2.patch_rel)));
+      const entryMap2 = new Map(parsed2.entries.map((e) => [e.name, e.decodedPayload.toString('utf8')]));
+      const patchedV2Pass2 = entryMap2.get('script/v2_rt2_names.ast') ?? '';
+      const patchedV1Pass2 = entryMap2.get('script/v1_multi.ast') ?? '';
+
+      assert.match(
+        sliceBetween(patchedV2Pass2, 'block_00002 =', 'block_00003 ='),
+        /name\s*=\s*\{\s*"美咲"\s*,\s*"小美"\s*\}/,
+        '2nd pass must update name[2] cleanly to "小美" without mutating name[1]="美咲"'
+      );
+      assert.match(
+        sliceBetween(patchedV2Pass2, 'block_00003 =', 'block_00004 ='),
+        /name\s*=\s*\{\s*"美咲"\s*,\s*"小美"\s*\}/,
+        '2nd pass fan-out must update name[2] cleanly to "小美" without mutating name[1]="美咲"'
+      );
+      assert.match(
+        sliceBetween(patchedV1Pass2, '[1] =', '[2] ='),
+        /name\s*=\s*\{\s*name\s*=\s*"智宏"\s*,\s*ja\s*=\s*"智宏（新）"\s*\}/,
+        '2nd pass multilingual v1 must replace ja without duplicating ja or mutating name="智宏"'
+      );
+    });
+  });
 });
 
 describe('47. Unity VN deep triage, pure-Node loose scripts, UnityPy bridge & curated OSS tools', () => {
@@ -50627,6 +51006,685 @@ describe('65. Proofreading Real-Time Sync: runPostQaParallel incremental progres
       assert.equal(progressEvents[0].type, 'post_qa');
       assert.ok(typeof progressEvents[0].summary === 'string' && progressEvents[0].summary.length > 0);
       assert.ok(typeof progressEvents[0].timestamp === 'string' && progressEvents[0].timestamp.length > 0);
+    });
+  });
+});
+
+describe('66. CFF OTF CharString Width Delta (nominalWidthX/defaultWidthX) & Multi-Line Deterministic Probe Handling', () => {
+  it('66.1 patch_font.py writes exact Type 2 CharString width deltas for name-keyed CFF OTFs and verify_patched_ttfont catches width mismatches', async () => {
+    await withTempWorkspace(({ root }) => {
+      const patchScript = resolveFontPatchScriptPath();
+      const fbTtf = path.join(root, 'fallback_quad.ttf');
+      const baseCase1 = path.join(root, 'base_cff_case1_default_eq.otf');
+      const outCase1 = path.join(root, 'out_cff_case1_default_eq.otf');
+      const baseCase2 = path.join(root, 'base_cff_case2_default_ne.otf');
+      const outCase2 = path.join(root, 'out_cff_case2_default_ne.otf');
+      const corruptCase1 = path.join(root, 'corrupt_cff_case1.otf');
+      const charsetFile = path.join(root, 'charset.txt');
+      fs.writeFileSync(charsetFile, '中这们', 'utf8');
+
+      // Synthesize quadratic TTF fallback (upm=1000, contains 这 U+8FD9 & 们 U+4EEC) +
+      // Case 1 name-keyed CFF (upm=256, defaultWidthX=256, nominalWidthX=142, 中 advance=256 == defaultWidthX) +
+      // Case 2 name-keyed CFF (upm=1000, defaultWidthX=600, nominalWidthX=500, 中 advance=1000 != defaultWidthX).
+      const buildFontsPy = [
+        'import sys',
+        'from fontTools.fontBuilder import FontBuilder',
+        'from fontTools.pens.t2CharStringPen import T2CharStringPen',
+        'from fontTools.pens.ttGlyphPen import TTGlyphPen',
+        '',
+        'fb_ttf, case1_otf, case2_otf = sys.argv[1], sys.argv[2], sys.argv[3]',
+        '',
+        '# Quadratic TrueType fallback at upm=1000 with 这 (U+8FD9) and 们 (U+4EEC)',
+        'fb = FontBuilder(1000, isTTF=True)',
+        'fb_order = [".notdef", "uni8FD9", "uni4EEC"]',
+        'fb.setupGlyphOrder(fb_order)',
+        'fb.setupCharacterMap({0x8FD9: "uni8FD9", 0x4EEC: "uni4EEC"})',
+        'glyf = {}',
+        'for idx, gn in enumerate(fb_order):',
+        '    pen = TTGlyphPen(None)',
+        '    pen.moveTo((120, 80))',
+        '    pen.lineTo((120, 740))',
+        '    pen.qCurveTo((500, 860 + idx * 10), (880, 740))',
+        '    pen.lineTo((880, 80))',
+        '    pen.closePath()',
+        '    glyf[gn] = pen.glyph()',
+        'fb.setupGlyf(glyf)',
+        'fb.setupHorizontalMetrics({gn: (1000, 120) for gn in fb_order})',
+        'fb.setupHorizontalHeader(ascent=880, descent=-120)',
+        'fb.setupNameTable({"familyName": "QuadFallback1000", "styleName": "Regular"})',
+        'fb.setupOS2()',
+        'fb.setupPost()',
+        'fb.save(fb_ttf)',
+        '',
+        'def build_name_keyed_cff(out_path, family, ps_name, upm, default_w, nominal_w, zhong_adv):',
+        '    ob = FontBuilder(upm, isTTF=False)',
+        '    order = [".notdef", "uni4E2D"]',
+        '    ob.setupGlyphOrder(order)',
+        '    ob.setupCharacterMap({0x4E2D: "uni4E2D"})',
+        '    cs = {}',
+        '    x0 = max(16, int(upm * 0.1))',
+        '    x1 = max(x0 + 32, int(upm * 0.85))',
+        '    y0 = max(16, int(upm * 0.1))',
+        '    y1 = max(y0 + 32, int(upm * 0.8))',
+        '    notdef_pen = T2CharStringPen(None, None)',
+        '    notdef_pen.moveTo((x0, y0)); notdef_pen.lineTo((x0, y1)); notdef_pen.lineTo((x1, y1)); notdef_pen.lineTo((x1, y0)); notdef_pen.closePath()',
+        '    cs[".notdef"] = notdef_pen.getCharString()',
+        '    zhong_delta = None if zhong_adv == default_w else (zhong_adv - nominal_w)',
+        '    zhong_pen = T2CharStringPen(zhong_delta, None)',
+        '    zhong_pen.moveTo((x0, y0)); zhong_pen.lineTo((x0, y1)); zhong_pen.lineTo((x1, y1)); zhong_pen.lineTo((x1, y0)); zhong_pen.closePath()',
+        '    cs["uni4E2D"] = zhong_pen.getCharString()',
+        '    ob.setupCFF(ps_name, {}, cs, {"defaultWidthX": default_w, "nominalWidthX": nominal_w})',
+        '    ob.setupHorizontalMetrics({".notdef": (default_w, x0), "uni4E2D": (zhong_adv, x0)})',
+        '    ob.setupHorizontalHeader(ascent=int(upm * 0.85), descent=-int(upm * 0.15))',
+        '    ob.setupNameTable({"familyName": family, "styleName": "Regular"})',
+        '    ob.setupOS2()',
+        '    ob.setupPost()',
+        '    ob.save(out_path)',
+        '',
+        'build_name_keyed_cff(case1_otf, "CffCase1DefaultEq", "CffCase1-Regular", 256, 256, 142, 256)',
+        'build_name_keyed_cff(case2_otf, "CffCase2DefaultNe", "CffCase2-Regular", 1000, 600, 500, 1000)',
+      ].join('\n');
+
+      execFileSync(config.pythonPath, ['-B', '-c', buildFontsPy, fbTtf, baseCase1, baseCase2], {
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+
+      // Run patch_font.py on both Case 1 and Case 2
+      for (const [label, baseOtf, outOtf] of [
+        ['case1', baseCase1, outCase1],
+        ['case2', baseCase2, outCase2],
+      ] as const) {
+        const res = spawnSync(
+          config.pythonPath,
+          ['-I', patchScript, baseOtf, fbTtf, outOtf, '--charset-file', charsetFile],
+          { encoding: 'utf8', windowsHide: true }
+        );
+        assert.equal(
+          res.status,
+          0,
+          `patch_font.py failed for ${label} (exit=${res.status}):\nSTDOUT=${res.stdout}\nSTDERR=${res.stderr}`
+        );
+        const payload = JSON.parse(res.stdout.trim().split(/\r?\n/).pop() || '{}') as {
+          ok?: boolean;
+          added_glyphs?: number;
+          still_missing_count?: number;
+        };
+        assert.equal(payload.ok, true, `Expected ok=true for ${label}: ${res.stdout}`);
+        assert.equal(payload.added_glyphs, 2, `Expected 2 added glyphs (这, 们) for ${label}: ${res.stdout}`);
+        assert.equal(payload.still_missing_count, 0, `Expected 0 missing glyphs for ${label}: ${res.stdout}`);
+      }
+
+      // Inspect saved OTFs from disk with TTFont + NullPen AND run positive/negative verify_patched_ttfont checks
+      const verifyPy = [
+        'import importlib.util, json, sys',
+        'from fontTools.pens.basePen import NullPen',
+        'from fontTools.ttLib import TTFont',
+        '',
+        'patch_script, out1, out2, corrupt1 = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]',
+        'spec = importlib.util.spec_from_file_location("papercup_patch_font", patch_script)',
+        'mod = importlib.util.module_from_spec(spec)',
+        'spec.loader.exec_module(mod)',
+        'verify_patched_ttfont = mod.verify_patched_ttfont',
+        '',
+        'BASE_ARITY = {"rmoveto": 2, "hmoveto": 1, "vmoveto": 1, "endchar": 0}',
+        '',
+        'def inspect_otf(path):',
+        '    tt = TTFont(path)',
+        '    try:',
+        '        td = tt["CFF "].cff.topDictIndex[0]',
+        '        priv = td.Private',
+        '        hmtx = tt["hmtx"].metrics',
+        '        cmap = tt.getBestCmap() or {}',
+        '        glyphs = {}',
+        '        for g in ("uni8FD9", "uni4EEC"):',
+        '            cs = td.CharStrings[g]',
+        '            cs.draw(NullPen())',
+        '            prog = list(cs.program)',
+        '            first_op_idx = next(i for i, tok in enumerate(prog) if isinstance(tok, str))',
+        '            first_op = prog[first_op_idx]',
+        '            base_arity = BASE_ARITY.get(first_op)',
+        '            has_width_operand = (first_op_idx == base_arity + 1) if base_arity is not None else None',
+        '            glyphs[g] = {',
+        '                "cs_width": cs.width,',
+        '                "hmtx_adv": hmtx[g][0],',
+        '                "first_op": first_op,',
+        '                "first_op_idx": first_op_idx,',
+        '                "has_width_operand": has_width_operand,',
+        '                "program_head": prog[:first_op_idx + 1],',
+        '            }',
+        '        # Positive verification must pass cleanly',
+        '        verify_patched_ttfont(tt, "valid", check_cff_glyphs=["uni8FD9", "uni4EEC"])',
+        '        return {',
+        '            "defaultWidthX": getattr(priv, "defaultWidthX", None),',
+        '            "nominalWidthX": getattr(priv, "nominalWidthX", None),',
+        '            "cmap_8FD9": cmap.get(0x8FD9),',
+        '            "cmap_4EEC": cmap.get(0x4EEC),',
+        '            "glyphs": glyphs,',
+        '        }',
+        '    finally:',
+        '        tt.close()',
+        '',
+        'info1 = inspect_otf(out1)',
+        'info2 = inspect_otf(out2)',
+        '',
+        '# Negative test: inject raw advance 256 into program[0] when nominalWidthX=142 -> cs.width becomes 398 while hmtx==256',
+        'tt_bad = TTFont(out1)',
+        'try:',
+        '    cs_bad = tt_bad["CFF "].cff.topDictIndex[0].CharStrings["uni8FD9"]',
+        '    cs_bad.decompile()',
+        '    cs_bad.program.insert(0, 256)',
+        '    tt_bad.save(corrupt1)',
+        'finally:',
+        '    tt_bad.close()',
+        '',
+        'tt_reloaded = TTFont(corrupt1)',
+        'try:',
+        '    cs_rel = tt_reloaded["CFF "].cff.topDictIndex[0].CharStrings["uni8FD9"]',
+        '    cs_rel.draw(NullPen())',
+        '    corrupt_cs_width = cs_rel.width',
+        '    corrupt_hmtx_adv = tt_reloaded["hmtx"].metrics["uni8FD9"][0]',
+        '    verify_error = None',
+        '    try:',
+        '        verify_patched_ttfont(tt_reloaded, "corrupt", check_cff_glyphs=["uni8FD9"])',
+        '    except ValueError as exc:',
+        '        verify_error = str(exc)',
+        'finally:',
+        '    tt_reloaded.close()',
+        '',
+        'print(json.dumps({',
+        '    "case1": info1,',
+        '    "case2": info2,',
+        '    "corrupt": {',
+        '        "cs_width": corrupt_cs_width,',
+        '        "hmtx_adv": corrupt_hmtx_adv,',
+        '        "verify_error": verify_error,',
+        '    },',
+        '}))',
+      ].join('\n');
+
+      const inspectOut = execFileSync(
+        config.pythonPath,
+        ['-B', '-c', verifyPy, patchScript, outCase1, outCase2, corruptCase1],
+        { encoding: 'utf8', windowsHide: true }
+      ).trim();
+
+      type GlyphMetricInfo = {
+        cs_width: number;
+        hmtx_adv: number;
+        first_op: string;
+        first_op_idx: number;
+        has_width_operand: boolean | null;
+        program_head: Array<number | string>;
+      };
+      type CaseInfo = {
+        defaultWidthX: number;
+        nominalWidthX: number;
+        cmap_8FD9: string;
+        cmap_4EEC: string;
+        glyphs: Record<string, GlyphMetricInfo>;
+      };
+      const report = JSON.parse(inspectOut) as {
+        case1: CaseInfo;
+        case2: CaseInfo;
+        corrupt: { cs_width: number; hmtx_adv: number; verify_error: string | null };
+      };
+
+      // Case 1 assertions: ref_advance == defaultWidthX == 256, nominalWidthX == 142
+      assert.equal(report.case1.defaultWidthX, 256);
+      assert.equal(report.case1.nominalWidthX, 142);
+      assert.equal(report.case1.cmap_8FD9, 'uni8FD9');
+      assert.equal(report.case1.cmap_4EEC, 'uni4EEC');
+      for (const gname of ['uni8FD9', 'uni4EEC'] as const) {
+        const g = report.case1.glyphs[gname];
+        assert.equal(
+          g.cs_width,
+          256,
+          `Case 1 ${gname} cs.width must equal ref_advance (256), NOT 256+142=398; got ${JSON.stringify(g)}`
+        );
+        assert.equal(g.hmtx_adv, 256);
+        assert.equal(g.cs_width, g.hmtx_adv);
+        assert.equal(
+          g.has_width_operand,
+          false,
+          `Case 1 ${gname} (ref_advance == defaultWidthX) must omit redundant width operand; program_head=${JSON.stringify(g.program_head)}`
+        );
+      }
+
+      // Case 2 assertions: ref_advance == 1000 != defaultWidthX == 600, nominalWidthX == 500
+      assert.equal(report.case2.defaultWidthX, 600);
+      assert.equal(report.case2.nominalWidthX, 500);
+      assert.equal(report.case2.cmap_8FD9, 'uni8FD9');
+      assert.equal(report.case2.cmap_4EEC, 'uni4EEC');
+      for (const gname of ['uni8FD9', 'uni4EEC'] as const) {
+        const g = report.case2.glyphs[gname];
+        assert.equal(
+          g.cs_width,
+          1000,
+          `Case 2 ${gname} cs.width must equal ref_advance (1000), NOT 1000+500=1500; got ${JSON.stringify(g)}`
+        );
+        assert.equal(g.hmtx_adv, 1000);
+        assert.equal(g.cs_width, g.hmtx_adv);
+        assert.equal(
+          g.has_width_operand,
+          true,
+          `Case 2 ${gname} (ref_advance != defaultWidthX) must encode width delta operand; program_head=${JSON.stringify(g.program_head)}`
+        );
+        assert.equal(
+          g.program_head[0],
+          500,
+          `Case 2 ${gname} Type 2 width operand must be ref_advance - nominalWidthX (500), got ${JSON.stringify(g.program_head)}`
+        );
+      }
+
+      // Negative test assertions: corrupted OTF has cs.width == 398 != hmtx == 256 and triggers verify_patched_ttfont ValueError
+      assert.equal(report.corrupt.cs_width, 398, 'Corrupted glyph cs.width must be 256 + 142 = 398');
+      assert.equal(report.corrupt.hmtx_adv, 256, 'Corrupted glyph hmtx advance must remain 256');
+      assert.ok(
+        typeof report.corrupt.verify_error === 'string' && report.corrupt.verify_error.includes('CFF CharString width'),
+        `verify_patched_ttfont must raise ValueError mentioning "CFF CharString width", got: ${String(report.corrupt.verify_error)}`
+      );
+      assert.ok(
+        report.corrupt.verify_error!.includes('398') && report.corrupt.verify_error!.includes('256'),
+        `verify_patched_ttfont diagnostic should report mismatched widths (398 vs 256), got: ${report.corrupt.verify_error}`
+      );
+    });
+  });
+
+  it('66.2 buildDeterministicProbeTarget distinguishes internal vs trailing line breaks with control parity and zero QA errors', () => {
+    const cp = '(?:\\\\n|\\[(?:[^\\[\\]\\r\\n]|\\[[^\\[\\]\\r\\n]*\\])+\\])';
+    const qaProf = makeProfile({ sourceLang: 'ja', targetLang: 'zh-CN' });
+    const stripControlsForCheck = (text: string) => text.replace(buildControlPattern(cp), '').trim();
+    const assertZeroQaErrors = (label: string, src: string, tgt: string) => {
+      const qa = qaReport(src, tgt, qaProf, {}, { controlPattern: cp });
+      const errors = qa.findings.filter((f) => f.severity === 'error');
+      assert.equal(
+        errors.length,
+        0,
+        `[${label}] Expected 0 QA errors for probe=${JSON.stringify(tgt)}, got: ${JSON.stringify(qa.findings)}`
+      );
+      assert.equal(qa.blocked, false, `[${label}] qaReport must not be blocked`);
+      assert.equal(qa.asDict().ok, true, `[${label}] qaReport.asDict().ok must be true`);
+    };
+
+    // 1) Single-line source with inline tags preserves exact single-line behavior and control parity
+    const singleSource = 'おはよう[l][p]';
+    const singleProbe = buildDeterministicProbeTarget(singleSource, 0, cp);
+    assert.deepEqual(extractControls(singleProbe, cp), extractControls(singleSource, cp));
+    assert.deepEqual(extractControls(singleProbe, cp), ['[l]', '[p]']);
+    assert.equal(singleProbe.includes('\\n'), false, `Single-line probe must not introduce \\n: ${singleProbe}`);
+    assert.equal(singleProbe.includes('续行校验'), false, `Single-line probe must not emit continuation text: ${singleProbe}`);
+    assert.ok(singleProbe.endsWith('[l][p]'), `Single-line probe must preserve trailing tags: ${singleProbe}`);
+    assert.ok(/[\u4e00-\u9fff]/.test(stripControlsForCheck(singleProbe)));
+    assert.notEqual(singleProbe.length, singleSource.length);
+    assertZeroQaErrors('single-line', singleSource, singleProbe);
+
+    // 2) 2-line source with internal \\n + mid-line inline tags -> 2 segments, every segment has visible Chinese text
+    const twoLineSource =
+      '「え？朝のお兄さん？\\nどうし......[playse storage="kaban.mp3"][chara_mod name="nana" face="odoro"]な、なに...あれ......」[pr]';
+    const twoLineProbe = buildDeterministicProbeTarget(twoLineSource, 0, cp);
+    assert.deepEqual(extractControls(twoLineProbe, cp), extractControls(twoLineSource, cp));
+    assert.deepEqual(extractControls(twoLineProbe, cp), [
+      '\\n',
+      '[playse storage="kaban.mp3"]',
+      '[chara_mod name="nana" face="odoro"]',
+      '[pr]',
+    ]);
+    const twoLineSegs = twoLineProbe.split('\\n');
+    assert.equal(twoLineSegs.length, 2, `Expected 2 \\n-separated segments, got: ${JSON.stringify(twoLineSegs)}`);
+    for (const [idx, seg] of twoLineSegs.entries()) {
+      const visible = stripControlsForCheck(seg);
+      assert.ok(
+        visible.length > 0 && /[\u4e00-\u9fff]/.test(visible),
+        `2-line probe segment[${idx}] must contain visible non-tag Chinese text (no empty/tag-only line), got seg=${JSON.stringify(seg)}, visible=${JSON.stringify(visible)}`
+      );
+    }
+    assertZeroQaErrors('2-line-internal', twoLineSource, twoLineProbe);
+
+    // 3) 3-line source with two internal \\n -> exact control parity (['\\n', '\\n', '[pr]']) and 3 non-empty Chinese segments
+    const threeLineSource = '現の国の兵士は\\nどす黒い瘴気を身にまとい\\n夢の国を蹂躙して回る。[pr]';
+    const threeLineProbe = buildDeterministicProbeTarget(threeLineSource, 1, cp);
+    assert.deepEqual(extractControls(threeLineProbe, cp), ['\\n', '\\n', '[pr]']);
+    assert.deepEqual(extractControls(threeLineProbe, cp), extractControls(threeLineSource, cp));
+    const threeLineSegs = threeLineProbe.split('\\n');
+    assert.equal(threeLineSegs.length, 3, `Expected 3 \\n-separated segments, got: ${JSON.stringify(threeLineSegs)}`);
+    for (const [idx, seg] of threeLineSegs.entries()) {
+      const visible = stripControlsForCheck(seg);
+      assert.ok(
+        visible.length > 0 && /[\u4e00-\u9fff]/.test(visible),
+        `3-line probe segment[${idx}] must contain visible non-tag Chinese text, got seg=${JSON.stringify(seg)}, visible=${JSON.stringify(visible)}`
+      );
+    }
+    assertZeroQaErrors('3-line-internal', threeLineSource, threeLineProbe);
+
+    // 4) Trailing newline source -> exact control parity, NO spurious text appended after trailing \\n (ends with \\n」)
+    const trailingSource = '「テストです\\n」';
+    const trailingProbe = buildDeterministicProbeTarget(trailingSource, 2, cp);
+    assert.deepEqual(extractControls(trailingProbe, cp), extractControls(trailingSource, cp));
+    assert.deepEqual(extractControls(trailingProbe, cp), ['\\n']);
+    assert.ok(
+      trailingProbe.endsWith('\\n」'),
+      `Trailing-newline probe must end with \\n」 without spurious continuation text, got: ${JSON.stringify(trailingProbe)}`
+    );
+    assert.equal(
+      trailingProbe.includes('续行校验'),
+      false,
+      `Trailing-newline probe must NOT inject continuation text after trailing \\n: ${JSON.stringify(trailingProbe)}`
+    );
+    const trailingSegs = trailingProbe.split('\\n');
+    assert.equal(trailingSegs.length, 2);
+    assert.ok(/[\u4e00-\u9fff]/.test(stripControlsForCheck(trailingSegs[0])));
+    assert.equal(trailingSegs[1], '」');
+    assertZeroQaErrors('trailing-newline', trailingSource, trailingProbe);
+  });
+});
+
+describe('67. Multi-Branch OR Adapter Match Rules, Per-Branch Priority & Shallow-First BFS Scanning', () => {
+  function writeHashedMultiMatchPlugin(
+    parentDir: string,
+    opts: {
+      name: string;
+      engine: string;
+      match: Record<string, unknown> | Array<Record<string, unknown>>;
+    }
+  ): string {
+    const adapterDir = path.join(parentDir, opts.name);
+    fs.mkdirSync(adapterDir, { recursive: true });
+    const skillMd = `---\nname: ${opts.name}\ndescription: Synthetic multi-match plugin ${opts.name}.\n---\n\n# ${opts.name}\n`;
+    const extractPy =
+      'import pathlib, sys\npathlib.Path(sys.argv[2]).write_text("", "utf-8")\n';
+    const buildPatchPy =
+      'import json, pathlib, sys\n(pathlib.Path(sys.argv[3]) / "patch_manifest.json").write_text(json.dumps({"schema":1,"format":"papercup-delta-patch","engine":"stub","artifacts":[]}), "utf-8")\n';
+    fs.writeFileSync(path.join(adapterDir, 'SKILL.md'), skillMd, 'utf8');
+    fs.writeFileSync(path.join(adapterDir, 'extract.py'), extractPy, 'utf8');
+    fs.writeFileSync(path.join(adapterDir, 'build_patch.py'), buildPatchPy, 'utf8');
+
+    const manifest: Record<string, unknown> = {
+      schema: ADAPTER_SCHEMA_VERSION,
+      name: opts.name,
+      engine: opts.engine,
+      description: `Synthetic multi-match plugin ${opts.name}`,
+      match: opts.match,
+      extract: { command: ['{python}', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+      build_patch: { command: ['{python}', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+      sha256_files: {
+        'SKILL.md': hashRawFileBytes(path.join(adapterDir, 'SKILL.md')),
+        'extract.py': hashRawFileBytes(path.join(adapterDir, 'extract.py')),
+        'build_patch.py': hashRawFileBytes(path.join(adapterDir, 'build_patch.py')),
+      },
+    };
+    fs.writeFileSync(path.join(adapterDir, 'adapter.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8');
+    return adapterDir;
+  }
+
+  it('67.1 Multi-branch match array (OR matching), matched-branch priority resolution, manifest validation & tyranoscript-asar dual-mode auto-detection', async () => {
+    await withTempWorkspace(({ root, homeDir }) => {
+      const repoAdaptersDir = path.join(root, 'repo-adapters');
+      const dualOnlyRepoDir = path.join(root, 'repo-adapters-dual-only');
+      fs.mkdirSync(repoAdaptersDir, { recursive: true });
+      fs.mkdirSync(dualOnlyRepoDir, { recursive: true });
+
+      const dualMatch = [
+        { filenames: ['pack.dat'], magic_hex: '50414B31', priority: 20 },
+        { filenames: ['engine.js'], companion_files: ['config.tjs'], priority: 5 },
+      ];
+      const rivalMatch = {
+        filenames: ['engine.js'],
+        companion_files: ['config.tjs'],
+        priority: 12,
+      };
+
+      writeHashedMultiMatchPlugin(repoAdaptersDir, {
+        name: 'dual-engine',
+        engine: 'dualeng',
+        match: dualMatch,
+      });
+      writeHashedMultiMatchPlugin(repoAdaptersDir, {
+        name: 'loose-rival',
+        engine: 'looserival',
+        match: rivalMatch,
+      });
+      writeHashedMultiMatchPlugin(dualOnlyRepoDir, {
+        name: 'dual-engine',
+        engine: 'dualeng',
+        match: dualMatch,
+      });
+
+      // Workspace A: only pack.dat with header "PAK1" -> matches dual-engine branch 0 (priority 20 -> v2 provider priority 120)
+      const wsA = path.join(root, 'ws-a');
+      fs.mkdirSync(wsA, { recursive: true });
+      fs.writeFileSync(path.join(wsA, 'pack.dat'), Buffer.from('PAK1payload', 'ascii'));
+
+      const resolvedA = resolveWorkspaceGameAdapter(wsA, { homeDir, repoAdaptersDir });
+      assert.ok(resolvedA, 'Workspace A (pack.dat PAK1) must resolve dual-engine');
+      assert.equal(resolvedA!.name, 'dual-engine');
+      assert.equal(resolvedA!.tier, 'repo');
+      assert.equal(resolvedA!.verified, true);
+      assert.equal(
+        resolveAdapterMatchPriority(resolvedA!.manifest?.match, wsA),
+        20,
+        'Matched branch 0 priority must be 20'
+      );
+
+      const detectA = detectWorkspaceAdapters(wsA, { homeDir, repoAdaptersDir });
+      assert.deepEqual(detectA.errors, [], `Unexpected detectWorkspaceAdapters errors on wsA: ${JSON.stringify(detectA.errors)}`);
+      const v2MatchA = detectA.matches.find((m) => m.provider.id === 'v2-manifest');
+      assert.ok(v2MatchA, `Expected v2-manifest match on wsA, got: ${JSON.stringify(detectA.matches)}`);
+      assert.equal(v2MatchA!.match.name, 'dual-engine');
+      assert.equal(v2MatchA!.match.priority, 120, 'v2-manifest priority must be 100 + matched branch priority (20) = 120');
+
+      // Workspace B: only loose resources/app/engine.js + resources/app/data/system/Config.tjs (case-insensitive)
+      // loose-rival (priority 12) MUST beat dual-engine's loose branch (priority 5), NOT dual-engine's unmatched branch (priority 20)!
+      const wsB = path.join(root, 'ws-b');
+      fs.mkdirSync(path.join(wsB, 'resources', 'app', 'data', 'system'), { recursive: true });
+      fs.writeFileSync(path.join(wsB, 'resources', 'app', 'engine.js'), 'window.ENGINE = {};\n', 'utf8');
+      fs.writeFileSync(path.join(wsB, 'resources', 'app', 'data', 'system', 'Config.tjs'), ';title = Test\n', 'utf8');
+
+      assert.equal(
+        resolveAdapterMatchPriority(dualMatch, wsB),
+        5,
+        'resolveAdapterMatchPriority must return matched branch priority (5) on wsB, NOT unmatched branch priority (20)'
+      );
+      const resolvedB = resolveWorkspaceGameAdapter(wsB, { homeDir, repoAdaptersDir });
+      assert.ok(resolvedB, 'Workspace B (loose engine.js + Config.tjs) must resolve competing adapter');
+      assert.equal(
+        resolvedB!.name,
+        'loose-rival',
+        'loose-rival (matched priority 12) must beat dual-engine loose branch (matched priority 5)'
+      );
+      assert.equal(resolvedB!.tier, 'repo');
+      assert.equal(resolvedB!.verified, true);
+
+      const detectB = detectWorkspaceAdapters(wsB, { homeDir, repoAdaptersDir });
+      assert.deepEqual(detectB.errors, [], `Unexpected detectWorkspaceAdapters errors on wsB: ${JSON.stringify(detectB.errors)}`);
+      const v2MatchB = detectB.matches.find((m) => m.provider.id === 'v2-manifest');
+      assert.ok(v2MatchB);
+      assert.equal(v2MatchB!.match.name, 'loose-rival');
+      assert.equal(v2MatchB!.match.priority, 112, 'v2-manifest priority must be 100 + 12 = 112');
+
+      // Workspace B2: only dual-engine present, loose engine.js + Config.tjs -> matches dual-engine with matched priority 5 (provider 105)
+      const resolvedB2 = resolveWorkspaceGameAdapter(wsB, { homeDir, repoAdaptersDir: dualOnlyRepoDir });
+      assert.ok(resolvedB2, 'Workspace B2 with only dual-engine present must match via loose branch');
+      assert.equal(resolvedB2!.name, 'dual-engine');
+      assert.equal(resolvedB2!.verified, true);
+      assert.equal(resolveAdapterMatchPriority(resolvedB2!.manifest?.match, wsB), 5);
+
+      const detectB2 = detectWorkspaceAdapters(wsB, { homeDir, repoAdaptersDir: dualOnlyRepoDir });
+      assert.deepEqual(detectB2.errors, []);
+      const v2MatchB2 = detectB2.matches.find((m) => m.provider.id === 'v2-manifest');
+      assert.ok(v2MatchB2);
+      assert.equal(v2MatchB2!.match.name, 'dual-engine');
+      assert.equal(v2MatchB2!.match.priority, 105, 'v2-manifest priority for loose branch must be 100 + 5 = 105 (not 120)');
+
+      // Negative workspaces: Config.tjs alone -> null; engine.js alone -> null; wrong magic pack.dat -> null
+      const wsNegConfigOnly = path.join(root, 'ws-neg-config-only');
+      fs.mkdirSync(path.join(wsNegConfigOnly, 'resources', 'app', 'data', 'system'), { recursive: true });
+      fs.writeFileSync(path.join(wsNegConfigOnly, 'resources', 'app', 'data', 'system', 'Config.tjs'), ';title = OnlyConfig\n', 'utf8');
+      assert.equal(
+        resolveWorkspaceGameAdapter(wsNegConfigOnly, { homeDir, repoAdaptersDir }),
+        null,
+        'Config.tjs alone without engine.js must NOT match'
+      );
+      assert.equal(
+        detectWorkspaceAdapters(wsNegConfigOnly, { homeDir, repoAdaptersDir }).matches.some((m) => m.provider.id === 'v2-manifest'),
+        false
+      );
+
+      const wsNegEngineOnly = path.join(root, 'ws-neg-engine-only');
+      fs.mkdirSync(path.join(wsNegEngineOnly, 'resources', 'app'), { recursive: true });
+      fs.writeFileSync(path.join(wsNegEngineOnly, 'resources', 'app', 'engine.js'), 'window.ENGINE = {};\n', 'utf8');
+      assert.equal(
+        resolveWorkspaceGameAdapter(wsNegEngineOnly, { homeDir, repoAdaptersDir }),
+        null,
+        'engine.js alone without companion Config.tjs must NOT match'
+      );
+      assert.equal(
+        detectWorkspaceAdapters(wsNegEngineOnly, { homeDir, repoAdaptersDir }).matches.some((m) => m.provider.id === 'v2-manifest'),
+        false
+      );
+
+      const wsNegBadMagic = path.join(root, 'ws-neg-bad-magic');
+      fs.mkdirSync(wsNegBadMagic, { recursive: true });
+      fs.writeFileSync(path.join(wsNegBadMagic, 'pack.dat'), Buffer.from('PAK9payload', 'ascii'));
+      assert.equal(
+        resolveWorkspaceGameAdapter(wsNegBadMagic, { homeDir, repoAdaptersDir }),
+        null,
+        'pack.dat with non-matching magic must NOT match'
+      );
+
+      // Manifest validation (validateAdapterManifestDetailed) for match array
+      const baseManifest = {
+        schema: ADAPTER_SCHEMA_VERSION,
+        name: 'multi-branch-check',
+        engine: 'multibranch',
+        extract: { command: ['{python}', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+        build_patch: { command: ['{python}', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+      };
+      const writeTmpManifest = (label: string, obj: Record<string, unknown>): string => {
+        const p = path.join(root, `${label}.adapter.json`);
+        fs.writeFileSync(p, JSON.stringify(obj, null, 2) + '\n', 'utf8');
+        return p;
+      };
+
+      const validArrRes = validateAdapterManifestDetailed(
+        writeTmpManifest('valid-match-arr', { ...baseManifest, match: dualMatch }),
+        'multi-branch-check'
+      );
+      assert.deepEqual(validArrRes.errors, [], `Valid match array must have 0 errors, got: ${JSON.stringify(validArrRes.errors)}`);
+      assert.ok(validArrRes.manifest);
+      assert.equal(Array.isArray(validArrRes.manifest!.match), true);
+
+      const emptyArrRes = validateAdapterManifestDetailed(
+        writeTmpManifest('empty-match-arr', { ...baseManifest, match: [] }),
+        'multi-branch-check'
+      );
+      assert.equal(emptyArrRes.manifest, null, 'Empty match: [] must fail validation');
+      assert.ok(
+        emptyArrRes.errors.some((e) => e.includes('match')),
+        `Expected error mentioning "match" for empty match array, got: ${JSON.stringify(emptyArrRes.errors)}`
+      );
+
+      const invalidBranchRes = validateAdapterManifestDetailed(
+        writeTmpManifest('bad-branch-prio', {
+          ...baseManifest,
+          match: [{ filenames: ['ok.bin'] }, { filenames: ['bad.bin'], priority: 999 }],
+        }),
+        'multi-branch-check'
+      );
+      assert.equal(invalidBranchRes.manifest, null, 'Out-of-range match[1].priority must fail validation');
+      assert.ok(
+        invalidBranchRes.errors.some((e) => e.includes('match[1].priority')),
+        `Expected error mentioning "match[1].priority", got: ${JSON.stringify(invalidBranchRes.errors)}`
+      );
+
+      // Real repo tyranoscript-asar auto-detection (default repo adapters, isolated homeDir)
+      const wsTyranoLoose = path.join(root, 'ws-tyrano-loose');
+      fs.mkdirSync(path.join(wsTyranoLoose, 'resources', 'app', 'tyrano'), { recursive: true });
+      fs.mkdirSync(path.join(wsTyranoLoose, 'resources', 'app', 'data', 'system'), { recursive: true });
+      fs.writeFileSync(path.join(wsTyranoLoose, 'resources', 'app', 'tyrano', 'tyrano.js'), 'window.TYRANO = {};\n', 'utf8');
+      fs.writeFileSync(path.join(wsTyranoLoose, 'resources', 'app', 'data', 'system', 'Config.tjs'), ';title = LooseTyrano\n', 'utf8');
+
+      const resolvedTyranoLoose = resolveWorkspaceGameAdapter(wsTyranoLoose, { homeDir });
+      assert.ok(resolvedTyranoLoose, 'Synthetic loose TyranoScript workspace (no app.asar) must auto-match repo tyranoscript-asar');
+      assert.equal(resolvedTyranoLoose!.name, 'tyranoscript-asar');
+      assert.equal(resolvedTyranoLoose!.engine, 'tyrano');
+      assert.equal(resolvedTyranoLoose!.tier, 'repo');
+      assert.equal(resolvedTyranoLoose!.verified, true);
+
+      const detectTyranoLoose = detectWorkspaceAdapters(wsTyranoLoose, { homeDir });
+      assert.deepEqual(
+        detectTyranoLoose.errors,
+        [],
+        `Unexpected detectWorkspaceAdapters errors for loose TyranoScript: ${JSON.stringify(detectTyranoLoose.errors)}`
+      );
+      const tyranoV2 = detectTyranoLoose.matches.find((m) => m.provider.id === 'v2-manifest');
+      assert.ok(tyranoV2, `Expected v2-manifest tyranoscript-asar match, got: ${JSON.stringify(detectTyranoLoose.matches)}`);
+      assert.equal(tyranoV2!.match.name, 'tyranoscript-asar');
+      assert.equal(tyranoV2!.match.engine, 'tyrano');
+      assert.equal(tyranoV2!.match.priority, 110);
+
+      // Negative control: Kirikiri-like workspace with Config.tjs + first.ks (NO tyrano.js, NO app.asar) must NOT match tyranoscript-asar
+      const wsKrkrLike = path.join(root, 'ws-krkr-like');
+      fs.mkdirSync(path.join(wsKrkrLike, 'data', 'system'), { recursive: true });
+      fs.mkdirSync(path.join(wsKrkrLike, 'data', 'scenario'), { recursive: true });
+      fs.writeFileSync(path.join(wsKrkrLike, 'data', 'system', 'Config.tjs'), ';title = KrkrLike\n', 'utf8');
+      fs.writeFileSync(path.join(wsKrkrLike, 'data', 'scenario', 'first.ks'), '*start\nテスト[p]\n', 'utf8');
+
+      const resolvedKrkr = resolveWorkspaceGameAdapter(wsKrkrLike, { homeDir });
+      assert.equal(
+        resolvedKrkr,
+        null,
+        `Kirikiri-like workspace without tyrano.js must NOT match tyranoscript-asar, got: ${resolvedKrkr?.name}`
+      );
+      const detectKrkr = detectWorkspaceAdapters(wsKrkrLike, { homeDir });
+      assert.equal(
+        detectKrkr.matches.some((m) => m.match.name === 'tyranoscript-asar'),
+        false,
+        `detectWorkspaceAdapters must NOT match tyranoscript-asar on Kirikiri-like workspace: ${JSON.stringify(detectKrkr.matches)}`
+      );
+    });
+  });
+
+  it('67.2 Shallow-first BFS & deep per-directory file cap prevents media-folder starvation', async () => {
+    await withTempWorkspace(({ ws, homeDir }) => {
+      // resources/app/data/bgimage (depth 4, alphabetically BEFORE resources/app/data/system and resources/app/tyrano)
+      // populated with 2,200 dummy .png files (exceeding old DFS MAX_SCAN=2048).
+      const bgimageDir = path.join(ws, 'resources', 'app', 'data', 'bgimage');
+      const systemDir = path.join(ws, 'resources', 'app', 'data', 'system');
+      const tyranoDir = path.join(ws, 'resources', 'app', 'tyrano');
+      fs.mkdirSync(bgimageDir, { recursive: true });
+      fs.mkdirSync(systemDir, { recursive: true });
+      fs.mkdirSync(tyranoDir, { recursive: true });
+
+      const dummyPngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      for (let i = 0; i < 2200; i += 1) {
+        const fname = `bg_${String(i).padStart(4, '0')}.png`;
+        fs.writeFileSync(path.join(bgimageDir, fname), dummyPngHeader);
+      }
+
+      fs.writeFileSync(path.join(tyranoDir, 'tyrano.js'), 'window.TYRANO = { bfs: true };\n', 'utf8');
+      fs.writeFileSync(path.join(systemDir, 'Config.tjs'), ';title = MediaHeavyTyrano\n', 'utf8');
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { homeDir });
+      assert.ok(
+        resolved,
+        'Shallow-first BFS + deep per-dir file cap must still match repo tyranoscript-asar despite 2,200 dummy PNGs in bgimage/'
+      );
+      assert.equal(resolved!.name, 'tyranoscript-asar');
+      assert.equal(resolved!.engine, 'tyrano');
+      assert.equal(resolved!.tier, 'repo');
+      assert.equal(resolved!.verified, true);
+
+      const detected = detectWorkspaceAdapters(ws, { homeDir });
+      assert.deepEqual(
+        detected.errors,
+        [],
+        `Unexpected detectWorkspaceAdapters errors under heavy media folder: ${JSON.stringify(detected.errors)}`
+      );
+      const v2Match = detected.matches.find((m) => m.provider.id === 'v2-manifest');
+      assert.ok(v2Match, `Expected v2-manifest tyranoscript-asar match under heavy media folder, got: ${JSON.stringify(detected.matches)}`);
+      assert.equal(v2Match!.match.name, 'tyranoscript-asar');
+      assert.equal(v2Match!.match.priority, 110);
     });
   });
 });

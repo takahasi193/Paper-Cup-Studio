@@ -19,6 +19,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
 import sys
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -225,7 +227,13 @@ def collect_patched_fonts(
             continue
 
         mode = str(ent.get("mode", "")).strip().lower() or None
-        family_name = str(ent.get("family_name") or ent.get("private_family") or "").strip() or None
+        family_name = str(
+            ent.get("css_family")
+            or ent.get("family_name")
+            or ent.get("private_family")
+            or ent.get("base_family")
+            or ""
+        ).strip() or None
         local_rel = _strip_prefix(_strip_prefix(install_norm, game_root_rel), app_prefix_rel)
         # Strip leading `resources/app/` if manifest recorded unpacked-style path
         for extra_pref in ("resources/app", "app"):
@@ -251,54 +259,167 @@ def collect_patched_fonts(
     return updates, sorted(consumed)
 
 
-def _inject_subset_font_css(
-    source: object,
-    subset_fonts: List[Tuple[str, str]],
-) -> Optional[Tuple[str, bytes]]:
-    """Append `@font-face` rules for newly added subset fonts into Tyrano's font.css."""
-    if not subset_fonts:
-        return None
+CSS_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+CSS_FONT_FACE_BLOCK_RE = re.compile(r"@font-face\s*\{([^}]*)\}", re.IGNORECASE | re.DOTALL)
+CSS_DECL_FAMILY_RE = re.compile(r"\bfont-family\s*:\s*([^;]+)", re.IGNORECASE)
+CSS_DECL_WEIGHT_RE = re.compile(r"\bfont-weight\s*:\s*([^;]+)", re.IGNORECASE)
+CSS_DECL_STYLE_RE = re.compile(r"\bfont-style\s*:\s*([^;]+)", re.IGNORECASE)
+CSS_DECL_STRETCH_RE = re.compile(r"\bfont-stretch\s*:\s*([^;]+)", re.IGNORECASE)
+CSS_URL_RE = re.compile(r"""url\(\s*(?:"([^"]+)"|'([^']+)'|([^)\s]+))\s*\)""", re.IGNORECASE)
+
+
+def _read_tyrano_font_css(source: object) -> Tuple[Optional[str], str]:
     css_candidates = ("tyrano/css/font.css", "tyrano/font.css")
-    chosen_rel: Optional[str] = None
-    existing_text = ""
     asar_archive = getattr(source, "asar_archive", None)
     loose_root = getattr(source, "loose_root", None)
-
     for cand in css_candidates:
         if asar_archive is not None:
             ent = asar_archive.get_entry(cand)
             if ent is not None:
-                chosen_rel = ent.path
-                existing_text = asar_archive.read_entry(ent).decode("utf-8-sig", errors="replace")
-                break
+                return ent.path, asar_archive.read_entry(ent).decode("utf-8-sig", errors="replace")
         elif loose_root is not None:
             fp = loose_root / Path(*cand.split("/"))
             if fp.is_file() and not fp.is_symlink():
-                chosen_rel = cand
-                existing_text = fp.read_text(encoding="utf-8-sig", errors="replace")
-                break
+                return cand, fp.read_text(encoding="utf-8-sig", errors="replace")
+    return None, ""
 
+
+def _parse_active_font_faces(css_text: str, css_rel: str) -> List[Dict[str, object]]:
+    """Parse active (non-commented) `@font-face` blocks from Tyrano's font.css."""
+    uncommented = CSS_COMMENT_RE.sub("", css_text)
+    css_dir = posixpath.dirname(normalize_rel_path(css_rel))
+    faces: List[Dict[str, object]] = []
+    for match in CSS_FONT_FACE_BLOCK_RE.finditer(uncommented):
+        block = match.group(1)
+        fam_m = CSS_DECL_FAMILY_RE.search(block)
+        if not fam_m:
+            continue
+        raw_fam = fam_m.group(1).strip()
+        if "," in raw_fam:
+            raw_fam = raw_fam.split(",", 1)[0].strip()
+        family = raw_fam.strip("'\"").strip()
+        if not family:
+            continue
+        weight = (CSS_DECL_WEIGHT_RE.search(block).group(1).strip() if CSS_DECL_WEIGHT_RE.search(block) else "")
+        style = (CSS_DECL_STYLE_RE.search(block).group(1).strip() if CSS_DECL_STYLE_RE.search(block) else "")
+        stretch = (CSS_DECL_STRETCH_RE.search(block).group(1).strip() if CSS_DECL_STRETCH_RE.search(block) else "")
+
+        src_rels: List[str] = []
+        for url_m in CSS_URL_RE.finditer(block):
+            raw_url = (url_m.group(1) or url_m.group(2) or url_m.group(3) or "").strip()
+            if not raw_url or raw_url.lower().startswith(("data:", "http://", "https://")):
+                continue
+            clean_url = raw_url.split("?", 1)[0].split("#", 1)[0].strip()
+            if not clean_url:
+                continue
+            joined = posixpath.normpath(posixpath.join(css_dir, clean_url)) if css_dir else posixpath.normpath(clean_url)
+            joined = joined.lstrip("./")
+            if joined and not joined.startswith(".."):
+                src_rels.append(joined)
+        faces.append(
+            {
+                "family": family,
+                "weight": weight,
+                "style": style,
+                "stretch": stretch,
+                "src_rels": src_rels,
+            }
+        )
+    return faces
+
+
+def _escape_css_single_quoted(value: str) -> str:
+    return re.sub(r"([\\'])", lambda m: chr(92) + m.group(1), value)
+
+
+def _inject_subset_font_css(
+    source: object,
+    subset_fonts: List[Tuple[str, str]],
+    replaced_font_rels: Optional[Set[str]] = None,
+) -> Optional[Tuple[str, bytes]]:
+    """Wire subset fonts into Tyrano's font.css with native CSS composite `@font-face` fallback.
+
+    For each active `@font-face` whose underlying font file is NOT already replaced in-place,
+    prepends a same-family `@font-face` pointing to the subset font BEFORE the original rule.
+    Per CSS Fonts reverse-order matching, Chromium renders all glyphs present in the original
+    bundled font first and seamlessly falls back to the subset font only for missing glyphs
+    (including hardcoded `[deffont face="..."]` / `[font face="..."]` tags).
+    Also appends the standalone `@font-face` for the subset family itself (`userFace` fallback).
+    """
+    if not subset_fonts:
+        return None
+    chosen_rel, existing_text = _read_tyrano_font_css(source)
     if chosen_rel is None:
         return None
 
     # Compute CSS-relative prefix from css file directory back to app root
     depth = max(0, len(chosen_rel.split("/")) - 1)
     rel_root = "../" * depth
+    replaced_lower = {normalize_rel_path(r).lower() for r in (replaced_font_rels or set()) if r}
+    active_faces = _parse_active_font_faces(existing_text, chosen_rel)
+    existing_fam_lowers = {str(face["family"]).lower() for face in active_faces}
+    subset_fam_lowers = {fam.lower() for _, fam in subset_fonts}
+
+    prepended: List[str] = []
+    seen_composite: Set[Tuple[str, str, str, str, str]] = set()
+    for app_rel, _sub_fam in subset_fonts:
+        ext = Path(app_rel).suffix.lower()
+        fmt = "woff2" if ext == ".woff2" else ("opentype" if ext == ".otf" else "truetype")
+        target_app_lower = normalize_rel_path(app_rel).lower()
+        for face in active_faces:
+            fam = str(face["family"])
+            fam_low = fam.lower()
+            if fam_low in subset_fam_lowers:
+                continue
+            src_rels = [str(r).lower() for r in (face.get("src_rels") or [])]
+            if any(r in replaced_lower for r in src_rels):
+                continue
+            if target_app_lower in src_rels:
+                continue
+            weight = str(face.get("weight") or "")
+            style = str(face.get("style") or "")
+            stretch = str(face.get("stretch") or "")
+            dedupe_key = (fam_low, weight.lower(), style.lower(), stretch.lower(), target_app_lower)
+            if dedupe_key in seen_composite:
+                continue
+            seen_composite.add(dedupe_key)
+            lines = [
+                "@font-face {",
+                f"  font-family: '{_escape_css_single_quoted(fam)}';",
+                f"  src: url('{rel_root}{app_rel}') format('{fmt}');",
+            ]
+            if weight:
+                lines.append(f"  font-weight: {weight};")
+            if style:
+                lines.append(f"  font-style: {style};")
+            if stretch:
+                lines.append(f"  font-stretch: {stretch};")
+            lines.append("}\n")
+            prepended.append("\n".join(lines))
+
     appended: List[str] = []
     for app_rel, fam in subset_fonts:
-        if f"font-family: '{fam}'" in existing_text or f'font-family: "{fam}"' in existing_text:
+        if fam.lower() in existing_fam_lowers:
             continue
+        existing_fam_lowers.add(fam.lower())
         ext = Path(app_rel).suffix.lower()
         fmt = "woff2" if ext == ".woff2" else ("opentype" if ext == ".otf" else "truetype")
         appended.append(
             f"\n@font-face {{\n"
-            f"  font-family: '{fam}';\n"
+            f"  font-family: '{_escape_css_single_quoted(fam)}';\n"
             f"  src: url('{rel_root}{app_rel}') format('{fmt}');\n"
             f"}}\n"
         )
-    if not appended:
+
+    if not prepended and not appended:
         return None
-    updated_css = existing_text.rstrip() + "\n" + "".join(appended)
+    parts: List[str] = []
+    if prepended:
+        parts.append("\n".join(p.rstrip() for p in prepended) + "\n\n")
+    parts.append(existing_text.rstrip() + "\n")
+    if appended:
+        parts.append("".join(appended))
+    updated_css = "".join(parts)
     return chosen_rel, updated_css.encode("utf-8")
 
 
@@ -343,6 +464,15 @@ def build_tyrano_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: Pa
     game_root_rel_raw = os.environ.get("PAPERCUP_GAME_ROOT_REL", "").strip()
     game_root_rel = normalize_rel_path(game_root_rel_raw) if game_root_rel_raw else ""
 
+    # Discover active custom `@font-face` families declared in Tyrano's font.css so Config.tjs
+    # `userFace` keeps leading custom webfonts ahead of the subset fallback family.
+    font_css_rel, font_css_text = _read_tyrano_font_css(source)
+    active_css_families: Set[str] = (
+        {str(face["family"]) for face in _parse_active_font_faces(font_css_text, font_css_rel)}
+        if font_css_rel is not None
+        else set()
+    )
+
     # Collect modified internal app-relative files
     changed_entries: Dict[str, Tuple[bytes, bool]] = {}  # lower_rel -> (bytes, is_unpacked_on_disk)
     canonical_names: Dict[str, str] = {}
@@ -360,7 +490,11 @@ def build_tyrano_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: Pa
             updated_text, changed = apply_ks_translations(asset.rel_path, text, file_edits, name_map=name_map)
         else:
             updated_text, changed = apply_config_tjs_translations(
-                asset.rel_path, text, file_edits, font_family=font_family
+                asset.rel_path,
+                text,
+                file_edits,
+                font_family=font_family,
+                protected_families=active_css_families,
             )
         if changed <= 0:
             continue
@@ -375,18 +509,19 @@ def build_tyrano_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: Pa
     jump_updates, consumed_jump = collect_scene_jump(game_root_rel, app_prefix)
 
     subset_css_specs: List[Tuple[str, str]] = []
+    replaced_font_rels: Set[str] = set()
     extra_blobs: List[Tuple[str, bytes]] = list(ui_updates)
     for f_rel, f_bytes, f_family, f_mode in font_updates:
         extra_blobs.append((f_rel, f_bytes))
-        if f_mode == "subset" and f_family:
-            exists_in_asar = (
-                source.mode == "asar"
-                and source.asar_archive is not None
-                and source.asar_archive.get_entry(f_rel) is not None
-            )
-            if not exists_in_asar:
-                subset_css_specs.append((f_rel, f_family))
-    css_patch = _inject_subset_font_css(source, subset_css_specs)
+        exists_in_game = (
+            (source.mode == "asar" and source.asar_archive is not None and source.asar_archive.get_entry(f_rel) is not None)
+            or (source.mode == "loose" and source.loose_root is not None and (source.loose_root / Path(*f_rel.split("/"))).is_file())
+        )
+        if f_mode == "subset" and f_family and not exists_in_game:
+            subset_css_specs.append((f_rel, f_family))
+        else:
+            replaced_font_rels.add(f_rel)
+    css_patch = _inject_subset_font_css(source, subset_css_specs, replaced_font_rels=replaced_font_rels)
     if css_patch is not None:
         extra_blobs.append(css_patch)
     extra_blobs.extend(jump_updates)

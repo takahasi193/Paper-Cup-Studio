@@ -53,11 +53,12 @@ A plugin package only needs two deterministic CLI verbs (`extract` and `build_pa
   - `control_pattern`: optional regex string protecting engine inline control tags/codes during translation and QA
   - `script_overlay_mode`: optional `"loose_files"` (default) | `"archive_overlay"` | `"replace_archive"`
   - `ui_asset_mode`: optional `"platform_loose"` (default) | `"adapter_packed"`
-  - `match.extensions`: e.g. `[".int"]`
-  - `match.filenames`: exact case-insensitive basenames, e.g. `["nscript.dat", "0.txt"]`
-  - `match.magic_hex` or `match.magic_hex_any`: single or multiple alternative hex headers at `magic_offset`
-  - `match.companion_files`: optional co-presence marker files (e.g. `["BGI.exe", "Ethornell.exe"]`) to prevent false positives on generic extensions like `.arc` or `.dat`
-  - `match.priority`: optional integer `-100..100` (default `0`) to break ties within the same tier
+  - `match`: single rule object or non-empty array of alternative rule objects (OR matching, e.g. packed archive branch OR loose-files branch; fields within each rule are AND-ed):
+    - `extensions`: e.g. `[".int"]`
+    - `filenames`: exact case-insensitive basenames, e.g. `["nscript.dat", "0.txt"]`
+    - `magic_hex` or `magic_hex_any`: single or multiple alternative hex headers at `magic_offset`
+    - `companion_files`: optional co-presence marker files (e.g. `["BGI.exe", "Ethornell.exe"]`) to prevent false positives on generic extensions like `.arc` or `.dat`
+    - `priority`: optional integer `-100..100` (default `0`) to break ties within the same tier (when `match` is an array, the highest priority among matched branches applies)
 - **Operational guidance in `SKILL.md`** (use `adapters/artemis-pfs/SKILL.md` as the reference template)
   - Document **selective/streaming unpacking** explicitly (how to inspect script/config/UI entries directly from archive indexes without extracting multi-GB voice/CG archives).
   - Document **encoding & font handling** (native UTF-8 vs Shift-JIS/GB18030 proxy or slot remap, plus font patching behavior).

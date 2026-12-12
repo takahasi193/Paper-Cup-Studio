@@ -300,7 +300,7 @@ export function createSmokeVisionBridge(options: {
                   '- "untranslated_ui_config" (severity: "error" | "warning")：针对设置画面（"config" 帧），仅在主要/结构性 UI 遗漏——超过 >15-20% 的主要选项标签、选项卡、开关或按钮仍显示未翻译日文，或文字存在视觉损坏、抠图边框碎屑或严重裁切时使用 severity "error"。当主要设置控件/选项/选项卡已绝大多数汉化（~85-90%+），仅零星次要装饰副标题、微小角落/状态微标签或动态预览/示例文本框（如文字速度/自动播放/字体预览示例句）未翻译时，使用 severity "warning"。忽略纯数字（0%/100%）、英文/按键标签（CONFIG/BGM/MUTE/ON/OFF/Space/Ctrl/Esc/F1-F12）以及叠画在复杂插画角色立绘卡上的文字。',
                 ]
               : []),
-            `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "error")：缺字导致显示空白方块/方框/问号/缺字中点（"·"），或因 GDI 字体回退度量失配造成字形横向重叠/挤压（在 pre_translate 与 post_translate 模式下均需仔细核查）。重要：忽略合法的 CJK 全角标点与直角引号（「」「」『』【】[]（））——绝不可把 』 等右引号误判为缺字方块。`,
+            `${isPreTranslateProbe || isBootMode ? 3 : 4}. "tofu_boxes" (severity: "error")：缺字导致显示空白方块/方框/问号/缺字中点（"·"），或因字体度量失配造成字形横向重叠/挤压，或部分汉字右侧出现异常超宽字距/明显多余空白断层（如 CFF/hmtx 字宽异常，在 pre_translate 与 post_translate 模式下均需仔细核查）。重要：忽略合法的 CJK 全角标点与直角引号（「」「」『』【】[]（））——绝不可把 』 等右引号误判为缺字方块。`,
             `${isPreTranslateProbe || isBootMode ? 4 : 5}. "text_overflow" (严重裁切/排版破损/抠图边框碎屑/不可读重叠标为 severity: "error"；轻微边缘偏紧标为 "warning")：文字裁切、边框破损、汉化 UI 按钮周围残留未擦净的原字形/描边碎片，或文字溢出文本框/按钮边界。`,
             `${isPreTranslateProbe || isBootMode ? 5 : 6}. "blank_or_black_screen" (severity: "error")：仅当全部或几乎全部捕获帧均为纯黑、纯白或完全空白/未渲染（游戏卡死黑屏或未能渲染出标题/对白画面）时触发。若画面周围已清晰渲染出可见 UI 边框、文本框、按钮或 Logo，绝不可把深色/黑色过场帧或亮白 CG 背景/淡入过渡的对白场景误报为 "blank_or_black_screen"。`,
             ctx.sampleTranslations.length

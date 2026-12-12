@@ -140,6 +140,8 @@ export interface GameAdapterMatchRule {
   priority?: number;
 }
 
+export type GameAdapterMatchSpec = GameAdapterMatchRule | GameAdapterMatchRule[];
+
 export interface GameAdapterManifest {
   schema: 2;
   name: string;
@@ -153,7 +155,7 @@ export interface GameAdapterManifest {
   ui_asset_mode?: UiAssetMode;
   extends?: string;
   description?: string;
-  match?: GameAdapterMatchRule;
+  match?: GameAdapterMatchSpec;
   extract: GameAdapterCommandSpec;
   build_patch: GameAdapterCommandSpec;
   control_pattern?: string;
@@ -515,34 +517,65 @@ export function validateAdapterManifestDetailed(
       errors.push(`${field} 必须是 ${allowed.join(' | ')} 之一（当前：${JSON.stringify(parsed[field])}）`);
     }
   }
+  const validateSingleMatchRule = (rawRule: unknown, label: string): void => {
+    if (!rawRule || typeof rawRule !== 'object' || Array.isArray(rawRule)) {
+      errors.push(`${label} 必须是对象`);
+      return;
+    }
+    const m = rawRule as Record<string, unknown>;
+    if (
+      m.extensions !== undefined &&
+      (!Array.isArray(m.extensions) ||
+        m.extensions.length === 0 ||
+        !m.extensions.every((e) => typeof e === 'string' && Boolean(e.trim()) && !/[/\\]/.test(e)))
+    ) {
+      errors.push(`${label}.extensions 必须是不含路径分隔符的非空扩展名数组`);
+    }
+    for (const listField of ['filenames', 'companion_files'] as const) {
+      const val = m[listField];
+      if (
+        val !== undefined &&
+        (!Array.isArray(val) || val.length === 0 || !val.every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f)))
+      ) {
+        errors.push(`${label}.${listField} 必须是不含路径分隔符的非空文件名数组`);
+      }
+    }
+    if (
+      m.magic_hex !== undefined &&
+      (typeof m.magic_hex !== 'string' || !ADAPTER_MAGIC_HEX_RE.test(m.magic_hex.trim()) || m.magic_hex.trim().length % 2 !== 0)
+    ) {
+      errors.push(`${label}.magic_hex 必须是偶数长度十六进制魔数字符串`);
+    }
+    if (
+      m.magic_hex_any !== undefined &&
+      (!Array.isArray(m.magic_hex_any) ||
+        m.magic_hex_any.length === 0 ||
+        !m.magic_hex_any.every((h) => typeof h === 'string' && ADAPTER_MAGIC_HEX_RE.test(h.trim()) && h.trim().length % 2 === 0))
+    ) {
+      errors.push(`${label}.magic_hex_any 必须是偶数长度十六进制魔数非空数组`);
+    }
+    if (
+      m.magic_offset !== undefined &&
+      (typeof m.magic_offset !== 'number' || !Number.isInteger(m.magic_offset) || m.magic_offset < 0)
+    ) {
+      errors.push(`${label}.magic_offset 必须是非负整数`);
+    }
+    if (
+      m.priority !== undefined &&
+      (typeof m.priority !== 'number' || !Number.isInteger(m.priority) || m.priority < -100 || m.priority > 100)
+    ) {
+      errors.push(`${label}.priority 必须是 -100..100 范围内的整数`);
+    }
+  };
   if (parsed.match !== undefined) {
-    const m = parsed.match as Record<string, unknown>;
-    if (!m || typeof m !== 'object' || Array.isArray(m)) {
-      errors.push('match 必须是对象');
+    if (Array.isArray(parsed.match)) {
+      if (parsed.match.length === 0) {
+        errors.push('match 为数组时必须至少包含一条匹配规则');
+      } else {
+        parsed.match.forEach((branch, idx) => validateSingleMatchRule(branch, `match[${idx}]`));
+      }
     } else {
-      for (const listField of ['filenames', 'companion_files'] as const) {
-        const val = m[listField];
-        if (
-          val !== undefined &&
-          (!Array.isArray(val) || val.length === 0 || !val.every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f)))
-        ) {
-          errors.push(`match.${listField} 必须是不含路径分隔符的非空文件名数组`);
-        }
-      }
-      if (
-        m.magic_hex_any !== undefined &&
-        (!Array.isArray(m.magic_hex_any) ||
-          m.magic_hex_any.length === 0 ||
-          !m.magic_hex_any.every((h) => typeof h === 'string' && ADAPTER_MAGIC_HEX_RE.test(h.trim()) && h.trim().length % 2 === 0))
-      ) {
-        errors.push('match.magic_hex_any 必须是偶数长度十六进制魔数非空数组');
-      }
-      if (
-        m.priority !== undefined &&
-        (typeof m.priority !== 'number' || !Number.isInteger(m.priority) || m.priority < -100 || m.priority > 100)
-      ) {
-        errors.push('match.priority 必须是 -100..100 范围内的整数');
-      }
+      validateSingleMatchRule(parsed.match, 'match');
     }
   }
 
@@ -842,6 +875,7 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
       ui_asset_mode: 'Optional: "platform_loose" (default) | "adapter_packed" — declares whether UI images are merged loose by platform or packed by adapter',
     },
     match_fields: {
+      note: 'match accepts either a single rule object or a non-empty array of alternative rule objects (OR matching, e.g. packed archive branch OR loose-files branch); fields within each rule are AND-ed.',
       extensions: 'Optional list of lowercase file extensions (e.g. [".int"])',
       filenames: 'Optional list of exact case-insensitive basenames (e.g. ["nscript.dat", "0.txt"])',
       magic_hex: 'Optional single even-length hex magic bytes at magic_offset',
@@ -3828,6 +3862,11 @@ function fileMatchesRule(
   return true;
 }
 
+function normalizeMatchRules(matchSpec: GameAdapterMatchSpec | undefined): GameAdapterMatchRule[] {
+  if (!matchSpec) return [];
+  return Array.isArray(matchSpec) ? matchSpec : [matchSpec];
+}
+
 function workspaceMatchesAdapterRule(workspace: string, rule: GameAdapterMatchRule): boolean {
   const precomputed = compileMatchRule(rule);
   if (precomputed.exts.length === 0 && precomputed.filenames.size === 0 && precomputed.magics.length === 0) return false;
@@ -3835,40 +3874,88 @@ function workspaceMatchesAdapterRule(workspace: string, rule: GameAdapterMatchRu
     Array.isArray(rule.companion_files) ? rule.companion_files.map((f) => f.trim().toLowerCase()).filter(Boolean) : []
   );
 
-  const MAX_SCAN = 2048;
+  // Shallow-first BFS with per-directory deep file cap so large media folders (e.g. thousands
+  // of images/audio under depth >= 2) never starve shallow engine markers before MAX_SCAN.
+  const MAX_SCAN = 8192;
+  const MAX_FILES_PER_DEEP_DIR = 512;
   let seen = 0;
   let fileMatched = false;
   let companionMatched = companions.size === 0;
 
-  const walk = (dir: string, depth: number): boolean => {
-    if (depth > 6 || seen >= MAX_SCAN) return false;
+  const queue: Array<{ dir: string; depth: number }> = [{ dir: workspace, depth: 0 }];
+  let qHead = 0;
+  while (qHead < queue.length && seen < MAX_SCAN) {
+    const { dir, depth } = queue[qHead++];
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
     } catch {
-      return false;
+      continue;
     }
+    const subdirs: Array<{ dir: string; depth: number }> = [];
+    let filesInDir = 0;
     for (const ent of entries) {
-      if (seen >= MAX_SCAN) return false;
       const full = path.join(dir, ent.name);
       if (isSymlinkPath(full)) continue;
       if (ent.isDirectory()) {
-        if (ent.name.startsWith('.') || MATCH_SKIP_DIRS.has(ent.name.toLowerCase())) continue;
-        if (walk(full, depth + 1)) return true;
-      } else if (ent.isFile()) {
-        seen += 1;
-        if (!companionMatched && companions.has(ent.name.toLowerCase())) {
-          companionMatched = true;
+        if (depth < 6 && !ent.name.startsWith('.') && !MATCH_SKIP_DIRS.has(ent.name.toLowerCase())) {
+          subdirs.push({ dir: full, depth: depth + 1 });
         }
-        if (!fileMatched && fileMatchesRule(full, rule, precomputed)) {
-          fileMatched = true;
-        }
-        if (fileMatched && companionMatched) return true;
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (seen >= MAX_SCAN) continue;
+      if (depth >= 2 && filesInDir >= MAX_FILES_PER_DEEP_DIR) continue;
+      filesInDir += 1;
+      seen += 1;
+      if (!companionMatched && companions.has(ent.name.toLowerCase())) {
+        companionMatched = true;
+      }
+      if (!fileMatched && fileMatchesRule(full, rule, precomputed)) {
+        fileMatched = true;
+      }
+      if (fileMatched && companionMatched) return true;
+    }
+    for (const sub of subdirs) {
+      queue.push(sub);
+    }
+  }
+  return false;
+}
+
+function resolveMatchedRulePriority(
+  workspace: string,
+  matchSpec: GameAdapterMatchSpec | undefined
+): number | null {
+  const rules = normalizeMatchRules(matchSpec);
+  let bestPriority: number | null = null;
+  for (const rule of rules) {
+    if (workspaceMatchesAdapterRule(workspace, rule)) {
+      const prio = typeof rule.priority === 'number' && Number.isFinite(rule.priority) ? rule.priority : 0;
+      if (bestPriority === null || prio > bestPriority) {
+        bestPriority = prio;
       }
     }
-    return false;
-  };
-  return walk(workspace, 0);
+  }
+  return bestPriority;
+}
+
+export function resolveAdapterMatchPriority(
+  matchSpec: GameAdapterMatchSpec | undefined,
+  workspace?: string
+): number {
+  const rules = normalizeMatchRules(matchSpec);
+  if (rules.length === 0) return 0;
+  if (workspace) {
+    const matched = resolveMatchedRulePriority(workspace, matchSpec);
+    if (matched !== null) return matched;
+  }
+  let best: number | null = null;
+  for (const rule of rules) {
+    const prio = typeof rule.priority === 'number' && Number.isFinite(rule.priority) ? rule.priority : 0;
+    if (best === null || prio > best) best = prio;
+  }
+  return best ?? 0;
 }
 
 function formatInvalidAdaptersMessage(
@@ -3921,29 +4008,37 @@ export function resolveWorkspaceGameAdapter(
     }
   } else {
     // Prefer extension adapters ahead of their base, preserving tier order (workspace > global > repo)
-    // and sorting by descending match.priority within each (tier, extends) bucket.
+    // and sorting matched candidates by descending matched-rule priority within each (extends, tier) bucket.
     const tierRank = (tier: ResolvedGameAdapter['tier']): number =>
       tier === 'workspace' ? 0 : tier === 'global' ? 1 : tier === 'repo' ? 2 : 3;
-    const orderedCandidates = [...v2Adapters].sort((a, b) => {
-      const aExt = a.manifest?.extends ? 0 : 1;
-      const bExt = b.manifest?.extends ? 0 : 1;
-      if (aExt !== bExt) return aExt - bExt;
-      const tDiff = tierRank(a.tier) - tierRank(b.tier);
-      if (tDiff !== 0) return tDiff;
-      const aPrio = typeof a.manifest?.match?.priority === 'number' ? a.manifest.match.priority : 0;
-      const bPrio = typeof b.manifest?.match?.priority === 'number' ? b.manifest.match.priority : 0;
-      if (aPrio !== bPrio) return bPrio - aPrio;
-      return a.name.localeCompare(b.name);
-    });
-    for (const candidate of orderedCandidates) {
-      if (candidate.manifest?.match && workspaceMatchesAdapterRule(ws, candidate.manifest.match)) {
-        if (!candidate.verified) {
-          throw new AdapterError(
-            `匹配到的适配器 ${candidate.name} (${candidate.tier}) SHA-256 完整性校验失败：${(candidate.verificationErrors || []).join('；')}`
-          );
+    const buckets = new Map<string, ResolvedGameAdapter[]>();
+    for (const candidate of v2Adapters) {
+      if (!candidate.manifest?.match) continue;
+      const extRank = candidate.manifest.extends ? 0 : 1;
+      const key = `${extRank}:${tierRank(candidate.tier)}`;
+      const list = buckets.get(key) ?? [];
+      list.push(candidate);
+      buckets.set(key, list);
+    }
+    for (const key of Array.from(buckets.keys()).sort()) {
+      const matchedInBucket: Array<{ adapter: ResolvedGameAdapter; priority: number }> = [];
+      for (const candidate of buckets.get(key) ?? []) {
+        const matchedPriority = resolveMatchedRulePriority(ws, candidate.manifest?.match);
+        if (matchedPriority !== null) {
+          matchedInBucket.push({ adapter: candidate, priority: matchedPriority });
         }
-        return candidate;
       }
+      if (matchedInBucket.length === 0) continue;
+      matchedInBucket.sort(
+        (a, b) => b.priority - a.priority || a.adapter.name.localeCompare(b.adapter.name)
+      );
+      const winner = matchedInBucket[0].adapter;
+      if (!winner.verified) {
+        throw new AdapterError(
+          `匹配到的适配器 ${winner.name} (${winner.tier}) SHA-256 完整性校验失败：${(winner.verificationErrors || []).join('；')}`
+        );
+      }
+      return winner;
     }
     // Single workspace-local v2 adapter (or single leaf extension over another workspace adapter) applies to its workspace.
     const wsLocal = v2Adapters.filter((a) => a.tier === 'workspace');

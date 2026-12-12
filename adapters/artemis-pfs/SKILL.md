@@ -17,10 +17,11 @@ description: Artemis Engine（.pfs pf2/pf6/pf8 + UTF-8 Lua .ast）流式提取�
 
 1. **流式提取（`extract.py`）**：
    - 仅读取 `.pfs` 索引表并按需流式读取 `.ast` 脚本条目——绝不解包数 GB 的语音/CG 媒体资产。
-   - 提取对白（`say`）、选项（`choice`）、去重后的唯一说话人名（`name`）与存档标题（`savetitle`，归类为 `system`）。
-   - 将 `{"rt2"}` 换行序列化为 `\\n`，并将内联 Lua 命令表（`{"ruby", text="..."}`、`{"/ruby"}`、`{"exfont", ...}`）序列化为 `[cmd attr="val"]`。
+   - 提取对白（`say`）、选项（`choice`）、去重后的唯一显示说话人名（`name`）与存档标题（`savetitle`，归类为 `system`）。
+   - 说话人仅提取实际显示名（v2 `name = {"内部ID", "显示名"}` 仅取 `name[2]`、单元素取 `name[1]`；v1 按 `name.ja` > `name.text` > `name.name` 取显示名），`say.speaker` 与显示名严格对齐，避免内部角色 ID 泄漏进语料或名箱不匹配。
+   - 仅将句中 `{"rt2"}` 换行序列化为 `\\n`（句尾结构性结束符 `{"rt2"}` 不提取进 `source`，写回时自动按原表尾数补回），并将内联 Lua 命令表（`{"ruby", text="..."}`、`{"/ruby"}`、`{"txruby", ...}`、`{"exfont", ...}`）序列化为 `[cmd attr="val"]`。
 2. **增量差量补丁（`build_patch.py`）**：
-   - 仅将修改后的文本片段无损拼接回原始 UTF-8 `.ast` 源码，完整保留注释、缩进与非文本 Lua 命令。
+   - 仅将修改后的文本片段无损拼接回原始 UTF-8 `.ast` 源码，完整保留注释、缩进、句尾 `{"rt2"}` 与非文本 Lua 命令；写回说话人时保留内部角色 ID 不变（v2 单元素 `name = {"ID"}` 写回为 `{"ID", "译名"}`、双元素 `{"ID", "原显示名"}` 仅替换 `name[2]`；多语言 v1 `{name="ID"}` 追加/更新 `ja="译名"`），避免破坏立绘/语音/配色绑定。
    - 将修改后的封包内 `.ast` 脚本打入下一个空闲增量覆盖包（`root.pfs.000` / `root.pfs.001`，版本与基础封包的 `pf6`/`pf8` 一致），无需重打包数 GB 原始封包。
    - 对磁盘上已被散文件覆盖的脚本输出散文件替换，并自动合并 `.papercup/data/vn/fonts/manifest.json` 中暂存的修补字体。
 3. **编码与字体指南**：

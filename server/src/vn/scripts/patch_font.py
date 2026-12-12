@@ -21,7 +21,7 @@ import unicodedata
 from typing import Dict, List, Optional, Set, Tuple
 
 try:
-    from fontTools.pens.basePen import BasePen
+    from fontTools.pens.basePen import BasePen, NullPen
     from fontTools.pens.cu2quPen import Cu2QuPen
     from fontTools.pens.recordingPen import DecomposingRecordingPen
     from fontTools.pens.t2CharStringPen import T2CharStringPen
@@ -196,7 +196,22 @@ def resolve_ref_cjk_vmetrics(base: TTFont, base_cmap: Dict[int, str], base_upm: 
     return int(base_upm), 0
 
 
-def verify_patched_ttfont(tt: TTFont, label: str = "patched font") -> None:
+def _resolve_cff_pen_width(ref_advance: int, cff_private: object) -> Optional[float]:
+    """Return the Type 2 CharString width operand (delta from nominalWidthX), or None when equal to defaultWidthX."""
+    if cff_private is None:
+        return ref_advance
+    default_w = getattr(cff_private, "defaultWidthX", 0) or 0
+    nominal_w = getattr(cff_private, "nominalWidthX", 0) or 0
+    if abs(float(ref_advance) - float(default_w)) < 1e-6:
+        return None
+    return float(ref_advance) - float(nominal_w)
+
+
+def verify_patched_ttfont(
+    tt: TTFont,
+    label: str = "patched font",
+    check_cff_glyphs: Optional[List[str]] = None,
+) -> None:
     if not (tt.getBestCmap() or {}):
         raise ValueError(f"Verification failed: {label} has empty cmap.")
     num_glyphs = int(tt["maxp"].numGlyphs)
@@ -212,23 +227,64 @@ def verify_patched_ttfont(tt: TTFont, label: str = "patched font") -> None:
     if "glyf" in tt:
         len(tt["glyf"].glyphs)
     elif "CFF " in tt:
-        len(tt["CFF "].cff.topDictIndex[0].CharStrings.charStrings)
+        top_dict = tt["CFF "].cff.topDictIndex[0]
+        charstrings = top_dict.CharStrings
+        len(charstrings.charStrings)
+        if getattr(top_dict, "ROS", None):
+            fd_select = getattr(top_dict, "FDSelect", None)
+            gid_array = getattr(fd_select, "gidArray", None) if fd_select is not None else None
+            if gid_array is not None and len(gid_array) != num_glyphs:
+                raise ValueError(
+                    f"Verification failed: {label} CFF FDSelect ({len(gid_array)}) != maxp.numGlyphs ({num_glyphs})."
+                )
+        if check_cff_glyphs:
+            max_samples = 64
+            unique_names = [gn for gn in dict.fromkeys(check_cff_glyphs) if gn in charstrings.charStrings]
+            if len(unique_names) > max_samples:
+                step = (len(unique_names) - 1) / float(max_samples - 1)
+                sample_names = [unique_names[int(round(i * step))] for i in range(max_samples)]
+            else:
+                sample_names = unique_names
+            hmtx_metrics = tt["hmtx"].metrics
+            null_pen = NullPen()
+            for gname in sample_names:
+                cs = charstrings[gname]
+                cs.draw(null_pen)
+                cff_width = getattr(cs, "width", None)
+                hmtx_adv = hmtx_metrics[gname][0]
+                if cff_width is None or abs(float(cff_width) - float(hmtx_adv)) > 1.0:
+                    raise ValueError(
+                        f"Verification failed: {label} CFF CharString width ({cff_width}) != "
+                        f"hmtx advance ({hmtx_adv}) for glyph {gname}."
+                    )
 
 
-def _verify_and_commit_font(tmp_out: str, out_path: str, label: str, is_ttc: bool = False) -> None:
+def _verify_and_commit_font(
+    tmp_out: str,
+    out_path: str,
+    label: str,
+    is_ttc: bool = False,
+    check_cff_glyphs: Optional[List[str]] = None,
+    face_check_cff_glyphs: Optional[List[List[str]]] = None,
+) -> None:
     if is_ttc:
         verify_ttc = TTCollection(tmp_out)
         try:
             if not verify_ttc.fonts:
                 raise ValueError("Verification failed: patched TTC has no faces.")
             for idx, face in enumerate(verify_ttc.fonts):
-                verify_patched_ttfont(face, f"{label}[{idx}]")
+                face_glyphs = (
+                    face_check_cff_glyphs[idx]
+                    if face_check_cff_glyphs is not None and idx < len(face_check_cff_glyphs)
+                    else check_cff_glyphs
+                )
+                verify_patched_ttfont(face, f"{label}[{idx}]", check_cff_glyphs=face_glyphs)
         finally:
             verify_ttc.close()
     else:
         verify_font = TTFont(tmp_out)
         try:
-            verify_patched_ttfont(verify_font, label)
+            verify_patched_ttfont(verify_font, label, check_cff_glyphs=check_cff_glyphs)
         finally:
             verify_font.close()
     os.replace(tmp_out, out_path)
@@ -573,6 +629,7 @@ def patch_single_ttfont(
         return _patch_single_ttfont_with_fb(
             base=base, fb=work_fb, target_codepoints=target_codepoints,
             remap_mode=remap_mode, private_family=private_family,
+            meta_out=meta_out,
         )
     finally:
         if owns_work_fb:
@@ -585,6 +642,7 @@ def _patch_single_ttfont_with_fb(
     target_codepoints: List[int],
     remap_mode: str = "none",
     private_family: Optional[str] = None,
+    meta_out: Optional[Dict[str, object]] = None,
 ) -> Tuple[int, int, str, Dict[str, str], int]:
     base_upm, fb_upm = int(base["head"].unitsPerEm), int(fb["head"].unitsPerEm)
     scale = float(base_upm) / float(fb_upm) if fb_upm > 0 else 1.0
@@ -686,13 +744,12 @@ def _patch_single_ttfont_with_fb(
                 assert cff_charstrings is not None
                 rec = DecomposingRecordingPen(fb_glyph_set)
                 fb_glyph_set[fb_gname].draw(rec)
+                cff_pen_width = _resolve_cff_pen_width(ref_advance, cff_private)
                 def _make_cs(shift_x: float = 0.0):
-                    t2_pen = T2CharStringPen(ref_advance, None)
+                    t2_pen = T2CharStringPen(cff_pen_width, None)
                     target_pen = QuadToCubicPen(t2_pen) if fb_has_glyf else t2_pen
                     rec.replay(TransformPen(target_pen, (scale, 0, 0, scale, shift_x, 0)))
-                    out_cs = t2_pen.getCharString(private=cff_private)
-                    out_cs.width = ref_advance
-                    return out_cs
+                    return t2_pen.getCharString(private=cff_private)
                 cs = _make_cs()
                 lsb = 0
                 if hasattr(cs, "calcBounds"):
@@ -753,6 +810,8 @@ def _patch_single_ttfont_with_fb(
     update_os2_flags(base)
     if private_family:
         rewrite_private_family(base, private_family)
+    if meta_out is not None and added_map:
+        meta_out["added_glyph_names"] = list(added_map.values())
 
     return len(added_map), still_missing_count, extract_family_name(base), char_map, overflow_count
 
@@ -822,11 +881,17 @@ def main() -> int:
                 chosen_face.save(tmp_out)
             finally:
                 base_ttc.close()
-            _verify_and_commit_font(tmp_out, args.out_font, "patched private TTF")
+            _verify_and_commit_font(
+                tmp_out,
+                args.out_font,
+                "patched private TTF",
+                check_cff_glyphs=patch_meta.get("added_glyph_names") if isinstance(patch_meta.get("added_glyph_names"), list) else None,
+            )
         elif is_base_ttc:
             base_ttc = TTCollection(args.base_font)
             total_added = total_missing = 0
             base_family = ""
+            ttc_face_added_glyphs: List[List[str]] = []
             try:
                 for idx, face in enumerate(base_ttc.fonts):
                     face_meta: Dict[str, object] = {}
@@ -834,13 +899,21 @@ def main() -> int:
                         face, fb_font, target_codepoints, remap_mode=args.remap_mode,
                         fb_weight_cache=fb_weight_cache, meta_out=face_meta,
                     )
+                    face_added = face_meta.get("added_glyph_names")
+                    ttc_face_added_glyphs.append(face_added if isinstance(face_added, list) else [])
                     if idx == 0:
                         total_added, total_missing, base_family, char_map, overflow_count = res
                         patch_meta.update(face_meta)
                 base_ttc.save(tmp_out)
             finally:
                 base_ttc.close()
-            _verify_and_commit_font(tmp_out, args.out_font, "patched TTC face", is_ttc=True)
+            _verify_and_commit_font(
+                tmp_out,
+                args.out_font,
+                "patched TTC face",
+                is_ttc=True,
+                face_check_cff_glyphs=ttc_face_added_glyphs,
+            )
         else:
             base_font = TTFont(args.base_font)
             try:
@@ -868,7 +941,12 @@ def main() -> int:
                         meta_font.save(tmp_out)
                     finally:
                         meta_font.close()
-            _verify_and_commit_font(tmp_out, args.out_font, "patched font")
+            _verify_and_commit_font(
+                tmp_out,
+                args.out_font,
+                "patched font",
+                check_cff_glyphs=patch_meta.get("added_glyph_names") if isinstance(patch_meta.get("added_glyph_names"), list) else None,
+            )
     except GlyphLimitExceededError as exc:
         _remove_quietly(tmp_out)
         sys.stderr.write(json.dumps({

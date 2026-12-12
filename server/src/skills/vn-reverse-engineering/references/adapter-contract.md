@@ -39,7 +39,8 @@ Paper Cup v2 `GameAdapter` 适配器包的权威编写参考规范。
 }
 ```
 
-`adapter.json` 可选声明式交付能力字段：
+`adapter.json` 可选声明式匹配与交付能力字段：
+- `match`：支持单个规则对象，或由多个备选规则对象组成的非空数组（OR 匹配，适用于同时支持封包态与散文件态的引擎；单条规则内部字段为 AND 关系，支持 `extensions`、`filenames`、`magic_hex`、`magic_hex_any`、`magic_offset`、`companion_files`、`priority`）。
 - `script_overlay_mode`：`"loose_files"`（默认，引擎读取散文件脚本覆盖）| `"archive_overlay"`（增量覆盖封包，如 `root.pfs.NNN` / `dataN.pack` / `patch.xp3`）| `"replace_archive"`（重建修改后的原始封包，如 `scene.int` / `.pac`）。冒烟工具链据此判断散文件 `sceneJumpOverlay` 是否直接生效，或应走 `preTranslateProbe` / 封包覆盖路径。
 - `ui_asset_mode`：`"platform_loose"`（默认，Paper Cup 将暂存的 UI 美术资产按散文件合并）| `"adapter_packed"`（由适配器自行将暂存 UI 美术打包进引擎封包/专用编码格式，并在清单中上报 `ui_localize_handled: true`）。
 

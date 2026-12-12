@@ -1055,49 +1055,60 @@ export function validateAdapterDirectory(adapterDir, options = {}) {
       }
     }
 
-    if (manifest.match !== undefined) {
-      const m = manifest.match;
+    const validateAdapterMatchRule = (m, label) => {
       if (!m || typeof m !== 'object' || Array.isArray(m)) {
-        errors.push('adapter.json "match" must be an object');
-      } else {
-        const hasExts = Array.isArray(m.extensions) && m.extensions.length > 0;
-        const hasFilenames = Array.isArray(m.filenames) && m.filenames.length > 0;
-        const hasMagic =
-          typeof m.magic_hex === 'string' && /^[0-9a-fA-F]{2,64}$/.test(m.magic_hex) && m.magic_hex.length % 2 === 0;
-        const hasMagicAny = Array.isArray(m.magic_hex_any) && m.magic_hex_any.length > 0;
-        if (!hasExts && !hasFilenames && !hasMagic && !hasMagicAny) {
-          errors.push(
-            'adapter.json "match" must declare valid extensions, filenames, magic_hex, and/or magic_hex_any'
-          );
-        }
-        validateMatchCommonFields('adapter.json', m, hasExts, errors);
-        for (const field of ['filenames', 'companion_files']) {
-          if (
-            m[field] !== undefined &&
-            (!Array.isArray(m[field]) ||
-              m[field].length === 0 ||
-              !m[field].every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f)))
-          ) {
-            errors.push(`adapter.json match.${field} must be a non-empty array of basenames without path separators`);
-          }
-        }
-        if (m.magic_hex_any !== undefined) {
-          if (
-            !Array.isArray(m.magic_hex_any) ||
-            m.magic_hex_any.length === 0 ||
-            !m.magic_hex_any.every(
-              (h) => typeof h === 'string' && /^[0-9a-fA-F]{2,64}$/.test(h.trim()) && h.trim().length % 2 === 0
-            )
-          ) {
-            errors.push('adapter.json match.magic_hex_any must be a non-empty array of even-length hex strings');
-          }
-        }
+        errors.push(`adapter.json "${label}" must be an object`);
+        return;
+      }
+      const hasExts = Array.isArray(m.extensions) && m.extensions.length > 0;
+      const hasFilenames = Array.isArray(m.filenames) && m.filenames.length > 0;
+      const hasMagic =
+        typeof m.magic_hex === 'string' && /^[0-9a-fA-F]{2,64}$/.test(m.magic_hex) && m.magic_hex.length % 2 === 0;
+      const hasMagicAny = Array.isArray(m.magic_hex_any) && m.magic_hex_any.length > 0;
+      if (!hasExts && !hasFilenames && !hasMagic && !hasMagicAny) {
+        errors.push(
+          `adapter.json "${label}" must declare valid extensions, filenames, magic_hex, and/or magic_hex_any`
+        );
+      }
+      validateMatchCommonFields(`adapter.json ${label}`, m, hasExts, errors);
+      for (const field of ['filenames', 'companion_files']) {
         if (
-          m.priority !== undefined &&
-          (!Number.isInteger(m.priority) || m.priority < -100 || m.priority > 100)
+          m[field] !== undefined &&
+          (!Array.isArray(m[field]) ||
+            m[field].length === 0 ||
+            !m[field].every((f) => typeof f === 'string' && Boolean(f.trim()) && !/[/\\]/.test(f)))
         ) {
-          errors.push('adapter.json match.priority must be an integer in -100..100');
+          errors.push(`adapter.json ${label}.${field} must be a non-empty array of basenames without path separators`);
         }
+      }
+      if (m.magic_hex_any !== undefined) {
+        if (
+          !Array.isArray(m.magic_hex_any) ||
+          m.magic_hex_any.length === 0 ||
+          !m.magic_hex_any.every(
+            (h) => typeof h === 'string' && /^[0-9a-fA-F]{2,64}$/.test(h.trim()) && h.trim().length % 2 === 0
+          )
+        ) {
+          errors.push(`adapter.json ${label}.magic_hex_any must be a non-empty array of even-length hex strings`);
+        }
+      }
+      if (
+        m.priority !== undefined &&
+        (!Number.isInteger(m.priority) || m.priority < -100 || m.priority > 100)
+      ) {
+        errors.push(`adapter.json ${label}.priority must be an integer in -100..100`);
+      }
+    };
+
+    if (manifest.match !== undefined) {
+      if (Array.isArray(manifest.match)) {
+        if (manifest.match.length === 0) {
+          errors.push('adapter.json "match" array must contain at least one rule object');
+        } else {
+          manifest.match.forEach((branch, idx) => validateAdapterMatchRule(branch, `match[${idx}]`));
+        }
+      } else {
+        validateAdapterMatchRule(manifest.match, 'match');
       }
     }
 

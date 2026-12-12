@@ -3,6 +3,7 @@
  */
 
 import {
+  resolveAdapterMatchPriority,
   resolveGameAdapterDeliveryModes,
   resolveWorkspaceGameAdapter,
   runAdapterBuildPatchForWorkspace,
@@ -70,10 +71,7 @@ export const v2ManifestProvider: GameAdapterProvider = {
     }
     if (!options.includeUnverified && !resolved.verified) return null;
 
-    const matchPriority =
-      typeof resolved.manifest?.match?.priority === 'number' && Number.isFinite(resolved.manifest.match.priority)
-        ? 100 + resolved.manifest.match.priority
-        : 100;
+    const matchPriority = 100 + resolveAdapterMatchPriority(resolved.manifest?.match, workspace);
 
     const deliveryModes = resolveGameAdapterDeliveryModes(resolved);
 

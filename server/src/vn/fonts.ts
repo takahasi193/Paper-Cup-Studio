@@ -2020,7 +2020,7 @@ export async function subsetWorkspaceFont(
     `字体子集生成完成（mode=subset）：${installRel} -> .papercup/data/vn/fonts/${patchedRel}`,
     `CSS 家族名：${familyName}；源字体：${newEntry.fallback_font}；GB2312：${includeGb2312 ? 'included' : 'workspace_only'}`,
     `字形数：${glyphCount} 个；仍缺探针/目标字形：${stillMissing} 个；输出大小：${newEntry.bytes} B`,
-    `清单已更新：${WORKSPACE_FONTS_MANIFEST_REL}（RPG Maker MV/MZ 构包将自动附加该子集字体与 CSS/回退链，不覆盖原始字体）`,
+    `清单已更新：${WORKSPACE_FONTS_MANIFEST_REL}（支持 CSS/回退链的 Web 引擎构包（含内置与 v2 适配器）将自动附加该子集字体与回退链，不覆盖原始字体）`,
   ].join('\n');
 }
 

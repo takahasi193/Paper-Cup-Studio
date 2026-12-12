@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import sys
@@ -40,6 +41,7 @@ if str(ADAPTER_DIR) not in sys.path:
 from asar_codec import AsarArchive
 from build_patch import build_tyrano_patch
 from extract import extract_game_to_jsonl
+from ks_parser import apply_ks_translations, extract_ks_slots
 
 SAMPLE_ISCRIPT_BODY = (
     "[iscript]\n"
@@ -581,6 +583,445 @@ def run_loose_mode_roundtrip(tmp_root: Path) -> None:
         assert actual == expected, f"Loose readback mismatch for {orig['id']}: expected={expected!r}, actual={actual!r}"
 
 
+def run_tag_only_r_continuation_symmetry() -> None:
+    """Verify 2-line & 3-line tag-only [r] continuation writeback/re-extract symmetry and neighbor ID stability."""
+    rel_path = "data/scenario/tag_only.ks"
+    ks_text = (
+        "*start\n"
+        '[playse storage="intro.ogg"][p]\n'
+        "#アリス\n"
+        "一行目の台詞[r]\n"
+        '二行目の台詞[playse storage="se.ogg"][chara_mod name="a" face="b"][pr]\n'
+        "三行ブロックの一[r]\n"
+        "三行ブロックの二[r]\n"
+        "三行ブロックの三[pr]\n"
+        "変わらない隣の行[p]\n"
+        '[glink text="次へ" target="*end"]\n'
+        "*end\n"
+        "[s]\n"
+    )
+
+    slots_before = extract_ks_slots(rel_path, ks_text)
+    say_before = [s for s in slots_before if s.kind == "say"]
+    choice_before = [s for s in slots_before if s.kind == "choice"]
+    assert len(say_before) == 3, f"Expected 3 say slots (standalone tag line must not leak), got {say_before}"
+    assert [s.source for s in say_before] == [
+        '一行目の台詞\\n二行目の台詞[playse storage="se.ogg"][chara_mod name="a" face="b"][pr]',
+        "三行ブロックの一\\n三行ブロックの二\\n三行ブロックの三[pr]",
+        "変わらない隣の行[p]",
+    ], say_before
+    assert len(choice_before) == 1 and choice_before[0].source == "次へ", choice_before
+
+    two_line_target = '探针甲\\n[playse storage="se.ogg"][chara_mod name="a" face="b"][pr]'
+    three_line_target = "探针乙\\n\\n[pr]"
+    translations = {
+        say_before[0].slot_id: two_line_target,
+        say_before[1].slot_id: three_line_target,
+    }
+    patched_ks, changed = apply_ks_translations(rel_path, ks_text, translations)
+    assert changed == 2, f"Expected 2 changed slots, got {changed}"
+    assert (
+        '探针甲[r]\n[playse storage="se.ogg"][chara_mod name="a" face="b"][pr]\n' in patched_ks
+    ), f"2-line tag-only tail not rendered as expected:\n{patched_ks}"
+    assert (
+        "探针乙[r]\n[r]\n[pr]\n" in patched_ks
+    ), f"3-line empty-middle + tag-only tail not rendered as expected:\n{patched_ks}"
+
+    slots_after = extract_ks_slots(rel_path, patched_ks)
+    assert [s.slot_id for s in slots_after] == [s.slot_id for s in slots_before], (
+        f"Slot IDs drifted across tag-only [r] continuation writeback: "
+        f"before={[s.slot_id for s in slots_before]}, after={[s.slot_id for s in slots_after]}"
+    )
+    by_id_after = {s.slot_id: s for s in slots_after}
+    assert by_id_after[say_before[0].slot_id].source == two_line_target, (
+        f"2-line tag-only tail readback mismatch: {by_id_after[say_before[0].slot_id]!r}"
+    )
+    assert by_id_after[say_before[1].slot_id].source == three_line_target, (
+        f"3-line empty-middle + tag-only tail readback mismatch: {by_id_after[say_before[1].slot_id]!r}"
+    )
+    assert by_id_after[say_before[2].slot_id].source == "変わらない隣の行[p]"
+    assert by_id_after[say_before[2].slot_id].speaker == "アリス"
+    assert by_id_after[choice_before[0].slot_id].source == "次へ"
+
+
+def run_tyranobuilder_v5_title_roundtrip(tmp_root: Path) -> None:
+    """Verify TyranoBuilder v5 `;System.title=` and static `[title name="..."]` extraction & roundtrip."""
+    game_dir = tmp_root / "tb_v5_title_game"
+    asar_path = game_dir / "resources" / "app.asar"
+    config_tjs = (
+        "// TyranoBuilder v5 Config\n"
+        ";System.title=サンプル作品\n"
+        ";userFace=sans-serif\n"
+    )
+    first_ks = (
+        "*start\n"
+        '[title name="サンプル体験版"]\n'
+        '[title name="&f.dyn_title"]\n'
+        "プロローグの本文です。[p]\n"
+        "[s]\n"
+    )
+    write_asar_archive(
+        asar_path,
+        [
+            ("tyrano/tyrano.js", b"window.TYRANO = { version: 'tb-v5' };\n"),
+            ("data/system/Config.tjs", config_tjs.encode("utf-8")),
+            ("data/scenario/first.ks", first_ks.encode("utf-8")),
+        ],
+    )
+
+    corpus_path = tmp_root / "tb_v5_corpus.jsonl"
+    stats = extract_game_to_jsonl(game_dir, corpus_path)
+    assert stats["mode"] == "asar", stats
+    rows = _read_jsonl(corpus_path)
+
+    assert not any("dyn_title" in str(r["source"]) for r in rows), (
+        f"Dynamic [title name=\"&f.dyn_title\"] leaked into corpus: {rows}"
+    )
+    sys_rows = [r for r in rows if r["kind"] == "system"]
+    assert len(sys_rows) == 2, f"Expected 2 system title rows, got {sys_rows}"
+    for r in sys_rows:
+        assert r["track"] == "ui", f"Title row must be on ui track: {r}"
+    sys_by_file = {str(r["file"]): r for r in sys_rows}
+    assert set(sys_by_file.keys()) == {"data/system/Config.tjs", "data/scenario/first.ks"}, sys_by_file
+    assert sys_by_file["data/system/Config.tjs"]["source"] == "サンプル作品"
+    assert sys_by_file["data/scenario/first.ks"]["source"] == "サンプル体験版"
+
+    translated_rows: List[Dict[str, object]] = []
+    for r in rows:
+        item = dict(r)
+        if r["source"] == "サンプル作品":
+            item["target"] = "样本作品"
+        elif r["source"] == "サンプル体験版":
+            item["target"] = "样本体验版"
+        elif r["source"] == "プロローグの本文です。[p]":
+            item["target"] = "序章正文内容。[p]"
+        translated_rows.append(item)
+
+    tr_path = tmp_root / "tb_v5_translated.jsonl"
+    _write_jsonl(tr_path, translated_rows)
+
+    patch_dir = tmp_root / "tb_v5_patch"
+    with _with_env({
+        "PAPERCUP_FONT_FAMILY": None,
+        "PAPERCUP_WORKSPACE": None,
+        "PAPERCUP_SCENE_JUMP_OVERLAY_DIR": None,
+    }):
+        manifest = build_tyrano_patch(game_dir, tr_path, patch_dir)
+
+    cp = manifest["container_patches"][0]
+    entries_by_path = {e["entry_path"]: e for e in cp["entries"]}
+    assert set(entries_by_path.keys()) == {"data/system/Config.tjs", "data/scenario/first.ks"}, entries_by_path
+
+    patched_cfg = (
+        patch_dir / Path(*entries_by_path["data/system/Config.tjs"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    assert ";System.title=样本作品\n" in patched_cfg, patched_cfg
+
+    patched_ks = (
+        patch_dir / Path(*entries_by_path["data/scenario/first.ks"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    assert '[title name="样本体验版"]\n' in patched_ks, patched_ks
+    assert '[title name="&f.dyn_title"]\n' in patched_ks, f"Dynamic title tag mutated:\n{patched_ks}"
+
+    sandbox_dir = tmp_root / "tb_v5_sandbox"
+    apply_asar_container_patch_to_sandbox(asar_path, patch_dir, cp, sandbox_dir / "resources" / "app.asar")
+    verify_corpus = tmp_root / "tb_v5_verify.jsonl"
+    extract_game_to_jsonl(sandbox_dir, verify_corpus)
+    v_rows = {str(r["id"]): r for r in _read_jsonl(verify_corpus)}
+    assert set(v_rows.keys()) == {str(r["id"]) for r in translated_rows}
+    for orig in translated_rows:
+        expected = str(orig.get("target") or orig["source"])
+        actual = str(v_rows[str(orig["id"])]["source"])
+        assert actual == expected, f"TyranoBuilder v5 readback mismatch for {orig['id']}: {actual!r} != {expected!r}"
+
+
+def run_subset_css_composite_and_userface_test(tmp_root: Path) -> None:
+    """Verify real fonts.ts mode='subset' schema (css_family only), composite @font-face prepending & userFace order."""
+    game_dir = tmp_root / "subset_composite_game"
+    asar_path = game_dir / "resources" / "app.asar"
+    orig_myfont_otf = b"OTTO\x00\x01ORIG_MYFONT_OTF_BYTES"
+    font_css = (
+        '/* @font-face {\n'
+        '  font-family: "IgnoredCommentFont";\n'
+        '  src: url("../../data/others/Ignored.ttf") format("truetype");\n'
+        '} */\n'
+        '@font-face {\n'
+        '  font-family: "Myfont";\n'
+        '  src: url("../../data/others/Myfont.otf") format("opentype");\n'
+        '  font-weight: normal;\n'
+        '  font-style: normal;\n'
+        '}\n'
+    )
+    config_tjs = (
+        "// Synthetic TyranoBuilder Config.tjs\n"
+        ";System.title=カスタムフォント試験\n"
+        ";userFace=Myfont, Quicksand, sans-serif\n"
+    )
+    scene_ks = "*start\nカスタムフォントの本文です。[p]\n[s]\n"
+
+    write_asar_archive(
+        asar_path,
+        [
+            ("tyrano/tyrano.js", b"window.TYRANO = { version: 'composite-test' };\n"),
+            ("tyrano/css/font.css", font_css.encode("utf-8")),
+            ("data/others/Myfont.otf", orig_myfont_otf),
+            ("data/system/Config.tjs", config_tjs.encode("utf-8")),
+            ("data/scenario/scene1.ks", scene_ks.encode("utf-8")),
+        ],
+    )
+
+    # Stage `.papercup/data/vn/fonts/manifest.json` using the EXACT schema emitted by `fonts.ts` `subsetWorkspaceFont`
+    # (uses `css_family`, NO `family_name` / `private_family`, and distinct `base_family` to prove `css_family` wins).
+    fonts_dir = game_dir / ".papercup" / "data" / "vn" / "fonts"
+    (fonts_dir / "files").mkdir(parents=True, exist_ok=True)
+    subset_font_bytes = b"\x00\x01\x00\x00REAL_SUBSET_FONT_PAYLOAD"
+    (fonts_dir / "files" / "PaperCupZh.ttf").write_bytes(subset_font_bytes)
+    subset_sha = hashlib.sha256(subset_font_bytes).hexdigest()
+    (fonts_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema": 1,
+                "updated_at": "2026-12-12T00:00:00Z",
+                "entries": [
+                    {
+                        "install_rel": "fonts/PaperCupZh.ttf",
+                        "patched_rel": "files/PaperCupZh.ttf",
+                        "base_sha256": subset_sha,
+                        "sha256": subset_sha,
+                        "bytes": len(subset_font_bytes),
+                        "base_family": "SourceFallbackDecoy",
+                        "fallback_font": "SourceHanSans.otf",
+                        "added_glyphs": 128,
+                        "still_missing_count": 0,
+                        "created_at": "2026-12-12T00:00:00Z",
+                        "mode": "subset",
+                        "css_family": "PaperCupZh",
+                        "source_kind": "system_cjk",
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    corpus_path = tmp_root / "subset_composite_corpus.jsonl"
+    extract_game_to_jsonl(game_dir, corpus_path)
+    rows = _read_jsonl(corpus_path)
+    tr_rows = []
+    for r in rows:
+        item = dict(r)
+        if r["kind"] == "say":
+            item["target"] = "自定义字体中文回退校验。[p]"
+        tr_rows.append(item)
+    tr_path = tmp_root / "subset_composite_tr.jsonl"
+    _write_jsonl(tr_path, tr_rows)
+
+    patch_dir = tmp_root / "subset_composite_patch"
+    with _with_env({
+        "PAPERCUP_FONT_FAMILY": "PaperCupZh",
+        "PAPERCUP_WORKSPACE": str(game_dir),
+        "PAPERCUP_SCENE_JUMP_OVERLAY_DIR": None,
+    }):
+        manifest = build_tyrano_patch(game_dir, tr_path, patch_dir)
+
+    assert manifest["artifacts"] == [], manifest
+    assert manifest.get("fonts_handled") is True, manifest
+    assert manifest.get("fonts_consumed") == ["fonts/PaperCupZh.ttf"], manifest
+
+    cp = manifest["container_patches"][0]
+    entries_by_path = {e["entry_path"]: e for e in cp["entries"]}
+    assert set(entries_by_path.keys()) == {
+        "data/scenario/scene1.ks",
+        "data/system/Config.tjs",
+        "fonts/PaperCupZh.ttf",
+        "tyrano/css/font.css",
+    }, entries_by_path
+    assert "data/others/Myfont.otf" not in entries_by_path, "Original Myfont.otf must NOT be replaced in-place"
+    assert entries_by_path["fonts/PaperCupZh.ttf"]["action"] == "add"
+    assert (
+        patch_dir / Path(*entries_by_path["fonts/PaperCupZh.ttf"]["patch_rel"].split("/"))
+    ).read_bytes() == subset_font_bytes
+
+    patched_css = (
+        patch_dir / Path(*entries_by_path["tyrano/css/font.css"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+
+    # Strip CSS comments to inspect ONLY active rules
+    uncommented_css = re.sub(r"/\*.*?\*/", "", patched_css, flags=re.DOTALL)
+    assert "IgnoredCommentFont" not in uncommented_css, (
+        f"Commented-out @font-face must NOT generate an active rule:\n{patched_css}"
+    )
+    assert "SourceFallbackDecoy" not in uncommented_css, (
+        f"css_family must take precedence over base_family:\n{patched_css}"
+    )
+
+    active_blocks = re.findall(r"@font-face\s*\{[^}]*\}", uncommented_css, flags=re.IGNORECASE | re.DOTALL)
+    assert len(active_blocks) == 3, (
+        f"Expected 3 active @font-face blocks (prepended composite Myfont, original Myfont, standalone PaperCupZh), "
+        f"got {len(active_blocks)}:\n{patched_css}"
+    )
+
+    prepended_block, orig_block, standalone_block = active_blocks
+    assert "font-family: 'Myfont';" in prepended_block, f"First block must be composite Myfont:\n{prepended_block}"
+    assert "src: url('../../fonts/PaperCupZh.ttf') format('truetype');" in prepended_block, prepended_block
+    assert "font-weight: normal;" in prepended_block, prepended_block
+    assert "font-style: normal;" in prepended_block, prepended_block
+
+    assert 'font-family: "Myfont";' in orig_block, f"Second block must be original Myfont:\n{orig_block}"
+    assert '../../data/others/Myfont.otf' in orig_block, orig_block
+
+    assert "font-family: 'PaperCupZh';" in standalone_block, f"Third block must be standalone PaperCupZh:\n{standalone_block}"
+    assert "src: url('../../fonts/PaperCupZh.ttf') format('truetype');" in standalone_block, standalone_block
+
+    assert patched_css.index("url('../../fonts/PaperCupZh.ttf')") < patched_css.index("../../data/others/Myfont.otf"), (
+        f"Composite @font-face for Myfont must appear BEFORE original Myfont.otf rule:\n{patched_css}"
+    )
+
+    patched_cfg = (
+        patch_dir / Path(*entries_by_path["data/system/Config.tjs"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    assert ";userFace=Myfont, PaperCupZh, Quicksand, sans-serif\n" in patched_cfg, (
+        f"Expected Myfont preserved first with PaperCupZh inserted immediately after:\n{patched_cfg}"
+    )
+
+
+def run_chat_talk_and_link_trailing_r_roundtrip(tmp_root: Path) -> None:
+    """Verify [chat_talk]/@chat_talk extraction & [link]...[endlink][r]/[l][p] choice roundtrip."""
+    game_dir = tmp_root / "chat_talk_link_game"
+    asar_path = game_dir / "resources" / "app.asar"
+    chat_ks = (
+        "*start\n"
+        "#ユウキ\n"
+        '[chat_talk pos="left" text="財布、家に忘れてるぞ" bgcolor="0xffffff" time=800]\n'
+        '@chat_talk pos="right" text="了解！"\n'
+        '[chat_talk pos="left" text="&f.dynamic_chat"]\n'
+        "[link target=*opt1]【１】進む[endlink][r]\n"
+        "[link target=*opt2]【２】戻る[endlink][l][p]\n"
+        "*opt1\n"
+        "そのまま歩き出した。[p]\n"
+        "*opt2\n"
+        "[s]\n"
+    )
+    config_tjs = "// Synthetic chat_talk config\n;title = チャット試験\n;userFace = sans-serif\n"
+
+    # Direct parser check for slot_type, kind, track, speaker & dynamic-expression exclusion
+    ks_slots = extract_ks_slots("data/scenario/chat.ks", chat_ks)
+    chat_slots = [s for s in ks_slots if s.slot_type == "chat_talk"]
+    link_slots = [s for s in ks_slots if s.slot_type == "link_text"]
+    assert [(s.kind, s.track, s.speaker, s.source) for s in chat_slots] == [
+        ("say", "scenario", "ユウキ", "財布、家に忘れてるぞ"),
+        ("say", "scenario", "ユウキ", "了解！"),
+    ], f"Unexpected chat_talk slots: {chat_slots}"
+    assert [(s.kind, s.track, s.source) for s in link_slots] == [
+        ("choice", "scenario", "【１】進む"),
+        ("choice", "scenario", "【２】戻る"),
+    ], f"Unexpected trailing-[r]/[l][p] link_text slots: {link_slots}"
+
+    write_asar_archive(
+        asar_path,
+        [
+            ("tyrano/tyrano.js", b"window.TYRANO = { version: 'chat-talk-test' };\n"),
+            ("data/system/Config.tjs", config_tjs.encode("utf-8")),
+            ("data/scenario/chat.ks", chat_ks.encode("utf-8")),
+        ],
+    )
+
+    corpus_path = tmp_root / "chat_talk_corpus.jsonl"
+    stats = extract_game_to_jsonl(game_dir, corpus_path)
+    assert stats["mode"] == "asar", stats
+    rows = _read_jsonl(corpus_path)
+
+    assert not any("dynamic_chat" in str(r["source"]) for r in rows), (
+        f'Dynamic [chat_talk text="&f.dynamic_chat"] leaked into corpus: {rows}'
+    )
+
+    say_rows = [r for r in rows if r["kind"] == "say"]
+    for r in say_rows:
+        assert r["track"] == "scenario", f"say row must be on scenario track: {r}"
+    assert [r["source"] for r in say_rows] == [
+        "財布、家に忘れてるぞ",
+        "了解！",
+        "そのまま歩き出した。[p]",
+    ], f"Unexpected say rows (trailing-[r] link must NOT be misclassified as say): {say_rows}"
+
+    choice_rows = [r for r in rows if r["kind"] == "choice"]
+    for r in choice_rows:
+        assert r["track"] == "scenario", f"choice row must be on scenario track: {r}"
+    assert [r["source"] for r in choice_rows] == ["【１】進む", "【２】戻る"], (
+        f"Unexpected choice rows: {choice_rows}"
+    )
+
+    translations_by_source = {
+        "財布、家に忘れてるぞ": "钱包忘在家里啦",
+        "了解！": "收到！",
+        "【１】進む": "【1】继续前进",
+        "【２】戻る": "【2】转身返回",
+    }
+    translated_rows: List[Dict[str, object]] = []
+    for r in rows:
+        item = dict(r)
+        src = str(r["source"])
+        if src in translations_by_source:
+            item["target"] = translations_by_source[src]
+        translated_rows.append(item)
+
+    tr_path = tmp_root / "chat_talk_translated.jsonl"
+    _write_jsonl(tr_path, translated_rows)
+
+    patch_dir = tmp_root / "chat_talk_patch"
+    with _with_env({
+        "PAPERCUP_FONT_FAMILY": None,
+        "PAPERCUP_WORKSPACE": None,
+        "PAPERCUP_SCENE_JUMP_OVERLAY_DIR": None,
+    }):
+        manifest = build_tyrano_patch(game_dir, tr_path, patch_dir)
+
+    cp = manifest["container_patches"][0]
+    entries_by_path = {e["entry_path"]: e for e in cp["entries"]}
+    assert set(entries_by_path.keys()) == {"data/scenario/chat.ks"}, entries_by_path
+
+    patched_ks = (
+        patch_dir / Path(*entries_by_path["data/scenario/chat.ks"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    assert (
+        '[chat_talk pos="left" text="钱包忘在家里啦" bgcolor="0xffffff" time=800]\n' in patched_ks
+    ), f"Bracketed [chat_talk] writeback corrupted attributes:\n{patched_ks}"
+    assert '@chat_talk pos="right" text="收到！"\n' in patched_ks, (
+        f"@chat_talk writeback failed:\n{patched_ks}"
+    )
+    assert '[chat_talk pos="left" text="&f.dynamic_chat"]\n' in patched_ks, (
+        f"Dynamic [chat_talk] expression was mutated:\n{patched_ks}"
+    )
+    assert "[link target=*opt1]【1】继续前进[endlink][r]\n" in patched_ks, (
+        f"[link]...[endlink][r] trailing [r] not preserved:\n{patched_ks}"
+    )
+    assert "[link target=*opt2]【2】转身返回[endlink][l][p]\n" in patched_ks, (
+        f"[link]...[endlink][l][p] trailing [l][p] not preserved:\n{patched_ks}"
+    )
+    assert "そのまま歩き出した。[p]\n" in patched_ks, (
+        f"Untouched neighbor dialogue line mutated:\n{patched_ks}"
+    )
+
+    sandbox_dir = tmp_root / "chat_talk_sandbox"
+    apply_asar_container_patch_to_sandbox(asar_path, patch_dir, cp, sandbox_dir / "resources" / "app.asar")
+    verify_corpus = tmp_root / "chat_talk_verify.jsonl"
+    extract_game_to_jsonl(sandbox_dir, verify_corpus)
+    v_list = _read_jsonl(verify_corpus)
+    assert [str(r["id"]) for r in v_list] == [str(r["id"]) for r in translated_rows], (
+        f"Slot IDs drifted on chat_talk/link readback: before={[r['id'] for r in translated_rows]}, "
+        f"after={[r['id'] for r in v_list]}"
+    )
+    v_rows = {str(r["id"]): r for r in v_list}
+    for orig in translated_rows:
+        rid = str(orig["id"])
+        expected = str(orig.get("target") or orig["source"])
+        actual = str(v_rows[rid]["source"])
+        assert actual == expected, f"chat_talk/link readback mismatch for {rid}: {actual!r} != {expected!r}"
+        assert v_rows[rid]["kind"] == orig["kind"], f"kind drifted for {rid}: {v_rows[rid]} vs {orig}"
+        assert v_rows[rid]["track"] == orig["track"], f"track drifted for {rid}: {v_rows[rid]} vs {orig}"
+
+
 def run_non_tyrano_asar_rejection(tmp_root: Path) -> None:
     game_dir = tmp_root / "non_tyrano_app"
     write_asar_archive(
@@ -603,11 +1044,15 @@ def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="papercup-tyrano-fixture-"))
     try:
         run_asar_roundtrip(tmp_root)
+        run_tag_only_r_continuation_symmetry()
+        run_tyranobuilder_v5_title_roundtrip(tmp_root)
+        run_subset_css_composite_and_userface_test(tmp_root)
+        run_chat_talk_and_link_trailing_r_roundtrip(tmp_root)
         run_loose_mode_roundtrip(tmp_root)
         run_non_tyrano_asar_rejection(tmp_root)
         print(
             "[tyranoscript-asar] synthetic ASAR container_patches + nested-tags/macro/var-speaker/"
-            "multiline-r/fonts-css + scene-jump + loose + rejection PASSED"
+            "multiline-r/tag-only-r/tb-v5-title/subset-composite-css-userface/chat-talk-link-r + scene-jump + loose + rejection PASSED"
         )
         return 0
     finally:

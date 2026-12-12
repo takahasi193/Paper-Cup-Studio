@@ -1,13 +1,17 @@
 """Pure-stdlib lossless Lua-table parser and span-based rewriter for Artemis Engine .ast scripts.
 
 Supports both Artemis .ast v2.0 (`astver = 2.0`, `ast = { block_00000 = { ... } }`)
-and legacy .ast v1 (`ast = { text = { ... } }`), aligned with VNTextPatch's ArtemisAstScript:
-  - Dialogue (`text.ja[i]` / v1 message table): inline `{"rt2"}` serialized as literal `\\n`,
-    inline command tables like `{"ruby", text="..."}` / `{"/ruby"}` / `{"exfont", size="..."}`
-    serialized as `[cmd attr="val"]` and deterministically deserialized on writeback.
-  - Speaker names (`name = { "表示名", ... }`): deduplicated across the corpus by unique
-    speaker string while keeping position-based IDs anchored to first occurrence so Oracle 1
-    readback matches stably without triggering duplicate-name inflation.
+and legacy .ast v1 (`ast = { text = { ... } }`), aligned with Artemis Engine's Lua runtime:
+  - Dialogue (`text.ja[i]` / v1 message table): mid-dialogue `{"rt2"}` serialized as literal `\\n`,
+    while structural trailing `{"rt2"}` terminators at the end of a message table are omitted from
+    extracted `source` and restored verbatim on writeback; inline command tables like
+    `{"ruby", text="..."}` / `{"/ruby"}` / `{"exfont", size="..."}` / `{"txruby", text="..."}`
+    are serialized as `[cmd attr="val"]` and deterministically deserialized on writeback.
+  - Speaker names: only the runtime display name is extracted (`name[2]` when `name = {"ID", "Display"}`
+    has 2+ elements, else `name[1]`; in v1 `name.ja` > `name.text` > `name.name`), set identically
+    on `say.speaker` and deduplicated across the corpus as `kind="name"`. Writeback preserves
+    internal character IDs intact (`{"ID"}` -> `{"ID", "译名"}`; `{"ID", "Display"}` -> `{"ID", "译名"}`;
+    multilingual v1 `{name="ID"}` -> `{name="ID", ja="译名"}`) so sprite/voice/color lookups stay unbroken.
   - Choices (`select.ja` / `select`): extracted as `kind="choice"`.
   - Save titles (`{"savetitle", text="..."}`): extracted as `kind="system", track="ui"`.
   - Writeback splices ONLY modified character spans back into the original UTF-8 text,
@@ -436,16 +440,41 @@ def _deserialize_command_tag(tag_str: str) -> str:
     return "{" + ", ".join(parts) + "}"
 
 
+def _is_rt2_node(item: LuaNode) -> bool:
+    if not isinstance(item, LuaTable) or item.attr_items():
+        return False
+    pos = item.positional_items()
+    return len(pos) == 1 and isinstance(pos[0], LuaString) and pos[0].value == "rt2"
+
+
+def _split_trailing_rt2(table: LuaTable) -> Tuple[List[LuaNode], int]:
+    """Split a message table's positional items into (body_items, trailing_rt2_count)."""
+    pos_items = table.positional_items()
+    end = len(pos_items)
+    while end > 0 and _is_rt2_node(pos_items[end - 1]):
+        end -= 1
+    return pos_items[:end], len(pos_items) - end
+
+
+def _clean_single_line(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+
+
 def serialize_message_table(table: LuaTable) -> str:
-    """Serialize an Artemis message LuaTable into a single-line corpus string."""
+    """Serialize an Artemis message LuaTable into a single-line corpus string.
+
+    Mid-dialogue `{"rt2"}` items are serialized as literal `\\n`, while structural trailing
+    `{"rt2"}` terminators at the end of a message table are omitted from extracted text and
+    restored automatically on writeback.
+    """
+    body_items, _ = _split_trailing_rt2(table)
     chunks: List[str] = []
-    for item in table.positional_items():
+    for item in body_items:
         if isinstance(item, LuaString):
             val = item.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
             chunks.append(val)
         elif isinstance(item, LuaTable):
-            pos = item.positional_items()
-            if len(pos) == 1 and not item.attr_items() and isinstance(pos[0], LuaString) and pos[0].value == "rt2":
+            if _is_rt2_node(item):
                 chunks.append("\\n")
             else:
                 cmd = _serialize_command_table(item)
@@ -459,10 +488,16 @@ def _detect_newline(src: str) -> str:
 
 
 def rebuild_message_table_lua(original_src: str, table: LuaTable, new_text: str) -> str:
-    """Rebuild a message LuaTable preserving all existing named attributes verbatim."""
+    """Rebuild a message LuaTable preserving all existing named attributes and trailing `{"rt2"}`."""
     # Preserve every named attribute slice from the original source verbatim (name={...}, vo={...}, etc.)
     attr_slices = [original_src[a.start : a.end] for a in table.attr_items()]
-    return _rebuild_message_with_attr_slices(attr_slices, new_text, newline=_detect_newline(original_src))
+    _, trailing_rt2_count = _split_trailing_rt2(table)
+    return _rebuild_message_with_attr_slices(
+        attr_slices,
+        new_text,
+        newline=_detect_newline(original_src),
+        trailing_rt2_count=trailing_rt2_count,
+    )
 
 
 def _line_number_at(src: str, offset: int) -> int:
@@ -480,6 +515,72 @@ class AstSlot:
     track: str  # "scenario" | "ui"
     source: str
     node: Union[LuaString, LuaTable]
+    write_mode: str = "replace"  # "replace" | "append_v2_name" | "insert_v1_ja"
+
+
+def _resolve_v2_name_node(name_node: Optional[LuaNode]) -> Tuple[Optional[LuaString], str]:
+    """Return (display_name_node, write_mode) for an Artemis v2 `name` attribute.
+
+    Per Artemis runtime (`system/msg/message.lua` `getNameChar`):
+      - `name = {"InternalID", "Display"}`: `name[1]` is the internal character key
+        (used by `image_fg`/`e-mote`/`line`/`favo`/`voice`), `name[2]` is displayed.
+      - `name = {"CharName"}`: `name[1]` is both internal key and default display (`z[2] or z[1]`);
+        on writeback we preserve `name[1]` and append the translated display name as `name[2]`.
+    """
+    if isinstance(name_node, LuaTable):
+        name_strings = [n for n in name_node.positional_items() if isinstance(n, LuaString)]
+        if len(name_strings) >= 2:
+            # In Lua even empty string `""` is truthy, so `z[2] or z[1]` always selects `z[2]`.
+            return name_strings[1], "replace"
+        if len(name_strings) == 1:
+            return name_strings[0], "append_v2_name"
+        n_ja = name_node.get_attr("ja")
+        if isinstance(n_ja, LuaString):
+            return n_ja, "replace"
+        n_text = name_node.get_attr("text")
+        if isinstance(n_text, LuaString):
+            return n_text, "replace"
+        n_name = name_node.get_attr("name")
+        if isinstance(n_name, LuaString):
+            return n_name, "replace"
+        return None, "replace"
+    if isinstance(name_node, LuaString):
+        return name_node, "replace"
+    return None, "replace"
+
+
+def _resolve_v1_name_node(
+    name_node: Optional[LuaNode],
+    *,
+    has_ja_body: bool,
+) -> Tuple[Optional[LuaString], str]:
+    """Return (display_name_node, write_mode) for an Artemis v1 `name` attribute.
+
+    - Multilingual v1 (`ast.text[N]` has `ja = { ... }`): `getNameChar` reads `name.name`
+      while `getNameText` reads `name.ja or name.name`. Updating `name.ja` (or inserting it
+      when absent) keeps internal `name.name` intact for sprite/color/voice lookups.
+    - Legacy single-language v1 (`name = {"name", name="..."}` / `{name="..."}`): prefer
+      explicit `text` override (`nm.text or nm.name`) if present, otherwise replace `name`.
+    """
+    if isinstance(name_node, LuaTable):
+        n_ja = name_node.get_attr("ja")
+        if isinstance(n_ja, LuaString):
+            return n_ja, "replace"
+        n_text = name_node.get_attr("text")
+        if isinstance(n_text, LuaString):
+            return n_text, "replace"
+        n_name = name_node.get_attr("name")
+        if isinstance(n_name, LuaString):
+            return n_name, ("insert_v1_ja" if has_ja_body else "replace")
+        pos_names = [n for n in name_node.positional_items() if isinstance(n, LuaString)]
+        if len(pos_names) >= 2:
+            return pos_names[1], "replace"
+        if len(pos_names) == 1:
+            return pos_names[0], "append_v2_name"
+        return None, "replace"
+    if isinstance(name_node, LuaString):
+        return name_node, "replace"
+    return None, "replace"
 
 
 def _pick_lang_table(container: LuaTable) -> Optional[LuaTable]:
@@ -560,42 +661,23 @@ def _extract_v2_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
                     if not isinstance(msg_item, LuaTable):
                         continue
                     speaker = ""
-                    name_node = msg_item.get_attr("name")
-                    if isinstance(name_node, LuaTable):
-                        name_strings = [n for n in name_node.positional_items() if isinstance(n, LuaString)]
-                        if name_strings:
-                            speaker = name_strings[0].value.strip()
-                            for n_idx, ns in enumerate(name_strings):
-                                n_clean = ns.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
-                                if n_clean:
-                                    slots.append(
-                                        AstSlot(
-                                            slot_id=f"{file_rel}::{block_name}::text:{m_idx}::name:{n_idx}",
-                                            file_rel=file_rel,
-                                            line=_line_number_at(src, ns.start),
-                                            scene=block_name,
-                                            speaker="",
-                                            kind="name",
-                                            track="ui",
-                                            source=n_clean,
-                                            node=ns,
-                                        )
-                                    )
-                    elif isinstance(name_node, LuaString):
-                        n_clean = name_node.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+                    display_node, name_write_mode = _resolve_v2_name_node(msg_item.get_attr("name"))
+                    if isinstance(display_node, LuaString):
+                        n_clean = _clean_single_line(display_node.value)
                         if n_clean:
                             speaker = n_clean
                             slots.append(
                                 AstSlot(
                                     slot_id=f"{file_rel}::{block_name}::text:{m_idx}::name:0",
                                     file_rel=file_rel,
-                                    line=_line_number_at(src, name_node.start),
+                                    line=_line_number_at(src, display_node.start),
                                     scene=block_name,
                                     speaker="",
                                     kind="name",
                                     track="ui",
                                     source=n_clean,
-                                    node=name_node,
+                                    node=display_node,
+                                    write_mode=name_write_mode,
                                 )
                             )
 
@@ -659,47 +741,31 @@ def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
         t_tbl = t_attr.value
         speaker = ""
 
-        # Speaker name: prefer explicit localized display override (`name = { name="id", ja="Display" }`),
-        # falling back to `name = { name="Display" }` or positional `name = { "Display" }`.
-        name_tbl = t_tbl.get_attr("name")
-        if isinstance(name_tbl, LuaTable):
-            n_ja = name_tbl.get_attr("ja")
-            n_str = n_ja if isinstance(n_ja, LuaString) else name_tbl.get_attr("name")
-            if not isinstance(n_str, LuaString):
-                pos_names = [n for n in name_tbl.positional_items() if isinstance(n, LuaString)]
-                n_str = pos_names[0] if pos_names else None
-            if isinstance(n_str, LuaString):
-                n_clean = n_str.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
-                if n_clean:
-                    speaker = n_clean
-                    slots.append(
-                        AstSlot(
-                            slot_id=f"{file_rel}::v1::{t_key}::name:0",
-                            file_rel=file_rel,
-                            line=_line_number_at(src, n_str.start),
-                            scene=t_key,
-                            speaker="",
-                            kind="name",
-                            track="ui",
-                            source=n_clean,
-                            node=n_str,
-                        )
-                    )
-        elif isinstance(name_tbl, LuaString):
-            n_clean = name_tbl.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+        ja_tbl = t_tbl.get_attr("ja")
+        has_ja_body = isinstance(ja_tbl, LuaTable)
+
+        # Speaker name: extract only the displayed speaker name and preserve internal `name.name`
+        # on multilingual v1 writeback via `ja = "..."`.
+        display_node, name_write_mode = _resolve_v1_name_node(
+            t_tbl.get_attr("name"),
+            has_ja_body=has_ja_body,
+        )
+        if isinstance(display_node, LuaString):
+            n_clean = _clean_single_line(display_node.value)
             if n_clean:
                 speaker = n_clean
                 slots.append(
                     AstSlot(
                         slot_id=f"{file_rel}::v1::{t_key}::name:0",
                         file_rel=file_rel,
-                        line=_line_number_at(src, name_tbl.start),
+                        line=_line_number_at(src, display_node.start),
                         scene=t_key,
                         speaker="",
                         kind="name",
                         track="ui",
                         source=n_clean,
-                        node=name_tbl,
+                        node=display_node,
+                        write_mode=name_write_mode,
                     )
                 )
 
@@ -710,7 +776,7 @@ def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
             if isinstance(sel_lang, LuaTable):
                 for c_idx, c_item in enumerate(sel_lang.positional_items()):
                     if isinstance(c_item, LuaString):
-                        c_clean = c_item.value.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n").strip()
+                        c_clean = _clean_single_line(c_item.value)
                         if c_clean:
                             slots.append(
                                 AstSlot(
@@ -727,7 +793,6 @@ def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
                             )
 
         # Dialogue: supports both multilingual `ja = { { "Line 1", {"rt2"} } }` and legacy positional `{ "Line 1" }`.
-        ja_tbl = t_tbl.get_attr("ja")
         if isinstance(ja_tbl, LuaTable):
             for m_idx, msg_item in enumerate(ja_tbl.positional_items()):
                 if not isinstance(msg_item, LuaTable):
@@ -813,7 +878,12 @@ def apply_ast_translations(
 
         if isinstance(slot.node, LuaString):
             new_val = target.replace("\\n", "\n")
-            string_replacements.append((slot.node.start, slot.node.end, escape_lua_string(new_val)))
+            if slot.write_mode == "append_v2_name":
+                string_replacements.append((slot.node.end, slot.node.end, f", {escape_lua_string(new_val)}"))
+            elif slot.write_mode == "insert_v1_ja":
+                string_replacements.append((slot.node.end, slot.node.end, f", ja = {escape_lua_string(new_val)}"))
+            else:
+                string_replacements.append((slot.node.start, slot.node.end, escape_lua_string(new_val)))
             changed += 1
         elif isinstance(slot.node, LuaTable):
             table_replacements.append((slot.node.start, slot.node.end, slot.node, target))
@@ -828,6 +898,7 @@ def apply_ast_translations(
 
     for t_start, t_end, tbl, target_text in table_replacements:
         covered_table_spans.append((t_start, t_end))
+        _, trailing_rt2_count = _split_trailing_rt2(tbl)
         # Apply any inner string replacements (e.g. `name = { "..." }`) to the table's attr slices
         inner_str_edits = [
             (s, e, rep) for (s, e, rep) in string_replacements if t_start <= s and e <= t_end
@@ -845,7 +916,12 @@ def apply_ast_translations(
                 for rs, re_pos, rep in sorted(rel_edits, key=lambda x: x[0], reverse=True):
                     slice_text = slice_text[:rs] + rep + slice_text[re_pos:]
                 attr_slices.append(slice_text)
-            rebuilt = _rebuild_message_with_attr_slices(attr_slices, target_text, newline=_detect_newline(src))
+            rebuilt = _rebuild_message_with_attr_slices(
+                attr_slices,
+                target_text,
+                newline=_detect_newline(src),
+                trailing_rt2_count=trailing_rt2_count,
+            )
         else:
             rebuilt = rebuild_message_table_lua(src, tbl, target_text)
         final_edits.append((t_start, t_end, rebuilt))
@@ -868,6 +944,7 @@ def _rebuild_message_with_attr_slices(
     attr_slices: Sequence[str],
     new_text: str,
     newline: str = "\n",
+    trailing_rt2_count: int = 0,
 ) -> str:
     pos_parts: List[str] = []
     cursor = 0
@@ -888,6 +965,16 @@ def _rebuild_message_with_attr_slices(
             pos_parts.append(escape_lua_string(tail))
     if not pos_parts:
         pos_parts.append(escape_lua_string(new_text))
+    if trailing_rt2_count > 0:
+        existing_tail_rt2 = 0
+        for part in reversed(pos_parts):
+            if part == '{"rt2"}':
+                existing_tail_rt2 += 1
+            else:
+                break
+        missing_rt2 = trailing_rt2_count - existing_tail_rt2
+        if missing_rt2 > 0:
+            pos_parts.extend(['{"rt2"}'] * missing_rt2)
     all_parts = list(attr_slices) + pos_parts
     sep = f",{newline}\t\t\t\t"
     return f"{{{newline}\t\t\t\t" + sep.join(all_parts) + f",{newline}\t\t\t}}"

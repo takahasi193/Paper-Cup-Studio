@@ -9,8 +9,9 @@ Supports:
     fan-out, while skipping runtime variable expressions (`#&f.first_name`, `name="&..."`)
   - Interactive choices & buttons (`[glink ... text="..."]`, `@glink ... text=...`, `[link ...]Text[endlink]`)
   - Consecutive `[r]`-continued multi-line dialogue merging into whole-sentence `say` rows with
-    stable sequential slot IDs and lossless writeback
-  - Window title (`;title = ...`) & optional `PAPERCUP_FONT_FAMILY` `userFace` in `config.tjs`
+    stable sequential slot IDs and lossless writeback (including tag-only continuation lines)
+  - Window title (`;title = ...` / `;System.title = ...` in `config.tjs` & `[title name="..."]` in `.ks`)
+    and `PAPERCUP_FONT_FAMILY` `userFace` update preserving active custom `@font-face` families
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 OPEN_ISCRIPT_RE = re.compile(r"^(?:@\s*iscript\b|\[\s*iscript\b[^\]]*\])", re.IGNORECASE)
 CLOSE_ISCRIPT_RE = re.compile(r"^(?:@\s*endscript\b|\[\s*endscript\b[^\]]*\])", re.IGNORECASE)
@@ -36,9 +37,22 @@ CHARA_PTEXT_RE = re.compile(
     r"""(?P<prefix>(?:@\s*chara_ptext|\[\s*chara_ptext)\b[^\]\r\n]*?\bname\s*=\s*)(?P<quote>["']?)(?P<val>(?:(?<=["'])[^"'\r\n]+(?=["'])|[^\s\]\r\n]+))(?P=quote)""",
     re.IGNORECASE,
 )
-LINK_WRAP_RE = re.compile(r"^\s*\[link\b[^\]]*\](?P<text>.+?)\[endlink\]\s*$", re.IGNORECASE)
+TITLE_NAME_ATTR_RE = re.compile(
+    r"""(?P<prefix>(?:@\s*title|\[\s*title)\b[^\]\r\n]*?\bname\s*=\s*)(?P<quote>["']?)(?P<val>(?:(?<=["'])[^"'\r\n]+(?=["'])|[^\s\]\r\n]+))(?P=quote)""",
+    re.IGNORECASE,
+)
+CHAT_TALK_TEXT_ATTR_RE = re.compile(
+    r"""(?P<prefix>(?:@\s*chat_talk|\[\s*chat_talk)\b[^\]\r\n]*?\btext\s*=\s*)(?P<quote>["']?)(?P<val>(?:(?<=["'])[^"'\r\n]+(?=["'])|[^\s\]\r\n]+))(?P=quote)""",
+    re.IGNORECASE,
+)
+LINK_WRAP_RE = re.compile(
+    r"^\s*\[link\b[^\]]*\](?P<text>.+?)\[endlink\](?:\s*\[(?:r|l|p)\])*\s*$",
+    re.IGNORECASE,
+)
+TAG_ONLY_LINE_RE = re.compile(r"^(?:\[(?:[^\[\]\r\n]|\[[^\[\]\r\n]*\])+\]\s*)+$")
+TAG_ONLY_FLOW_END_RE = re.compile(r"\[(?:r|l|p|pr|er|cm|ct)\]\s*$", re.IGNORECASE)
 CONFIG_TITLE_RE = re.compile(
-    r"""^(?P<prefix>\s*;?\s*title\s*=\s*)(?P<val>[^;\r\n]+?)(?P<suffix>\s*(?:;.*)?)$""",
+    r"""^(?P<prefix>\s*;?\s*(?:System\.)?title\s*=\s*)(?P<val>[^;\r\n]+?)(?P<suffix>\s*(?:;.*)?)$""",
     re.IGNORECASE,
 )
 CONFIG_USERFACE_RE = re.compile(
@@ -143,10 +157,48 @@ def _is_dialogue_candidate(body: str) -> bool:
         or CLOSE_MACRO_RE.match(stripped)
     ):
         return False
-    if GLINK_TEXT_ATTR_RE.search(body) or CHARA_PTEXT_RE.search(body) or LINK_WRAP_RE.match(body):
+    if (
+        GLINK_TEXT_ATTR_RE.search(body)
+        or CHARA_PTEXT_RE.search(body)
+        or TITLE_NAME_ATTR_RE.search(body)
+        or CHAT_TALK_TEXT_ATTR_RE.search(body)
+        or LINK_WRAP_RE.match(body)
+    ):
         return False
     visible = strip_tyrano_tags(body)
     return _is_meaningful_text(visible)
+
+
+def _is_tag_only_dialogue_continuation(body: str) -> bool:
+    """Return True for a tag-only physical continuation line ending with a dialogue flow/terminator tag.
+
+    Tyrano/KAG text accumulates across physical lines until a block terminator, so a
+    tag-only line after `[r]` (such as `[r]` or `[playse ...][chara_mod ...][pr]`) belongs to the
+    preceding utterance. Accepting it keeps multi-line writeback/re-extract roundtrips symmetric.
+    """
+    stripped = body.strip()
+    if not stripped or stripped.startswith((";", "*", "#", "@")):
+        return False
+    if (
+        OPEN_ISCRIPT_RE.match(stripped)
+        or CLOSE_ISCRIPT_RE.match(stripped)
+        or OPEN_HTML_RE.match(stripped)
+        or CLOSE_HTML_RE.match(stripped)
+        or OPEN_MACRO_RE.match(stripped)
+        or CLOSE_MACRO_RE.match(stripped)
+    ):
+        return False
+    if (
+        GLINK_TEXT_ATTR_RE.search(body)
+        or CHARA_PTEXT_RE.search(body)
+        or TITLE_NAME_ATTR_RE.search(body)
+        or CHAT_TALK_TEXT_ATTR_RE.search(body)
+        or LINK_WRAP_RE.match(body)
+    ):
+        return False
+    if _is_meaningful_text(strip_tyrano_tags(body)):
+        return False
+    return bool(TAG_ONLY_LINE_RE.match(stripped) and TAG_ONLY_FLOW_END_RE.search(stripped))
 
 
 def _line_ends_with_soft_r(content: str) -> bool:
@@ -300,6 +352,56 @@ def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
             idx += 1
             continue
 
+        # `[title name="..."]` or `@title name="..."`
+        title_m = TITLE_NAME_ATTR_RE.search(body)
+        if title_m:
+            val = title_m.group("val").strip()
+            if _is_meaningful_text(val) and not _is_var_expression(val):
+                seq += 1
+                slots.append(
+                    TyranoSlot(
+                        slot_id=f"{rel_path}:s{seq}:title",
+                        file_rel=rel_path,
+                        line=line_no,
+                        scene=scene,
+                        speaker="",
+                        kind="system",
+                        track="ui",
+                        source=val,
+                        slot_type="title_tag",
+                        span_start=title_m.start("val"),
+                        span_end=title_m.end("val"),
+                        line_end=line_no,
+                    )
+                )
+            idx += 1
+            continue
+
+        # `[chat_talk ... text="..."]` or `@chat_talk ... text="..."`
+        chat_m = CHAT_TALK_TEXT_ATTR_RE.search(body)
+        if chat_m:
+            val = chat_m.group("val").strip()
+            if _is_meaningful_text(val) and not _is_var_expression(val):
+                seq += 1
+                slots.append(
+                    TyranoSlot(
+                        slot_id=f"{rel_path}:s{seq}:say",
+                        file_rel=rel_path,
+                        line=line_no,
+                        scene=scene,
+                        speaker=active_speaker,
+                        kind="say",
+                        track="scenario",
+                        source=val,
+                        slot_type="chat_talk",
+                        span_start=chat_m.start("val"),
+                        span_end=chat_m.end("val"),
+                        line_end=line_no,
+                    )
+                )
+            idx += 1
+            continue
+
         if stripped.startswith("@"):
             idx += 1
             continue
@@ -345,7 +447,7 @@ def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
         block_parts: List[str] = [first_content]
         while _line_ends_with_soft_r(block_parts[-1]) and (block_end_idx + 1) < total_lines:
             next_body, _next_eol = lines[block_end_idx + 1]
-            if not _is_dialogue_candidate(next_body):
+            if not _is_dialogue_candidate(next_body) and not _is_tag_only_dialogue_continuation(next_body):
                 break
             block_parts[-1] = TRAILING_R_TAG_RE.sub("", block_parts[-1])
             next_content = next_body.strip(" \t")
@@ -482,7 +584,7 @@ def apply_ks_translations(
                 continue
 
             safe_rep = _sanitize_single_line(replacement)
-            if slot.slot_type in ("glink_text", "chara_ptext"):
+            if slot.slot_type in ("glink_text", "chara_ptext", "title_tag", "chat_talk"):
                 safe_rep = safe_rep.replace('"', "'")
                 prefix_char = updated[slot.span_start - 1] if slot.span_start > 0 else ""
                 if prefix_char not in ('"', "'") and any(ch.isspace() for ch in safe_rep):
@@ -496,11 +598,34 @@ def apply_ks_translations(
     return "".join(out_parts), changed
 
 
+def _insert_font_family_into_userface(
+    cur_val: str,
+    font_family: str,
+    protected_families: Optional[Set[str]] = None,
+) -> str:
+    if not cur_val:
+        return font_family
+    parts = [p.strip() for p in cur_val.split(",") if p.strip()]
+    norm_target = font_family.strip().strip("'\"").lower()
+    if any(p.strip("'\"").lower() == norm_target for p in parts):
+        return cur_val
+    protected_lower = {f.strip().strip("'\"").lower() for f in (protected_families or set()) if f.strip()}
+    insert_idx = 0
+    if protected_lower:
+        while insert_idx < len(parts) and parts[insert_idx].strip("'\"").lower() in protected_lower:
+            insert_idx += 1
+    if insert_idx == 0:
+        return f"{font_family},{cur_val}"
+    parts.insert(insert_idx, font_family)
+    return ", ".join(parts)
+
+
 def apply_config_tjs_translations(
     rel_path: str,
     text: str,
     translations_by_id: Dict[str, str],
     font_family: Optional[str] = None,
+    protected_families: Optional[Set[str]] = None,
 ) -> Tuple[str, int]:
     slots = extract_config_tjs_slots(rel_path, text)
     by_line = {slot.line: slot for slot in slots}
@@ -520,8 +645,8 @@ def apply_config_tjs_translations(
             fm = CONFIG_USERFACE_RE.match(updated)
             if fm:
                 cur_val = fm.group("val").strip()
-                if font_family not in cur_val:
-                    next_val = f"{font_family},{cur_val}" if cur_val else font_family
+                next_val = _insert_font_family_into_userface(cur_val, font_family, protected_families)
+                if next_val != cur_val:
                     updated = updated[: fm.start("val")] + next_val + updated[fm.end("val") :]
                     changed += 1
         out_parts.append(updated + eol)
