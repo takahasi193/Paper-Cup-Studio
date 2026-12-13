@@ -1143,7 +1143,7 @@ export function createTextractorStreamParser(
   forcedEncoding?: 'utf16le' | 'utf8'
 ): TextractorStreamParser {
   let decoder: StringDecoder | null = forcedEncoding ? new StringDecoder(forcedEncoding) : null;
-  let pendingInit = Buffer.alloc(0);
+  let pendingInit: Buffer = Buffer.alloc(0);
   let lineBuf = '';
   const threadState = { ignoringThread: false };
 
