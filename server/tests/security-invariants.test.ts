@@ -1261,7 +1261,7 @@ describe('Guarded Subagent Defaults & Budget/Thinking Contract (roles.ts, guarde
     await withIsolatedSandbox(async ({ workspace }) => {
       assert.equal('reverser' in BUILTIN_SUBAGENTS, false, 'reverser must no longer be in BUILTIN_SUBAGENTS');
       assert.equal(BUILTIN_SUBAGENTS.translator.defaultThinkingLevel, 'off');
-      assert.equal(BUILTIN_SUBAGENTS['role-checker'].defaultThinkingLevel, 'medium');
+      assert.equal(BUILTIN_SUBAGENTS['role-checker'].defaultThinkingLevel, 'off');
       assert.equal(BUILTIN_SUBAGENTS['scene-summarizer'].defaultThinkingLevel, 'off');
       assert.equal(BUILTIN_SUBAGENTS['story-analyst'].defaultThinkingLevel, 'off');
 

@@ -182,6 +182,22 @@ def escape_lua_string(text: str) -> str:
     return "".join(buf)
 
 
+def escape_lua_long_string(text: str) -> str:
+    """Format a Python string as a valid Lua long-bracket string literal (`[[...]]` / `[=[...]=]`)."""
+    # Normalize raw line endings to literal `\n` (scenario/*.lua runtimes split on two-char `\n`).
+    norm = text.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n")
+    eq_count = 0
+    while True:
+        close_delim = "]" + ("=" * eq_count) + "]"
+        trailing_collision = norm.endswith("]") if eq_count == 0 else norm.endswith("]" + ("=" * eq_count))
+        if close_delim not in norm and not trailing_collision:
+            break
+        eq_count += 1
+    open_delim = "[" + ("=" * eq_count) + "["
+    close_delim = "]" + ("=" * eq_count) + "]"
+    return f"{open_delim}{norm}{close_delim}"
+
+
 def _match_long_bracket(src: str, pos: int) -> Optional[Tuple[int, str]]:
     if pos >= len(src) or src[pos] != "[":
         return None
@@ -331,6 +347,36 @@ class _LuaParser:
                 self.next()  # '='
                 val = self.parse_value()
                 attrs.append(LuaAttr(key=key_tok.value, value=val, start=key_tok.start, end=val.end))
+            elif (
+                self.peek().kind == "IDENT"
+                and self.peek(1).kind == "SYMBOL"
+                and self.peek(1).value == "["
+            ):
+                ident_tok = self.next()
+                self.next()  # '['
+                sub_node = self.parse_value()
+                if self.peek().kind == "SYMBOL" and self.peek().value == "]":
+                    self.next()
+                    if self.peek().kind == "SYMBOL" and self.peek().value == "=":
+                        self.next()
+                        val = self.parse_value()
+                        sub_key = (
+                            sub_node.value
+                            if isinstance(sub_node, LuaString)
+                            else sub_node.raw
+                            if isinstance(sub_node, LuaNumber)
+                            else sub_node.name
+                            if isinstance(sub_node, LuaIdent)
+                            else ""
+                        )
+                        attrs.append(
+                            LuaAttr(
+                                key=f"{ident_tok.value}[{sub_key}]",
+                                value=val,
+                                start=ident_tok.start,
+                                end=val.end,
+                            )
+                        )
             else:
                 # Skip unexpected top-level token safely
                 self.next()
@@ -403,6 +449,18 @@ def parse_ast_document(src: str) -> Tuple[Optional[str], Optional[LuaTable]]:
         elif attr.key == "ast" and isinstance(attr.value, LuaTable):
             ast_table = attr.value
     return astver, ast_table
+
+
+def parse_scenario_lua_document(src: str) -> List[Tuple[str, LuaTable]]:
+    """Parse legacy/custom Artemis `scenario["<name>"] = { [N] = { ["text"] = {...}, ["tag"] = {...} } }` files."""
+    tokens = tokenize_lua(src)
+    attrs = _LuaParser(tokens).parse_root()
+    scenarios: List[Tuple[str, LuaTable]] = []
+    for attr in attrs:
+        if attr.key.startswith("scenario[") and attr.key.endswith("]") and isinstance(attr.value, LuaTable):
+            scene_name = attr.key[len("scenario[") : -1]
+            scenarios.append((scene_name, attr.value))
+    return scenarios
 
 
 def _serialize_command_table(table: LuaTable) -> Optional[str]:
@@ -834,13 +892,126 @@ def _extract_v1_slots(file_rel: str, src: str, ast_table: LuaTable) -> List[AstS
     return slots
 
 
+def _extract_scenario_lua_slots(
+    file_rel: str,
+    src: str,
+    scenarios: Sequence[Tuple[str, LuaTable]],
+) -> List[AstSlot]:
+    """Extract dialogue, choices, and titles from Artemis `scenario["..."] = { ... }` Lua dialect.
+
+    Note: `name` tags (`{[1] = "name", ["0"] = [[...]]}`) are read ONLY as speaker context metadata
+    and NEVER mutated, because this runtime resolves `param["0"]` as an image asset path & portrait key.
+    """
+    slots: List[AstSlot] = []
+    for scene_name, scene_tbl in scenarios:
+        block_entries: List[Tuple[str, LuaNode]] = []
+        for idx, item in enumerate(scene_tbl.items):
+            if isinstance(item, LuaAttr):
+                block_entries.append((item.key or str(idx + 1), item.value))
+            else:
+                block_entries.append((str(idx + 1), item))
+
+        for block_key, block_node in block_entries:
+            if not isinstance(block_node, LuaTable):
+                continue
+
+            speaker = ""
+            tag_tbl = block_node.get_attr("tag")
+            if isinstance(tag_tbl, LuaTable):
+                tag_nodes = [
+                    it.value if isinstance(it, LuaAttr) else it
+                    for it in tag_tbl.items
+                ]
+                for t_idx, tag_node in enumerate(tag_nodes):
+                    if not isinstance(tag_node, LuaTable):
+                        continue
+                    cmd_node = tag_node.get_attr("1")
+                    if cmd_node is None:
+                        pos = tag_node.positional_items()
+                        cmd_node = pos[0] if pos else None
+                    if not isinstance(cmd_node, LuaString):
+                        continue
+                    cmd = cmd_node.value.strip().lower()
+                    if cmd == "name":
+                        sp_node = tag_node.get_attr("0")
+                        if isinstance(sp_node, LuaString):
+                            sp_clean = sp_node.value.replace("\u3000", " ").strip()
+                            if sp_clean:
+                                speaker = sp_clean
+                    elif cmd == "title":
+                        title_node = tag_node.get_attr("text")
+                        if isinstance(title_node, LuaString):
+                            title_clean = title_node.value.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n").strip()
+                            if title_clean.replace("\u3000", "").strip():
+                                slots.append(
+                                    AstSlot(
+                                        slot_id=f"{file_rel}::{scene_name}::{block_key}::title:{t_idx}",
+                                        file_rel=file_rel,
+                                        line=_line_number_at(src, title_node.start),
+                                        scene=scene_name,
+                                        speaker="",
+                                        kind="system",
+                                        track="ui",
+                                        source=title_clean,
+                                        node=title_node,
+                                        write_mode="long_string" if title_node.raw.startswith("[") else "replace",
+                                    )
+                                )
+                    elif cmd == "sel_text":
+                        sel_node = tag_node.get_attr("text")
+                        if isinstance(sel_node, LuaString):
+                            sel_clean = sel_node.value.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n").strip()
+                            if sel_clean.replace("\u3000", "").strip():
+                                slots.append(
+                                    AstSlot(
+                                        slot_id=f"{file_rel}::{scene_name}::{block_key}::sel_text:{t_idx}",
+                                        file_rel=file_rel,
+                                        line=_line_number_at(src, sel_node.start),
+                                        scene=scene_name,
+                                        speaker="",
+                                        kind="choice",
+                                        track="ui",
+                                        source=sel_clean,
+                                        node=sel_node,
+                                        write_mode="long_string" if sel_node.raw.startswith("[") else "replace",
+                                    )
+                                )
+
+            text_tbl = block_node.get_attr("text")
+            if isinstance(text_tbl, LuaTable):
+                for m_idx, m_node in enumerate(text_tbl.positional_items()):
+                    if not isinstance(m_node, LuaString):
+                        continue
+                    msg_clean = m_node.value.replace("\r\n", "\\n").replace("\n", "\\n").replace("\r", "\\n").strip()
+                    if not msg_clean.replace("\u3000", "").strip():
+                        continue
+                    slots.append(
+                        AstSlot(
+                            slot_id=f"{file_rel}::{scene_name}::{block_key}::text:{m_idx}",
+                            file_rel=file_rel,
+                            line=_line_number_at(src, m_node.start),
+                            scene=scene_name,
+                            speaker=speaker,
+                            kind="say",
+                            track="scenario",
+                            source=msg_clean,
+                            node=m_node,
+                            write_mode="long_string" if m_node.raw.startswith("[") else "replace",
+                        )
+                    )
+    return slots
+
+
 def extract_ast_slots(file_rel: str, src: str) -> List[AstSlot]:
     astver, ast_table = parse_ast_document(src)
-    if ast_table is None:
-        return []
-    if astver is None and isinstance(ast_table.get_attr("text"), LuaTable):
-        return _extract_v1_slots(file_rel, src, ast_table)
-    return _extract_v2_slots(file_rel, src, ast_table)
+    if ast_table is not None:
+        if astver is None and isinstance(ast_table.get_attr("text"), LuaTable):
+            return _extract_v1_slots(file_rel, src, ast_table)
+        return _extract_v2_slots(file_rel, src, ast_table)
+    scenarios = parse_scenario_lua_document(src)
+    if scenarios:
+        return _extract_scenario_lua_slots(file_rel, src, scenarios)
+    return []
 
 
 def apply_ast_translations(
@@ -877,13 +1048,16 @@ def apply_ast_translations(
             continue
 
         if isinstance(slot.node, LuaString):
-            new_val = target.replace("\\n", "\n")
-            if slot.write_mode == "append_v2_name":
-                string_replacements.append((slot.node.end, slot.node.end, f", {escape_lua_string(new_val)}"))
-            elif slot.write_mode == "insert_v1_ja":
-                string_replacements.append((slot.node.end, slot.node.end, f", ja = {escape_lua_string(new_val)}"))
+            if slot.write_mode == "long_string":
+                string_replacements.append((slot.node.start, slot.node.end, escape_lua_long_string(target)))
             else:
-                string_replacements.append((slot.node.start, slot.node.end, escape_lua_string(new_val)))
+                new_val = target.replace("\\n", "\n")
+                if slot.write_mode == "append_v2_name":
+                    string_replacements.append((slot.node.end, slot.node.end, f", {escape_lua_string(new_val)}"))
+                elif slot.write_mode == "insert_v1_ja":
+                    string_replacements.append((slot.node.end, slot.node.end, f", ja = {escape_lua_string(new_val)}"))
+                else:
+                    string_replacements.append((slot.node.start, slot.node.end, escape_lua_string(new_val)))
             changed += 1
         elif isinstance(slot.node, LuaTable):
             table_replacements.append((slot.node.start, slot.node.end, slot.node, target))

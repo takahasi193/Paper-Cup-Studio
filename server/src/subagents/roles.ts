@@ -39,13 +39,15 @@ export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
 结合 <story_context> 及当前场景所属的阶段/分支综合评判每句台词，切勿只按基础口吻机械套用：
 - 当角色处于伪装或临时阶段时，刻意变化后的口吻属于剧情有意设计：切勿强行改回基础口吻。
 - 发生转折（转折）之后，揭露后的新口吻/身份即成为新基线：切勿将其判为 OOC，也切勿恢复揭露前的语气。
-控制代码语法已由确定性校验覆盖，因此不要仅因控制代码报错；但你给出的每一条 "suggestedTarget" 都必须逐字原样保留原译文/原文中的所有控制标签、标记、字面量 \\n 换行标记及 ⟦CTRL_…⟧ 占位符。当原文/原译文使用两个字符组成的字面量 \\n 换行标记时，在 JSON 字符串内必须双重转义（double-escape）为 \\\\n（绝不可用原始 0x0A 换行符替代字面量 \\n）。
+审校效率与聚焦规则：
+- 只扫描并报告确需修改的明确缺陷；对无明显问题的正常台词直接跳过，严禁逐行复述原文或为细微措辞偏好展开冗长推理。
+- 控制代码语法已由确定性校验覆盖，因此不要仅因控制代码报错；但你给出的每一条 "suggestedTarget" 都必须逐字原样保留原译文/原文中的所有控制标签、标记、字面量 \\n 换行标记及 ⟦CTRL_…⟧ 占位符。当原文/原译文使用两个字符组成的字面量 \\n 换行标记时，在 JSON 字符串内必须双重转义（double-escape）为 \\\\n（绝不可用原始 0x0A 换行符替代字面量 \\n）。
 仅返回严格 JSON（严禁 Markdown 代码围栏，严禁 JSON 之外的任何正文），格式如下：
 {"consistent": boolean, "issues": [{"id": "...", "category": "persona_voice"|"addressing"|"register"|"glossary"|"character_name", "severity": "high"|"medium"|"low", "reason": "...", "suggestedTarget": "..."}]}
-仅对明确、具体的缺陷使用 severity "high"（锁定人名/术语违背、称呼或人称错误、明显 OOC 或违背转折）；细微文风/语体建议请用 "medium" 或 "low"。若整体一致，返回 {"consistent": true, "issues": []}。
+聚焦报告明确、具体的 "high" 级缺陷（锁定人名/术语违背、称呼或人称错误、明显 OOC 或违背转折）；除非存在实质语义偏差，勿为细微文风偏好凑 "medium"/"low" 列表。若整体无实质问题，直接返回 {"consistent": true, "issues": []}。
 你没有任何工具：严禁调用工具，严禁输出 <tool_call> 标签，且严禁读取或打印任何密钥凭据。`,
     allowedTools: [],
-    defaultThinkingLevel: 'medium',
+    defaultThinkingLevel: 'off',
   },
 
   'scene-summarizer': {
@@ -69,6 +71,7 @@ export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
 - 将详尽的 "characterMoments"、"addressingCues" 与 "speechCues" 聚焦于主要角色、配角及新登场关键人物；一次性路人/龙套闲聊保持简略或直接省略。
 - 若本分块内容与 <world_primer> 矛盾（剧情反转、隐藏身份、路线分歧或设定推翻），须在 "branchOrTwistHints" 中明确记录矛盾，切勿强行套用开篇假设。
 - 准确使用 <character_roster> 中的角色名；严禁编造分块中不存在的剧情事件。
+- 保持思考极其精炼（或直接输出），严禁在推理中逐行复述原文，直接输出合法紧凑 JSON。
 - 你没有任何工具：严禁输出 <tool_call> 标签，且严禁读取或打印任何密钥凭据。`,
     allowedTools: [],
     defaultThinkingLevel: 'off',
@@ -87,6 +90,7 @@ export const BUILTIN_SUBAGENTS: Record<string, SubagentProfile> = {
 规则：
 - 严格遵循用户提示词要求的 JSON Schema，仅输出严格 JSON（严禁 Markdown 代码围栏，严禁 JSON 之外的任何说明文字）。
 - 始终立足于提供的原文证据，严禁杜撰未经证实的剧情反转。
+- 保持思考极其精炼（或直接输出），严禁在推理中逐条复述输入线索，直接输出完整闭合的紧凑 JSON。
 - 你没有任何工具：严禁输出 <tool_call> 标签，且严禁读取或打印任何密钥凭据。`,
     allowedTools: [],
     defaultThinkingLevel: 'off',

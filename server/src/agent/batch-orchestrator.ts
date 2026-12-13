@@ -95,6 +95,7 @@ import {
   type SubagentTaskUpdatedListener,
   type SubagentUsageStats,
 } from '../subagents/subagent-manager.js';
+import { resolveBatchMaxThinkingChars } from '../subagents/batch-worker-pool.js';
 import { combineAbortSignals, createEmptySubagentUsage, lookupModelInRuntime } from '../subagents/types.js';
 
 export interface BatchManifestEntry {
@@ -332,7 +333,8 @@ interface PostQaStateFile {
 
 const MAX_CONTEXT_CHARS = 8000;
 const TAIL_PAIR_LIMIT = 3;
-const DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS = 48_000;
+const DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS = 28_000;
+const DEFAULT_PERSONA_MULTIPASS_SPEAKER_THRESHOLD = 25;
 
 // ---------------------------------------------------------------------------
 // Shared primitives: IO, hashing, JSON parsing, model resolution, pools, usage
@@ -507,6 +509,7 @@ async function runTrackedSubagent(
     prompt: string;
     model: any;
     thinkingLevel?: ThinkingLevel;
+    maxThinkingChars?: number;
     signal?: AbortSignal;
     usageKind: string;
   }
@@ -518,6 +521,7 @@ async function runTrackedSubagent(
       modelRuntime: deps.modelRuntime,
       resolveModelById: deps.resolveModelById,
       ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+      ...(opts.maxThinkingChars !== undefined ? { maxThinkingChars: opts.maxThinkingChars } : {}),
       signal: opts.signal,
       sessionId: deps.sessionId,
       parentCallId: deps.parentCallId,
@@ -535,6 +539,62 @@ async function runTrackedSubagent(
     if (err?.taskId) tracking.taskIds.push(String(err.taskId));
     addUsage(tracking.usage, err?.metrics?.usage);
     if (tracking.secondaryUsage) addUsage(tracking.secondaryUsage, err?.metrics?.usage);
+    throw err;
+  }
+}
+
+function isThinkingRunawayError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const rec = err as Record<string, unknown>;
+  return (
+    rec.thinkingRunaway === true ||
+    String(rec.stopReason ?? '').toLowerCase() === 'thinking_runaway' ||
+    String((rec.metrics as Record<string, unknown> | undefined)?.stopReason ?? '').toLowerCase() === 'thinking_runaway'
+  );
+}
+
+function downgradeThinkingForRetry(level: ThinkingLevel | undefined): ThinkingLevel | undefined {
+  return level && level !== 'off' ? 'off' : level;
+}
+
+async function runTrackedSubagentWithThinkingGuard(
+  deps: BatchOrchestratorDeps,
+  tracking: SubagentCallTracking,
+  opts: {
+    role: string;
+    prompt: string;
+    model: any;
+    thinkingLevel?: ThinkingLevel;
+    signal?: AbortSignal;
+    usageKind: string;
+    retryNotice?: string;
+    shouldRetryResult?: (res: Awaited<ReturnType<typeof runTrackedSubagent>>) => boolean;
+  }
+) {
+  const retryNotice =
+    opts.retryNotice ??
+    '<retry_notice>\nPrevious attempt hit the thinking or output length limit. Stop lengthy reasoning immediately and output compact, valid closed STRICT JSON ONLY.\n</retry_notice>';
+  const runCompactRetry = () =>
+    runTrackedSubagent(deps, tracking, {
+      role: opts.role,
+      prompt: `${opts.prompt}\n\n${retryNotice}`,
+      model: opts.model,
+      thinkingLevel: downgradeThinkingForRetry(opts.thinkingLevel),
+      maxThinkingChars: resolveBatchMaxThinkingChars(opts.role) * 2,
+      signal: opts.signal,
+      usageKind: opts.usageKind,
+    });
+
+  try {
+    const firstRes = await runTrackedSubagent(deps, tracking, opts);
+    if (opts.shouldRetryResult?.(firstRes) && !opts.signal?.aborted && !deps.signal?.aborted) {
+      return await runCompactRetry();
+    }
+    return firstRes;
+  } catch (err: any) {
+    if (isThinkingRunawayError(err) && !opts.signal?.aborted && !deps.signal?.aborted) {
+      return await runCompactRetry();
+    }
     throw err;
   }
 }
@@ -1150,7 +1210,7 @@ export async function runTranslateBatches(
         return;
       }
       try {
-        const res = await runTrackedSubagent(deps, tracking, {
+        const res = await runTrackedSubagentWithThinkingGuard(deps, tracking, {
           role: 'translator',
           prompt: buildRowEscalationPrompt(entry, units, failedUnits, loc, params.contextSummary),
           model: translatorModel,
@@ -1979,15 +2039,42 @@ export async function runBuildPersona(
       }
     : { schema: 1, worldPrimer: '', initialTiers: {}, chunks: {}, updatedAt: new Date().toISOString() };
 
-  const runStoryAnalyst = (prompt: string, opts?: { thinkingLevel?: ThinkingLevel; signal?: AbortSignal }) =>
-    runTrackedSubagent(deps, tracking, {
+  const runStoryAnalyst = (
+    prompt: string,
+    opts?: {
+      thinkingLevel?: ThinkingLevel;
+      maxThinkingChars?: number;
+      signal?: AbortSignal;
+      retryOnTruncatedJson?: boolean;
+    }
+  ) => {
+    const effectiveThinking = opts?.thinkingLevel ?? storyAnalystThinkingOverride;
+    if (opts?.maxThinkingChars !== undefined) {
+      return runTrackedSubagent(deps, tracking, {
+        role: 'story-analyst',
+        prompt,
+        model: storyAnalystModel,
+        thinkingLevel: effectiveThinking,
+        maxThinkingChars: opts.maxThinkingChars,
+        signal: opts.signal ?? deps.signal,
+        usageKind: 'subagent:story-analyst',
+      });
+    }
+    return runTrackedSubagentWithThinkingGuard(deps, tracking, {
       role: 'story-analyst',
       prompt,
       model: storyAnalystModel,
-      thinkingLevel: opts?.thinkingLevel ?? storyAnalystThinkingOverride,
+      thinkingLevel: effectiveThinking,
       signal: opts?.signal ?? deps.signal,
       usageKind: 'subagent:story-analyst',
+      ...(opts?.retryOnTruncatedJson
+        ? {
+            shouldRetryResult: (res) =>
+              res.metrics?.stopReason === 'length' && !parseStrictJsonObject(res.text),
+          }
+        : {}),
     });
+  };
 
   let stage0Cached = false;
   let stage1ReusedChunks = 0;
@@ -2082,7 +2169,7 @@ export async function runBuildPersona(
       .join('\n\n');
 
     try {
-      const res = await runStoryAnalyst(stage0Prompt);
+      const res = await runStoryAnalyst(stage0Prompt, { retryOnTruncatedJson: true });
       const parsed = parseStrictJsonObject(res.text);
       const rawTiers = asObj(parsed?.initialTiers) ?? asObj(parsed?.initial_tiers) ?? {};
       const tiers: Record<string, CharacterRoleTier> = {};
@@ -2164,13 +2251,14 @@ export async function runBuildPersona(
             .filter(Boolean)
             .join('\n\n');
           try {
-            const res = await runTrackedSubagent(deps, tracking, {
+            const res = await runTrackedSubagentWithThinkingGuard(deps, tracking, {
               role: 'scene-summarizer',
               prompt: chunkPrompt,
               model: sceneSummarizerModel,
               thinkingLevel: sceneSummarizerThinkingOverride,
               signal: tracker.signal,
               usageKind: 'subagent:scene-summarizer',
+              shouldRetryResult: (r) => r.metrics?.stopReason === 'length' && !parseStrictJsonObject(r.text),
             });
             storyTree.chunks[chunk.chunkId] = normalizeChunkSummaryResponse(chunk, res.text);
             stage1ProcessedChunks++;
@@ -2285,7 +2373,7 @@ export async function runBuildPersona(
               .join('\n\n');
 
             try {
-              const res = await runStoryAnalyst(foldPrompt, { signal: tracker.signal });
+              const res = await runStoryAnalyst(foldPrompt, { signal: tracker.signal, retryOnTruncatedJson: true });
               const parsed = parseStrictJsonObject(res.text);
               const memberChunkIds = expandChunkIds(bucket.summaries.map((s) => s.chunkId), arcToChunkIds, validChunkIds);
               arcToChunkIds.set(arcId, memberChunkIds);
@@ -2384,7 +2472,7 @@ export async function runBuildPersona(
       .join('\n\n');
 
     try {
-      const res = await runStoryAnalyst(stage2Prompt);
+      const res = await runStoryAnalyst(stage2Prompt, { retryOnTruncatedJson: true });
       storyTree.tree = normalizeStoryTreeResponse(res.text, orderedSummaries, arcToChunkIds);
       storyTree.stage2Digest = stage2Digest;
       storyTree.updatedAt = new Date().toISOString();
@@ -2446,17 +2534,23 @@ export async function runBuildPersona(
   const holisticPrompt = [
     'TASK: STAGE_3_HOLISTIC_PERSONA',
     ...stage3CommonPrefix,
-    xmlBlock('story_tree', JSON.stringify(storyTree.tree, null, 2)),
-    `<character_cues count="${cueRecords.length}">\n${JSON.stringify(cueRecords, null, 2)}\n</character_cues>`,
+    xmlBlock('story_tree', JSON.stringify(storyTree.tree)),
+    `<character_cues count="${cueRecords.length}">\n${JSON.stringify(cueRecords)}\n</character_cues>`,
     personaSchemaHint,
   ].join('\n\n');
 
   const maxPersonaPromptChars = Math.max(4000, Math.floor(params.personaMaxPromptChars ?? DEFAULT_PERSONA_SYNTHESIS_MAX_CHARS));
+  const stage3Branches = storyTree.tree?.branches ?? [];
+  const shouldUseMultiPass =
+    holisticPrompt.length > maxPersonaPromptChars ||
+    (params.personaMaxPromptChars === undefined &&
+      speakerStats.length > DEFAULT_PERSONA_MULTIPASS_SPEAKER_THRESHOLD &&
+      stage3Branches.length > 1);
   let rawPersonaMap: Record<string, unknown> = {};
   const stage3Warnings: string[] = [];
 
   try {
-    if (holisticPrompt.length <= maxPersonaPromptChars) {
+    if (!shouldUseMultiPass) {
       const res = await runStoryAnalyst(holisticPrompt);
       rawPersonaMap = extractRawPersonaPayload(res.text);
 
@@ -2465,7 +2559,10 @@ export async function runBuildPersona(
           holisticPrompt,
           '<retry_notice>\nPrevious Stage 3 response was truncated or invalid JSON (likely hit output token limit). Output ULTRA-COMPACT strict JSON ONLY: keep every "minor" character strictly to {"base":"...","roleTier":"minor"}, keep "main"/"supporting" descriptions concise (1 sentence each, <=2 sampleLines, only essential stages/twists), minimize reasoning, and ensure the JSON object is completely closed.\n</retry_notice>',
         ].join('\n\n');
-        const retryRes = await runStoryAnalyst(retryPrompt);
+        const retryRes = await runStoryAnalyst(retryPrompt, {
+          thinkingLevel: downgradeThinkingForRetry(storyAnalystThinkingOverride),
+          maxThinkingChars: resolveBatchMaxThinkingChars('story-analyst') * 2,
+        });
         rawPersonaMap = extractRawPersonaPayload(retryRes.text);
 
         if (Object.keys(rawPersonaMap).length === 0) {
@@ -2483,7 +2580,7 @@ export async function runBuildPersona(
       }
     } else {
       stage3MultiPass = true;
-      const branches = storyTree.tree?.branches ?? [];
+      const branches = stage3Branches;
       const rootBranchObj = branches.find((b) => b.branchId === rootBranchId) ?? branches[0];
       const childBranches = branches.filter((b) => b.branchId !== (rootBranchObj?.branchId ?? rootBranchId));
       const commonCues = cueRecords.filter((c) => c.branchId === rootBranchId || c.branchId === rootBranchObj?.branchId);
@@ -2491,12 +2588,12 @@ export async function runBuildPersona(
       const commonPrompt = [
         'TASK: STAGE_3_COMMON_BASE_PERSONA',
         ...stage3CommonPrefix,
-        `<common_branch>\n${JSON.stringify(rootBranchObj ?? {}, null, 2)}\n</common_branch>`,
-        `<character_cues branch="${rootBranchId}" count="${commonCues.length}">\n${JSON.stringify(commonCues, null, 2).slice(0, maxPersonaPromptChars)}\n</character_cues>`,
+        `<common_branch>\n${JSON.stringify(rootBranchObj ?? {})}\n</common_branch>`,
+        `<character_cues branch="${rootBranchId}" count="${commonCues.length}">\n${JSON.stringify(commonCues).slice(0, maxPersonaPromptChars)}\n</character_cues>`,
         personaSchemaHint,
       ].join('\n\n');
 
-      const baseRes = await runStoryAnalyst(commonPrompt);
+      const baseRes = await runStoryAnalyst(commonPrompt, { retryOnTruncatedJson: true });
       rawPersonaMap = extractRawPersonaPayload(baseRes.text);
       if (Object.keys(rawPersonaMap).length === 0) {
         const rescuedBase = rescueTruncatedTopLevelJsonObject(baseRes.text);
@@ -2506,25 +2603,56 @@ export async function runBuildPersona(
         }
       }
 
-      for (const child of childBranches) {
-        if (deps.signal?.aborted) throw new Error('Build persona Stage 3 aborted.');
-        const branchCues = cueRecords.filter((c) => c.branchId === child.branchId);
-        const branchPrompt = [
-          `TASK: STAGE_3_BRANCH_PERSONA_DELTA (branchId="${child.branchId}")`,
-          xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
-          xmlBlock('character_roster', loc.characterRosterText),
-          `<existing_base_personas>\n${JSON.stringify(rawPersonaMap, null, 2).slice(0, Math.floor(maxPersonaPromptChars * 0.45))}\n</existing_base_personas>`,
-          `<branch_story>\n${JSON.stringify(child, null, 2)}\n</branch_story>`,
-          `<character_cues branch="${child.branchId}" count="${branchCues.length}">\n${JSON.stringify(branchCues, null, 2).slice(0, Math.floor(maxPersonaPromptChars * 0.45))}\n</character_cues>`,
-          `Produce STRICT JSON ONLY mapping characters affected in branch "${child.branchId}" to their branch-specific stages/twists (EVERY stage/twist MUST include "branch": "${child.branchId}") plus any new addressMap entries or newly introduced characters. Keep minor characters strictly to {"base":"...","roleTier":"minor"}.`,
-        ]
-          .filter(Boolean)
-          .join('\n\n');
+      if (childBranches.length > 0) {
+        const basePersonaSnapshot = JSON.stringify(rawPersonaMap).slice(0, Math.floor(maxPersonaPromptChars * 0.45));
+        const branchDeltas: Array<Record<string, unknown> | null> = new Array(childBranches.length).fill(null);
+        let firstBranchError: unknown = null;
 
-        const branchRes = await runStoryAnalyst(branchPrompt);
-        let branchDelta = extractRawPersonaPayload(branchRes.text);
-        if (Object.keys(branchDelta).length === 0) branchDelta = rescueTruncatedTopLevelJsonObject(branchRes.text);
-        mergeBranchPersonaDelta(rawPersonaMap, child.branchId, branchDelta);
+        const branchTracker = await runConcurrentItems(
+          childBranches,
+          concurrency,
+          deps.signal,
+          'Build persona Stage 3 aborted.',
+          async (child, bIdx, tracker) => {
+            const branchCues = cueRecords.filter((c) => c.branchId === child.branchId);
+            const branchPrompt = [
+              `TASK: STAGE_3_BRANCH_PERSONA_DELTA (branchId="${child.branchId}")`,
+              xmlBlock('world_primer', storyTree.worldPrimer, '(empty)'),
+              xmlBlock('character_roster', loc.characterRosterText),
+              `<existing_base_personas>\n${basePersonaSnapshot}\n</existing_base_personas>`,
+              `<branch_story>\n${JSON.stringify(child)}\n</branch_story>`,
+              `<character_cues branch="${child.branchId}" count="${branchCues.length}">\n${JSON.stringify(branchCues).slice(0, Math.floor(maxPersonaPromptChars * 0.45))}\n</character_cues>`,
+              `Produce STRICT JSON ONLY mapping characters affected in branch "${child.branchId}" to their branch-specific stages/twists (EVERY stage/twist MUST include "branch": "${child.branchId}") plus any new addressMap entries or newly introduced characters. Keep minor characters strictly to {"base":"...","roleTier":"minor"}.`,
+            ]
+              .filter(Boolean)
+              .join('\n\n');
+
+            try {
+              const branchRes = await runStoryAnalyst(branchPrompt, {
+                signal: tracker.signal,
+                retryOnTruncatedJson: true,
+              });
+              let branchDelta = extractRawPersonaPayload(branchRes.text);
+              if (Object.keys(branchDelta).length === 0) branchDelta = rescueTruncatedTopLevelJsonObject(branchRes.text);
+              branchDeltas[bIdx] = branchDelta;
+            } catch (err: any) {
+              if (!firstBranchError) firstBranchError = err;
+              const cls = classifyTrackedError(err, deps);
+              tracker.trigger(deps.signal?.aborted ? 'aborted' : cls.kind, cls.safeErr || 'Build persona Stage 3 branch failed.');
+            }
+          }
+        );
+
+        const branchInterrupt = branchTracker.getInterrupt();
+        if (firstBranchError) throw firstBranchError;
+        if (branchInterrupt || deps.signal?.aborted) {
+          throw new Error(branchInterrupt?.reason || 'Build persona Stage 3 aborted.');
+        }
+
+        for (let i = 0; i < childBranches.length; i++) {
+          const delta = branchDeltas[i];
+          if (delta) mergeBranchPersonaDelta(rawPersonaMap, childBranches[i].branchId, delta);
+        }
       }
     }
   } catch (err: any) {
@@ -2871,17 +2999,25 @@ export async function runPostQaParallel(
           deps.signal,
           'Post-QA review aborted.',
           async (chunk, _idx, tracker) => {
+            let prevFile = '';
+            let prevScene = '';
             const payloadLines = chunk.rows
-              .map((r) =>
-                JSON.stringify({
+              .map((r) => {
+                const fileVal = String(r.file ?? '');
+                const sceneVal = String(r.scene ?? '');
+                const emitFile = fileVal && fileVal !== prevFile;
+                const emitScene = sceneVal && sceneVal !== prevScene;
+                if (fileVal) prevFile = fileVal;
+                if (sceneVal) prevScene = sceneVal;
+                return JSON.stringify({
                   id: rowIdOf(r),
-                  ...(r.file ? { file: r.file } : {}),
+                  ...(emitFile ? { file: fileVal } : {}),
                   ...(r.speaker ? { speaker: r.speaker } : {}),
-                  ...(r.scene ? { scene: r.scene } : {}),
+                  ...(emitScene ? { scene: sceneVal } : {}),
                   source: r.source ?? '',
                   target: r.target ?? '',
-                })
-              )
+                });
+              })
               .join('\n');
 
             const chunkRosterText = loc.characters.length
@@ -2895,22 +3031,43 @@ export async function runPostQaParallel(
               xmlBlock('character_roster', chunkRosterText),
               xmlBlock('glossary', loc.glossaryText, '(empty)'),
               xmlBlock('persona', chunk.personaPromptText, '(empty)'),
-              `Review track=${chunk.track} chunk=${chunk.chunkIndex} (${chunk.rows.length} lines). Return STRICT JSON ONLY {"consistent": boolean, "issues": [{"id": "...", "category": "persona_voice"|"addressing"|"register"|"glossary"|"character_name", "severity": "high"|"medium"|"low", "reason": "...", "suggestedTarget": "..."}]}:\n${payloadLines}`,
+              `Review track=${chunk.track} chunk=${chunk.chunkIndex} (${chunk.rows.length} lines). Report ONLY clear actionable defects (skip clean lines; do NOT narrate line-by-line). Return STRICT JSON ONLY {"consistent": boolean, "issues": [{"id": "...", "category": "persona_voice"|"addressing"|"register"|"glossary"|"character_name", "severity": "high"|"medium"|"low", "reason": "...", "suggestedTarget": "..."}]}:\n${payloadLines}`,
             ]
               .filter(Boolean)
               .join('\n\n');
 
+            const isTruncatedRoleCheckerJson = (
+              res: Awaited<ReturnType<typeof runTrackedSubagent>>,
+              parsed: ReturnType<typeof parseRoleCheckerOutput>
+            ): boolean => {
+              if (parsed.parsed) return false;
+              const trimmed = res.text.trim();
+              return (
+                res.metrics?.stopReason === 'length' ||
+                trimmed.startsWith('{') ||
+                trimmed.startsWith('```')
+              );
+            };
+
             try {
-              const res = await runTrackedSubagent(deps, tracking, {
+              const res = await runTrackedSubagentWithThinkingGuard(deps, tracking, {
                 role: 'role-checker',
                 prompt: reviewTask,
                 model: roleCheckerModel,
                 thinkingLevel: roleCheckerThinkingOverride,
                 signal: tracker.signal,
                 usageKind: 'subagent:role-checker',
+                retryNotice:
+                  '<retry_notice>\nPrevious review hit thinking/output limit or returned truncated JSON. Skip clean lines without line-by-line reasoning and return compact closed STRICT JSON with ONLY clear high-severity defects (or {"consistent":true,"issues":[]} if clean).\n</retry_notice>',
+                shouldRetryResult: (r) => isTruncatedRoleCheckerJson(r, parseRoleCheckerOutput(r.text)),
               });
-              newlySucceeded++;
               const parsedReview = parseRoleCheckerOutput(res.text);
+              if (isTruncatedRoleCheckerJson(res, parsedReview)) {
+                throw new Error(
+                  `role-checker returned truncated/malformed JSON (stopReason=${res.metrics?.stopReason ?? 'unknown'}, chars=${res.text.length})`
+                );
+              }
+              newlySucceeded++;
               const finding = {
                 track: chunk.track,
                 chunkIndex: chunk.chunkIndex,

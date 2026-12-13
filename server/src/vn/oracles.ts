@@ -21,6 +21,7 @@ import {
   defaultFallbackLocalizationProfile,
   extractComposedCorpusRows,
   mergePostBuildPatchAssets,
+  parseAdapterExtractStdoutMeta,
   parseAndValidateCorpusJsonl,
   prefixManifestHookPathsForGameRel,
   runAdapterCommand,
@@ -657,6 +658,7 @@ export interface AdapterVerifyStaticResult {
   structureWarnings?: string[];
   fontWarnings?: string[];
   uiAuditWarnings?: string[];
+  extractMeta?: Record<string, unknown>;
 }
 
 export interface ExtractReadinessAuditResult {
@@ -1799,6 +1801,7 @@ export async function verifyAdapterStatic(
     const isComposedV2 = adapter.kind === 'v2' && Boolean(adapter.manifest?.extends);
     let pass1Owners: Record<string, AdapterRowOwner> | undefined;
     let resolvedBaseAdapter: ResolvedGameAdapter | undefined;
+    let pass1ExtractMeta: Record<string, unknown> | undefined;
 
     const extractFromDir = async (
       targetDir: string,
@@ -1821,11 +1824,12 @@ export async function verifyAdapterStatic(
         if (captureComposition) {
           pass1Owners = composed.owners;
           resolvedBaseAdapter = composed.baseAdapter;
+          pass1ExtractMeta = composed.extractMeta;
         }
         return composed.mergedRows;
       }
       if (adapter.kind === 'v2') {
-        await runAdapterCommand({
+        const cmdRes = await runAdapterCommand({
           workspace: oracleWorkspaceDir,
           adapter,
           phase: 'extract',
@@ -1835,6 +1839,9 @@ export async function verifyAdapterStatic(
           extraEnv,
           signal: options.signal,
         });
+        if (captureComposition) {
+          pass1ExtractMeta = parseAdapterExtractStdoutMeta(cmdRes.stdout);
+        }
         return parseAndValidateCorpusJsonl(outJsonl);
       }
       // Bridged legacy_skill / builtin: extract in an isolated copy of targetDir using isolated oracleHomeDir
@@ -2343,6 +2350,7 @@ export async function verifyAdapterStatic(
       ...(fontWarnings.length > 0 ? { fontWarnings } : {}),
       ...(patchWarnings.length > 0 ? { patchWarnings } : {}),
       ...(uiAudit.warnings.length > 0 ? { uiAuditWarnings: uiAudit.warnings } : {}),
+      ...(pass1ExtractMeta ? { extractMeta: pass1ExtractMeta } : {}),
     };
 
     atomicWriteFile(wsPaths.adapterVerifyFile, JSON.stringify(result, null, 2) + '\n', {

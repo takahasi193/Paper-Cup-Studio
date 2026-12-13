@@ -1599,7 +1599,7 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
       },
       roleDefaults: {
         translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
-        'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+        'role-checker': { role: 'role-checker', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
         'scene-summarizer': { role: 'scene-summarizer', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
         'story-analyst': { role: 'story-analyst', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
         custom: { role: 'custom', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
@@ -1638,7 +1638,7 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
       const loaded = await fetchSubagentModelsConfig(ac.signal);
       assert.equal(loaded.effective.roles.translator.model, 'deepseek/deepseek-chat');
       assert.equal(loaded.roleDefaults.translator.defaultThinkingLevel, 'off');
-      assert.equal(loaded.roleDefaults['role-checker'].defaultThinkingLevel, 'medium');
+      assert.equal(loaded.roleDefaults['role-checker'].defaultThinkingLevel, 'off');
       assert.equal(loaded.roleDefaults['scene-summarizer'].defaultThinkingLevel, 'off');
       assert.equal(loaded.roleDefaults['story-analyst'].defaultThinkingLevel, 'off');
       assert.equal(loaded.roleDefaults.custom.defaultThinkingLevel, 'off');
@@ -1671,7 +1671,7 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
     }
   });
 
-  it('SubagentsTab SSR renders default thinking level "medium" only for role-checker and "off" for all other roles (translator, scene-summarizer, story-analyst, custom)', () => {
+  it('SubagentsTab SSR renders default thinking level "off" for all 5 roles while keeping manual low/medium/high opt-in options', () => {
     const html = renderToStaticMarkup(
       React.createElement(SubagentsTab, {
         isOpen: true,
@@ -1682,11 +1682,15 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
 
     const expectedDefaults: ReadonlyArray<{
       role: string;
-      defaultThinking: 'off' | 'medium';
+      defaultThinking: 'off';
       descriptionFragment: string;
     }> = [
       { role: 'translator', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
-      { role: 'role-checker', defaultThinking: 'medium', descriptionFragment: '思考强度 medium' },
+      {
+        role: 'role-checker',
+        defaultThinking: 'off',
+        descriptionFragment: '思考强度 off（如需深度推理可手动调为 low/medium）',
+      },
       { role: 'scene-summarizer', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
       { role: 'story-analyst', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
       { role: 'custom', defaultThinking: 'off', descriptionFragment: '思考强度 off' },
@@ -1706,6 +1710,12 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
         `跟随默认（当前：${item.defaultThinking}）`,
         `Role "${item.role}" default thinking option text mismatch`
       );
+      for (const optVal of ['low', 'medium', 'high']) {
+        assert.ok(
+          match[1].includes(`value="${optVal}"`),
+          `Role "${item.role}" thinking select must keep manual "${optVal}" opt-in option`
+        );
+      }
       assert.ok(
         html.includes(`>${item.role}</code>`) && html.includes(item.descriptionFragment),
         `Expected role badge and "${item.descriptionFragment}" copy for "${item.role}"`
@@ -1714,8 +1724,8 @@ describe('Per-Subagent-Role Model & Thinking Configuration — API parity & UI c
 
     const mediumOptionMatches = html.match(/跟随默认（当前：medium）/g) ?? [];
     const offOptionMatches = html.match(/跟随默认（当前：off）/g) ?? [];
-    assert.equal(mediumOptionMatches.length, 1, 'Only role-checker should show default thinking level "medium"');
-    assert.equal(offOptionMatches.length, 4, 'Exactly 4 roles (translator, scene-summarizer, story-analyst, custom) should show default thinking level "off"');
+    assert.equal(mediumOptionMatches.length, 0, 'No role should default to thinking level "medium"');
+    assert.equal(offOptionMatches.length, 5, 'All 5 roles (translator, role-checker, scene-summarizer, story-analyst, custom) should show default thinking level "off"');
     assert.equal(
       html.includes('跟随默认（当前：角色默认）'),
       false,

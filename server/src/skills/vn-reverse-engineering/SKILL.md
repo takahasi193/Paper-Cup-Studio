@@ -12,7 +12,7 @@ metadata:
 ## 0. Stage 0 知识优先、可选内置加速器与双动词 `GameAdapter`
 
 > **内置工具仅为可选参考加速器（并非唯一真相）**：
-> `vn_detect`、`vn_unpack`、`vn_classify` 和 `vn_re_*` 仅覆盖少量标准布局与启发式规则。当它们干净命中时可当作快捷入口，但**绝不可**视为权威真相。只要任一内置工具失败、返回 0 行、分类有误或与厂商魔改变体不匹配，**立即绕过内置工具**，自由改用内化开源工具（`vn_oss_tool` / `tool_cache`）或自写 Python/C 脚本 + `schema: 2` `GameAdapter`。
+> `vn_detect`、`vn_unpack`、`vn_classify`、`vn_re_inspect` 和 `vn_re_trace` 仅覆盖少量标准布局与启发式规则。当它们干净命中时可当作快捷入口，但**绝不可**视为权威真相。只要任一内置工具失败、返回 0 行、分类有误或与厂商魔改变体不匹配，**立即绕过内置工具**，自由改用内化开源工具（`vn_oss_tool` / `tool_cache`）或自写 Python/C 脚本 + `schema: 2` `GameAdapter`。
 
 1. **强制 Stage 0 知识优先思维（先调研，再写逆向脚本）**：
    - **表层盘点与开源工具箱优先**：先检查目录结构、`.exe`/`.dll`/插件名、扩展名与文件头魔数。先调用 `vn_oss_tool(action="list")`（并按需查阅 `vn-oss-toolbox` 的 `SKILL.md`）优先复用内化开源工具（`garbro-cli`、`vntextpatch`、`freemote-psb`、`unrpyc`、`import_dir`），避免重复造轮子；即便基于开源工具封装 `schema: 2` `GameAdapter`，在进入角色确认和全量批译**之前**，仍必须通过 Oracle 1 + 双轨真机冒烟（`vn_smoke_live` / `vn_smoke_test`）门禁。
@@ -30,7 +30,8 @@ metadata:
 
 > **编写自定义二进制解包/回包序列化器之前的强制前置检查**：
 > - **交付链快速核验**：在投入精力编写完整封包回包器或消耗多次完整 `vn_smoke_test(overlayPath=...)` 之前，先用 `vn_re_trace(mode="io_trace", overlayPath=...)` 或启动/存储配置脚本核实引擎运行时的真实挂载与加载顺序（例如：是否支持散文件覆盖、`patch.xp3` 需要扁平根目录还是子目录、编号增量包如何挂载）。`vn_re_trace` 会在隔离沙箱中投放 overlay 并精确报告 `overlay_access`（`opened` / `read_bytes` / `dll_loaded`）。切勿将未传 `overlayPath` 时的基线 `loose_file_probes(0)` 当作不支持散文件覆盖的证据——务必先通过 `overlayPath`/`overlayTarget` 投放 1 个无害的已提取文件核实 `overlay_access`，再决定是否必须整包回包。
-> - **全量字体与预渲染位图/图集审计**：构建补丁前，枚举游戏捆绑的**全部** `.ttf`/`.otf`/`.ttc` 字重与变体，以及任何预渲染位图/图集资产（`.tft`、`_font_cache`、`*font_atlas*`、`*bitmap_font*`、`*glyph_atlas*`、`.fnt` 或字体列表/映射配置），防止松散 TTF 补丁被预渲染字形缓存或未修补字重静默绕过。
+> - **先查运行时代码再做语义判断**：修改或设计剧本提取器（如说话人键 vs 显示名、标签过滤、字体/路由加载）前，先用 `vn_run_script(runtime="python")` 读取游戏封包内的真实运行时脚本/配置（如 `system/*.lua`、`kag.tag_ext.js`、`Config.tjs`、`startup.xml`）和原始剧本样本，核实消费端到底把字段当作显示文字、内部查找键还是图片文件名，绝不凭记忆猜测。
+> - **全量字体与预渲染位图/图集审计**：构建补丁前，先查看 `vn_adapter_verify` / `vn_adapter_run(action="extract")` 返回的 `extractMeta`（`archive_fonts`、`archive_bitmap_fonts`、`script_dialect`），并枚举游戏捆绑的**全部** `.ttf`/`.otf`/`.ttc` 字重与变体，以及任何预渲染位图/图集资产（`.rft`、`.tft`、`_font_cache`、`*font_atlas*`、`*bitmap_font*`、`*glyph_atlas*`、`.fnt` 或字体列表/映射配置），防止松散 TTF 补丁被预渲染字形缓存或未修补字重静默绕过。
 
 1. **Stage 0 — 表层分诊 + 知识检索 + 聚合字节 Oracle**：
    - 先盘点目录结构、`.exe`/`.dll` 名称、扩展名与文件头魔数；优先调用 `vn_oss_tool`、`web_search`、`vn_re_lookup`、`web_fetch` 与 `tool_cache`。
@@ -56,8 +57,8 @@ metadata:
      - **Electron / ASAR / JS**：直接检查 ASAR 头/索引与 `package.json`/渲染层 JS。`build_patch` **严禁**把数 GB 的完整 `resources/app.asar` 复制/重打进 `patch/files/`，也**严禁**生成整包 `app.asar.bak` 备份脚本——仅在 `patch/files/` 输出 KB 级变更脚本载荷，并在 `patch_manifest.json` 中声明 `container_patches[]`（`format: "asar"`、`target_rel: "resources/app.asar"`、`entries[]`；Paper Cup 会自动生成零依赖 `patch_containers.ps1` 及仅备份变更条目的安全备份/还原机制；对于 ASAR 头中标记为 `"unpacked": true` 的条目，将其对应的 `<target>.unpacked/<entry>` 按普通 `artifacts[]` `replace_file` 修补）。对于不支持原生增量覆盖的其他非 ASAR 巨型单体封包，使用 `container_patches[]` 的 `format: "custom"` 搭配遵循“仅备份变更条目”契约的自包含 `.ps1` 处理脚本。
      - **Unity VN（Mono / IL2CPP / Utage / Naninovel / Fungus / Ink）**：遵循 `vn_detect` 给出的 Unity 分诊阶梯（`unity_meta` / `unity_framework` / `unity_font_triage` / `unity_tier`）——**严禁盲目反汇编 `GameAssembly.dll`**：
        1. `direct_loose`：`StreamingAssets/` 内含明文 `.nani`、Utage CSV/TSV 或 `.ink.json` -> 直接提取并增量修补，无需触碰 AssetBundle 或原生二进制。
-       2. `assetbundle_unitypy`：未加密的 `UnityFS` AssetBundle / `resources.assets` -> 使用 `server/src/vn/scripts/unity_assets.py inspect`（`UnityPy`）定位 `TextAsset` / `MonoBehaviour` / `Font` / `TMP_FontAsset`；`AssetRipper`（`tool_cache`）仅作为只读结构参考。
-       3. `il2cpp_needs_triage`：先校验 `global-metadata.dat` 魔数 `0xFAB11BAF`（小端 `AF 1B B1 FA`）；若为明文，运行 `Il2CppDumper`（`tool_cache`）恢复 `MonoBehaviour` 类布局，不要直接硬看汇编。
+       2. `assetbundle_unitypy`：未加密的 `UnityFS` AssetBundle / `resources.assets` -> 先通过 `tool_cache(action="probe")` 确认宿主 `unitypy`，再用 `vn_run_script(runtime="python", ...)` 直接调用 `UnityPy` 定位并读写 `TextAsset` / `MonoBehaviour` / `Font` / `TMP_FontAsset`（严禁访问 Paper Cup 宿主源码路径）；`AssetRipper`（`tool_cache(action="install", toolId="assetripper")`）仅作为只读结构参考。
+       3. `il2cpp_needs_triage`：先校验 `global-metadata.dat` 魔数 `0xFAB11BAF`（小端 `AF 1B B1 FA`）；若为明文，运行 `Il2CppDumper`（`tool_cache(action="install", toolId="il2cppdumper")`）恢复 `MonoBehaviour` 类布局，不要直接硬看汇编。
        4. `encrypted_manual_triage`：非 `0xFAB11BAF` 的 `global-metadata.dat` 或非 `UnityFS` 加密包 -> 停止裸反汇编，改用 `vn_re_trace(io_trace)` 定位加载器边界，或向用户明确汇报加密阻碍。
        5. **字体分诊（TMP SDF vs 传统 Font）**：传统 `Font`（`.ttf`/`.otf`）可通过 `vn_patch_font` 补字或经 `UnityPy` 替换；静态 `TMP_FontAsset`（TextMeshPro SDF 图集）**无法**仅靠修补普通 `.ttf` 解决——须准确报告 Unity 主版本号（`2018`/`2019`/`2022`/`6000`），并推荐同版本的 Dynamic Fallback 或 BepInEx TMP Fallback 资源包。
      - **Godot PCK**：检查独立 `.pck` 或嵌入式 EOF 尾部结构。

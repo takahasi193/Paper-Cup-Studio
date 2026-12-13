@@ -17,6 +17,8 @@ Verifies:
   6) PAPERCUP_SCENE_JUMP_OVERLAY_DIR packing into container_patches with scene_jump_overlay_handled=True
   7) Loose unpacked TyranoScript directory mode emitting loose artifacts[] + tyrano/font.css injection
   8) Non-Tyrano app.asar rejection raising RuntimeError
+  9) _preview.ks exclusion (ASAR & loose), [tb_ptext_show]/[ptext]/[mtext] UI roundtrip, and
+     cross-file [chara_new name/jname] + #Speaker/[chara_ptext] + dynamic JS .jname preservation
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ if str(ADAPTER_DIR) not in sys.path:
 from asar_codec import AsarArchive
 from build_patch import build_tyrano_patch
 from extract import extract_game_to_jsonl
-from ks_parser import apply_ks_translations, extract_ks_slots
+from ks_parser import apply_ks_translations, build_chara_registry, extract_ks_slots
 
 SAMPLE_ISCRIPT_BODY = (
     "[iscript]\n"
@@ -1022,6 +1024,369 @@ def run_chat_talk_and_link_trailing_r_roundtrip(tmp_root: Path) -> None:
         assert v_rows[rid]["track"] == orig["track"], f"track drifted for {rid}: {v_rows[rid]} vs {orig}"
 
 
+def run_preview_ptext_and_chara_new_roundtrip(tmp_root: Path) -> None:
+    """Verify _preview.ks exclusion, [tb_ptext_show]/[ptext]/[mtext], and cross-file [chara_new] + dynamic .jname."""
+    preview_root_ks = (
+        "*start\n"
+        "#プレビュー話者\n"
+        "PREVIEW_SENTINEL_ROOT_DIALOGUE[p]\n"
+        '[tb_ptext_show layer="1" text="PREVIEW_SENTINEL_ROOT_PTEXT"]\n'
+        "[s]\n"
+    )
+    preview_sys_ks = (
+        "*start\n"
+        "#システムプレビュー話者\n"
+        "PREVIEW_SENTINEL_SYSTEM_DIALOGUE[p]\n"
+        "[s]\n"
+    )
+    chara_define_ks = (
+        "; Character definitions\n"
+        '[chara_new name="ペリドット" jname="ペリドット" storage="chara/1.png"]\n'
+        '[chara_new name="emerald_key" jname="エメラルド" storage="chara/2.png"]\n'
+        '[chara_new name="player_key" jname="player_key" storage="chara/p.png"]\n'
+        '[chara_new name="hero_dot" jname="hero_dot" storage="chara/h.png"]\n'
+        '[chara_new name="sprite_only" jname="sprite_only" storage="chara/s.png"]\n'
+        '  \u3000[chara_new name="lead_key" jname="リード" storage="chara/lead.png"]\n'
+        "[iscript]\n"
+        "TYRANO.kag.stat.charas['player_key'].jname = f.name;\n"
+        "TYRANO.kag.stat.charas.hero_dot.jname = f.h;\n"
+        "[endscript]\n"
+    )
+    title_ks = (
+        "*title\n"
+        '[chara_new name="akina" jname="三鷹秋奈" storage="chara/akina.png"]\n'
+        '[chara_new name="akinaup" jname="三鷹秋奈" storage="chara/akina_up.png"]\n'
+        '[tb_ptext_show layer="1" x="100" y="200" text="第１章・旅立ち" size="28" color="0xffffff"]\n'
+        "[tb_ptext_show layer=\"1\" x=\"100\" y=\"240\" size=\"24\"]\n"
+        '[tb_ptext_show layer="1" text="&f.var" x="100"]\n'
+        '[ptext layer="0" text="%macro_arg" x="10"]\n'
+        "@ptext layer=0 text='保存完了' x=20 y=30\n"
+        '[mtext layer="0" text=序幕 x="50" y="60" time="1000"]\n'
+        "[ptext layer=0 text=案内 x=10 y=20]\n"
+        "[s]\n"
+    )
+    prologue_ks = (
+        "*prologue\n"
+        "#三鷹秋奈\n"
+        "はじめまして、秋奈です。[p]\n"
+        "[s]\n"
+    )
+    scene1_ks = (
+        "*scene1\n"
+        "#ペリドット\n"
+        "今日はいい天気だね。[p]\n"
+        '[chara_ptext name="ペリドット"]\n'
+        "また明日も会おう。[p]\n"
+        "#emerald_key\n"
+        "エメラルドの台詞。[p]\n"
+        '[chara_ptext name="emerald_key"]\n'
+        "二つ目の台詞。[p]\n"
+        "#player_key\n"
+        "主人公の独白。[p]\n"
+        "#hero_dot\n"
+        "ドット記法キャラの独白。[p]\n"
+        "#  lead_key:angry\n"
+        "怒りの一言。[p]\n"
+        "  #  ミント:smile\n"
+        "笑顔の挨拶。[p]\n"
+        "[s]\n"
+    )
+    config_tjs = "// Synthetic multi-file chara_new config\n;title = キャラ試験\n;userFace = sans-serif\n"
+
+    # 1) Direct ks_parser checks (cross-file registry + ptext + leading/trailing whitespace & :face spans)
+    direct_files = [
+        ("data/scenario/00_prologue.ks", prologue_ks),
+        ("data/scenario/scene1.ks", scene1_ks),
+        ("data/scenario/system/chara_define.ks", chara_define_ks),
+        ("data/scenario/title.ks", title_ks),
+    ]
+    reg = build_chara_registry(direct_files)
+    assert reg.dynamic_names == {"player_key", "hero_dot"}, f"Unexpected dynamic_names: {reg.dynamic_names}"
+    assert "sprite_only" not in reg.referenced_speakers, reg.referenced_speakers
+    assert reg.name_to_jname["ペリドット"] == "ペリドット"
+    assert reg.name_to_jname["emerald_key"] == "エメラルド"
+    assert reg.name_to_jname["lead_key"] == "リード"
+    assert reg.jname_to_names["三鷹秋奈"] == ["akina", "akinaup"]
+
+    title_slots = extract_ks_slots("data/scenario/title.ks", title_ks, chara_registry=reg)
+    ptext_slots = [s for s in title_slots if s.slot_type == "ptext_text"]
+    assert [(s.kind, s.track, s.source) for s in ptext_slots] == [
+        ("system", "ui", "第１章・旅立ち"),
+        ("system", "ui", "保存完了"),
+        ("system", "ui", "序幕"),
+        ("system", "ui", "案内"),
+    ], f"Unexpected ptext_text slots: {ptext_slots}"
+    assert not any(
+        tok in s.source for s in title_slots for tok in ("f.var", "macro_arg")
+    ), f"Dynamic ptext expression leaked: {title_slots}"
+
+    define_slots = extract_ks_slots("data/scenario/system/chara_define.ks", chara_define_ks, chara_registry=reg)
+    assert [(s.slot_type, s.kind, s.track, s.source) for s in define_slots] == [
+        ("chara_new_jname", "name", "ui", "ペリドット"),
+        ("chara_new_jname", "name", "ui", "エメラルド"),
+        ("chara_new_jname", "name", "ui", "リード"),
+    ], f"Unexpected chara_define slots (dynamic/unused must be excluded): {define_slots}"
+
+    scene1_slots = extract_ks_slots("data/scenario/scene1.ks", scene1_ks, chara_registry=reg)
+    scene1_names = [s for s in scene1_slots if s.kind == "name"]
+    assert [(s.slot_type, s.source) for s in scene1_names] == [
+        ("hash_speaker", "ミント"),
+    ], f"Internal-key & dynamic speakers in scene1.ks must emit no name slots: {scene1_names}"
+    scene1_says = [s for s in scene1_slots if s.kind == "say"]
+    assert [(s.speaker, s.source) for s in scene1_says] == [
+        ("ペリドット", "今日はいい天気だね。[p]"),
+        ("ペリドット", "また明日も会おう。[p]"),
+        ("エメラルド", "エメラルドの台詞。[p]"),
+        ("エメラルド", "二つ目の台詞。[p]"),
+        ("", "主人公の独白。[p]"),
+        ("", "ドット記法キャラの独白。[p]"),
+        ("リード", "怒りの一言。[p]"),
+        ("ミント", "笑顔の挨拶。[p]"),
+    ], f"Unexpected scene1 say speakers: {scene1_says}"
+
+    # Verify exact direct span replacement on Case E leading/fullwidth whitespace + post-# spaces + :face
+    patched_def_direct, def_changed = apply_ks_translations(
+        "data/scenario/system/chara_define.ks",
+        chara_define_ks,
+        {},
+        name_map={"リード": "领队"},
+        chara_registry=reg,
+    )
+    assert def_changed == 1
+    assert '  \u3000[chara_new name="lead_key" jname="领队" storage="chara/lead.png"]\n' in patched_def_direct, (
+        f"Leading/fullwidth whitespace before [chara_new] corrupted:\n{patched_def_direct}"
+    )
+    patched_sc_direct, sc_changed = apply_ks_translations(
+        "data/scenario/scene1.ks",
+        scene1_ks,
+        {},
+        name_map={"リード": "领队", "ミント": "薄荷"},
+        chara_registry=reg,
+    )
+    assert sc_changed == 1
+    assert "#  lead_key:angry\n" in patched_sc_direct, patched_sc_direct
+    assert "  #  薄荷:smile\n" in patched_sc_direct, (
+        f"Spaces after # or :face suffix corrupted:\n{patched_sc_direct}"
+    )
+
+    # 2) Full ASAR extract -> build_tyrano_patch -> sandbox readback
+    asar_game_dir = tmp_root / "chara_ptext_asar_game"
+    asar_path = asar_game_dir / "resources" / "app.asar"
+    write_asar_archive(
+        asar_path,
+        [
+            ("tyrano/tyrano.js", b"window.TYRANO = { version: 'chara-ptext-test' };\n"),
+            ("data/system/Config.tjs", config_tjs.encode("utf-8")),
+            ("data/scenario/_preview.ks", preview_root_ks.encode("utf-8")),
+            ("data/scenario/system/_preview.ks", preview_sys_ks.encode("utf-8")),
+            ("data/scenario/system/chara_define.ks", chara_define_ks.encode("utf-8")),
+            ("data/scenario/title.ks", title_ks.encode("utf-8")),
+            ("data/scenario/00_prologue.ks", prologue_ks.encode("utf-8")),
+            ("data/scenario/scene1.ks", scene1_ks.encode("utf-8")),
+        ],
+    )
+
+    asar_corpus = tmp_root / "chara_ptext_asar_corpus.jsonl"
+    asar_stats = extract_game_to_jsonl(asar_game_dir, asar_corpus)
+    assert asar_stats["mode"] == "asar", asar_stats
+    assert asar_stats["assets"] == 5, f"Expected 5 assets (4 .ks + Config.tjs, excluding both _preview.ks), got {asar_stats}"
+    rows = _read_jsonl(asar_corpus)
+
+    # Verify _preview.ks exclusion in ASAR
+    assert all("_preview.ks" not in str(r["file"]).lower() for r in rows), (
+        f"_preview.ks leaked into ASAR corpus files: {[r['file'] for r in rows]}"
+    )
+    assert all("PREVIEW_SENTINEL" not in str(r["source"]) for r in rows), (
+        f"_preview.ks sentinel text leaked into ASAR corpus: {rows}"
+    )
+
+    # Verify extracted names (deduplicated; dynamic & unused excluded)
+    name_rows = [r for r in rows if r["kind"] == "name"]
+    for nr in name_rows:
+        assert nr["track"] == "ui", nr
+    name_sources = [str(r["source"]) for r in name_rows]
+    assert name_sources.count("ペリドット") == 1, name_rows
+    assert name_sources.count("エメラルド") == 1, name_rows
+    assert name_sources.count("三鷹秋奈") == 1, name_rows
+    assert name_sources.count("リード") == 1, name_rows
+    assert name_sources.count("ミント") == 1, name_rows
+    assert set(name_sources) == {"ペリドット", "エメラルド", "三鷹秋奈", "リード", "ミント"}, (
+        f"Unexpected extracted names (dynamic/unused leaked?): {name_rows}"
+    )
+    peridot_row = next(r for r in name_rows if r["source"] == "ペリドット")
+    assert peridot_row["file"] == "data/scenario/system/chara_define.ks", peridot_row
+    emerald_row = next(r for r in name_rows if r["source"] == "エメラルド")
+    assert emerald_row["file"] == "data/scenario/system/chara_define.ks", emerald_row
+
+    # Verify ptext UI rows & zero dynamic leakage
+    ptext_rows = [r for r in rows if r["kind"] == "system" and r["file"] == "data/scenario/title.ks"]
+    assert [(r["track"], r["source"]) for r in ptext_rows] == [
+        ("ui", "第１章・旅立ち"),
+        ("ui", "保存完了"),
+        ("ui", "序幕"),
+        ("ui", "案内"),
+    ], ptext_rows
+    assert all("f.var" not in str(r["source"]) and "macro_arg" not in str(r["source"]) for r in rows), rows
+
+    # Translate ptext slots (testing quotes & spaces for unquoted auto-quoting) and all 5 names
+    translations_by_source = {
+        "ペリドット": "橄榄石",
+        "エメラルド": "祖母绿",
+        "三鷹秋奈": "三鹰秋奈",
+        "リード": "领队",
+        "ミント": "薄荷",
+        "第１章・旅立ち": '第一章 "启程"',
+        "保存完了": "存档'完成'",
+        "序幕": "第一幕 黎明",
+        "案内": '系统 "提示" 栏',
+    }
+    expected_readback_by_source = {
+        "ペリドット": "橄榄石",
+        "エメラルド": "祖母绿",
+        "三鷹秋奈": "三鹰秋奈",
+        "リード": "领队",
+        "ミント": "薄荷",
+        "第１章・旅立ち": "第一章 '启程'",
+        "保存完了": '存档"完成"',
+        "序幕": "第一幕 黎明",
+        "案内": "系统 '提示' 栏",
+    }
+
+    tr_rows: List[Dict[str, object]] = []
+    for r in rows:
+        item = dict(r)
+        src = str(r["source"])
+        if src in translations_by_source:
+            item["target"] = translations_by_source[src]
+        tr_rows.append(item)
+
+    tr_path = tmp_root / "chara_ptext_translated.jsonl"
+    _write_jsonl(tr_path, tr_rows)
+    patch_dir = tmp_root / "chara_ptext_patch"
+    with _with_env({
+        "PAPERCUP_FONT_FAMILY": None,
+        "PAPERCUP_WORKSPACE": None,
+        "PAPERCUP_SCENE_JUMP_OVERLAY_DIR": None,
+    }):
+        manifest = build_tyrano_patch(asar_game_dir, tr_path, patch_dir)
+
+    cp = manifest["container_patches"][0]
+    entries_by_path = {e["entry_path"]: e for e in cp["entries"]}
+    assert set(entries_by_path.keys()) == {
+        "data/scenario/system/chara_define.ks",
+        "data/scenario/title.ks",
+        "data/scenario/00_prologue.ks",
+        "data/scenario/scene1.ks",
+    }, entries_by_path
+
+    patched_def = (
+        patch_dir / Path(*entries_by_path["data/scenario/system/chara_define.ks"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    patched_title = (
+        patch_dir / Path(*entries_by_path["data/scenario/title.ks"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    patched_pro = (
+        patch_dir / Path(*entries_by_path["data/scenario/00_prologue.ks"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+    patched_sc1 = (
+        patch_dir / Path(*entries_by_path["data/scenario/scene1.ks"]["patch_rel"].split("/"))
+    ).read_text(encoding="utf-8")
+
+    # Case A: chara_define.ks keeps internal name unchanged and updates jname; scene1.ks keeps # and chara_ptext unchanged
+    assert '[chara_new name="ペリドット" jname="橄榄石" storage="chara/1.png"]\n' in patched_def, patched_def
+    assert '[chara_new name="emerald_key" jname="祖母绿" storage="chara/2.png"]\n' in patched_def, patched_def
+    assert "#ペリドット\n" in patched_sc1, patched_sc1
+    assert '[chara_ptext name="ペリドット"]\n' in patched_sc1, patched_sc1
+    assert "#emerald_key\n" in patched_sc1, patched_sc1
+    assert '[chara_ptext name="emerald_key"]\n' in patched_sc1, patched_sc1
+
+    # Case B: BOTH akina & akinaup jnames in title.ks AND #三鷹秋奈 in 00_prologue.ks updated; internal names untouched
+    assert '[chara_new name="akina" jname="三鹰秋奈" storage="chara/akina.png"]\n' in patched_title, patched_title
+    assert '[chara_new name="akinaup" jname="三鹰秋奈" storage="chara/akina_up.png"]\n' in patched_title, patched_title
+    assert "#三鹰秋奈\n" in patched_pro, patched_pro
+    assert "#三鷹秋奈" not in patched_pro, patched_pro
+
+    # Case C & D: dynamic JS .jname & unused sprite_only NEVER mutated
+    assert '[chara_new name="player_key" jname="player_key" storage="chara/p.png"]\n' in patched_def, patched_def
+    assert '[chara_new name="hero_dot" jname="hero_dot" storage="chara/h.png"]\n' in patched_def, patched_def
+    assert '[chara_new name="sprite_only" jname="sprite_only" storage="chara/s.png"]\n' in patched_def, patched_def
+    assert "#player_key\n" in patched_sc1, patched_sc1
+    assert "#hero_dot\n" in patched_sc1, patched_sc1
+
+    # Case E: leading/fullwidth whitespace before [chara_new], spaces after #, and :face suffix preserved
+    assert '  \u3000[chara_new name="lead_key" jname="领队" storage="chara/lead.png"]\n' in patched_def, patched_def
+    assert "#  lead_key:angry\n" in patched_sc1, patched_sc1
+    assert "  #  薄荷:smile\n" in patched_sc1, patched_sc1
+
+    # ptext syntax & surrounding attributes check
+    assert (
+        '[tb_ptext_show layer="1" x="100" y="200" text="第一章 \'启程\'" size="28" color="0xffffff"]\n'
+        in patched_title
+    ), patched_title
+    assert '[tb_ptext_show layer="1" x="100" y="240" size="24"]\n' in patched_title, patched_title
+    assert '[tb_ptext_show layer="1" text="&f.var" x="100"]\n' in patched_title, patched_title
+    assert '[ptext layer="0" text="%macro_arg" x="10"]\n' in patched_title, patched_title
+    assert "@ptext layer=0 text='存档\"完成\"' x=20 y=30\n" in patched_title, patched_title
+    assert '[mtext layer="0" text="第一幕 黎明" x="50" y="60" time="1000"]\n' in patched_title, patched_title
+    assert '[ptext layer=0 text="系统 \'提示\' 栏" x=10 y=20]\n' in patched_title, patched_title
+
+    # Apply container patch to sandbox ASAR and verify full readback
+    sandbox_dir = tmp_root / "chara_ptext_sandbox"
+    apply_asar_container_patch_to_sandbox(asar_path, patch_dir, cp, sandbox_dir / "resources" / "app.asar")
+    verify_corpus = tmp_root / "chara_ptext_verify.jsonl"
+    extract_game_to_jsonl(sandbox_dir, verify_corpus)
+    v_list = _read_jsonl(verify_corpus)
+    v_by_id = {str(r["id"]): r for r in v_list}
+
+    assert [str(r["id"]) for r in v_list] == [str(r["id"]) for r in tr_rows], (
+        f"Slot IDs drifted after chara_new/ptext patch: before={[r['id'] for r in tr_rows]}, "
+        f"after={[r['id'] for r in v_list]}"
+    )
+    for orig in tr_rows:
+        rid = str(orig["id"])
+        orig_src = str(orig["source"])
+        expected_src = expected_readback_by_source.get(orig_src, orig_src)
+        assert v_by_id[rid]["source"] == expected_src, (
+            f"Readback mismatch for {rid}: expected={expected_src!r}, actual={v_by_id[rid]['source']!r}"
+        )
+
+    v_sc1_says = [r for r in v_list if r["file"] == "data/scenario/scene1.ks" and r["kind"] == "say"]
+    assert [(r["speaker"], r["source"]) for r in v_sc1_says] == [
+        ("橄榄石", "今日はいい天気だね。[p]"),
+        ("橄榄石", "また明日も会おう。[p]"),
+        ("祖母绿", "エメラルドの台詞。[p]"),
+        ("祖母绿", "二つ目の台詞。[p]"),
+        ("", "主人公の独白。[p]"),
+        ("", "ドット記法キャラの独白。[p]"),
+        ("领队", "怒りの一言。[p]"),
+        ("薄荷", "笑顔の挨拶。[p]"),
+    ], f"Patched sandbox scene1.ks speaker readback mismatch: {v_sc1_says}"
+    v_pro_says = [r for r in v_list if r["file"] == "data/scenario/00_prologue.ks" and r["kind"] == "say"]
+    assert [(r["speaker"], r["source"]) for r in v_pro_says] == [
+        ("三鹰秋奈", "はじめまして、秋奈です。[p]"),
+    ], f"Patched sandbox 00_prologue.ks speaker readback mismatch: {v_pro_says}"
+
+    # 3) Loose directory fixture verifying _preview.ks exclusion in loose mode as well
+    loose_game_dir = tmp_root / "preview_loose_game"
+    (loose_game_dir / "tyrano").mkdir(parents=True, exist_ok=True)
+    (loose_game_dir / "tyrano" / "tyrano.js").write_text("window.TYRANO = {};\n", encoding="utf-8")
+    (loose_game_dir / "data" / "scenario" / "system").mkdir(parents=True, exist_ok=True)
+    (loose_game_dir / "data" / "system").mkdir(parents=True, exist_ok=True)
+    (loose_game_dir / "data" / "system" / "Config.tjs").write_text(config_tjs, encoding="utf-8")
+    (loose_game_dir / "data" / "scenario" / "_preview.ks").write_text(preview_root_ks, encoding="utf-8")
+    (loose_game_dir / "data" / "scenario" / "system" / "_preview.ks").write_text(preview_sys_ks, encoding="utf-8")
+    (loose_game_dir / "data" / "scenario" / "00_prologue.ks").write_text(prologue_ks, encoding="utf-8")
+
+    loose_corpus = tmp_root / "preview_loose_corpus.jsonl"
+    loose_stats = extract_game_to_jsonl(loose_game_dir, loose_corpus)
+    assert loose_stats["mode"] == "loose", loose_stats
+    assert loose_stats["assets"] == 2, f"Expected 2 loose assets (00_prologue.ks + Config.tjs), got {loose_stats}"
+    loose_rows = _read_jsonl(loose_corpus)
+    assert all("_preview.ks" not in str(r["file"]).lower() for r in loose_rows), loose_rows
+    assert all("PREVIEW_SENTINEL" not in str(r["source"]) for r in loose_rows), loose_rows
+    assert any(r["source"] == "はじめまして、秋奈です。[p]" for r in loose_rows), loose_rows
+
+
 def run_non_tyrano_asar_rejection(tmp_root: Path) -> None:
     game_dir = tmp_root / "non_tyrano_app"
     write_asar_archive(
@@ -1048,11 +1413,13 @@ def main() -> int:
         run_tyranobuilder_v5_title_roundtrip(tmp_root)
         run_subset_css_composite_and_userface_test(tmp_root)
         run_chat_talk_and_link_trailing_r_roundtrip(tmp_root)
+        run_preview_ptext_and_chara_new_roundtrip(tmp_root)
         run_loose_mode_roundtrip(tmp_root)
         run_non_tyrano_asar_rejection(tmp_root)
         print(
             "[tyranoscript-asar] synthetic ASAR container_patches + nested-tags/macro/var-speaker/"
-            "multiline-r/tag-only-r/tb-v5-title/subset-composite-css-userface/chat-talk-link-r + scene-jump + loose + rejection PASSED"
+            "multiline-r/tag-only-r/tb-v5-title/subset-composite-css-userface/chat-talk-link-r/"
+            "preview-ptext-chara-new + scene-jump + loose + rejection PASSED"
         )
         return 0
     finally:

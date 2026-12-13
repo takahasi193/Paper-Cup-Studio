@@ -252,6 +252,8 @@ def collect_tyrano_assets(source: TyranoSource) -> List[TyranoScriptAsset]:
             low = rel.lower()
             entry = arc.entries[rel]
             if low.startswith("data/scenario/") and low.endswith(".ks"):
+                if low == "data/scenario/_preview.ks" or low.endswith("/_preview.ks"):
+                    continue
                 assets.append(
                     TyranoScriptAsset(
                         rel_path=rel,
@@ -279,6 +281,8 @@ def collect_tyrano_assets(source: TyranoSource) -> List[TyranoScriptAsset]:
         if scen_dir.is_dir():
             for ks_path in sorted(scen_dir.rglob("*.ks"), key=lambda p: p.as_posix().lower()):
                 if ks_path.is_symlink() or not ks_path.is_file():
+                    continue
+                if ks_path.name.lower() == "_preview.ks":
                     continue
                 rel = ks_path.relative_to(base).as_posix()
                 assets.append(

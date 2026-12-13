@@ -294,10 +294,23 @@ class VirtualAsset:
 
 
 def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[PfsArchive]]:
-    """Build merged virtual view of all .ast files across PFS overlays + loose disk overrides."""
+    """Build merged virtual view of all Artemis script files across PFS overlays + loose disk overrides.
+
+    Prefers standard `.ast` scripts; when a PFS title contains zero `.ast` scripts, falls back
+    automatically to Artemis `scenario/**/*.lua` script tables (`scenario["..."] = { ... }`).
+    """
     engine_root, arc_paths = resolve_artemis_engine_root(game_dir)
     archives: List[PfsArchive] = []
-    merged: Dict[str, VirtualAsset] = {}
+    merged_ast: Dict[str, VirtualAsset] = {}
+    merged_scen_lua: Dict[str, VirtualAsset] = {}
+
+    def _is_scenario_lua_rel(rel_lower: str) -> bool:
+        return (
+            rel_lower.endswith(".lua")
+            and (rel_lower.startswith("scenario/") or "/scenario/" in rel_lower)
+            and not rel_lower.endswith("/label.lua")
+            and rel_lower != "scenario/label.lua"
+        )
 
     for arc_path in arc_paths:
         try:
@@ -306,17 +319,25 @@ def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[
             continue
         archives.append(arc)
         for entry in arc.entries:
-            if not entry.name.lower().endswith(".ast"):
-                continue
-            merged[entry.name.lower()] = VirtualAsset(
-                rel_path=entry.name,
-                raw_name=entry.raw_name,
-                source_kind="pfs",
-                pfs_archive=arc,
-                pfs_entry=entry,
-            )
+            low = entry.name.lower()
+            if low.endswith(".ast"):
+                merged_ast[low] = VirtualAsset(
+                    rel_path=entry.name,
+                    raw_name=entry.raw_name,
+                    source_kind="pfs",
+                    pfs_archive=arc,
+                    pfs_entry=entry,
+                )
+            elif _is_scenario_lua_rel(low):
+                merged_scen_lua[low] = VirtualAsset(
+                    rel_path=entry.name,
+                    raw_name=entry.raw_name,
+                    source_kind="pfs",
+                    pfs_archive=arc,
+                    pfs_entry=entry,
+                )
 
-    # Loose .ast files on disk override PFS archive entries relative to engine_root in Artemis Engine.
+    # Loose script files on disk override PFS archive entries relative to engine_root in Artemis Engine.
     def scan_loose(cur: Path, depth: int) -> None:
         if depth > 6:
             return
@@ -332,17 +353,28 @@ def collect_virtual_ast_files(game_dir: Path) -> Tuple[List[VirtualAsset], List[
                 if low.startswith(".") or low in SKIP_SCAN_DIRS:
                     continue
                 scan_loose(item, depth + 1)
-            elif item.is_file() and low.endswith(".ast"):
-                rel = item.relative_to(engine_root).as_posix()
-                merged[rel.lower()] = VirtualAsset(
-                    rel_path=rel,
-                    raw_name=rel.replace("/", "\\"),
-                    source_kind="loose",
-                    disk_path=item,
-                )
+            elif item.is_file():
+                if low.endswith(".ast"):
+                    rel = item.relative_to(engine_root).as_posix()
+                    merged_ast[rel.lower()] = VirtualAsset(
+                        rel_path=rel,
+                        raw_name=rel.replace("/", "\\"),
+                        source_kind="loose",
+                        disk_path=item,
+                    )
+                elif low.endswith(".lua"):
+                    rel = item.relative_to(engine_root).as_posix()
+                    if _is_scenario_lua_rel(rel.lower()):
+                        merged_scen_lua[rel.lower()] = VirtualAsset(
+                            rel_path=rel,
+                            raw_name=rel.replace("/", "\\"),
+                            source_kind="loose",
+                            disk_path=item,
+                        )
 
     scan_loose(engine_root, 0)
-    assets = sorted(merged.values(), key=lambda a: a.rel_path.lower())
+    chosen = merged_ast if merged_ast else merged_scen_lua
+    assets = sorted(chosen.values(), key=lambda a: a.rel_path.lower())
     return assets, archives
 
 

@@ -41,11 +41,11 @@
   },
   "notes": "Streams only .ast scripts from root.pfs/root.pfs.NNN + loose disk overrides without unpacking multi-GB media assets, and emits KB-level incremental root.pfs.NNN overlays.",
   "sha256_files": {
-    "ast_parser.py": "477aac93b26d984c37825d1a6d8b3c14ffb770ff4fc9836cc837867af433902d",
-    "build_patch.py": "77b439e7a13376465d484c639104c49dcd012b3c55634e9033de20093d18003d",
-    "extract.py": "4d634bf46ca7adad585408e4ebca872948de270bf2b9b0adfc25001fd5b47167",
-    "pfs_codec.py": "3ebb0ca7a3be45be201ddb80c11e14e5dca599a55ca6c25dc7aec8dc70433f9f",
-    "SKILL.md": "bde0e92be5e06a76d1e11122dd917bdec95dd776b150e8d467ddc641987c0b44",
-    "test_fixture.py": "0f4ae4f744105f5fcfeff45e148db3053aad31689e7832765950accd044fe6dd"
+    "ast_parser.py": "54a8e4df08b1bc896e591793ce4717c98d9c463063045bd117b06adb19d2d98f",
+    "build_patch.py": "b76470a5af10e385d676ff259d3b74ae4609b9b0796441759b3f0c952fb7dd79",
+    "extract.py": "49e43a64237247b0000286add3c1816e131026960cb355beac2d7ff88e3c4bcf",
+    "pfs_codec.py": "215c240b03f130b6a30b567d845d0b9a4d707c8bd8801396db7955824e3c46f1",
+    "SKILL.md": "4b9aa029f8763bc68977c5e478ed4c83c84a1e3bfa32ce25b1da10d9afe7c3e2",
+    "test_fixture.py": "6dc54aa6927bd880f9bc0ea5c1d2bab1f93a90e1ea34a247ab2ed1dc09978467"
   }
 }

@@ -31,7 +31,7 @@ if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
 
 from asar_codec import collect_tyrano_assets, normalize_rel_path, resolve_tyrano_source
-from ks_parser import apply_config_tjs_translations, apply_ks_translations
+from ks_parser import apply_config_tjs_translations, apply_ks_translations, build_chara_registry
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -473,21 +473,36 @@ def build_tyrano_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: Pa
         else set()
     )
 
+    # Decode all .ks scripts once to build the cross-file [chara_new] / dynamic-jname registry
+    decoded_assets: List[Tuple[object, str, bool]] = []
+    ks_texts: List[Tuple[str, str]] = []
+    for asset in assets:
+        raw = asset.read_bytes()
+        if not raw or b"\x00" in raw:
+            continue
+        text, has_bom = decode_with_bom(raw)
+        decoded_assets.append((asset, text, has_bom))
+        if asset.kind == "ks":
+            ks_texts.append((asset.rel_path, text))
+    chara_registry = build_chara_registry(ks_texts)
+
     # Collect modified internal app-relative files
     changed_entries: Dict[str, Tuple[bytes, bool]] = {}  # lower_rel -> (bytes, is_unpacked_on_disk)
     canonical_names: Dict[str, str] = {}
     total_changed_slots = 0
 
-    for asset in assets:
+    for asset, text, has_bom in decoded_assets:
         file_edits = by_file.get(asset.rel_path.lower(), {})
         if not file_edits and not (asset.kind == "ks" and name_map) and not (asset.kind == "config" and font_family):
             continue
-        raw = asset.read_bytes()
-        if not raw or b"\x00" in raw:
-            continue
-        text, has_bom = decode_with_bom(raw)
         if asset.kind == "ks":
-            updated_text, changed = apply_ks_translations(asset.rel_path, text, file_edits, name_map=name_map)
+            updated_text, changed = apply_ks_translations(
+                asset.rel_path,
+                text,
+                file_edits,
+                name_map=name_map,
+                chara_registry=chara_registry,
+            )
         else:
             updated_text, changed = apply_config_tjs_translations(
                 asset.rel_path,

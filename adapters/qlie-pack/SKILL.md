@@ -17,7 +17,7 @@ description: QLIE / IMOSURUME（.pack FilePackVer3.1 / HashVer1.4 + UTF-16LE .s 
 
 1. **选择性解包与检查（零整包解包）**：
    - **严禁**整包解包数百 MB 的 CG/语音 `data*.pack` 封包，也不要对无关资产跑推测性 `io_trace`。
-   - 直接通过 `vn_run_script(runtime="python", ...)` 调用 `qlie_pack.py` + `qlie_text.py` 读取 TOC 索引，按运行时优先级仅抽取目标条目：
+   - 直接通过 `vn_run_script(runtime="python", ...)`（先 `sys.path.insert(0, r"<adapter_dir>")`）调用 `qlie_pack.py` + `qlie_text.py` 读取 TOC 索引，按运行时优先级仅抽取目标条目：
      - 定位根目录与封包目录：`engine_root, pack_dir = qlie_pack.resolve_qlie_game_root(Path(game_dir))`
      - 按编号从高到低遍历封包：`sorted(pack_dir.glob("*.pack"), key=lambda p: qlie_pack.pack_order_key(p.name), reverse=True)` -> `_meta, entries = qlie_pack.load_entries(p)` -> `raw = entries[name]()`（首次命中生效）。
      - 使用 `text, enc, bom = qlie_text.decode_text(raw)` 解码 `.s` 脚本或 KV 配置。
@@ -33,7 +33,7 @@ description: QLIE / IMOSURUME（.pack FilePackVer3.1 / HashVer1.4 + UTF-16LE .s 
 4. **编码与字体指南**：
    - QLIE v3.1 `.s` 脚本原生为 UTF-16LE——中文文本无需 Shift-JIS 字节壳重映射或 Win32 代码页 Hook。
    - `build_patch.py` 按优先级 `PAPERCUP_QLIE_FONT` -> `PAPERCUP_FONT_FAMILY` -> `Microsoft YaHei` 更新 `System/etc/Game.txt` 与 `avg/imoscripter_fontlist.txt` 中的 `DefaultFont=` 与 `Font[N].Name=`。
-   - 若 `extract.py` 报告存在 `archive_fonts` 或磁盘捆绑仅日文字体，运行 `vn_patch_font`；`build_patch.py` 会自动把封包内置字体打入 `data{max+1}.pack`，并将 `requires_proxy_load=true` 或原属磁盘的字体保持为散文件（`fonts_handled=true`）。
+   - 若 `vn_adapter_verify` / `extract` 返回的 `extractMeta.archive_fonts` 或磁盘存在捆绑的仅日文字体，运行 `vn_patch_font`；`build_patch.py` 会自动把封包内置字体打入 `data{max+1}.pack`，并将 `requires_proxy_load=true` 或原属磁盘的字体保持为散文件（`fonts_handled=true`）。
 5. **双轨冒烟与直达正片跳转模式（`.papercup/tmp/scene-jump/`，开机零点击直达对白）**：
    - **轨 1（`boot`）**：使用 `vn_smoke_live(action="start", smokeMode="boot", ...)` 验证干净启动、标题画面及（启用 UI 汉化时）设置画面——交互上限 6 步、禁调 `advance`、严禁点击“开始游戏”硬闯正片。
    - **轨 2（`direct_scene`，开机零点击直达对白）**：
@@ -44,10 +44,9 @@ description: QLIE / IMOSURUME（.pack FilePackVer3.1 / HashVer1.4 + UTF-16LE .s 
      - 直接通过 `vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, probeFile="scenario/<target>.s", sceneJumpOverlay=".papercup/tmp/scene-jump")` 启动轨 2。
      - **止损**：若首帧仍落在 Logo/警告声明/标题页，立即 `stop` 并修正 `.papercup/tmp/scene-jump/` 中的开机直跳入口，绝不盲点标题按钮。严禁把直跳触发文件打入正式 `patch/` 构建产物。
 
-## 验证
-
-运行零版权合成回环夹具测试：
+## 维护者验证（仅限 Paper Cup 仓库开发）
 
 ```bash
-python adapters/qlie-pack/test_fixture.py
+npm run adapter:hash -- qlie-pack
+npm run adapter:test -- qlie-pack
 ```

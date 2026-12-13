@@ -51,11 +51,11 @@
   },
   "notes": "Streams only data/scenario/*.ks and data/system/config.tjs from Electron app.asar (or loose tyrano/ directories) without unpacking multi-GB media, and emits KB-level container_patches[] (format=asar) for zero-bloat in-place patching and entry-only backup/restore.",
   "sha256_files": {
-    "asar_codec.py": "5636118a95fe35123fa855fe26cb84d8e007fba4a5d17549aab6a0dd9e5004d7",
-    "build_patch.py": "e25c18ac57b6998278b59625c6a81d97bd65052bd9a712977118350413557a25",
-    "extract.py": "da5042a56f1b2194ee3fc1914d52664a5467ab2e05bb72254380e85a1e603da3",
-    "ks_parser.py": "69b917a00b94b8dd4e96a409900660a40a84deb55704524db01773816033bd1b",
-    "SKILL.md": "c013d47343b7cba3bd4d110c91207a52d2b60ef39ee88f76fb2c015ff7b22ec7",
-    "test_fixture.py": "c51700eeda890d9eca79d4f7df2e10dd9940435bc8a1c3f10c4668f12b3ba3cf"
+    "asar_codec.py": "c8eddd00bb184860ce17e1efaed7b0e274ef2eacc3bedb2d3a17ad8779ff706a",
+    "build_patch.py": "2345a1aa829d9ac5d597ef425b4a923d5a132e473802a410aaaa144e344695da",
+    "extract.py": "8bca39263837b5081bd92196af121f1f7b95010f0975a3df16a5b73bedbe9c96",
+    "ks_parser.py": "ba37ac31e00e8c282f6446c9bd6e77697b4d5555e11636cec65d31fb9c54908d",
+    "SKILL.md": "e087e9b104f276bc2f80943ebb0ffcfec2906819e7241656d08559370f676970",
+    "test_fixture.py": "7edadcc3afe27ec05ed7d54c13df7589714ea3094ad6901111972a0593fd3c0a"
   }
 }

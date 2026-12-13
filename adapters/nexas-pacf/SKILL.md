@@ -22,7 +22,7 @@ description: NeXAS PACF（.pac zstd/zlib/raw + XOR 0xFF Huffman TOC + .binu8/.bi
 
 1. **选择性解包与检查（零整包解包）**：
    - **严禁**整包解包数 GB 的语音/CG `.pac` 封包，也不要对无关封包挂推测性 `io_trace`。
-   - 直接通过 `vn_run_script(runtime="python", ...)` 调用 `nexas_codec.py` 经 `seek()` 流式读取 TOC 并仅读取目标条目：
+   - 直接通过 `vn_run_script(runtime="python", ...)`（先 `sys.path.insert(0, r"<adapter_dir>")`）调用 `nexas_codec.py` 经 `seek()` 流式读取 TOC 并仅读取目标条目：
      - 发现封包：`pacs = nexas_codec.discover_pac_archives(Path(game_dir))`
      - 按需读取 TOC：`arc = nexas_codec.PacArchive(arc_abs)` -> 查看 `arc.entries` 并 `raw = arc.read_entry(arc.by_lower["start.binu8"])`。
      - 用 `nexas_codec.parse_nexas_bin_script(raw, is_utf8=...)` 检查 `.binu8`/`.bin` 字符串池与跳转目标名，用 `nexas_codec.decode_lngt_file(raw)` 检查 `.lngt` UI 表。
@@ -37,7 +37,7 @@ description: NeXAS PACF（.pac zstd/zlib/raw + XOR 0xFF Huffman TOC + .binu8/.bi
 4. **编码与字体指南**：
    - 现代 `.binu8` 脚本原生为 UTF-8——中文文本无需 Shift-JIS 字节壳重映射或 Win32 代码页 Hook。
    - 老版 CP932 `.bin` / `.lngt` 游戏支持 `PAPERCUP_TARGET_ENCODING`（路径 A GBK/GB18030 + Win32 Proxy）或 `PAPERCUP_CHAR_REMAP_PATH`（路径 B CP932 `sjis_fullwidth_slots` 字符重映射 + `RuntimeAssembler` 纯字体加载 Proxy）。
-   - 若 `extract.py` 报告存在 `archive_fonts` 或磁盘捆绑仅日文字体，经 `vn_patch_font` 修补；`build_patch.py` 会自动把封包内置字体打回所属 `.pac`，并将 `requires_proxy_load=true` 或原属磁盘的字体保持为散文件（`fonts_handled=true`）。
+   - 若 `vn_adapter_verify` / `extract` 返回的 `extractMeta.archive_fonts` 或磁盘存在捆绑的仅日文字体，经 `vn_patch_font` 修补；`build_patch.py` 会自动把封包内置字体打回所属 `.pac`，并将 `requires_proxy_load=true` 或原属磁盘的字体保持为散文件（`fonts_handled=true`）。
 5. **双轨冒烟与直达正片跳转模式（`.papercup/tmp/scene-jump/`，开机零点击直达对白）**：
    - **轨 1（`boot`）**：使用 `vn_smoke_live(action="start", smokeMode="boot", ...)` 验证干净启动、标题画面及（启用 UI 汉化时）设置画面——交互上限 6 步、禁调 `advance`、严禁点击“开始游戏”硬闯正片。
    - **轨 2（`direct_scene`，开机零点击直达对白）**：
@@ -48,10 +48,9 @@ description: NeXAS PACF（.pac zstd/zlib/raw + XOR 0xFF Huffman TOC + .binu8/.bi
      - 直接通过 `vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, probeFile="<pac_prefix>/<target_script>.binu8", sceneJumpOverlay=".papercup/tmp/scene-jump")` 启动轨 2。
      - **止损**：若首帧仍落在 Logo/警告声明/标题页，立即 `stop` 并修正 `.papercup/tmp/scene-jump/` 中的开机直跳入口，绝不盲点标题按钮。严禁把直跳触发文件打入正式 `patch/` 构建产物。
 
-## 验证
-
-运行零版权合成回环夹具测试：
+## 维护者验证（仅限 Paper Cup 仓库开发）
 
 ```bash
-python adapters/nexas-pacf/test_fixture.py
+npm run adapter:hash -- nexas-pacf
+npm run adapter:test -- nexas-pacf
 ```

@@ -5,9 +5,12 @@ Supports:
     `[image storage=&tf.arr[tf.i] folder="bgimage"]` and `[cg_image_button x="&tf.cg_posx[0]"]`)
   - Skips `;` comments, `*label`, `@command`, `[iscript]..[endscript]`, `[html]..[endhtml]`,
     and `[macro]..[endmacro]` definition blocks
-  - Speaker tags (`#Speaker` / `#` reset / `[chara_ptext name="..."]`) with global dedup +
-    fan-out, while skipping runtime variable expressions (`#&f.first_name`, `name="&..."`)
-  - Interactive choices & buttons (`[glink ... text="..."]`, `@glink ... text=...`, `[link ...]Text[endlink]`)
+  - Speaker tags (`#Speaker` / `#` reset / `[chara_ptext name="..."]`) with cross-file
+    `[chara_new name="..." jname="..."]` awareness (keeps internal `name` keys intact so
+    sprite focus/animation/fuki bindings & runtime JS `charas['X'].jname = ...` never break),
+    global dedup + fan-out, while skipping runtime variable expressions (`#&f.first_name`, `name="&..."`)
+  - Interactive choices, buttons, & screen text overlays (`[glink ... text="..."]`,
+    `[link ...]Text[endlink]`, `[chat_talk ... text="..."]`, `[tb_ptext_show/ptext/mtext ... text="..."]`)
   - Consecutive `[r]`-continued multi-line dialogue merging into whole-sentence `say` rows with
     stable sequential slot IDs and lossless writeback (including tag-only continuation lines)
   - Window title (`;title = ...` / `;System.title = ...` in `config.tjs` & `[title name="..."]` in `.ks`)
@@ -19,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 OPEN_ISCRIPT_RE = re.compile(r"^(?:@\s*iscript\b|\[\s*iscript\b[^\]]*\])", re.IGNORECASE)
 CLOSE_ISCRIPT_RE = re.compile(r"^(?:@\s*endscript\b|\[\s*endscript\b[^\]]*\])", re.IGNORECASE)
@@ -43,6 +46,26 @@ TITLE_NAME_ATTR_RE = re.compile(
 )
 CHAT_TALK_TEXT_ATTR_RE = re.compile(
     r"""(?P<prefix>(?:@\s*chat_talk|\[\s*chat_talk)\b[^\]\r\n]*?\btext\s*=\s*)(?P<quote>["']?)(?P<val>(?:(?<=["'])[^"'\r\n]+(?=["'])|[^\s\]\r\n]+))(?P=quote)""",
+    re.IGNORECASE,
+)
+PTEXT_TEXT_ATTR_RE = re.compile(
+    r"""(?:@\s*(?:tb_ptext_show|ptext|mtext)|\[\s*(?:tb_ptext_show|ptext|mtext))\b[^\]\r\n]*?\btext\s*=\s*(?:"(?P<dq>[^"\r\n]+)"|'(?P<sq>[^'\r\n]+)'|(?P<uq>[^\s\]"'\r\n]+))""",
+    re.IGNORECASE,
+)
+CHARA_NEW_TAG_RE = re.compile(
+    r"""(?:^\s*@\s*chara_new|\[\s*chara_new)\b[^\]\r\n]*\]?""",
+    re.IGNORECASE,
+)
+CHARA_NAME_ATTR_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])name\s*=\s*(?:"(?P<dq>[^"\r\n]+)"|'(?P<sq>[^'\r\n]+)'|(?P<uq>[^\s\]"'\r\n]+))""",
+    re.IGNORECASE,
+)
+CHARA_JNAME_ATTR_RE = re.compile(
+    r"""(?<![A-Za-z0-9_])jname\s*=\s*(?:"(?P<dq>[^"\r\n]+)"|'(?P<sq>[^'\r\n]+)'|(?P<uq>[^\s\]"'\r\n]+))""",
+    re.IGNORECASE,
+)
+DYNAMIC_CHARA_JNAME_RE = re.compile(
+    r"""\bcharas\s*(?:\[\s*(['"])([^'"\r\n]+)\1\s*\]|\.([A-Za-z_][A-Za-z0-9_]*))\s*\.\s*jname\s*=""",
     re.IGNORECASE,
 )
 LINK_WRAP_RE = re.compile(
@@ -72,10 +95,30 @@ class TyranoSlot:
     kind: str  # "say" | "name" | "choice" | "system"
     track: str  # "scenario" | "ui"
     source: str
-    slot_type: str  # "dialogue_line" | "hash_speaker" | "chara_ptext" | "glink_text" | "link_text" | "config_title"
+    slot_type: str  # "dialogue_line" | "hash_speaker" | "chara_ptext" | "chara_new_jname" | "glink_text" | "link_text" | "ptext_text" | "config_title"
     span_start: int = 0
     span_end: int = 0
     line_end: int = 0  # inclusive 1-based end line (equals `line` for single-line slots)
+
+
+@dataclass(frozen=True)
+class CharaRegistry:
+    """Cross-file TyranoScript `[chara_new]` & dynamic JS `.jname` metadata."""
+
+    name_to_jname: Dict[str, str]
+    jname_to_names: Dict[str, List[str]]
+    dynamic_names: Set[str]
+    referenced_speakers: Set[str]
+
+
+def _extract_attr_match(match: Optional[re.Match[str]]) -> Optional[Tuple[str, int, int]]:
+    if match is None:
+        return None
+    for grp in ("dq", "sq", "uq"):
+        val = match.group(grp)
+        if val is not None:
+            return val, match.start(grp), match.end(grp)
+    return None
 
 
 def strip_tyrano_tags(line: str) -> str:
@@ -125,7 +168,89 @@ def _is_meaningful_text(text: str) -> bool:
 
 def _is_var_expression(value: str) -> bool:
     s = value.strip()
-    return s.startswith("&") or s.startswith("f.") or s.startswith("sf.") or s.startswith("tf.") or s.startswith("mp.")
+    return s.startswith(("&", "%", "f.", "sf.", "tf.", "mp."))
+
+
+def build_chara_registry(ks_texts: Iterable[Tuple[str, str]]) -> CharaRegistry:
+    """Scan all scenario `.ks` files to map `[chara_new name/jname]`, dynamic JS `.jname` writes, and active speakers."""
+    name_to_jname: Dict[str, str] = {}
+    jname_to_names: Dict[str, List[str]] = {}
+    dynamic_names: Set[str] = set()
+    referenced_speakers: Set[str] = set()
+
+    for _rel_path, text in ks_texts:
+        for dm in DYNAMIC_CHARA_JNAME_RE.finditer(text):
+            dyn_key = (dm.group(2) or dm.group(3) or "").strip()
+            if dyn_key:
+                dynamic_names.add(dyn_key)
+
+        in_iscript = False
+        in_html = False
+        in_macro = False
+        for body, _eol in _split_lines_keepends(text):
+            stripped = body.strip()
+            if not stripped:
+                continue
+            if in_iscript:
+                if CLOSE_ISCRIPT_RE.match(stripped):
+                    in_iscript = False
+                continue
+            if in_html:
+                if CLOSE_HTML_RE.match(stripped):
+                    in_html = False
+                continue
+            if in_macro:
+                if CLOSE_MACRO_RE.match(stripped):
+                    in_macro = False
+                continue
+            if OPEN_ISCRIPT_RE.match(stripped):
+                in_iscript = True
+                continue
+            if OPEN_HTML_RE.match(stripped):
+                in_html = True
+                continue
+            if OPEN_MACRO_RE.match(stripped):
+                in_macro = True
+                continue
+            if stripped.startswith((";", "*")):
+                continue
+
+            if stripped.startswith("#"):
+                raw_sp = stripped[1:].strip()
+                if raw_sp and not HEX_COLOR_RE.match(raw_sp):
+                    colon_idx = raw_sp.find(":")
+                    sp = raw_sp[:colon_idx].strip() if colon_idx >= 0 else raw_sp
+                    if sp and not _is_var_expression(sp) and _is_meaningful_text(sp):
+                        referenced_speakers.add(sp)
+                continue
+
+            cn_m = CHARA_NEW_TAG_RE.search(body)
+            if cn_m:
+                tag_slice = cn_m.group(0)
+                nm_res = _extract_attr_match(CHARA_NAME_ATTR_RE.search(tag_slice))
+                jn_res = _extract_attr_match(CHARA_JNAME_ATTR_RE.search(tag_slice))
+                if nm_res and jn_res:
+                    nm = nm_res[0].strip()
+                    jn = jn_res[0].strip()
+                    if nm and jn and not _is_var_expression(nm) and not _is_var_expression(jn) and _is_meaningful_text(jn):
+                        name_to_jname[nm] = jn
+                        names_list = jname_to_names.setdefault(jn, [])
+                        if nm not in names_list:
+                            names_list.append(nm)
+                continue
+
+            cpt_m = CHARA_PTEXT_RE.search(body)
+            if cpt_m:
+                val = cpt_m.group("val").strip()
+                if val and not _is_var_expression(val) and _is_meaningful_text(val):
+                    referenced_speakers.add(val)
+
+    return CharaRegistry(
+        name_to_jname=name_to_jname,
+        jname_to_names=jname_to_names,
+        dynamic_names=dynamic_names,
+        referenced_speakers=referenced_speakers,
+    )
 
 
 def _split_lines_keepends(text: str) -> List[Tuple[str, str]]:
@@ -160,8 +285,10 @@ def _is_dialogue_candidate(body: str) -> bool:
     if (
         GLINK_TEXT_ATTR_RE.search(body)
         or CHARA_PTEXT_RE.search(body)
+        or CHARA_NEW_TAG_RE.search(body)
         or TITLE_NAME_ATTR_RE.search(body)
         or CHAT_TALK_TEXT_ATTR_RE.search(body)
+        or PTEXT_TEXT_ATTR_RE.search(body)
         or LINK_WRAP_RE.match(body)
     ):
         return False
@@ -191,8 +318,10 @@ def _is_tag_only_dialogue_continuation(body: str) -> bool:
     if (
         GLINK_TEXT_ATTR_RE.search(body)
         or CHARA_PTEXT_RE.search(body)
+        or CHARA_NEW_TAG_RE.search(body)
         or TITLE_NAME_ATTR_RE.search(body)
         or CHAT_TALK_TEXT_ATTR_RE.search(body)
+        or PTEXT_TEXT_ATTR_RE.search(body)
         or LINK_WRAP_RE.match(body)
     ):
         return False
@@ -205,7 +334,13 @@ def _line_ends_with_soft_r(content: str) -> bool:
     return bool(TRAILING_R_TAG_RE.search(content)) and not bool(TRAILING_BLOCK_END_RE.search(content))
 
 
-def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
+def extract_ks_slots(
+    rel_path: str,
+    text: str,
+    chara_registry: Optional[CharaRegistry] = None,
+) -> List[TyranoSlot]:
+    if chara_registry is None:
+        chara_registry = build_chara_registry([(rel_path, text)])
     slots: List[TyranoSlot] = []
     scene = Path(rel_path).stem
     in_iscript = False
@@ -276,9 +411,25 @@ def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
                 idx += 1
                 continue
             if _is_meaningful_text(speaker_name):
+                if speaker_name in chara_registry.name_to_jname:
+                    # Registered internal character key (`[chara_new name="..." jname="..."]`):
+                    # Keep `#<name>` intact so sprite focus/animation/fuki & dynamic JS `.jname` bindings stay unbroken.
+                    active_speaker = (
+                        ""
+                        if speaker_name in chara_registry.dynamic_names
+                        else chara_registry.name_to_jname[speaker_name]
+                    )
+                    idx += 1
+                    continue
+                linked_names = chara_registry.jname_to_names.get(speaker_name)
+                if linked_names and all(n in chara_registry.dynamic_names for n in linked_names):
+                    active_speaker = ""
+                    idx += 1
+                    continue
                 active_speaker = speaker_name
-                start_idx = body.find("#") + 1
-                end_idx = start_idx + (colon_idx if colon_idx >= 0 else len(raw_speaker))
+                hash_idx = body.find("#")
+                start_idx = body.find(speaker_name, hash_idx + 1)
+                end_idx = start_idx + len(speaker_name)
                 seq += 1
                 slots.append(
                     TyranoSlot(
@@ -296,6 +447,46 @@ def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
                         line_end=line_no,
                     )
                 )
+            idx += 1
+            continue
+
+        # `[chara_new name="..." jname="..."]` or `@chara_new ...`
+        cn_m = CHARA_NEW_TAG_RE.search(body)
+        if cn_m:
+            tag_start = cn_m.start()
+            tag_slice = cn_m.group(0)
+            nm_res = _extract_attr_match(CHARA_NAME_ATTR_RE.search(tag_slice))
+            jn_res = _extract_attr_match(CHARA_JNAME_ATTR_RE.search(tag_slice))
+            if nm_res and jn_res:
+                nm = nm_res[0].strip()
+                jn_val, jn_start, jn_end = jn_res
+                jn = jn_val.strip()
+                if (
+                    nm
+                    and jn
+                    and not _is_var_expression(nm)
+                    and not _is_var_expression(jn)
+                    and _is_meaningful_text(jn)
+                    and nm not in chara_registry.dynamic_names
+                    and (nm in chara_registry.referenced_speakers or jn in chara_registry.referenced_speakers)
+                ):
+                    seq += 1
+                    slots.append(
+                        TyranoSlot(
+                            slot_id=f"{rel_path}:s{seq}:name",
+                            file_rel=rel_path,
+                            line=line_no,
+                            scene=scene,
+                            speaker="",
+                            kind="name",
+                            track="ui",
+                            source=jn,
+                            slot_type="chara_new_jname",
+                            span_start=tag_start + jn_start,
+                            span_end=tag_start + jn_end,
+                            line_end=line_no,
+                        )
+                    )
             idx += 1
             continue
 
@@ -331,24 +522,35 @@ def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
             if not val or _is_var_expression(val):
                 active_speaker = ""
             elif _is_meaningful_text(val):
-                active_speaker = val
-                seq += 1
-                slots.append(
-                    TyranoSlot(
-                        slot_id=f"{rel_path}:s{seq}:name",
-                        file_rel=rel_path,
-                        line=line_no,
-                        scene=scene,
-                        speaker="",
-                        kind="name",
-                        track="ui",
-                        source=val,
-                        slot_type="chara_ptext",
-                        span_start=cpt_m.start("val"),
-                        span_end=cpt_m.end("val"),
-                        line_end=line_no,
+                if val in chara_registry.name_to_jname:
+                    active_speaker = (
+                        ""
+                        if val in chara_registry.dynamic_names
+                        else chara_registry.name_to_jname[val]
                     )
-                )
+                else:
+                    linked_names = chara_registry.jname_to_names.get(val)
+                    if linked_names and all(n in chara_registry.dynamic_names for n in linked_names):
+                        active_speaker = ""
+                    else:
+                        active_speaker = val
+                        seq += 1
+                        slots.append(
+                            TyranoSlot(
+                                slot_id=f"{rel_path}:s{seq}:name",
+                                file_rel=rel_path,
+                                line=line_no,
+                                scene=scene,
+                                speaker="",
+                                kind="name",
+                                track="ui",
+                                source=val,
+                                slot_type="chara_ptext",
+                                span_start=cpt_m.start("val"),
+                                span_end=cpt_m.end("val"),
+                                line_end=line_no,
+                            )
+                        )
             idx += 1
             continue
 
@@ -396,6 +598,32 @@ def extract_ks_slots(rel_path: str, text: str) -> List[TyranoSlot]:
                         slot_type="chat_talk",
                         span_start=chat_m.start("val"),
                         span_end=chat_m.end("val"),
+                        line_end=line_no,
+                    )
+                )
+            idx += 1
+            continue
+
+        # `[tb_ptext_show ... text="..."]`, `[ptext ... text="..."]`, or `[mtext ... text="..."]`
+        ptext_res = _extract_attr_match(PTEXT_TEXT_ATTR_RE.search(body))
+        if ptext_res:
+            pt_val, pt_start, pt_end = ptext_res
+            val = pt_val.strip()
+            if _is_meaningful_text(val) and not _is_var_expression(val):
+                seq += 1
+                slots.append(
+                    TyranoSlot(
+                        slot_id=f"{rel_path}:s{seq}:ptext",
+                        file_rel=rel_path,
+                        line=line_no,
+                        scene=scene,
+                        speaker="",
+                        kind="system",
+                        track="ui",
+                        source=val,
+                        slot_type="ptext_text",
+                        span_start=pt_start,
+                        span_end=pt_end,
                         line_end=line_no,
                     )
                 )
@@ -533,8 +761,9 @@ def apply_ks_translations(
     text: str,
     translations_by_id: Dict[str, str],
     name_map: Optional[Dict[str, str]] = None,
+    chara_registry: Optional[CharaRegistry] = None,
 ) -> Tuple[str, int]:
-    slots = extract_ks_slots(rel_path, text)
+    slots = extract_ks_slots(rel_path, text, chara_registry=chara_registry)
     if not slots:
         return text, 0
 
@@ -584,10 +813,13 @@ def apply_ks_translations(
                 continue
 
             safe_rep = _sanitize_single_line(replacement)
-            if slot.slot_type in ("glink_text", "chara_ptext", "title_tag", "chat_talk"):
-                safe_rep = safe_rep.replace('"', "'")
+            if slot.slot_type in ("glink_text", "chara_ptext", "chara_new_jname", "title_tag", "chat_talk", "ptext_text"):
                 prefix_char = updated[slot.span_start - 1] if slot.span_start > 0 else ""
-                if prefix_char not in ('"', "'") and any(ch.isspace() for ch in safe_rep):
+                if prefix_char == "'":
+                    safe_rep = safe_rep.replace("'", '"')
+                else:
+                    safe_rep = safe_rep.replace('"', "'")
+                if prefix_char not in ('"', "'") and any(ch.isspace() or ch in ("'", '"', "]") for ch in safe_rep):
                     safe_rep = f'"{safe_rep}"'
             updated = updated[: slot.span_start] + safe_rep + updated[slot.span_end :]
             changed += 1

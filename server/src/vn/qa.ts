@@ -77,21 +77,48 @@ const KANA_PATTERN = /[\u3041-\u3096\u309D-\u309F\u30A1-\u30FA\u30FD-\u30FF\uFF6
 const PURE_FONT_TAG_RE = /^<(?:face|faceruby|f\d+)[^>]*>[^<>]*<\/(?:face|faceruby|f\d+)>$/i;
 const RUBY_OPEN_TAG_RE = /^\[ruby(?:\s+[^\]]*)?\]$/i;
 const RUBY_CLOSE_TAG_RE = /^\[\/ruby\]$/i;
+const TXRUBY_OPEN_TAG_RE = /^\[txruby\s+[^\]]+\]$/i;
+const TXRUBY_CLOSE_TAG_RE = /^\[\/?txruby\]$/i;
+
+type RubyTagFamily = 'ruby' | 'txruby';
+
+function classifyRubyTag(tok: string): { family: RubyTagFamily; kind: 'open' | 'close' } | null {
+  if (RUBY_OPEN_TAG_RE.test(tok)) return { family: 'ruby', kind: 'open' };
+  if (RUBY_CLOSE_TAG_RE.test(tok)) return { family: 'ruby', kind: 'close' };
+  if (TXRUBY_OPEN_TAG_RE.test(tok)) return { family: 'txruby', kind: 'open' };
+  if (TXRUBY_CLOSE_TAG_RE.test(tok)) return { family: 'txruby', kind: 'close' };
+  return null;
+}
 
 function isRubyTag(tok: string): boolean {
-  return RUBY_OPEN_TAG_RE.test(tok) || RUBY_CLOSE_TAG_RE.test(tok);
+  return classifyRubyTag(tok) !== null;
 }
 
 function hasBalancedRubyTags(tokens: readonly string[]): boolean {
-  let depth = 0;
+  const stack: RubyTagFamily[] = [];
   for (const tok of tokens) {
-    if (RUBY_OPEN_TAG_RE.test(tok)) depth += 1;
-    else if (RUBY_CLOSE_TAG_RE.test(tok)) {
-      if (depth === 0) return false;
-      depth -= 1;
+    const info = classifyRubyTag(tok);
+    if (!info) continue;
+    if (info.kind === 'open') {
+      stack.push(info.family);
+    } else if (stack.pop() !== info.family) {
+      return false;
     }
   }
-  return depth === 0;
+  return stack.length === 0;
+}
+
+function rubyFamiliesSubset(targetTokens: readonly string[], sourceTokens: readonly string[]): boolean {
+  const srcFamilies = new Set<RubyTagFamily>();
+  for (const tok of sourceTokens) {
+    const info = classifyRubyTag(tok);
+    if (info) srcFamilies.add(info.family);
+  }
+  for (const tok of targetTokens) {
+    const info = classifyRubyTag(tok);
+    if (info && !srcFamilies.has(info.family)) return false;
+  }
+  return true;
 }
 
 export function buildControlPattern(customPattern?: string | null): RegExp {
@@ -241,6 +268,7 @@ export function qaReport(
       srcNonNl.some(isRubyTag) &&
       nonRubyIdentical &&
       hasBalancedRubyTags(tgtNonNl) &&
+      rubyFamiliesSubset(tgtNonNl, srcNonNl) &&
       tgtNonNl.filter(isRubyTag).length <= srcNonNl.filter(isRubyTag).length;
 
     if (nonNlIdentical && nlReflowSafe) {

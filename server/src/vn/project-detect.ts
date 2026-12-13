@@ -1222,7 +1222,7 @@ export function detectUnityProject(workspace: string): UnityDetectionResult | nu
     triageSummary =
       tier === 'il2cpp_needs_triage'
         ? 'IL2CPP + Utage 项目：先用 UnityPy inspect 检查 TextAsset 与 MonoBehaviour，如缺少 TypeTree 再用 Il2CppDumper 恢复结构定义（勿盲目反汇编 GameAssembly.dll）。'
-        : '存在未加密 UnityFS AssetBundle / resources.assets：优先用 UnityPy (unity_assets.py inspect/extract-text/patch-text) 读写 TextAsset，复杂结构可辅以 AssetRipper 只读导出定位。';
+        : '存在未加密 UnityFS AssetBundle / resources.assets：优先先用 tool_cache(action="probe") 检查 UnityPy 并通过 vn_run_script(runtime="python") 调用 UnityPy 读写 TextAsset，复杂结构可辅以 AssetRipper 只读导出定位。';
   } else {
     tier = backend === 'il2cpp' ? 'il2cpp_needs_triage' : 'assetbundle_unitypy';
     triageSummary = '常规 Unity 布局：请先使用 UnityPy inspect 或 AssetRipper 定位剧本资产所在容器。';

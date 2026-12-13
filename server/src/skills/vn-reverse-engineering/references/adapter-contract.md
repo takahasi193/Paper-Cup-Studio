@@ -67,6 +67,8 @@ Paper Cup v2 `GameAdapter` 适配器包的权威编写参考规范。
 | `PAPERCUP_TARGET_ENCODING` | 如 `gbk`、`utf-8`、`utf-16le-bom`、`cp932` | `[vn.patch]` 中配置的目标补丁编码（非 `auto` 时提供）。 |
 | `PAPERCUP_CHAR_REMAP_PATH` | `char_remap.json` 文件路径 | 当调用 `vn_patch_font(remapMode="sjis_fullwidth_slots")` 生成映射表后，在 `build_patch`（及 `verify_readback`）阶段自动设置；读取方式为 `json.load(f).get("char_map", {})`。 |
 | `PAPERCUP_FONT_FAMILY` | 字体族名称字符串（如 `PCupFont`） | 在 `build_patch` 阶段自动从 `.papercup/data/vn/fonts/manifest.json`（`private_family` / `family_name`）读取并设置，供适配器更新引擎字体配置（如 `startup.xml`），避免硬编码 `Microsoft YaHei`。 |
+| `PAPERCUP_UI_LOCALIZE_MANIFEST` | `.papercup/data/vn/ui-localize/manifest.json` 路径 | 始终提供；供 `ui_asset_mode="adapter_packed"` 的适配器读取暂存的汉化 UI 美术清单并打入引擎封包（消费后在 `patch_manifest.json` 上报 `ui_localize_handled` / `ui_localize_consumed`）。 |
+| `PAPERCUP_GAME_ROOT_REL` | 相对工作区根目录的游戏子目录 POSIX 路径 | 当游戏位于嵌套子目录时提供（工作区根目录时为空/未设置），供 `build_patch` 正确对齐 `install_rel` 前缀。 |
 | `PAPERCUP_WORKSPACE` | 工作区根目录路径 | 始终提供（只读上下文；Oracle 1 `extract` 期间指向隔离的临时工作区）。 |
 | `PAPERCUP_ADAPTER_DIR` | 适配器目录路径 | 始终提供。 |
 | `PAPERCUP_TOOLS_DIR` | 全局 `~/.papercup/tools` 路径 | 始终提供。 |
@@ -88,6 +90,7 @@ Paper Cup v2 `GameAdapter` 适配器包的权威编写参考规范。
 - `kind`：`say` | `system` | `choice` | `name` | `button` | `menu`（或 `scenario` / `ui`）
 - `source`：非空单行字符串（内部换行须转义为 `\n`；不得含原始 NUL/控制字符垃圾）
 - 可选字段：`speaker`（字符串）、`track`（`"scenario"` | `"ui"`，默认 `kind === "say"` 归为 `"scenario"`，其余归为 `"ui"`）。
+- **可选 `stdout` 结构化摘要（`extractMeta`）**：`extract` 可向 `stdout` 输出单行 JSON 摘要对象（例如 `{"script_dialect": "...", "archive_fonts": [...], "archive_bitmap_fonts": [...]}`），Paper Cup 会在 `vn_adapter_verify` 与 `vn_adapter_run(action="extract")` 中自动透传为 `extractMeta`，并在存在 `archive_fonts` / `archive_bitmap_fonts` 时主动提醒字体核查。
 
 ### `build_patch` -> `{out_patch_dir}`
 
@@ -143,6 +146,10 @@ Paper Cup v2 `GameAdapter` 适配器包的权威编写参考规范。
     - `"asar"`：内置流式 Chromium-Pickle + UTF-8 JSON ASAR 编解码器（Oracle 1 / 冒烟沙箱使用纯 TS 执行，面向终端用户的 Windows PowerShell 5.1+ 自动生成零依赖纯 ASCII `patch_containers.ps1`）。若原头存在 4 MiB SHA-256 `integrity` 块会自动重算，仅将原始头与首次改动的被替换条目字节备份至 `.papercup_backup/container_entries/<id>/`，检查磁盘剩余空间后通过 `.tmp` 原子替换，卸载时逐字节无损还原。对于原 ASAR 头中标记为 `"unpacked": true` 的条目，须按普通 `artifacts[]`（`<target>.unpacked/<entry_path>`）方式修补。
     - `"custom"`：需提供 `patcher_rel`（相对补丁目录的 `.ps1` 脚本）以及可选/受校验的 `patcher_sha256`。调用约定为：`& <patcher.ps1> -Action apply|restore -GameDir <abs> -PatchDir <abs> -TargetRel <rel> -BackupDir <abs> -SpecPath <abs_json>`。
   - **Oracle 1 防膨胀硬门禁**：对 `container_patches[]`，Oracle 1 会完整执行“安装 → 幂等重复安装 → 逐字节无损卸载还原”，并**拒绝**在 `.papercup_backup/` 内产生任何整包 `.bak` 或完整容器副本。
+- **可选能力接管与运行时 Hook 字段**：
+  - `hook`：可选对象（如 `{ "needed": true, "mode": "win32_proxy", "codepage": 936, "charset": 134, ... }`），由 `RuntimeAssembler` 自动补齐 Win32 Proxy DLL 与 `papercup_patch.ini`。
+  - `ui_localize_handled` / `ui_localize_consumed`：由 `ui_asset_mode="adapter_packed"` 的适配器声明已打包消费的 UI 美术资产，避免平台重复按散文件复制。
+  - `fonts_handled` / `fonts_consumed`：由自行打包封包内置/子集字体的适配器声明已消费的 `.papercup/data/vn/fonts/manifest.json` 条目。
 - **仅限冒烟的封包场景直跳字段**（仅在冒烟探针构建显式设置了 `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` 时输出）：
   - `scene_jump_overlay_handled`：当 `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` 内的**全部**文件均已打入冒烟覆盖封包时置为 `true`（冒烟沙箱将跳过冗余的散文件复制）。
   - `scene_jump_overlay_consumed`：已打入封包的相对 `PAPERCUP_SCENE_JUMP_OVERLAY_DIR` POSIX 路径排序数组；其余未被消费的文件（如存档文件）仍会由冒烟沙箱按散文件叠加。

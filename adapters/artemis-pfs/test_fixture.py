@@ -9,6 +9,7 @@ Verifies:
   5) Trailing {"rt2"} omission on extract, empty/whitespace filtering, exact count restoration (0/1/2) & duplicate-rt2 prevention
   6) Artemis v2 speaker display-name extraction, internal ID preservation (1-elem & 2-elem & empty override) & 2nd-pass idempotency
   7) Artemis v1 multilingual (name.name / name.ja / select.ja / positional savetitle) & legacy single-language speaker name roundtrips
+  8) Artemis scenario/**/*.lua dialect (pf6, read-only name tags, title/sel_text, escape_lua_long_string, label.lua exclusion, .rft bitmap font reporting) & .ast precedence over scenario/*.lua
 """
 
 from __future__ import annotations
@@ -1083,6 +1084,209 @@ def run_v1_multilingual_and_legacy_roundtrip(tmp_root: Path) -> None:
         assert isinstance(nm.get_attr("name"), LuaString) and nm.get_attr("name").value == "智宏"
 
 
+SAMPLE_SCENARIO_LUA_INTRO = r'''scenario["01_intro"] = {
+	[1] = {
+		["tag"] = {
+			[1] = { [1] = "title", ["text"] = [[第一章　序幕]] },
+			[2] = { [1] = "name", ["0"] = [[司]] },
+		},
+		["text"] = {
+			[[「こんにちは\n[ruby text="せかい"]世界[/ruby]」]],
+			[[　]],
+			[[   ]],
+		},
+	},
+	[2] = {
+		["tag"] = {
+			[1] = { [1] = "name", ["0"] = [[司]] },
+		},
+		["text"] = {
+			[[「末尾ブラケットの確認です。」]],
+		},
+	},
+	[3] = {
+		["tag"] = {
+			[1] = { [1] = "name", ["0"] = [[司]] },
+		},
+		["text"] = {
+			[[「変更しない隣の行です。」]],
+		},
+	},
+	[4] = {
+		["tag"] = {
+			[1] = { [1] = "sel_text", ["text"] = [[図書館へ向かう]] },
+			[2] = { [1] = "sel_text", ["text"] = [[中庭で待つ]] },
+		},
+	},
+}
+'''
+
+SAMPLE_SCENARIO_LUA_LABEL = r'''scenario["label"] = {
+	[1] = {
+		["text"] = {
+			[[LABEL_LUA_EXCLUDED_SENTINEL]],
+		},
+	},
+}
+'''
+
+SAMPLE_SCENARIO_LUA_LEGACY = r'''scenario["01_legacy"] = {
+	[1] = {
+		["tag"] = {
+			[1] = { [1] = "name", ["0"] = [[旧話者]] },
+		},
+		["text"] = {
+			[[LEGACY_LUA_PRECEDENCE_SENTINEL]],
+		},
+	},
+}
+'''
+
+
+def run_scenario_lua_dialect_and_rft_roundtrip(tmp_root: Path) -> None:
+    # 1) pf6 archive with 0 .ast files + scenario/01_intro.lua + scenario/label.lua + .rft & .ttf fonts
+    game_dir = tmp_root / "pf6_scenario_lua_game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    write_pfs_archive(
+        game_dir / "root.pfs",
+        [
+            ("scenario/01_intro.lua", SAMPLE_SCENARIO_LUA_INTRO.encode("utf-8")),
+            ("scenario/label.lua", SAMPLE_SCENARIO_LUA_LABEL.encode("utf-8")),
+            ("image/font/demo_16.rft", b"RFT0\x00\x00\x00\x10DUMMY_BITMAP_FONT"),
+            ("image/font/demo.ttf", b"\x00\x01\x00\x00DUMMY_TRUETYPE_FONT"),
+            ("cg/untouched.bin", b"\x89PNG\r\n\x1a\n" + b"\x00" * 32),
+        ],
+        version=6,
+    )
+
+    corpus_path = tmp_root / "scenario_lua_corpus.jsonl"
+    stats = extract_game_to_jsonl(game_dir, corpus_path)
+    assert stats["script_dialect"] == "scenario_lua", f"Expected script_dialect=scenario_lua, got {stats}"
+    assert stats["ast_files"] == 1, f"Expected 1 scenario lua file (label.lua excluded), got {stats}"
+    assert stats.get("archive_bitmap_fonts") == ["image/font/demo_16.rft"], f"Missing .rft bitmap font report: {stats}"
+    assert stats.get("archive_fonts") == ["image/font/demo.ttf"], f"Missing .ttf font report: {stats}"
+
+    rows = [json.loads(line) for line in corpus_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    # Verify scenario/label.lua skipped & whitespace/fullwidth-space text skipped & zero kind="name" rows
+    assert all(r["file"] == "scenario/01_intro.lua" for r in rows), f"Unexpected files in corpus: {rows}"
+    assert all("LABEL_LUA_EXCLUDED_SENTINEL" not in r["source"] for r in rows), rows
+    assert not any(r["kind"] == "name" for r in rows), (
+        f"Read-only scenario_lua name tag must NOT emit kind='name' slots: {rows}"
+    )
+
+    sys_rows = [r for r in rows if r["kind"] == "system"]
+    assert [(r["track"], r["source"]) for r in sys_rows] == [("ui", "第一章　序幕")], sys_rows
+
+    choice_rows = [r for r in rows if r["kind"] == "choice"]
+    assert [(r["track"], r["source"]) for r in choice_rows] == [
+        ("ui", "図書館へ向かう"),
+        ("ui", "中庭で待つ"),
+    ], choice_rows
+
+    say_rows = [r for r in rows if r["kind"] == "say"]
+    assert [(r["track"], r["speaker"], r["source"]) for r in say_rows] == [
+        ("scenario", "司", '「こんにちは\\n[ruby text="せかい"]世界[/ruby]」'),
+        ("scenario", "司", "「末尾ブラケットの確認です。」"),
+        ("scenario", "司", "「変更しない隣の行です。」"),
+    ], f"Unexpected scenario_lua say rows (whitespace/fullwidth-space must be skipped): {say_rows}"
+
+    # Translate dialogue with embedded `]]`, trailing `]`, and literal `\n`, plus title & first sel_text;
+    # keep third dialogue and second choice untouched.
+    translated_say_1 = "「你好，世界\\n欢迎来到[附注]]全新的舞台」"
+    translated_say_2 = "这是一段以右方括号结尾的变长中文[注]"
+    translated_title = "第一章　序幕（中文）"
+    translated_choice_1 = "前往图书馆"
+
+    tr_rows = []
+    for r in rows:
+        item = dict(r)
+        if r["kind"] == "say" and "こんにちは" in r["source"]:
+            item["target"] = translated_say_1
+        elif r["kind"] == "say" and "末尾ブラケット" in r["source"]:
+            item["target"] = translated_say_2
+        elif r["kind"] == "system" and r["source"] == "第一章　序幕":
+            item["target"] = translated_title
+        elif r["kind"] == "choice" and r["source"] == "図書館へ向かう":
+            item["target"] = translated_choice_1
+        tr_rows.append(item)
+
+    tr_path = tmp_root / "scenario_lua_tr.jsonl"
+    tr_path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in tr_rows) + "\n", encoding="utf-8")
+
+    patch_dir = tmp_root / "scenario_lua_patch"
+    manifest = build_artemis_patch(game_dir, tr_path, patch_dir)
+    artifacts = manifest["artifacts"]
+    assert isinstance(artifacts, list) and len(artifacts) == 1, artifacts
+    overlay_art = artifacts[0]
+    assert overlay_art["kind"] == "archive_overlay", overlay_art
+    assert overlay_art["install_rel"] == "root.pfs.000", overlay_art
+    assert overlay_art["pfs_version"] == "pf6", overlay_art
+
+    arc = PfsArchive(patch_dir / overlay_art["patch_rel"])
+    assert arc.version == 6 and arc.key == b""
+    assert [e.name for e in arc.entries] == ["scenario/01_intro.lua"], (
+        f"Overlay must contain ONLY modified scenario/01_intro.lua, got: {[e.name for e in arc.entries]}"
+    )
+
+    patched_lua = arc.read_entry(arc.entries[0]).decode("utf-8")
+    # Read-only name tag key MUST remain 100% verbatim
+    assert patched_lua.count('["0"] = [[司]]') == 3, f"Read-only name tag was mutated:\n{patched_lua}"
+    # escape_lua_long_string MUST select [=[...]=] when embedded `]]` or trailing `]` is present
+    assert f"[=[{translated_say_1}]=]" in patched_lua, (
+        f"Expected [=[...]=] escaping for embedded ']]':\n{patched_lua}"
+    )
+    assert f"[=[{translated_say_2}]=]" in patched_lua, (
+        f"Expected [=[...]=] escaping for trailing ']':\n{patched_lua}"
+    )
+    assert f"[[{translated_title}]]" in patched_lua, patched_lua
+    assert f"[[{translated_choice_1}]]" in patched_lua, patched_lua
+    assert "[[「変更しない隣の行です。」]]" in patched_lua, patched_lua
+    assert "[[中庭で待つ]]" in patched_lua, patched_lua
+
+    # Overlay root.pfs.000 onto a clean sandbox copy and re-extract for full readback verification
+    sandbox = tmp_root / "pf6_scenario_lua_sandbox"
+    shutil.copytree(game_dir, sandbox)
+    shutil.copy2(patch_dir / overlay_art["patch_rel"], sandbox / overlay_art["install_rel"])
+
+    verify_corpus = tmp_root / "scenario_lua_verify.jsonl"
+    v_stats = extract_game_to_jsonl(sandbox, verify_corpus)
+    assert v_stats["script_dialect"] == "scenario_lua", v_stats
+    v_list = [json.loads(line) for line in verify_corpus.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [r["id"] for r in v_list] == [r["id"] for r in tr_rows], (
+        f"Slot IDs drifted after scenario_lua writeback: before={[r['id'] for r in tr_rows]}, "
+        f"after={[r['id'] for r in v_list]}"
+    )
+    v_by_id = {r["id"]: r for r in v_list}
+    for orig in tr_rows:
+        expected = orig.get("target") or orig["source"]
+        actual = v_by_id[orig["id"]]["source"]
+        assert actual == expected, (
+            f"scenario_lua readback mismatch for {orig['id']}: expected={expected!r}, actual={actual!r}"
+        )
+    v_says = [r for r in v_list if r["kind"] == "say"]
+    assert all(r["speaker"] == "司" for r in v_says), f"Speaker metadata lost on readback: {v_says}"
+
+    # 2) Precedence test: .ast MUST win over scenario/*.lua when both exist in the archive
+    prec_dir = tmp_root / "ast_precedence_game"
+    prec_dir.mkdir(parents=True, exist_ok=True)
+    write_pfs_archive(
+        prec_dir / "root.pfs",
+        [
+            ("script/001.ast", SAMPLE_V2_OVERLAY.encode("utf-8")),
+            ("scenario/01_legacy.lua", SAMPLE_SCENARIO_LUA_LEGACY.encode("utf-8")),
+        ],
+        version=8,
+    )
+    prec_corpus = tmp_root / "ast_precedence_corpus.jsonl"
+    prec_stats = extract_game_to_jsonl(prec_dir, prec_corpus)
+    assert prec_stats["script_dialect"] == "ast", f"Expected script_dialect=ast when .ast present, got {prec_stats}"
+    assert prec_stats["ast_files"] == 1, f"Expected only script/001.ast (scenario/*.lua ignored), got {prec_stats}"
+    prec_rows = [json.loads(line) for line in prec_corpus.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert all(r["file"] == "script/001.ast" for r in prec_rows), prec_rows
+    assert all("LEGACY_LUA_PRECEDENCE_SENTINEL" not in r["source"] for r in prec_rows), prec_rows
+
+
 def main() -> int:
     tmp_root = Path(tempfile.mkdtemp(prefix="papercup-artemis-fixture-"))
     try:
@@ -1092,8 +1296,10 @@ def main() -> int:
         run_v2_trailing_rt2_roundtrip(tmp_root)
         run_v2_speaker_name_preservation_roundtrip(tmp_root)
         run_v1_multilingual_and_legacy_roundtrip(tmp_root)
+        run_scenario_lua_dialect_and_rft_roundtrip(tmp_root)
         print(
-            "[artemis-pfs] synthetic pf8 overlay + pf6 + archive font + trailing rt2 + v2/v1 speaker preservation PASSED"
+            "[artemis-pfs] synthetic pf8 overlay + pf6 + archive font + trailing rt2 + "
+            "v2/v1 speaker preservation + scenario_lua/rft/precedence PASSED"
         )
         return 0
     finally:

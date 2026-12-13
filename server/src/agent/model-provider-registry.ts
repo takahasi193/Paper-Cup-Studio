@@ -129,7 +129,9 @@ export interface CustomOpenAIProviderSpec {
   catalogUrl: string;
   thinkingFormat: 'qwen' | 'deepseek' | 'openai';
   inferThinkingFormat?: (id: string) => 'qwen' | 'deepseek' | 'openai';
+  thinkingTokenBudgetField?: string;
   supportsReasoningEffort?: boolean;
+  inferSupportsReasoningEffort?: (id: string) => boolean;
   supportsBaseUrl?: boolean;
   apiKeyOptional?: boolean;
   resolveDefaultBaseUrl?: () => string;
@@ -155,6 +157,7 @@ export const CUSTOM_OPENAI_PROVIDERS: Record<CustomOpenAIProviderId, CustomOpenA
     baseUrl: MODELSCOPE_BASE_URL,
     catalogUrl: `${MODELSCOPE_BASE_URL}/models`,
     thinkingFormat: 'qwen',
+    thinkingTokenBudgetField: 'thinking_budget',
     resolveApiKeyRef: () => '$MODELSCOPE_API_KEY',
     inferReasoning: () => true,
     inferInput: inferCustomModelInputModalities,
@@ -183,6 +186,7 @@ export const CUSTOM_OPENAI_PROVIDERS: Record<CustomOpenAIProviderId, CustomOpenA
     baseUrl: VOLCENGINE_ARK_BASE_URL,
     catalogUrl: `${VOLCENGINE_ARK_BASE_URL}/models`,
     thinkingFormat: 'deepseek',
+    inferSupportsReasoningEffort: (id) => /doubao-seed/i.test(id),
     resolveApiKeyRef: () => (!process.env.ARK_API_KEY && process.env.VOLCENGINE_API_KEY ? '$VOLCENGINE_API_KEY' : '$ARK_API_KEY'),
     inferReasoning: (id) => {
       const lower = id.toLowerCase();
@@ -214,6 +218,7 @@ export const CUSTOM_OPENAI_PROVIDERS: Record<CustomOpenAIProviderId, CustomOpenA
     baseUrl: SILICONFLOW_BASE_URL,
     catalogUrl: `${SILICONFLOW_BASE_URL}/models?type=text&sub_type=chat`,
     thinkingFormat: 'qwen',
+    thinkingTokenBudgetField: 'thinking_budget',
     resolveApiKeyRef: () => '$SILICONFLOW_API_KEY',
     inferReasoning: (id) => {
       const lower = id.toLowerCase();
@@ -322,13 +327,16 @@ export function buildCustomOpenAIModelDefinition(
     compat: {
       supportsStore: false,
       supportsDeveloperRole: false,
-      supportsReasoningEffort: Boolean(spec.supportsReasoningEffort),
+      supportsReasoningEffort: spec.inferSupportsReasoningEffort
+        ? spec.inferSupportsReasoningEffort(id)
+        : Boolean(spec.supportsReasoningEffort),
       supportsLongCacheRetention: false,
       requiresReasoningContentOnAssistantMessages: reasoning && spec.requiresReasoningContent(id),
       ...(spec.requiresToolsWithToolHistory?.(id) ? { requiresToolsWithToolHistory: true } : {}),
       maxTokensField: 'max_tokens' as const,
       supportsStrictMode: false,
       thinkingFormat: spec.inferThinkingFormat ? spec.inferThinkingFormat(id) : spec.thinkingFormat,
+      ...(spec.thinkingTokenBudgetField ? { thinkingTokenBudgetField: spec.thinkingTokenBudgetField } : {}),
     },
   };
 }

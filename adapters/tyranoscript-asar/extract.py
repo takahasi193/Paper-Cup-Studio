@@ -20,7 +20,7 @@ if str(ADAPTER_DIR) not in sys.path:
     sys.path.insert(0, str(ADAPTER_DIR))
 
 from asar_codec import collect_tyrano_assets, resolve_tyrano_source
-from ks_parser import extract_config_tjs_slots, extract_ks_slots
+from ks_parser import build_chara_registry, extract_config_tjs_slots, extract_ks_slots
 
 
 def decode_utf8_text(raw: bytes, rel_path: str) -> str:
@@ -48,6 +48,8 @@ def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
     scenario_count = 0
     ui_count = 0
 
+    decoded_assets = []
+    ks_texts = []
     for asset in assets:
         raw = asset.read_bytes()
         if not raw or b"\x00" in raw:
@@ -56,8 +58,15 @@ def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
             text = decode_utf8_text(raw, asset.rel_path)
         except ValueError:
             continue
+        decoded_assets.append((asset, text))
+        if asset.kind == "ks":
+            ks_texts.append((asset.rel_path, text))
+
+    chara_registry = build_chara_registry(ks_texts)
+
+    for asset, text in decoded_assets:
         slots = (
-            extract_ks_slots(asset.rel_path, text)
+            extract_ks_slots(asset.rel_path, text, chara_registry=chara_registry)
             if asset.kind == "ks"
             else extract_config_tjs_slots(asset.rel_path, text)
         )

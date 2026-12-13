@@ -316,6 +316,8 @@ export interface SubagentRunCallbacks {
 
 export interface SubagentRunOptions extends SubagentSessionOptions, SubagentRunCallbacks {
   resumeTaskId?: string;
+  /** Optional raw thinking character cap for stateless batch workers (`0` disables runaway abort). */
+  maxThinkingChars?: number;
 }
 
 export interface SubagentPromptRunOptions extends SubagentRunCallbacks {

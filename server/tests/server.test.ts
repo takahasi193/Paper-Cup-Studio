@@ -1713,11 +1713,12 @@ async function runTests() {
       }
 
       // Verify subagent role thinking defaults deterministically using the same explicit reasoning model:
-      // only role-checker defaults to 'medium'; translator, scene-summarizer, story-analyst & custom default to 'off'.
+      // all built-in roles (translator, role-checker, scene-summarizer, story-analyst) & custom default to 'off',
+      // while explicit opt-in thinkingLevel overrides remain available on reasoning models.
       const obsSubMgr = (obsService as any).subagentManager as SubagentManager;
       for (const roleCheck of [
         { role: 'translator', expected: 'off' },
-        { role: 'role-checker', expected: 'medium' },
+        { role: 'role-checker', expected: 'off' },
         { role: 'scene-summarizer', expected: 'off' },
         { role: 'story-analyst', expected: 'off' },
       ] as const) {
@@ -1730,7 +1731,7 @@ async function runTests() {
           assert(
             checkRes.resolvedThinkingLevel === roleCheck.expected &&
               checkRes.session.thinkingLevel === roleCheck.expected &&
-              (roleCheck.expected !== 'medium' || avail.includes('medium')),
+              avail.includes('medium'),
             `Expected ${roleCheck.role} with reasoning model to select thinkingLevel='${roleCheck.expected}', avail=${JSON.stringify(avail)}, resolved=${checkRes.resolvedThinkingLevel}, session=${checkRes.session.thinkingLevel}`
           );
         } finally {
@@ -13692,7 +13693,7 @@ async function runTests() {
           defBody.global?.roles?.custom?.thinkingLevel === 'default' &&
           defBody.roleDefaults?.translator?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.translator?.fallbackModelSource === 'main' &&
-          defBody.roleDefaults?.['role-checker']?.defaultThinkingLevel === 'medium' &&
+          defBody.roleDefaults?.['role-checker']?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.['role-checker']?.fallbackModelSource === 'qa_enhance_or_main' &&
           defBody.roleDefaults?.['scene-summarizer']?.defaultThinkingLevel === 'off' &&
           defBody.roleDefaults?.['scene-summarizer']?.fallbackModelSource === 'qa_enhance_or_main' &&

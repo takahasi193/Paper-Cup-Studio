@@ -20,7 +20,7 @@ description: CatSystem2（.int KIF 明文与 Blowfish+MT 加密封包、.cst Cat
 
 1. **选择性解包与检查（零整包解包）**：
    - **严禁**整包解包数百 MB 的 `pcm*.int`/`voice*.int`/`image*.int` 封包，也不要对无关媒体包挂推测性 `io_trace`。
-   - 直接通过 `vn_run_script(runtime="python", ...)` 调用 `kif_codec.py` 列出 TOC 并按需读取目标文件：
+   - 直接通过 `vn_run_script(runtime="python", ...)`（先 `sys.path.insert(0, r"<adapter_dir>")`）调用 `kif_codec.py` 列出 TOC 并按需读取目标文件：
      - 定位引擎根目录与口令：`engine_root, vcode, exe_rel = kif_codec.find_game_engine_root_and_vcode(game_dir)`
      - 按需打开封包索引：`arc = kif_codec.KifArchive(os.path.join(engine_root, "scene.int"), vcode=vcode)` -> 检查 `arc.entries` 并 `raw = arc.read_entry("start.cst")`。
      - 用 `cst_codec.parse_cst_entries(cst_codec.decompress_cst(raw))` 检查 `.cst` 条目，用 `fes_codec.decompress_fes(raw)` 检查 `.fes` 文本。
@@ -36,7 +36,7 @@ description: CatSystem2（.int KIF 明文与 Blowfish+MT 加密封包、.cst Cat
 4. **编码与字体指南（Shift-JIS 路径 A / 路径 B）**：
    - **路径 A（`zh-CN` 默认）**：将修补后的 `.cst` 封包统一转码为 `gb18030`，更新 `config/startup.xml` 中的 `<FONT>` 字体名（优先 `PAPERCUP_FONT_FAMILY`，默认 `Microsoft YaHei`），并输出 `papercup_patch.ini` + `hook` 元数据（`win32_proxy`、`codepage=54936`、`charset=134`）+ `version.dll`，确保译文中文与未译日文均可正常渲染。
    - **路径 B（当通过 `vn_patch_font(remapMode="sjis_fullwidth_slots")` 设置 `PAPERCUP_CHAR_REMAP_PATH` 时自动启用）**：将修改字符串编码为合法 CP932 字节，若设置了 `PAPERCUP_FONT_FAMILY` 则同步更新 `config/startup.xml`，并交由 Paper Cup `RuntimeAssembler` 自动装配纯字体加载模式 Proxy（`codepage=0`、`charset=128`、`force_font_name=1`），不干扰原有 CP932 解码。
-   - 若 `extract.py` 报告存在 `archive_fonts` 或磁盘捆绑的仅日文字体，通过 `vn_patch_font` 修补；`build_patch.py` 会自动打包。
+   - 若 `vn_adapter_verify` / `extract` 返回的 `extractMeta.archive_fonts` 或磁盘存在捆绑的仅日文字体，通过 `vn_patch_font` 修补；`build_patch.py` 会自动打包。
 5. **双轨冒烟与直达正片跳转模式（`.papercup/tmp/scene-jump/`，开机零点击直达对白）**：
    - **轨 1（`boot`）**：使用 `vn_smoke_live(action="start", smokeMode="boot", ...)` 验证干净启动、标题画面及（启用 UI 汉化时）设置画面——交互上限 6 步、禁调 `advance`、严禁点击“开始游戏”硬闯正片。
    - **轨 2（`direct_scene`，开机零点击直达对白）**：
@@ -49,10 +49,9 @@ description: CatSystem2（.int KIF 明文与 Blowfish+MT 加密封包、.cst Cat
      - 直接调用 `vn_smoke_live(action="start", smokeMode="direct_scene", preTranslateProbe=true, probeFile="scene/<target_stem>.cst", sceneJumpOverlay=".papercup/tmp/scene-jump")` 启动轨 2。
      - **止损**：若首帧仍落在 Logo/警告声明/标题页，立即 `stop` 并修正 `.papercup/tmp/scene-jump/` 中的开机直跳入口，绝不盲点标题按钮。严禁把直跳触发文件打入正式 `patch/` 构建产物。
 
-## 验证
-
-运行零版权合成回环夹具测试：
+## 维护者验证（仅限 Paper Cup 仓库开发）
 
 ```bash
-python adapters/catsystem2-kif/test_fixture.py
+npm run adapter:hash -- catsystem2-kif
+npm run adapter:test -- catsystem2-kif
 ```

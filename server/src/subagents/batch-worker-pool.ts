@@ -8,6 +8,7 @@ import {
   MAX_RESPONSE_PREVIEW_CHARS,
   STATELESS_TOOLLESS_BUILTIN_ROLES,
   clipTailText,
+  combineAbortSignals,
   detectInvalidToollessOutput,
   formatModelKey,
   resolveAbortReason,
@@ -23,6 +24,44 @@ const BATCH_ERROR_PROPS = {
   resumeFallback: false,
   deliveredSkillOrScript: false,
 } as const;
+
+export interface BatchThinkingBudgets {
+  minimal: number;
+  low: number;
+  medium: number;
+  high: number;
+}
+
+/**
+ * Compact per-role thinking token budgets forwarded to providers/gateways that honor
+ * `thinkingBudgets` (Anthropic, Gemini, Bedrock, and OpenAI-compatible gateways with
+ * `thinkingTokenBudgetField`), preventing reasoning from starving the JSON answer ceiling.
+ */
+export const BATCH_WORKER_THINKING_BUDGETS: Readonly<Record<string, BatchThinkingBudgets>> = {
+  translator: { minimal: 512, low: 1024, medium: 2048, high: 4096 },
+  'scene-summarizer': { minimal: 512, low: 1024, medium: 2048, high: 4096 },
+  'role-checker': { minimal: 512, low: 1536, medium: 3072, high: 6144 },
+  'story-analyst': { minimal: 1024, low: 2048, medium: 4096, high: 8192 },
+};
+
+/**
+ * Real-time runaway thinking circuit-breaker thresholds (in raw thinking characters received
+ * while response text is still empty). Protects batch pools against mandatory-thinking models
+ * or gateways that ignore thinking budgets/off switches and stall lanes for minutes.
+ */
+export const DEFAULT_BATCH_THINKING_CHAR_CAPS: Readonly<Record<string, number>> = {
+  translator: 10_000,
+  'scene-summarizer': 12_000,
+  'role-checker': 14_000,
+  'story-analyst': 20_000,
+};
+
+export function resolveBatchMaxThinkingChars(roleName: string, override?: number): number {
+  if (typeof override === 'number' && Number.isFinite(override)) {
+    return override <= 0 ? 0 : Math.floor(override);
+  }
+  return DEFAULT_BATCH_THINKING_CHAR_CAPS[roleName] ?? 14_000;
+}
 
 /**
  * Lightweight stateless LLM Worker Pool for tool-less builtin roles
@@ -91,6 +130,11 @@ export class BatchWorkerPool {
     let lastErrorMessage: string | undefined;
     let observedModelKey: string | null = resolvedModelKey;
     let finalAssistantMessage: AssistantMessage | null = null;
+    let rawThinkingChars = 0;
+    let runawayTriggered = false;
+    const maxThinkingChars = resolveBatchMaxThinkingChars(roleName, options.maxThinkingChars);
+    const runawayAbortController = new AbortController();
+    const streamSignal = combineAbortSignals(effectiveSignal, runawayAbortController.signal);
 
     const onAbort = () => {
       const abortMsg = resolveAbortReason(effectiveSignal, ctrl.snapshot.error, lastErrorMessage);
@@ -109,9 +153,11 @@ export class BatchWorkerPool {
         systemPrompt: profile.systemPrompt,
         messages: [{ role: 'user', content: userContent, timestamp: ctrl.startedAt }],
       };
+      const roleBudgets = BATCH_WORKER_THINKING_BUDGETS[roleName];
       const streamOptions: Record<string, unknown> = {
-        ...(effectiveSignal ? { signal: effectiveSignal } : {}),
+        signal: streamSignal.signal,
         ...(thinkingLevel ? { reasoning: thinkingLevel === 'off' ? 'off' : thinkingLevel } : {}),
+        ...(thinkingLevel && thinkingLevel !== 'off' && roleBudgets ? { thinkingBudgets: roleBudgets } : {}),
       };
 
       const stream = runtime.streamSimple(resolvedModel, context, streamOptions);
@@ -120,7 +166,20 @@ export class BatchWorkerPool {
         if (event.type === 'text_delta') {
           ctrl.handleTextDelta(runCtx, String(event.delta || ''), options.onDelta);
         } else if (event.type === 'thinking_delta') {
-          ctrl.handleThinkingDelta(runCtx, String(event.delta || ''));
+          const deltaStr = String(event.delta || '');
+          rawThinkingChars += deltaStr.length;
+          ctrl.handleThinkingDelta(runCtx, deltaStr);
+          if (
+            maxThinkingChars > 0 &&
+            rawThinkingChars > maxThinkingChars &&
+            ctrl.responseText.length === 0 &&
+            !runawayTriggered
+          ) {
+            runawayTriggered = true;
+            lastStopReason = 'thinking_runaway';
+            runawayAbortController.abort();
+            break;
+          }
         } else if (event.type === 'done') {
           finalAssistantMessage = event.message as AssistantMessage;
         } else if (event.type === 'error') {
@@ -133,6 +192,22 @@ export class BatchWorkerPool {
       }
 
       ctrl.streamDeltaFlusher.flush();
+
+      if (runawayTriggered && !effectiveSignal?.aborted) {
+        ctrl.failAndThrow(runCtx, {
+          status: 'error',
+          message: `Subagent thinking exceeded cap (${rawThinkingChars} > ${maxThinkingChars} chars with no response text; stopReason=thinking_runaway).`,
+          stopReason: 'thinking_runaway',
+          responseChars: 0,
+          modelKey: observedModelKey,
+          extraProps: {
+            ...BATCH_ERROR_PROPS,
+            thinkingRunaway: true,
+            thinkingChars: rawThinkingChars,
+            maxThinkingChars,
+          },
+        });
+      }
 
       if (finalAssistantMessage) {
         lastStopReason = finalAssistantMessage.stopReason ?? lastStopReason;
@@ -214,6 +289,21 @@ export class BatchWorkerPool {
       });
     } catch (error: any) {
       if (!error?.metrics) {
+        if (runawayTriggered && !effectiveSignal?.aborted) {
+          ctrl.failAndThrow(runCtx, {
+            status: 'error',
+            message: `Subagent thinking exceeded cap (${rawThinkingChars} > ${maxThinkingChars} chars with no response text; stopReason=thinking_runaway).`,
+            stopReason: 'thinking_runaway',
+            responseChars: 0,
+            modelKey: observedModelKey,
+            extraProps: {
+              ...BATCH_ERROR_PROPS,
+              thinkingRunaway: true,
+              thinkingChars: rawThinkingChars,
+              maxThinkingChars,
+            },
+          });
+        }
         const isAborted =
           Boolean(effectiveSignal?.aborted) ||
           ctrl.snapshot.status === 'aborted' ||
@@ -236,6 +326,7 @@ export class BatchWorkerPool {
       ctrl.streamDeltaFlusher.flush();
       this.tracker.unregisterActiveRun(ctrl.taskId);
       effectiveSignal?.removeEventListener('abort', onAbort);
+      streamSignal.cleanup();
     }
   }
 }

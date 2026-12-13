@@ -75,7 +75,7 @@ export const UI_NAME = 'ui.jsonl';
 
 export const DEFAULT_CLOUD_CONCURRENCY = 16;
 export const MAX_CLOUD_CONCURRENCY = 64;
-export const DEFAULT_POST_QA_CHUNK_LINES = 260;
+export const DEFAULT_POST_QA_CHUNK_LINES = 120;
 
 const MAX_FILES = 4096;
 const MAX_FILE_BYTES = 2 * 1024 * 1024;

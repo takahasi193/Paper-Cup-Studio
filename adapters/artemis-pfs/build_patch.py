@@ -444,7 +444,7 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
     by_file, name_map = load_translated_jsonl(translated_jsonl)
     assets, archives = collect_virtual_ast_files(game_dir)
     if not assets:
-        raise RuntimeError(f"No Artemis .ast scripts found in {game_dir}")
+        raise RuntimeError(f"No Artemis .ast or scenario/*.lua scripts found in {game_dir}")
 
     pfs_entry_map: Dict[str, str] = {}
     for arc in archives:
@@ -466,7 +466,7 @@ def build_artemis_patch(game_dir: Path, translated_jsonl: Path, out_patch_dir: P
             text, has_bom, _ = decode_with_bom_info(raw)
         except UnicodeDecodeError:
             continue
-        if "ast" not in text:
+        if "ast" not in text and "scenario" not in text:
             continue
         updated_text, changed_slots = apply_ast_translations(
             asset.rel_path,

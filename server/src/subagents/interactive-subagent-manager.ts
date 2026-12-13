@@ -7,6 +7,7 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 import type { SubagentProfile } from './roles.js';
+import { BATCH_WORKER_THINKING_BUDGETS } from './batch-worker-pool.js';
 import {
   applyPaperCupQueueModes,
   cloneQueueState,
@@ -878,6 +879,11 @@ export class InteractiveSubagentManager {
       } catch {
         // Ignore clamping errors on models without explicit thinking metadata
       }
+    }
+
+    const roleBudgets = BATCH_WORKER_THINKING_BUDGETS[roleName];
+    if (thinkingLevel && thinkingLevel !== 'off' && roleBudgets && (session as any).agent) {
+      (session as any).agent.thinkingBudgets = { ...roleBudgets };
     }
 
     return { session, profile, resolvedModel, resolvedThinkingLevel: thinkingLevel };

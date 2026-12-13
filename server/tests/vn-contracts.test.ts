@@ -563,6 +563,16 @@ import {
   type SubagentTaskSummary,
 } from '../src/subagents/subagent-manager.js';
 import {
+  BATCH_WORKER_THINKING_BUDGETS,
+  DEFAULT_BATCH_THINKING_CHAR_CAPS,
+  resolveBatchMaxThinkingChars,
+} from '../src/subagents/batch-worker-pool.js';
+import {
+  CUSTOM_OPENAI_PROVIDERS,
+  DEFAULT_CUSTOM_PROVIDER_MODELS,
+  buildCustomOpenAIModelDefinition,
+} from '../src/agent/model-provider-registry.js';
+import {
   DEFAULT_ALLOW_RE_LOOKUP,
   DEFAULT_MAX_REVERSER_NO_DELIVERABLE_COMPACTIONS,
   DEFAULT_MAX_REVERSER_TOKENS,
@@ -633,6 +643,7 @@ import {
   getGameAdapterContractSpec,
   inspectGameAdapters,
   mergePostBuildPatchAssets,
+  parseAdapterExtractStdoutMeta,
   parseAndValidateCorpusJsonl,
   promoteGameAdapter,
   readAdapterOwnersManifest,
@@ -27105,13 +27116,13 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
         'When Stage 3 produces 0 valid character cards, empty {} persona.json MUST NOT be written to disk'
       );
 
-      // --- Scenario D: explicit story-analyst thinkingLevel override is strictly honored across Stage 3 initial & retry ---
-      const scenarioDCalls: Array<{ thinkingLevel: unknown }> = [];
+      // --- Scenario D: explicit story-analyst thinkingLevel override is honored on initial Stage 3 call, then downgraded to 'off' with 2x thinking cap on compact retry ---
+      const scenarioDCalls: Array<{ thinkingLevel: unknown; maxThinkingChars: unknown }> = [];
       const resD = await runBuildPersona(
         {
           cwd: ws,
           subagentManager: makeBaseHandlers((_prompt, opts) => {
-            scenarioDCalls.push({ thinkingLevel: opts?.thinkingLevel });
+            scenarioDCalls.push({ thinkingLevel: opts?.thinkingLevel, maxThinkingChars: opts?.maxThinkingChars });
             if (scenarioDCalls.length === 1) {
               return '{ "アリス": { "base": "被截断的输出...';
             }
@@ -27127,7 +27138,9 @@ describe('36. Story-Tree & Persona QA enhancement: partitioning, profile/branch 
       assert.equal(resD.ok, true);
       assert.equal(scenarioDCalls.length, 2);
       assert.equal(scenarioDCalls[0].thinkingLevel, 'high');
-      assert.equal(scenarioDCalls[1].thinkingLevel, 'high');
+      assert.equal(scenarioDCalls[0].maxThinkingChars, undefined);
+      assert.equal(scenarioDCalls[1].thinkingLevel, 'off');
+      assert.equal(scenarioDCalls[1].maxThinkingChars, resolveBatchMaxThinkingChars('story-analyst') * 2);
     });
   });
 });
@@ -47775,7 +47788,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
     }
     assert.deepEqual(SUBAGENT_ROLE_DEFAULTS, {
       translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
-      'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+      'role-checker': { role: 'role-checker', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
       'scene-summarizer': {
         role: 'scene-summarizer',
         defaultThinkingLevel: 'off',
@@ -48089,7 +48102,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       const createSubagent = tools.find((t) => t.name === 'create_subagent')!;
       assert.ok(delegateTask && createSubagent);
 
-      // 1) Unconfigured defaults: only role-checker defaults to 'medium'; translator, scene-summarizer & story-analyst default to 'off'
+      // 1) Unconfigured defaults: all 4 built-in roles (translator, role-checker, scene-summarizer & story-analyst) default to 'off'
       const execDelegate = async (id: string, params: Record<string, unknown>) =>
         (await delegateTask.execute(id, params as any, undefined, undefined, {} as any)) as any;
 
@@ -48104,7 +48117,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       assert.equal(saDef.isError, undefined, `story-analyst failed: ${JSON.stringify(saDef)}`);
       assert.deepEqual(observedSessions.slice(0, 4), [
         { role: 'translator', modelKey: 'main-prov/main-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
-        { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'medium', sessionThinkingLevel: 'medium' },
+        { role: 'role-checker', modelKey: 'qa-prov/qa-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
         { role: 'scene-summarizer', modelKey: 'qa-prov/qa-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
         { role: 'story-analyst', modelKey: 'qa-prov/qa-model', thinkingLevel: 'off', sessionThinkingLevel: 'off' },
       ]);
@@ -48120,7 +48133,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       assert.equal(saSnap?.thinkingLevel, 'off');
       const rcDefSnap = mgr.getTask(ws, rcDef.details.taskId);
       assert.equal(rcDefSnap?.model, 'qa-prov/qa-model');
-      assert.equal(rcDefSnap?.thinkingLevel, 'medium');
+      assert.equal(rcDefSnap?.thinkingLevel, 'off');
 
       // When qaEnhance fallback is unset, non-translator built-in roles fall back to mainModel
       currentQaFallback = undefined;
@@ -48128,8 +48141,8 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       assert.deepEqual(observedSessions.at(-1), {
         role: 'role-checker',
         modelKey: 'main-prov/main-model',
-        thinkingLevel: 'medium',
-        sessionThinkingLevel: 'medium',
+        thinkingLevel: 'off',
+        sessionThinkingLevel: 'off',
       });
       currentQaFallback = qaFaux.getModel();
 
@@ -48307,7 +48320,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         console.warn = origWarn;
       }
 
-      // 5) BatchWorkerPool stateless fast-path also enforces default thinkingLevel ('medium' only for role-checker, 'off' for translator/scene-summarizer/story-analyst)
+      // 5) BatchWorkerPool stateless fast-path also enforces default thinkingLevel ('off' for all 4 built-in roles)
       const poolMgr = new SubagentManager();
       const poolCaptured: Array<{ role: string; reasoning: unknown; snapshotThinking: string | undefined }> = [];
       const poolModel = { provider: 'pool-prov', id: 'pool-reasoning', api: 'openai-completions', reasoning: true };
@@ -48345,7 +48358,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
       }
       assert.deepEqual(poolCaptured, [
         { role: 'translator', reasoning: 'off', snapshotThinking: 'off' },
-        { role: 'role-checker', reasoning: 'medium', snapshotThinking: 'medium' },
+        { role: 'role-checker', reasoning: 'off', snapshotThinking: 'off' },
         { role: 'scene-summarizer', reasoning: 'off', snapshotThinking: 'off' },
         { role: 'story-analyst', reasoning: 'off', snapshotThinking: 'off' },
       ]);
@@ -48838,7 +48851,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
     });
   });
 
-  it('61.4 GET /api/config/subagents exposes roleDefaults with medium only for role-checker and off for all other 4 roles', async () => {
+  it('61.4 GET /api/config/subagents exposes roleDefaults with off for all 5 roles', async () => {
     await withTempWorkspace(async ({ ws }) => {
       const svc = new AgentService(ws, { sessionMode: 'memory' });
       try {
@@ -48850,7 +48863,7 @@ describe('61. Per-Subagent-Role Model & Thinking Configuration (Config Module, S
         };
         assert.deepEqual(body.roleDefaults, {
           translator: { role: 'translator', defaultThinkingLevel: 'off', fallbackModelSource: 'main' },
-          'role-checker': { role: 'role-checker', defaultThinkingLevel: 'medium', fallbackModelSource: 'qa_enhance_or_main' },
+          'role-checker': { role: 'role-checker', defaultThinkingLevel: 'off', fallbackModelSource: 'qa_enhance_or_main' },
           'scene-summarizer': {
             role: 'scene-summarizer',
             defaultThinkingLevel: 'off',
@@ -51685,6 +51698,1436 @@ describe('67. Multi-Branch OR Adapter Match Rules, Per-Branch Priority & Shallow
       assert.ok(v2Match, `Expected v2-manifest tyranoscript-asar match under heavy media folder, got: ${JSON.stringify(detected.matches)}`);
       assert.equal(v2Match!.match.name, 'tyranoscript-asar');
       assert.equal(v2Match!.match.priority, 110);
+    });
+  });
+});
+
+describe('68. Multi-brand Artemis [txruby] QA & inline ruby family invariants', () => {
+  const zhProfile = makeProfile({ sourceLang: 'ja', targetLang: 'zh-Hans', residueCheck: true });
+  const enProfile = makeProfile({ sourceLang: 'ja', targetLang: 'en', residueCheck: true });
+
+  it('68.1 allows paired [txruby] omission (self-closing & slash-closing), verbatim preservation, and partial omission in zh-Hans', () => {
+    // 1) Paired [txruby text="..."]...[txruby] (self-closing style) omitted -> non-blocking control.ruby_omitted warning
+    const selfClosedOmit = qaReport(
+      'これは[txruby text="あさ"]朝[txruby]の光です。',
+      '这是清晨的光芒。',
+      zhProfile,
+      {}
+    );
+    assert.equal(
+      selfClosedOmit.blocked,
+      false,
+      `Self-closing [txruby] omission in zh-Hans must not block: ${JSON.stringify(selfClosedOmit.findings)}`
+    );
+    assert.ok(
+      selfClosedOmit.findings.some((f) => f.rule === 'control.ruby_omitted' && f.severity === 'warning'),
+      `Expected warning control.ruby_omitted, got: ${JSON.stringify(selfClosedOmit.findings)}`
+    );
+    assert.equal(
+      selfClosedOmit.findings.some((f) => f.rule === 'control.mismatch'),
+      false,
+      `Must not emit control.mismatch on safe [txruby] omission: ${JSON.stringify(selfClosedOmit.findings)}`
+    );
+
+    // 2) Paired [txruby text="..."]...[/txruby] (slash-closing style) omitted -> non-blocking control.ruby_omitted warning
+    const slashClosedOmit = qaReport(
+      '静かな[txruby text="よる"]夜[/txruby]が訪れる。',
+      '静谧的夜晚降临了。',
+      zhProfile,
+      {}
+    );
+    assert.equal(
+      slashClosedOmit.blocked,
+      false,
+      `Slash-closing [/txruby] omission in zh-Hans must not block: ${JSON.stringify(slashClosedOmit.findings)}`
+    );
+    assert.ok(
+      slashClosedOmit.findings.some((f) => f.rule === 'control.ruby_omitted' && f.severity === 'warning'),
+      `Expected warning control.ruby_omitted for [/txruby], got: ${JSON.stringify(slashClosedOmit.findings)}`
+    );
+    assert.equal(
+      slashClosedOmit.findings.some((f) => f.rule === 'control.mismatch'),
+      false
+    );
+
+    // 3) Verbatim preservation of [txruby text="..."]...[txruby] -> non-blocking, 0 control warnings/errors
+    const preserved = qaReport(
+      'これは[txruby text="あさ"]朝[txruby]の光です。',
+      '这是[txruby text="あさ"]朝[txruby]的光芒。',
+      zhProfile,
+      {}
+    );
+    assert.equal(
+      preserved.blocked,
+      false,
+      `Verbatim [txruby] preservation must not block: ${JSON.stringify(preserved.findings)}`
+    );
+    assert.deepEqual(
+      preserved.findings.filter((f) => f.rule.startsWith('control.')),
+      [],
+      `Expected 0 control findings on verbatim [txruby] preservation, got: ${JSON.stringify(preserved.findings)}`
+    );
+
+    // 4) Partial omission (2 pairs in source, 1 balanced pair retained in target) -> non-blocking control.ruby_omitted
+    const partialOmit = qaReport(
+      '[txruby text="はる"]春[txruby]の[txruby text="かぜ"]風[txruby]が吹く。',
+      '[txruby text="春意"]春[txruby]之风吹拂。',
+      zhProfile,
+      {}
+    );
+    assert.equal(
+      partialOmit.blocked,
+      false,
+      `Partial balanced [txruby] omission must not block: ${JSON.stringify(partialOmit.findings)}`
+    );
+    assert.ok(
+      partialOmit.findings.some((f) => f.rule === 'control.ruby_omitted' && f.severity === 'warning'),
+      `Expected warning control.ruby_omitted on partial omission, got: ${JSON.stringify(partialOmit.findings)}`
+    );
+    assert.equal(
+      partialOmit.findings.some((f) => f.rule === 'control.mismatch'),
+      false
+    );
+  });
+
+  it('68.2 blocks unbalanced/dangling [txruby] tags and cross-family ruby/txruby substitution', () => {
+    const srcTx = 'これは[txruby text="あさ"]朝[txruby]の光です。';
+    const srcRuby = 'これは[ruby text="あさ"]朝[/ruby]の光です。';
+
+    // 5a) Dangling open [txruby text="..."] without closer
+    const danglingOpen = qaReport(srcTx, '这是[txruby text="清晨"]朝的光芒。', zhProfile, {});
+    assert.equal(danglingOpen.blocked, true);
+    assert.ok(
+      danglingOpen.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Dangling open [txruby] must block with control.mismatch: ${JSON.stringify(danglingOpen.findings)}`
+    );
+
+    // 5b) Stray closing [txruby] and stray closing [/txruby] without opener
+    const strayCloseBare = qaReport(srcTx, '这是朝[txruby]的光芒。', zhProfile, {});
+    assert.equal(strayCloseBare.blocked, true);
+    assert.ok(
+      strayCloseBare.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Stray [txruby] closer must block with control.mismatch: ${JSON.stringify(strayCloseBare.findings)}`
+    );
+
+    const strayCloseSlash = qaReport(
+      '静かな[txruby text="よる"]夜[/txruby]が訪れる。',
+      '静谧的夜[/txruby]降临了。',
+      zhProfile,
+      {}
+    );
+    assert.equal(strayCloseSlash.blocked, true);
+    assert.ok(
+      strayCloseSlash.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Stray [/txruby] closer must block with control.mismatch: ${JSON.stringify(strayCloseSlash.findings)}`
+    );
+
+    // 5c) Reversed order [txruby]...[txruby text="..."]
+    const reversedOrder = qaReport(srcTx, '这是[txruby]朝[txruby text="清晨"]的光芒。', zhProfile, {});
+    assert.equal(reversedOrder.blocked, true);
+    assert.ok(
+      reversedOrder.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Reversed [txruby] order must block with control.mismatch: ${JSON.stringify(reversedOrder.findings)}`
+    );
+
+    // 6a) Mixed opener/closer across families: [txruby text="a"]A[/ruby]
+    const mixedClose = qaReport(srcTx, '这是[txruby text="清晨"]朝[/ruby]的光芒。', zhProfile, {});
+    assert.equal(mixedClose.blocked, true);
+    assert.ok(
+      mixedClose.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Mixed [txruby]...[/ruby] must block with control.mismatch: ${JSON.stringify(mixedClose.findings)}`
+    );
+
+    // 6b) Source uses [ruby]...[/ruby], target substitutes [txruby]...[txruby]
+    const rubyToTxruby = qaReport(srcRuby, '这是[txruby text="清晨"]朝[txruby]的光芒。', zhProfile, {});
+    assert.equal(rubyToTxruby.blocked, true);
+    assert.ok(
+      rubyToTxruby.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Substituting [txruby] for [ruby] must block with control.mismatch: ${JSON.stringify(rubyToTxruby.findings)}`
+    );
+
+    // 6c) Source uses [txruby]...[txruby], target substitutes [ruby]...[/ruby]
+    const txrubyToRuby = qaReport(srcTx, '这是[ruby text="清晨"]朝[/ruby]的光芒。', zhProfile, {});
+    assert.equal(txrubyToRuby.blocked, true);
+    assert.ok(
+      txrubyToRuby.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Substituting [ruby] for [txruby] must block with control.mismatch: ${JSON.stringify(txrubyToRuby.findings)}`
+    );
+  });
+
+  it('68.3 enforces functional controls, non-zh target blocking, and trailing \\n reflow invariants alongside [txruby]', () => {
+    // 7) Co-existence with functional control tags ([exfont size="120%"]...[exfont])
+    const srcWithExfont = '[exfont size="120%"]これは[txruby text="あさ"]朝[txruby]の光だ！[exfont]';
+    const functionalKept = qaReport(srcWithExfont, '[exfont size="120%"]这是清晨的光芒！[exfont]', zhProfile, {});
+    assert.equal(
+      functionalKept.blocked,
+      false,
+      `Preserving [exfont] while omitting [txruby] must not block: ${JSON.stringify(functionalKept.findings)}`
+    );
+    assert.ok(
+      functionalKept.findings.some((f) => f.rule === 'control.ruby_omitted' && f.severity === 'warning'),
+      `Expected control.ruby_omitted warning when functional tags preserved: ${JSON.stringify(functionalKept.findings)}`
+    );
+    assert.equal(
+      functionalKept.findings.some((f) => f.rule === 'control.mismatch'),
+      false
+    );
+
+    const functionalDropped = qaReport(srcWithExfont, '这是清晨的光芒！', zhProfile, {});
+    assert.equal(functionalDropped.blocked, true);
+    assert.ok(
+      functionalDropped.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Dropping [exfont] alongside [txruby] must block with control.mismatch: ${JSON.stringify(functionalDropped.findings)}`
+    );
+
+    // 8) Non-Chinese target (en) omitting [txruby] MUST block
+    const enOmit = qaReport(
+      'これは[txruby text="あさ"]朝[txruby]の光です。',
+      'This is the morning light.',
+      enProfile,
+      {}
+    );
+    assert.equal(enOmit.blocked, true);
+    assert.ok(
+      enOmit.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Non-Chinese target omitting [txruby] must block with control.mismatch: ${JSON.stringify(enOmit.findings)}`
+    );
+
+    // 9) Literal \n line reflow combined with [txruby] omission
+    const srcWithNl = '[txruby text="あさ"]朝[txruby]の風が\\n頬を撫でていく。\\n';
+    const reflowOk = qaReport(srcWithNl, '清晨的微风轻拂过脸颊。\\n', zhProfile, {});
+    assert.equal(
+      reflowOk.blocked,
+      false,
+      `Preserving trailing \\n while reflowing mid-sentence \\n and omitting [txruby] must not block: ${JSON.stringify(reflowOk.findings)}`
+    );
+    assert.ok(
+      reflowOk.findings.some((f) => f.rule === 'control.ruby_omitted' && f.severity === 'warning'),
+      `Expected control.ruby_omitted on reflow + [txruby] omission: ${JSON.stringify(reflowOk.findings)}`
+    );
+    assert.equal(
+      reflowOk.findings.some((f) => f.rule === 'control.mismatch'),
+      false
+    );
+
+    const trailingNlDropped = qaReport(srcWithNl, '清晨的微风轻拂过脸颊。', zhProfile, {});
+    assert.equal(trailingNlDropped.blocked, true);
+    assert.ok(
+      trailingNlDropped.findings.some((f) => f.rule === 'control.mismatch' && f.severity === 'error'),
+      `Dropping required trailing \\n alongside [txruby] omission must still block: ${JSON.stringify(trailingNlDropped.findings)}`
+    );
+  });
+});
+
+describe('69. Tool–Prompt contract alignment: extractMeta pass-through, schema completeness & adapter skillPath/nextStepHint', () => {
+  it('69.1 parseAdapterExtractStdoutMeta parses single-line, log-prefixed, and pretty JSON while rejecting invalid/array/oversized outputs', () => {
+    // 1) Single-line JSON summary
+    assert.deepEqual(
+      parseAdapterExtractStdoutMeta('{"script_dialect":"scenario_lua","total":42}\n'),
+      { script_dialect: 'scenario_lua', total: 42 }
+    );
+
+    // 2) Single-line JSON summary preceded by non-JSON log lines (and followed by trailing non-JSON log line)
+    assert.deepEqual(
+      parseAdapterExtractStdoutMeta(
+        '[info] scanning archive...\n' +
+          '{"script_dialect":"custom_lua","archive_fonts":["font/demo.ttf"]}\n' +
+          '[info] done\n'
+      ),
+      { script_dialect: 'custom_lua', archive_fonts: ['font/demo.ttf'] }
+    );
+
+    // 3) Multiple JSON lines -> prefers the last valid JSON object line
+    assert.deepEqual(
+      parseAdapterExtractStdoutMeta('{"step":"scan"}\n{"script_dialect":"final","total":10}\n'),
+      { script_dialect: 'final', total: 10 }
+    );
+
+    // 4) Pretty-printed multi-line JSON object
+    assert.deepEqual(
+      parseAdapterExtractStdoutMeta(
+        '{\n  "script_dialect": "pretty_lua",\n  "archive_bitmap_fonts": ["font/demo_16.rft"]\n}\n'
+      ),
+      { script_dialect: 'pretty_lua', archive_bitmap_fonts: ['font/demo_16.rft'] }
+    );
+
+    // 5) Reject empty, null/undefined, non-JSON, malformed braces, arrays, primitives, and oversized (>32 KB)
+    assert.equal(parseAdapterExtractStdoutMeta(undefined), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta(null), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta(''), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('   \r\n\t  '), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('extracted 12 rows cleanly'), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('{not valid json}'), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('["font/a.ttf", "font/b.ttf"]'), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('42'), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('"hello"'), undefined);
+    assert.equal(parseAdapterExtractStdoutMeta('null'), undefined);
+
+    const oversizedSingleLine = JSON.stringify({ pad: 'a'.repeat(33 * 1024) });
+    assert.equal(parseAdapterExtractStdoutMeta(oversizedSingleLine), undefined);
+    const oversizedPretty = JSON.stringify({ pad: 'a'.repeat(33 * 1024) }, null, 2);
+    assert.equal(parseAdapterExtractStdoutMeta(oversizedPretty), undefined);
+  });
+
+  it('69.2 getGameAdapterContractSpec() and vn_adapter_run(action="schema") document full env_vars, patch_manifest optional fields, extract_stdout_meta & vn_qa [txruby] contract', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const directSpec = getGameAdapterContractSpec() as Record<string, any>;
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const runTool = tools.find((t) => t.name === 'vn_adapter_run')!;
+      const qaTool = tools.find((t) => t.name === 'vn_qa')!;
+
+      const schemaRes = (await runTool.execute(
+        'va-schema-69',
+        { action: 'schema' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(schemaRes.isError, true, schemaRes.content?.[0]?.text);
+      const toolSpec = JSON.parse(schemaRes.content[0].text) as Record<string, any>;
+      assert.deepEqual(toolSpec, directSpec);
+
+      const expectedEnvVars = [
+        'PAPERCUP_UI_LOCALIZE_MANIFEST',
+        'PAPERCUP_GAME_ROOT_REL',
+        'PAPERCUP_FONT_FAMILY',
+        'PAPERCUP_CHAR_REMAP_PATH',
+        'PAPERCUP_SCENE_JUMP_OVERLAY_DIR',
+      ];
+      for (const envKey of expectedEnvVars) {
+        assert.equal(
+          typeof directSpec.env_vars?.[envKey],
+          'string',
+          `getGameAdapterContractSpec().env_vars must document ${envKey}`
+        );
+        assert.ok(
+          directSpec.env_vars[envKey].trim().length > 0,
+          `env_vars.${envKey} description must be non-empty`
+        );
+      }
+
+      const optionalFields: string[] = directSpec.patch_manifest_json_contract?.optional_manifest_fields ?? [];
+      const expectedOptionalFields = [
+        'container_patches',
+        'hook',
+        'ui_localize_handled',
+        'ui_localize_consumed',
+        'fonts_handled',
+        'fonts_consumed',
+        'scene_jump_overlay_handled',
+        'scene_jump_overlay_consumed',
+      ];
+      for (const field of expectedOptionalFields) {
+        assert.ok(
+          optionalFields.includes(field),
+          `patch_manifest_json_contract.optional_manifest_fields missing "${field}": ${JSON.stringify(optionalFields)}`
+        );
+      }
+
+      const extractStdoutMetaDoc = directSpec.patch_manifest_json_contract?.extract_stdout_meta;
+      assert.equal(typeof extractStdoutMetaDoc, 'string', 'patch_manifest_json_contract.extract_stdout_meta must be documented');
+      assert.ok(
+        extractStdoutMetaDoc.includes('extractMeta'),
+        `extract_stdout_meta documentation should reference extractMeta, got: ${extractStdoutMetaDoc}`
+      );
+
+      assert.ok(
+        qaTool.description.includes('[ruby]') && qaTool.description.includes('[txruby]'),
+        `vn_qa description must document both [ruby] and [txruby] ruby families, got: ${qaTool.description}`
+      );
+    });
+  });
+
+  it('69.3 propagates extractMeta end-to-end across verifyAdapterStatic, runAdapterExtractToWorkspace, vn_adapter_verify & vn_adapter_run with skillPath and font/bitmap nextStepHint', async () => {
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const expectedMeta = {
+        script_dialect: 'custom_lua',
+        archive_fonts: ['font/demo.ttf'],
+        archive_bitmap_fonts: ['font/demo_16.rft'],
+      };
+
+      // Synthetic game file (`data/script.mdat`) + papercup.toml
+      const dataLines: string[] = ['MDAT1', 'ui|sys|タイトル画面', 'ui|btn|設定メニュー'];
+      for (let i = 1; i <= 10; i += 1) {
+        dataLines.push(`say|アリス|「こんにちは、第${i}幕のテスト台詞です。」`);
+      }
+      fs.mkdirSync(path.join(ws, 'data'), { recursive: true });
+      fs.writeFileSync(path.join(ws, 'data', 'script.mdat'), dataLines.join('\n') + '\n', 'utf8');
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      // Synthetic workspace v2 adapter `.papercup/adapters/meta-demo/` with SKILL.md
+      const adapterDir = path.join(ws, '.papercup', 'adapters', 'meta-demo');
+      fs.mkdirSync(adapterDir, { recursive: true });
+      const skillPath = path.join(adapterDir, 'SKILL.md');
+      fs.writeFileSync(skillPath, '# meta-demo Adapter Skill\n\nSynthetic skill manual for contract test.\n', 'utf8');
+
+      const extractPy = [
+        'import json, pathlib, sys',
+        'game_dir = pathlib.Path(sys.argv[1])',
+        'out_corpus = pathlib.Path(sys.argv[2])',
+        'raw = (game_dir / "data" / "script.mdat").read_text("utf-8").splitlines()',
+        'if not raw or raw[0] != "MDAT1":',
+        '    raise ValueError("bad MDAT magic")',
+        'out_rows = []',
+        'for idx, line in enumerate(raw[1:], start=1):',
+        '    tag, sub, text = line.split("|", 2)',
+        '    if tag == "ui":',
+        '        out_rows.append({"id": f"ui#{idx}", "file": "data/script.mdat", "line": idx, "kind": "system", "track": "ui", "speaker": "", "source": text})',
+        '    else:',
+        '        out_rows.append({"id": f"sc#{idx}", "file": "data/script.mdat", "line": idx, "kind": "say", "track": "scenario", "speaker": sub, "source": text})',
+        'out_corpus.parent.mkdir(parents=True, exist_ok=True)',
+        'out_corpus.write_text("\\n".join(json.dumps(r, ensure_ascii=False) for r in out_rows) + "\\n", "utf-8")',
+        'print(json.dumps({"script_dialect": "custom_lua", "archive_fonts": ["font/demo.ttf"], "archive_bitmap_fonts": ["font/demo_16.rft"]}, ensure_ascii=False))',
+      ].join('\n') + '\n';
+
+      const buildPatchPy = [
+        'import hashlib, json, pathlib, sys',
+        'game_dir = pathlib.Path(sys.argv[1])',
+        'translated_jsonl = pathlib.Path(sys.argv[2])',
+        'out_patch_dir = pathlib.Path(sys.argv[3])',
+        'raw = (game_dir / "data" / "script.mdat").read_text("utf-8").splitlines()',
+        'by_line = {}',
+        'for line in translated_jsonl.read_text("utf-8").splitlines():',
+        '    if not line.strip(): continue',
+        '    rec = json.loads(line)',
+        '    by_line[int(rec["line"])] = str(rec.get("target") or rec["source"])',
+        'out_lines = [raw[0]]',
+        'for idx, line in enumerate(raw[1:], start=1):',
+        '    tag, sub, text = line.split("|", 2)',
+        '    out_lines.append(f"{tag}|{sub}|{by_line.get(idx, text)}")',
+        'patched_bytes = ("\\n".join(out_lines) + "\\n").encode("utf-8")',
+        'dst = out_patch_dir / "files" / "data" / "script.mdat"',
+        'dst.parent.mkdir(parents=True, exist_ok=True)',
+        'dst.write_bytes(patched_bytes)',
+        'manifest = {',
+        '    "schema": 1,',
+        '    "format": "papercup-delta-patch",',
+        '    "engine": "metademo",',
+        '    "artifacts": [{',
+        '        "kind": "replace_file",',
+        '        "patch_rel": "files/data/script.mdat",',
+        '        "install_rel": "data/script.mdat",',
+        '        "action": "replace",',
+        '        "sha256": hashlib.sha256(patched_bytes).hexdigest(),',
+        '        "bytes": len(patched_bytes),',
+        '    }],',
+        '}',
+        '(out_patch_dir / "patch_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\\n", "utf-8")',
+      ].join('\n') + '\n';
+
+      fs.writeFileSync(path.join(adapterDir, 'extract.py'), extractPy, 'utf8');
+      fs.writeFileSync(path.join(adapterDir, 'build_patch.py'), buildPatchPy, 'utf8');
+      fs.writeFileSync(
+        path.join(adapterDir, 'adapter.json'),
+        JSON.stringify(
+          {
+            schema: ADAPTER_SCHEMA_VERSION,
+            name: 'meta-demo',
+            engine: 'metademo',
+            description: 'Synthetic meta-demo v2 adapter for extractMeta contract test',
+            match: { extensions: ['.mdat'], magic_hex: '4d44415431' },
+            extract: { command: ['python', '{adapter_dir}/extract.py', '{game_dir}', '{out_corpus}'] },
+            build_patch: { command: ['python', '{adapter_dir}/build_patch.py', '{game_dir}', '{translated_jsonl}', '{out_patch_dir}'] },
+          },
+          null,
+          2
+        ) + '\n',
+        'utf8'
+      );
+
+      const resolved = resolveWorkspaceGameAdapter(ws, { adapterName: 'meta-demo', homeDir });
+      assert.ok(resolved, 'Workspace adapter meta-demo must resolve');
+      assert.equal(resolved!.name, 'meta-demo');
+
+      // 1) Direct verifyAdapterStatic() surfaces extractMeta on return value & persisted verifyReportPath
+      const staticRes = await verifyAdapterStatic(ws, resolved!, { homeDir });
+      assert.equal(staticRes.ok, true);
+      assert.deepEqual(staticRes.extractMeta, expectedMeta);
+      const persistedVerify = JSON.parse(
+        fs.readFileSync(path.join(ws, staticRes.verifyReportPath), 'utf8')
+      ) as Record<string, unknown>;
+      assert.deepEqual(
+        persistedVerify.extractMeta,
+        expectedMeta,
+        `Persisted verifyReportPath must retain extractMeta: ${JSON.stringify(persistedVerify)}`
+      );
+
+      // 2) Direct runAdapterExtractToWorkspace() surfaces extractMeta
+      const directExtract = await runAdapterExtractToWorkspace(ws, resolved!, { homeDir });
+      assert.deepEqual(directExtract.extractMeta, expectedMeta);
+
+      // 3) Tool-layer verification via createVnTools
+      const tools = createVnTools(() => ws, { getHomeDir: () => homeDir });
+      const runTool = tools.find((t) => t.name === 'vn_adapter_run')!;
+      const verifyTool = tools.find((t) => t.name === 'vn_adapter_verify')!;
+
+      // 3a) vn_adapter_run(action="list") returns skillPath pointing to SKILL.md
+      const listRes = (await runTool.execute(
+        'va-list-69',
+        { action: 'list' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(listRes.isError, true, listRes.content?.[0]?.text);
+      const listPayload = JSON.parse(listRes.content[0].text) as Record<string, any>;
+      assert.equal(listPayload.ok, true);
+      const listedMetaDemo = (listPayload.adapters as any[]).find((a) => a.name === 'meta-demo');
+      assert.ok(listedMetaDemo, `Expected meta-demo in listPayload.adapters: ${JSON.stringify(listPayload.adapters)}`);
+      assert.equal(
+        path.resolve(listedMetaDemo.skillPath),
+        path.resolve(skillPath),
+        `vn_adapter_run(list) must return skillPath pointing to SKILL.md, got: ${JSON.stringify(listedMetaDemo)}`
+      );
+
+      // 3b) vn_adapter_verify returns static.extractMeta, adapter.skillPath, and font + bitmap font nextStepHint
+      const verifyRes = (await verifyTool.execute(
+        'va-verify-69',
+        { adapterName: 'meta-demo', runSmoke: false },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(verifyRes.isError, true, verifyRes.content?.[0]?.text);
+      const verifyPayload = JSON.parse(verifyRes.content[0].text) as Record<string, any>;
+      assert.equal(verifyPayload.ok, true);
+      assert.equal(path.resolve(verifyPayload.adapter.skillPath), path.resolve(skillPath));
+      assert.deepEqual(verifyPayload.static.extractMeta, expectedMeta);
+      assert.equal(typeof verifyPayload.nextStepHint, 'string');
+      assert.ok(
+        verifyPayload.nextStepHint.includes('extractMeta 报告封包内置字体') &&
+          verifyPayload.nextStepHint.includes('font/demo.ttf'),
+        `vn_adapter_verify nextStepHint must report archive_fonts: ${verifyPayload.nextStepHint}`
+      );
+      assert.ok(
+        verifyPayload.nextStepHint.includes('extractMeta 报告封包内存在预渲染位图/点阵字体') &&
+          verifyPayload.nextStepHint.includes('font/demo_16.rft'),
+        `vn_adapter_verify nextStepHint must report archive_bitmap_fonts: ${verifyPayload.nextStepHint}`
+      );
+
+      // 3c) vn_adapter_run(action="extract") returns extractMeta & bitmap-font + roster-confirmation nextStepHint
+      const extractRes = (await runTool.execute(
+        'va-extract-69',
+        { action: 'extract', adapterName: 'meta-demo' },
+        undefined,
+        undefined,
+        {} as any
+      )) as any;
+      assert.notEqual(extractRes.isError, true, extractRes.content?.[0]?.text);
+      const extractPayload = JSON.parse(extractRes.content[0].text) as Record<string, any>;
+      assert.equal(extractPayload.ok, true);
+      assert.deepEqual(extractPayload.extractMeta, expectedMeta);
+      assert.equal(typeof extractPayload.nextStepHint, 'string');
+      assert.ok(
+        extractPayload.nextStepHint.includes('预渲染位图/点阵字体') &&
+          extractPayload.nextStepHint.includes('font/demo_16.rft'),
+        `vn_adapter_run(extract) nextStepHint must mention bitmap fonts: ${extractPayload.nextStepHint}`
+      );
+      assert.ok(
+        extractPayload.nextStepHint.includes('vn_extract_roster -> vn_request_character_confirmation'),
+        `vn_adapter_run(extract) nextStepHint must guide to vn_extract_roster -> vn_request_character_confirmation: ${extractPayload.nextStepHint}`
+      );
+    });
+  });
+});
+
+/* ========================= Suite 70: Plan B — Subagent Thinking Budgets, Runaway Circuit Breaker, Gateway Compat & QA/Persona Efficiency ========================= */
+
+describe('70. Plan B: Subagent Thinking Budgets, Runaway Circuit Breaker, Gateway Compat & QA/Persona Efficiency', () => {
+  it('70.1 BatchWorkerPool thinkingBudgets forwarding, InteractiveSubagentManager budgets & real-time runaway thinking circuit breaker', async () => {
+    // 1) Exported budgets, default caps & resolveBatchMaxThinkingChars contract
+    for (const role of ['translator', 'scene-summarizer', 'role-checker', 'story-analyst'] as const) {
+      const b = BATCH_WORKER_THINKING_BUDGETS[role];
+      assert.ok(b, `Missing BATCH_WORKER_THINKING_BUDGETS entry for ${role}`);
+      assert.ok(b.minimal > 0 && b.minimal <= b.low && b.low <= b.medium && b.medium <= b.high);
+      assert.ok(DEFAULT_BATCH_THINKING_CHAR_CAPS[role] > 0);
+      assert.equal(resolveBatchMaxThinkingChars(role), DEFAULT_BATCH_THINKING_CHAR_CAPS[role]);
+    }
+    assert.equal(resolveBatchMaxThinkingChars('unknown-custom-role'), 14_000);
+    assert.equal(resolveBatchMaxThinkingChars('translator', 1234.9), 1234);
+    assert.equal(resolveBatchMaxThinkingChars('translator', 0), 0);
+    assert.equal(resolveBatchMaxThinkingChars('translator', -50), 0);
+    assert.equal(resolveBatchMaxThinkingChars('translator', Number.NaN), DEFAULT_BATCH_THINKING_CHAR_CAPS.translator);
+    assert.equal(resolveBatchMaxThinkingChars('translator', Number.POSITIVE_INFINITY), DEFAULT_BATCH_THINKING_CHAR_CAPS.translator);
+
+    await withTempWorkspace(async ({ ws }) => {
+      const mgr = new SubagentManager();
+      const poolModel = { provider: 'budget-prov', id: 'reasoning-m', api: 'openai-completions', reasoning: true };
+      const makeDoneMsg = (text: string) => ({
+        role: 'assistant',
+        provider: 'budget-prov',
+        model: 'reasoning-m',
+        stopReason: 'stop',
+        content: [{ type: 'text', text }],
+        usage: { input: 20, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 30 },
+      });
+
+      // 2) BatchWorkerPool forwards role thinkingBudgets for active levels ('low'/'medium') and omits for 'off' / default
+      const capturedOpts: Array<{ label: string; reasoning: unknown; hasBudgetsKey: boolean; thinkingBudgets: unknown }> = [];
+      for (const tc of [
+        { label: 'rc-default', role: 'role-checker', thinkingLevel: undefined },
+        { label: 'rc-off', role: 'role-checker', thinkingLevel: 'off' as const },
+        { label: 'rc-medium', role: 'role-checker', thinkingLevel: 'medium' as const },
+        { label: 'sa-low', role: 'story-analyst', thinkingLevel: 'low' as const },
+      ]) {
+        const runtime = {
+          streamSimple: (_m: unknown, _ctx: unknown, streamOpts: Record<string, unknown>) => {
+            capturedOpts.push({
+              label: tc.label,
+              reasoning: streamOpts.reasoning,
+              hasBudgetsKey: Object.prototype.hasOwnProperty.call(streamOpts, 'thinkingBudgets'),
+              thinkingBudgets: streamOpts.thinkingBudgets,
+            });
+            async function* gen() {
+              yield { type: 'text_delta', delta: '{"consistent":true,"issues":[]}' };
+              yield { type: 'done', message: makeDoneMsg('{"consistent":true,"issues":[]}') };
+            }
+            return gen();
+          },
+        };
+        const res = await mgr.runSubagentWithMetrics(tc.role, `probe ${tc.label}`, {
+          cwd: ws,
+          model: poolModel,
+          modelRuntime: runtime,
+          ...(tc.thinkingLevel !== undefined ? { thinkingLevel: tc.thinkingLevel } : {}),
+        });
+        assert.equal(res.metrics.status, 'success');
+      }
+
+      assert.deepEqual(capturedOpts, [
+        { label: 'rc-default', reasoning: 'off', hasBudgetsKey: false, thinkingBudgets: undefined },
+        { label: 'rc-off', reasoning: 'off', hasBudgetsKey: false, thinkingBudgets: undefined },
+        {
+          label: 'rc-medium',
+          reasoning: 'medium',
+          hasBudgetsKey: true,
+          thinkingBudgets: BATCH_WORKER_THINKING_BUDGETS['role-checker'],
+        },
+        {
+          label: 'sa-low',
+          reasoning: 'low',
+          hasBudgetsKey: true,
+          thinkingBudgets: BATCH_WORKER_THINKING_BUDGETS['story-analyst'],
+        },
+      ]);
+
+      // 3) InteractiveSubagentManager assigns copied thinkingBudgets when thinkingLevel !== 'off' and leaves unset for 'off'
+      const faux = createFauxCore({
+        provider: 'interactive-budget',
+        models: [{ id: 'reason-model', input: ['text'], reasoning: true, contextWindow: 128_000 }],
+        tokensPerSecond: 100_000,
+      });
+      const sessMedium = await mgr.createSubagentSession('role-checker', {
+        cwd: ws,
+        model: faux.getModel(),
+        thinkingLevel: 'medium',
+      });
+      try {
+        assert.deepEqual((sessMedium.session as any).agent.thinkingBudgets, BATCH_WORKER_THINKING_BUDGETS['role-checker']);
+        assert.notEqual((sessMedium.session as any).agent.thinkingBudgets, BATCH_WORKER_THINKING_BUDGETS['role-checker']);
+      } finally {
+        sessMedium.session.dispose?.();
+      }
+      const sessDefaultOff = await mgr.createSubagentSession('role-checker', {
+        cwd: ws,
+        model: faux.getModel(),
+      });
+      try {
+        assert.equal(sessDefaultOff.resolvedThinkingLevel, 'off');
+        assert.equal((sessDefaultOff.session as any).agent.thinkingBudgets, undefined);
+      } finally {
+        sessDefaultOff.session.dispose?.();
+      }
+
+      // 4a) Runaway thinking circuit breaker: aborts stream immediately when rawThinkingChars > maxThinkingChars & responseText empty
+      let runawaySignal: AbortSignal | undefined;
+      let postThresholdConsumed = false;
+      const runawayRuntime = {
+        streamSimple: (_m: unknown, _ctx: unknown, streamOpts: Record<string, unknown>) => {
+          runawaySignal = streamOpts.signal as AbortSignal | undefined;
+          async function* gen() {
+            yield { type: 'thinking_delta', delta: 'a'.repeat(30) };
+            yield { type: 'thinking_delta', delta: 'b'.repeat(30) }; // total 60 > 50, responseText still empty
+            postThresholdConsumed = true;
+            yield { type: 'text_delta', delta: '{"consistent":true,"issues":[]}' };
+            yield { type: 'done', message: makeDoneMsg('{"consistent":true,"issues":[]}') };
+          }
+          return gen();
+        },
+      };
+
+      let runawayErr: any = null;
+      try {
+        await mgr.runSubagentWithMetrics('role-checker', 'runaway test', {
+          cwd: ws,
+          model: poolModel,
+          modelRuntime: runawayRuntime,
+          thinkingLevel: 'medium',
+          maxThinkingChars: 50,
+        });
+      } catch (err) {
+        runawayErr = err;
+      }
+      assert.ok(runawayErr, 'Expected BatchWorkerPool to throw on runaway thinking');
+      assert.equal(runawaySignal?.aborted, true, 'Runaway circuit breaker must abort the underlying stream signal');
+      assert.equal(postThresholdConsumed, false, 'Stream loop must break immediately without consuming post-threshold events');
+      assert.equal(runawayErr.thinkingRunaway, true);
+      assert.equal(runawayErr.thinkingChars, 60);
+      assert.equal(runawayErr.maxThinkingChars, 50);
+      assert.equal(runawayErr.metrics?.status, 'error');
+      assert.equal(runawayErr.metrics?.stopReason, 'thinking_runaway');
+      assert.equal(runawayErr.snapshot?.status, 'error');
+      const runawayCls = classifySubagentError(String(runawayErr.message || ''), false);
+      assert.equal(runawayCls.fatalForPool, false, 'thinking_runaway must NOT be fatalForPool so sibling lanes stay healthy');
+      assert.equal(runawayCls.kind, 'error');
+
+      // 4b) Runaway circuit breaker still classifies cleanly as thinking_runaway even if stream throws AbortError during generator teardown
+      const abortThrowingRunawayRuntime = {
+        streamSimple: (_m: unknown, _ctx: unknown, streamOpts: Record<string, unknown>) => {
+          const sig = streamOpts.signal as AbortSignal | undefined;
+          async function* gen() {
+            try {
+              yield { type: 'thinking_delta', delta: 'x'.repeat(65) };
+              yield { type: 'thinking_delta', delta: 'y'.repeat(10) };
+            } finally {
+              if (sig?.aborted) throw new Error('Request aborted');
+            }
+          }
+          return gen();
+        },
+      };
+      let teardownRunawayErr: any = null;
+      try {
+        await mgr.runSubagentWithMetrics('translator', 'runaway teardown test', {
+          cwd: ws,
+          model: poolModel,
+          modelRuntime: abortThrowingRunawayRuntime,
+          maxThinkingChars: 60,
+        });
+      } catch (err) {
+        teardownRunawayErr = err;
+      }
+      assert.ok(teardownRunawayErr);
+      assert.equal(teardownRunawayErr.thinkingRunaway, true);
+      assert.equal(teardownRunawayErr.metrics?.status, 'error');
+      assert.equal(teardownRunawayErr.metrics?.stopReason, 'thinking_runaway');
+
+      // 5) Does NOT abort when text_delta has already arrived before thinking exceeds maxThinkingChars
+      let afterTextSignal: AbortSignal | undefined;
+      const afterTextRuntime = {
+        streamSimple: (_m: unknown, _ctx: unknown, streamOpts: Record<string, unknown>) => {
+          afterTextSignal = streamOpts.signal as AbortSignal | undefined;
+          async function* gen() {
+            yield { type: 'thinking_delta', delta: 't'.repeat(20) };
+            yield { type: 'text_delta', delta: '{"consistent":true,"issues":[]}' };
+            yield { type: 'thinking_delta', delta: 'z'.repeat(120) }; // total 140 > 50, but text already started
+            yield { type: 'done', message: makeDoneMsg('{"consistent":true,"issues":[]}') };
+          }
+          return gen();
+        },
+      };
+      const afterTextRes = await mgr.runSubagentWithMetrics('role-checker', 'after-text thinking test', {
+        cwd: ws,
+        model: poolModel,
+        modelRuntime: afterTextRuntime,
+        maxThinkingChars: 50,
+      });
+      assert.equal(afterTextSignal?.aborted, false);
+      assert.equal(afterTextRes.metrics.status, 'success');
+      assert.equal(afterTextRes.text, '{"consistent":true,"issues":[]}');
+
+      // 6) maxThinkingChars: 0 disables the runaway circuit breaker completely
+      let disabledSignal: AbortSignal | undefined;
+      const disabledGuardRuntime = {
+        streamSimple: (_m: unknown, _ctx: unknown, streamOpts: Record<string, unknown>) => {
+          disabledSignal = streamOpts.signal as AbortSignal | undefined;
+          async function* gen() {
+            yield { type: 'thinking_delta', delta: 'q'.repeat(500) };
+            yield { type: 'text_delta', delta: '{"consistent":true,"issues":[]}' };
+            yield { type: 'done', message: makeDoneMsg('{"consistent":true,"issues":[]}') };
+          }
+          return gen();
+        },
+      };
+      const disabledRes = await mgr.runSubagentWithMetrics('role-checker', 'disabled guard test', {
+        cwd: ws,
+        model: poolModel,
+        modelRuntime: disabledGuardRuntime,
+        maxThinkingChars: 0,
+      });
+      assert.equal(disabledSignal?.aborted, false);
+      assert.equal(disabledRes.metrics.status, 'success');
+      assert.equal(disabledRes.text, '{"consistent":true,"issues":[]}');
+    });
+  });
+
+  it('70.2 model-provider-registry.ts gateway thinking compat: siliconflow/modelscope thinking_budget & volcengine doubao-seed supportsReasoningEffort', () => {
+    // 1) siliconflow & modelscope provider specs, all presets, and dynamically built models carry thinkingTokenBudgetField === 'thinking_budget'
+    assert.equal(CUSTOM_OPENAI_PROVIDERS.siliconflow.thinkingTokenBudgetField, 'thinking_budget');
+    assert.equal(CUSTOM_OPENAI_PROVIDERS.modelscope.thinkingTokenBudgetField, 'thinking_budget');
+    assert.ok(DEFAULT_CUSTOM_PROVIDER_MODELS.siliconflow.length > 0);
+    assert.ok(DEFAULT_CUSTOM_PROVIDER_MODELS.modelscope.length > 0);
+
+    for (const m of DEFAULT_CUSTOM_PROVIDER_MODELS.siliconflow) {
+      assert.equal(
+        m.compat?.thinkingTokenBudgetField,
+        'thinking_budget',
+        `Expected siliconflow preset ${m.id} to set compat.thinkingTokenBudgetField="thinking_budget"`
+      );
+    }
+    for (const m of DEFAULT_CUSTOM_PROVIDER_MODELS.modelscope) {
+      assert.equal(
+        m.compat?.thinkingTokenBudgetField,
+        'thinking_budget',
+        `Expected modelscope preset ${m.id} to set compat.thinkingTokenBudgetField="thinking_budget"`
+      );
+    }
+
+    const dynSf = buildCustomOpenAIModelDefinition(CUSTOM_OPENAI_PROVIDERS.siliconflow, 'Qwen/Qwen3-32B');
+    const dynMs = buildCustomOpenAIModelDefinition(CUSTOM_OPENAI_PROVIDERS.modelscope, 'deepseek-ai/DeepSeek-V4-Pro');
+    assert.equal(dynSf.compat.thinkingTokenBudgetField, 'thinking_budget');
+    assert.equal(dynMs.compat.thinkingTokenBudgetField, 'thinking_budget');
+
+    // Contrast: providers without thinkingTokenBudgetField do not emit it
+    assert.equal(CUSTOM_OPENAI_PROVIDERS.volcengine.thinkingTokenBudgetField, undefined);
+    const dynVolc = buildCustomOpenAIModelDefinition(CUSTOM_OPENAI_PROVIDERS.volcengine, 'doubao-seed-2-0-pro-260215');
+    assert.equal('thinkingTokenBudgetField' in dynVolc.compat, false);
+
+    // 2) volcengine: doubao-seed-* models carry supportsReasoningEffort === true; non-Doubao models keep false
+    const volcPresets = DEFAULT_CUSTOM_PROVIDER_MODELS.volcengine;
+    const doubaoPresets = volcPresets.filter((m) => /doubao-seed/i.test(m.id));
+    const nonDoubaoPresets = volcPresets.filter((m) => !/doubao-seed/i.test(m.id));
+    assert.ok(doubaoPresets.length >= 3, `Expected multiple doubao-seed presets on volcengine, got ${doubaoPresets.length}`);
+    assert.ok(nonDoubaoPresets.length >= 3, `Expected multiple non-Doubao presets on volcengine, got ${nonDoubaoPresets.length}`);
+
+    for (const m of doubaoPresets) {
+      assert.equal(
+        m.compat?.supportsReasoningEffort,
+        true,
+        `Expected volcengine Doubao model ${m.id} to have compat.supportsReasoningEffort=true`
+      );
+    }
+    for (const m of nonDoubaoPresets) {
+      assert.equal(
+        m.compat?.supportsReasoningEffort,
+        false,
+        `Expected volcengine non-Doubao model ${m.id} to have compat.supportsReasoningEffort=false`
+      );
+    }
+
+    // Explicit dynamic spot checks (case-insensitive Doubao vs DeepSeek / GLM / custom ep-*)
+    assert.equal(
+      buildCustomOpenAIModelDefinition(CUSTOM_OPENAI_PROVIDERS.volcengine, 'Doubao-Seed-2-0-Custom').compat.supportsReasoningEffort,
+      true
+    );
+    for (const nonDoubaoId of ['deepseek-v3-2-251201', 'glm-4-7-251222', 'kimi-k2-thinking-251104', 'ep-20260101-custom']) {
+      assert.equal(
+        buildCustomOpenAIModelDefinition(CUSTOM_OPENAI_PROVIDERS.volcengine, nonDoubaoId).compat.supportsReasoningEffort,
+        false,
+        `Expected volcengine non-Doubao model ${nonDoubaoId} to keep supportsReasoningEffort=false`
+      );
+    }
+  });
+
+  it('70.3 runPostQaParallel: DEFAULT_POST_QA_CHUNK_LINES===120, file/scene dedup, downgrade retry on thinkingRunaway & truncated JSON, non-poisoning state & plain-text compatibility', async () => {
+    assert.equal(DEFAULT_POST_QA_CHUNK_LINES, 120);
+
+    const makeUsage = () => ({ input: 15, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 25 });
+    const rcRetryCap = resolveBatchMaxThinkingChars('role-checker') * 2;
+    const rcMediumCfg = normalizeSubagentModelsConfig({
+      roles: { 'role-checker': { thinkingLevel: 'medium' } },
+    });
+
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nsource_lang = "ja"\ntarget_lang = "zh-CN"\nnarrative_pov = "first"\n',
+        'utf8'
+      );
+
+      // 5 rows exercising all file/scene transition permutations within a single chunk
+      const rows = [
+        { id: 'd#1', file: 'ch01.ks', line: 1, scene: 'sc_intro', speaker: 'アリス', kind: 'say', source: 'おはよう。' },
+        { id: 'd#2', file: 'ch01.ks', line: 2, scene: 'sc_intro', speaker: 'アリス', kind: 'say', source: 'いい天気だね。' },
+        { id: 'd#3', file: 'ch01.ks', line: 3, scene: 'sc_hall', speaker: 'ボブ', kind: 'say', source: '廊下へ出よう。' },
+        { id: 'd#4', file: 'ch02.ks', line: 1, scene: 'sc_hall', speaker: 'ボブ', kind: 'say', source: '次の章だ。' },
+        { id: 'd#5', file: 'ch03.ks', line: 1, scene: 'sc_end', speaker: 'アリス', kind: 'say', source: 'また明日。' },
+      ];
+      fs.writeFileSync(wsPaths.buildTrackFile('scenario'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+      fs.writeFileSync(wsPaths.buildTrackFile('ui'), '', 'utf8');
+
+      savePlanConfig(ws, { ...defaultPlanConfig(), concurrency: 1 });
+      const gen = generateBatches(ws, { batchDir: path.relative(ws, wsPaths.batchesDir), batchTargetLines: 20 }, { force: true });
+      const targetById: Record<string, string> = {
+        'd#1': '早上好。',
+        'd#2': '今天天气真好啊。',
+        'd#3': '去走廊吧。',
+        'd#4': '到下一章了。',
+        'd#5': '明天见。',
+      };
+      for (const batch of gen.batches as Array<{ batch_id: string; ids?: string[] }>) {
+        checkinBatch(ws, batch.batch_id, {
+          entries: (batch.ids ?? []).map((id) => ({ id, target: targetById[id] })),
+        });
+      }
+
+      // 1) Payload file/scene deduplication + automatic downgrade retry on thinkingRunaway error
+      const runawayCalls: Array<{ prompt: string; thinkingLevel: unknown; maxThinkingChars: unknown }> = [];
+      const runawayMgr = {
+        runSubagentWithMetrics: async (_role: string, prompt: string, opts: any) => {
+          runawayCalls.push({ prompt, thinkingLevel: opts?.thinkingLevel, maxThinkingChars: opts?.maxThinkingChars });
+          if (runawayCalls.length === 1) {
+            throw Object.assign(
+              new Error('Subagent thinking exceeded cap (15000 > 14000 chars with no response text; stopReason=thinking_runaway).'),
+              {
+                taskId: 'rc-runaway-1',
+                thinkingRunaway: true,
+                thinkingChars: 15000,
+                maxThinkingChars: 14000,
+                metrics: { status: 'error', stopReason: 'thinking_runaway', usage: makeUsage() },
+              }
+            );
+          }
+          return {
+            taskId: 'rc-runaway-2',
+            text: JSON.stringify({ consistent: true, issues: [] }),
+            metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const qaRunawayRes = await runPostQaParallel(
+        { cwd: ws, subagentManager: runawayMgr, subagentModelsConfig: rcMediumCfg, homeDir },
+        { batchMaxLines: 20, concurrency: 1 }
+      );
+      assert.equal(qaRunawayRes.ok, true);
+      assert.equal(qaRunawayRes.roleCheckerErrors, 0);
+      assert.equal(qaRunawayRes.roleCheckerChunksReviewed, 1);
+      assert.equal(runawayCalls.length, 2, 'Expected 1 initial call + 1 downgraded retry on thinkingRunaway');
+      assert.equal(runawayCalls[0].thinkingLevel, 'medium');
+      assert.equal(runawayCalls[0].maxThinkingChars, undefined);
+      assert.equal(runawayCalls[0].prompt.includes('<retry_notice>'), false);
+      assert.equal(runawayCalls[1].thinkingLevel, 'off');
+      assert.equal(runawayCalls[1].maxThinkingChars, rcRetryCap);
+      assert.equal(runawayCalls[1].prompt.includes('<retry_notice>'), true);
+
+      // Verify deduplicated file/scene fields in payloadLines
+      const jsonLines = runawayCalls[0].prompt
+        .split('\n')
+        .filter((line) => line.trim().startsWith('{"id":"d#'))
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      assert.equal(jsonLines.length, 5);
+      assert.equal(jsonLines[0].file, 'ch01.ks');
+      assert.equal(jsonLines[0].scene, 'sc_intro');
+      assert.equal('file' in jsonLines[1], false, 'Unchanged consecutive file must be omitted');
+      assert.equal('scene' in jsonLines[1], false, 'Unchanged consecutive scene must be omitted');
+      assert.equal('file' in jsonLines[2], false, 'Unchanged file when only scene changes must be omitted');
+      assert.equal(jsonLines[2].scene, 'sc_hall');
+      assert.equal(jsonLines[3].file, 'ch02.ks');
+      assert.equal('scene' in jsonLines[3], false, 'Unchanged scene when only file changes must be omitted');
+      assert.equal(jsonLines[4].file, 'ch03.ks');
+      assert.equal(jsonLines[4].scene, 'sc_end');
+
+      // 2a) Automatic downgrade retry on truncated JSON (stopReason='length' + incomplete '{...')
+      fs.rmSync(wsPaths.postQaStateFile, { force: true });
+      const truncRetryCalls: Array<{ prompt: string; thinkingLevel: unknown; maxThinkingChars: unknown }> = [];
+      const truncRetryMgr = {
+        runSubagentWithMetrics: async (_role: string, prompt: string, opts: any) => {
+          truncRetryCalls.push({ prompt, thinkingLevel: opts?.thinkingLevel, maxThinkingChars: opts?.maxThinkingChars });
+          if (truncRetryCalls.length === 1) {
+            return {
+              taskId: 'rc-trunc-1',
+              text: '{"consistent": false, "issues": [{"id": "d#1", "reason": "truncated mid-string',
+              metrics: { status: 'success', stopReason: 'length', usage: makeUsage() },
+            };
+          }
+          return {
+            taskId: 'rc-trunc-2',
+            text: JSON.stringify({ consistent: true, issues: [] }),
+            metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const qaTruncRecovered = await runPostQaParallel(
+        { cwd: ws, subagentManager: truncRetryMgr, subagentModelsConfig: rcMediumCfg, homeDir },
+        { batchMaxLines: 20, concurrency: 1 }
+      );
+      assert.equal(qaTruncRecovered.ok, true);
+      assert.equal(qaTruncRecovered.roleCheckerErrors, 0);
+      assert.equal(truncRetryCalls.length, 2);
+      assert.equal(truncRetryCalls[0].thinkingLevel, 'medium');
+      assert.equal(truncRetryCalls[1].thinkingLevel, 'off');
+      assert.equal(truncRetryCalls[1].maxThinkingChars, rcRetryCap);
+      assert.equal(truncRetryCalls[1].prompt.includes('<retry_notice>'), true);
+
+      // 2b) Automatic downgrade retry on unparsed fenced JSON (``` prefix) even when stopReason='stop'
+      fs.rmSync(wsPaths.postQaStateFile, { force: true });
+      let fenceAttempt = 0;
+      const fenceRetryMgr = {
+        runSubagentWithMetrics: async () => {
+          fenceAttempt++;
+          if (fenceAttempt === 1) {
+            return {
+              taskId: 'rc-fence-1',
+              text: '```json\n{"consistent": false, "issues": [{"id": "d#1"',
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          return {
+            taskId: 'rc-fence-2',
+            text: JSON.stringify({ consistent: true, issues: [] }),
+            metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+      const qaFenceRes = await runPostQaParallel(
+        { cwd: ws, subagentManager: fenceRetryMgr, subagentModelsConfig: rcMediumCfg, homeDir },
+        { batchMaxLines: 20, concurrency: 1 }
+      );
+      assert.equal(qaFenceRes.ok, true);
+      assert.equal(fenceAttempt, 2);
+
+      // 3) Double truncated JSON -> fails cleanly (roleCheckerErrors=1, ok=false) and MUST NOT poison post_qa_state.json
+      fs.rmSync(wsPaths.postQaStateFile, { force: true });
+      let doubleTruncCalls = 0;
+      const doubleTruncMgr = {
+        runSubagentWithMetrics: async () => {
+          doubleTruncCalls++;
+          return {
+            taskId: `rc-dbl-trunc-${doubleTruncCalls}`,
+            text: '{"consistent": false, "issues": [{"id": "d#2", "reason": "still cut off',
+            metrics: { status: 'success', stopReason: 'length', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const qaDoubleTrunc = await runPostQaParallel(
+        { cwd: ws, subagentManager: doubleTruncMgr, subagentModelsConfig: rcMediumCfg, homeDir },
+        { batchMaxLines: 20, concurrency: 1 }
+      );
+      assert.equal(doubleTruncCalls, 2, 'Should retry at most once before failing chunk');
+      assert.equal(qaDoubleTrunc.ok, false);
+      assert.equal(qaDoubleTrunc.roleCheckerErrors, 1);
+      assert.equal(qaDoubleTrunc.roleCheckerChunksReviewed, 0);
+      assert.equal(qaDoubleTrunc.roleCheckerPendingChunks, 1);
+      assert.equal(qaDoubleTrunc.semanticQaComplete, false);
+      assert.ok(
+        qaDoubleTrunc.semanticFindings[0]?.summary.startsWith('ERROR (') &&
+          qaDoubleTrunc.semanticFindings[0]?.summary.includes('truncated/malformed JSON'),
+        `Expected truncated/malformed JSON error finding, got: ${JSON.stringify(qaDoubleTrunc.semanticFindings)}`
+      );
+      if (fs.existsSync(wsPaths.postQaStateFile)) {
+        const persisted = JSON.parse(fs.readFileSync(wsPaths.postQaStateFile, 'utf8')) as { chunks?: Record<string, any> };
+        assert.equal(
+          persisted.chunks?.['scenario:0'],
+          undefined,
+          `Truncated JSON failure must NEVER write bogus status=ok into post_qa_state.json: ${JSON.stringify(persisted)}`
+        );
+      }
+
+      // 4) Backward compatibility: plain-text mock like 'consistent' succeeds on first attempt with NO retry & caches status='ok'
+      let plainCalls = 0;
+      const plainMgr = {
+        runSubagentWithMetrics: async () => {
+          plainCalls++;
+          return {
+            taskId: `rc-plain-${plainCalls}`,
+            text: 'consistent',
+            metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+      const qaPlain = await runPostQaParallel(
+        { cwd: ws, subagentManager: plainMgr, homeDir },
+        { batchMaxLines: 20, concurrency: 1 }
+      );
+      assert.equal(plainCalls, 1, 'Plain-text "consistent" must not trigger JSON truncation retry (and proves prior failed chunk was not poisoned)');
+      assert.equal(qaPlain.ok, true);
+      assert.equal(qaPlain.roleCheckerErrors, 0);
+      assert.equal(qaPlain.roleCheckerChunksReviewed, 1);
+      assert.equal(qaPlain.semanticFindings[0]?.summary, 'consistent');
+      const persistedAfterPlain = JSON.parse(fs.readFileSync(wsPaths.postQaStateFile, 'utf8')) as {
+        chunks?: Record<string, { status?: string; summary?: string }>;
+      };
+      assert.equal(persistedAfterPlain.chunks?.['scenario:0']?.status, 'ok');
+      assert.equal(persistedAfterPlain.chunks?.['scenario:0']?.summary, 'consistent');
+    });
+  });
+
+  it('70.4 runBuildPersona: Stage 1 & 3 thinkingRunaway downgrade retry, >25-speaker auto multi-pass, concurrent childBranches with deterministic merge order & compact JSON', async () => {
+    const makeUsage = () => ({ input: 20, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 35 });
+    const extractXmlBlockBody = (prompt: string, tagPrefix: string, closeTag: string): string => {
+      const startRe = new RegExp(`<${tagPrefix}[^>]*>\\n([\\s\\S]*?)\\n</${closeTag}>`);
+      const m = startRe.exec(prompt);
+      assert.ok(m, `Expected <${tagPrefix}>...</${closeTag}> block in prompt:\n${prompt.slice(0, 600)}`);
+      return m[1];
+    };
+
+    // Part A: Stage 1 (scene-summarizer) & Stage 3 (story-analyst) automatic downgrade retry on thinkingRunaway + compact holistic JSON
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+      const rows = [
+        { id: 'r#1', file: 'ch01.ks', line: 1, scene: 'sc1', speaker: 'アリス', kind: 'say', source: 'おはよう！' },
+        { id: 'r#2', file: 'ch01.ks', line: 2, scene: 'sc1', speaker: 'ボブ', kind: 'say', source: 'よう、元気か？' },
+      ];
+      fs.writeFileSync(wsPaths.buildTrackFile('scenario'), rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+      const s1Calls: Array<{ thinkingLevel: unknown; maxThinkingChars: unknown; hasRetryNotice: boolean }> = [];
+      const s3Calls: Array<{ prompt: string; thinkingLevel: unknown; maxThinkingChars: unknown; hasRetryNotice: boolean }> = [];
+      let seq = 0;
+
+      const runawayPersonaMgr = {
+        runSubagentWithMetrics: async (role: string, prompt: string, opts: any) => {
+          if (prompt.includes('STAGE_0_WORLD_PRIMER')) {
+            return {
+              taskId: `p0-${++seq}`,
+              text: JSON.stringify({ worldPrimer: '学园日常背景', initialTiers: { 'アリス': 'main', 'ボブ': 'supporting' } }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          if (role === 'scene-summarizer') {
+            s1Calls.push({
+              thinkingLevel: opts?.thinkingLevel,
+              maxThinkingChars: opts?.maxThinkingChars,
+              hasRetryNotice: prompt.includes('<retry_notice>'),
+            });
+            if (s1Calls.length === 1) {
+              throw Object.assign(new Error('Subagent thinking exceeded cap (13000 > 12000 chars; stopReason=thinking_runaway).'), {
+                taskId: `p1-err-${++seq}`,
+                thinkingRunaway: true,
+                metrics: { status: 'error', stopReason: 'thinking_runaway', usage: makeUsage() },
+              });
+            }
+            return {
+              taskId: `p1-ok-${++seq}`,
+              text: JSON.stringify({
+                events: ['清晨互相问候'],
+                entryState: '开场',
+                exitState: '日常开始',
+                activeCharacters: ['アリス', 'ボブ'],
+                characterMoments: [{ character: 'アリス', moment: '活泼打招呼' }],
+                addressingCues: [],
+                speechCues: [{ character: 'アリス', firstPerson: '私', style: '元气', sample: 'おはよう！' }],
+                branchOrTwistHints: [],
+              }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          if (prompt.includes('STAGE_2_STORY_TREE')) {
+            return {
+              taskId: `p2-${++seq}`,
+              text: JSON.stringify({
+                rootBranch: 'common',
+                branches: [
+                  {
+                    branchId: 'common',
+                    name: '共通线',
+                    parentBranchId: null,
+                    forkAfterChunkId: null,
+                    summary: '清晨开场',
+                    chunkIds: ['chunk_0001'],
+                    files: ['ch01.ks'],
+                  },
+                ],
+              }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          s3Calls.push({
+            prompt,
+            thinkingLevel: opts?.thinkingLevel,
+            maxThinkingChars: opts?.maxThinkingChars,
+            hasRetryNotice: prompt.includes('<retry_notice>'),
+          });
+          if (s3Calls.length === 1) {
+            throw Object.assign(new Error('Subagent thinking exceeded cap (21000 > 20000 chars; stopReason=thinking_runaway).'), {
+              taskId: `p3-err-${++seq}`,
+              thinkingRunaway: true,
+              metrics: { status: 'error', stopReason: 'thinking_runaway', usage: makeUsage() },
+            });
+          }
+          return {
+            taskId: `p3-ok-${++seq}`,
+            text: JSON.stringify({
+              'アリス': { base: '元气少女', roleTier: 'main', stages: [], twists: [] },
+              'ボブ': { base: '爽朗同伴', roleTier: 'supporting', stages: [], twists: [] },
+            }),
+            metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      const bpRunaway = await runBuildPersona(
+        {
+          cwd: ws,
+          subagentManager: runawayPersonaMgr,
+          subagentModelsConfig: normalizeSubagentModelsConfig({
+            roles: {
+              'scene-summarizer': { thinkingLevel: 'low' },
+              'story-analyst': { thinkingLevel: 'medium' },
+            },
+          }),
+          homeDir,
+        },
+        { force: true, concurrency: 1 }
+      );
+
+      assert.equal(bpRunaway.ok, true);
+      assert.equal(bpRunaway.stage3MultiPass, false);
+      assert.equal(bpRunaway.stage3CharacterCount, 2);
+
+      assert.deepEqual(s1Calls, [
+        { thinkingLevel: 'low', maxThinkingChars: undefined, hasRetryNotice: false },
+        {
+          thinkingLevel: 'off',
+          maxThinkingChars: resolveBatchMaxThinkingChars('scene-summarizer') * 2,
+          hasRetryNotice: true,
+        },
+      ]);
+      assert.equal(s3Calls.length, 2);
+      assert.equal(s3Calls[0].thinkingLevel, 'medium');
+      assert.equal(s3Calls[0].maxThinkingChars, undefined);
+      assert.equal(s3Calls[0].hasRetryNotice, false);
+      assert.equal(s3Calls[1].thinkingLevel, 'off');
+      assert.equal(s3Calls[1].maxThinkingChars, resolveBatchMaxThinkingChars('story-analyst') * 2);
+      assert.equal(s3Calls[1].hasRetryNotice, true);
+
+      // Compact single-line JSON embedding in Stage 3 holistic prompt
+      const holisticTreeBody = extractXmlBlockBody(s3Calls[0].prompt, 'story_tree', 'story_tree');
+      const holisticCuesBody = extractXmlBlockBody(s3Calls[0].prompt, 'character_cues', 'character_cues');
+      assert.equal(holisticTreeBody.includes('\n'), false, 'Stage 3 <story_tree> must use compact JSON.stringify(...)');
+      assert.equal(holisticCuesBody.includes('\n'), false, 'Stage 3 <character_cues> must use compact JSON.stringify(...)');
+      assert.doesNotThrow(() => JSON.parse(holisticTreeBody));
+      assert.doesNotThrow(() => JSON.parse(holisticCuesBody));
+    });
+
+    // Part B: Auto multi-pass trigger (>25 speakers & >1 branches when personaMaxPromptChars omitted),
+    // concurrent childBranches execution (>1 in flight), deterministic merge order & compact multi-pass JSON
+    await withTempWorkspace(async ({ ws, homeDir }) => {
+      const wsPaths = resolveWorkspacePaths(ws);
+      fs.mkdirSync(wsPaths.buildDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(ws, 'papercup.toml'),
+        '[vn.localization]\nnarrative_pov = "first"\nsource_lang = "ja"\ntarget_lang = "zh-CN"\n',
+        'utf8'
+      );
+
+      // 26 distinct short-line speakers -> holistic prompt stays well below 28,000 chars, isolating the >25-speaker trigger
+      const manySpeakerRows = Array.from({ length: 26 }, (_, idx) => {
+        const n = String(idx + 1).padStart(2, '0');
+        return {
+          id: `m#${idx + 1}`,
+          file: 'ch01.ks',
+          line: idx + 1,
+          scene: 'sc_all',
+          speaker: `Spk_${n}`,
+          kind: 'say',
+          source: `台詞${n}`,
+        };
+      });
+      fs.writeFileSync(
+        wsPaths.buildTrackFile('scenario'),
+        manySpeakerRows.map((r) => JSON.stringify(r)).join('\n') + '\n',
+        'utf8'
+      );
+
+      let commonPromptCaptured = '';
+      const branchPrompts = new Map<string, string>();
+      const completionOrder: string[] = [];
+      let inFlight = 0;
+      let peakInFlight = 0;
+      let arrivedAtBarrier = 0;
+      let releaseBarrier!: () => void;
+      const barrierPromise = new Promise<void>((resolve) => {
+        releaseBarrier = resolve;
+      });
+      const barrierFallbackTimer = setTimeout(releaseBarrier, 2500);
+      barrierFallbackTimer.unref?.();
+
+      const branchFinishDelayMs: Record<string, number> = {
+        route_gamma: 0,
+        route_beta: 20,
+        route_alpha: 45,
+      };
+      const branchAddrValue: Record<string, string> = {
+        route_alpha: 'alpha_addr',
+        route_beta: 'beta_addr',
+        route_gamma: 'gamma_addr',
+      };
+
+      let seq = 0;
+      const multiBranchMgr = {
+        runSubagentWithMetrics: async (role: string, prompt: string) => {
+          if (prompt.includes('STAGE_0_WORLD_PRIMER')) {
+            return {
+              taskId: `mb0-${++seq}`,
+              text: JSON.stringify({ worldPrimer: '群像多分支物语', initialTiers: { Spk_01: 'main' } }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          if (role === 'scene-summarizer') {
+            return {
+              taskId: `mb1-${++seq}`,
+              text: JSON.stringify({
+                events: ['群像角色依次登场并分叉至三条路线'],
+                entryState: '集合',
+                exitState: '分歧',
+                activeCharacters: ['Spk_01', 'Spk_02'],
+                characterMoments: [{ character: 'Spk_01', moment: '展现多重面向' }],
+                addressingCues: [{ from: 'Spk_01', to: '主人公', form: 'きみ', note: '共通称呼' }],
+                speechCues: [{ character: 'Spk_01', firstPerson: '私', style: '稳重', sample: '台詞01' }],
+                branchOrTwistHints: ['分为 alpha / beta / gamma 三条支线'],
+              }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          if (prompt.includes('STAGE_2_STORY_TREE')) {
+            return {
+              taskId: `mb2-${++seq}`,
+              text: JSON.stringify({
+                rootBranch: 'common',
+                branches: [
+                  { branchId: 'common', name: '共通线', parentBranchId: null, forkAfterChunkId: null, summary: '序章', chunkIds: ['chunk_0001'], files: ['ch01.ks'] },
+                  { branchId: 'route_alpha', name: 'Alpha线', parentBranchId: 'common', forkAfterChunkId: 'chunk_0001', summary: 'Alpha支线', chunkIds: [], files: ['ch01.ks'] },
+                  { branchId: 'route_beta', name: 'Beta线', parentBranchId: 'common', forkAfterChunkId: 'chunk_0001', summary: 'Beta支线', chunkIds: [], files: ['ch01.ks'] },
+                  { branchId: 'route_gamma', name: 'Gamma线', parentBranchId: 'common', forkAfterChunkId: 'chunk_0001', summary: 'Gamma支线', chunkIds: [], files: ['ch01.ks'] },
+                ],
+              }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          if (prompt.includes('STAGE_3_COMMON_BASE_PERSONA')) {
+            commonPromptCaptured = prompt;
+            return {
+              taskId: `mb3c-${++seq}`,
+              text: JSON.stringify({
+                Spk_01: {
+                  base: '共通线稳重主角',
+                  roleTier: 'main',
+                  addressMap: { '主人公': 'common_addr' },
+                  sampleLines: ['common_sample'],
+                  stages: [{ fromScene: 'sc_all', voice: '共通语气', branch: 'common' }],
+                  twists: [],
+                },
+              }),
+              metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+            };
+          }
+          const branchMatch = /STAGE_3_BRANCH_PERSONA_DELTA \(branchId="([^"]+)"\)/.exec(prompt);
+          if (branchMatch) {
+            const branchId = branchMatch[1];
+            branchPrompts.set(branchId, prompt);
+            inFlight++;
+            peakInFlight = Math.max(peakInFlight, inFlight);
+            arrivedAtBarrier++;
+            if (arrivedAtBarrier >= 2) releaseBarrier();
+            try {
+              await barrierPromise;
+              await new Promise((resolve) => setTimeout(resolve, branchFinishDelayMs[branchId] ?? 0));
+              completionOrder.push(branchId);
+              return {
+                taskId: `mb3b-${branchId}-${++seq}`,
+                text: JSON.stringify({
+                  Spk_01: {
+                    addressMap: { '主人公': branchAddrValue[branchId] },
+                    sampleLines: [`sample_${branchId}`],
+                    stages: [{ fromScene: `sc_${branchId}`, voice: `voice_${branchId}`, branch: branchId }],
+                    twists: [{ atScene: `tw_${branchId}`, note: `note_${branchId}`, reveals: `rev_${branchId}`, branch: branchId }],
+                  },
+                }),
+                metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+              };
+            } finally {
+              inFlight--;
+            }
+          }
+          // Single-pass holistic fallback response for contrast check below
+          return {
+            taskId: `mb3h-${++seq}`,
+            text: JSON.stringify({
+              Spk_01: { base: '单次综合人设', roleTier: 'main', stages: [], twists: [] },
+            }),
+            metrics: { status: 'success', stopReason: 'stop', usage: makeUsage() },
+          };
+        },
+      } as unknown as SubagentManager;
+
+      try {
+        // 1) personaMaxPromptChars omitted + 26 speakers (>25) + 4 branches (>1) -> auto multi-pass & concurrent childBranches
+        const mpAutoRes = await runBuildPersona(
+          { cwd: ws, subagentManager: multiBranchMgr, homeDir },
+          { force: true, concurrency: 3 }
+        );
+        assert.equal(mpAutoRes.ok, true);
+        assert.equal(mpAutoRes.stage3MultiPass, true, '26 speakers + >1 branches with omitted personaMaxPromptChars must auto-trigger multi-pass');
+        assert.equal(mpAutoRes.stage2BranchCount, 4);
+        assert.ok(peakInFlight >= 2, `Expected >=2 childBranches running concurrently with concurrency=3, got peak=${peakInFlight}`);
+        assert.deepEqual(
+          completionOrder,
+          ['route_gamma', 'route_beta', 'route_alpha'],
+          `Expected reverse completion order to exercise deterministic merge, got ${JSON.stringify(completionOrder)}`
+        );
+
+        // Verify deterministic merge strictly follows childBranches declaration order [alpha, beta, gamma], NOT completion order
+        const personaDisk = JSON.parse(fs.readFileSync(wsPaths.personaFile, 'utf8')) as Record<string, any>;
+        assert.deepEqual(
+          personaDisk.Spk_01.stages.map((s: any) => s.branch),
+          ['common', 'route_alpha', 'route_beta', 'route_gamma'],
+          'Merged stages must follow deterministic childBranches order regardless of async completion order'
+        );
+        assert.deepEqual(
+          personaDisk.Spk_01.twists.map((t: any) => t.branch),
+          ['route_alpha', 'route_beta', 'route_gamma'],
+          'Merged twists must follow deterministic childBranches order regardless of async completion order'
+        );
+        assert.equal(
+          personaDisk.Spk_01.addressMap?.['主人公'],
+          'gamma_addr',
+          'Deterministic merge must apply route_gamma last even though route_alpha finished last asynchronously'
+        );
+        assert.deepEqual(personaDisk.Spk_01.sampleLines, [
+          'common_sample',
+          'sample_route_alpha',
+          'sample_route_beta',
+          'sample_route_gamma',
+        ]);
+
+        // Verify compact JSON embedding in multi-pass common & branch prompts
+        assert.equal(extractXmlBlockBody(commonPromptCaptured, 'common_branch', 'common_branch').includes('\n'), false);
+        assert.equal(extractXmlBlockBody(commonPromptCaptured, 'character_cues', 'character_cues').includes('\n'), false);
+        const alphaPrompt = branchPrompts.get('route_alpha') ?? '';
+        assert.ok(alphaPrompt.length > 0);
+        assert.equal(extractXmlBlockBody(alphaPrompt, 'existing_base_personas', 'existing_base_personas').includes('\n'), false);
+        assert.equal(extractXmlBlockBody(alphaPrompt, 'branch_story', 'branch_story').includes('\n'), false);
+        assert.equal(extractXmlBlockBody(alphaPrompt, 'character_cues', 'character_cues').includes('\n'), false);
+
+        // 2) Contrast: explicit personaMaxPromptChars=100_000 suppresses the >25-speaker auto-trigger (proving prompt itself was well under 28k chars)
+        const holisticExplicitRes = await runBuildPersona(
+          { cwd: ws, subagentManager: multiBranchMgr, homeDir },
+          { concurrency: 2, personaMaxPromptChars: 100_000 }
+        );
+        assert.equal(holisticExplicitRes.ok, true);
+        assert.equal(
+          holisticExplicitRes.stage3MultiPass,
+          false,
+          'Explicit personaMaxPromptChars above prompt length must stay single-pass (confirming auto-multipass was triggered by >25 speakers, not prompt size)'
+        );
+      } finally {
+        clearTimeout(barrierFallbackTimer);
+      }
     });
   });
 });

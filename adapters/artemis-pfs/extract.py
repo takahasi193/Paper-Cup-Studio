@@ -41,7 +41,9 @@ def decode_ast_bytes(raw: bytes, rel_path: str) -> str:
 def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
     assets, archives = collect_virtual_ast_files(game_dir)
     if not assets:
-        raise RuntimeError(f"No Artemis .ast scripts found in {game_dir} (scanned {len(archives)} .pfs archive(s))")
+        raise RuntimeError(
+            f"No Artemis .ast or scenario/*.lua scripts found in {game_dir} (scanned {len(archives)} .pfs archive(s))"
+        )
 
     rows: List[Dict[str, object]] = []
     seen_ids: Set[str] = set()
@@ -57,7 +59,7 @@ def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
             text = decode_ast_bytes(raw, asset.rel_path)
         except ValueError:
             continue
-        if "ast" not in text:
+        if "ast" not in text and "scenario" not in text:
             continue
         try:
             slots = extract_ast_slots(asset.rel_path, text)
@@ -93,7 +95,7 @@ def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
 
     if not rows:
         raise RuntimeError(
-            f"Scanned {len(assets)} .ast file(s) across {len(archives)} .pfs archive(s), but extracted 0 dialogue/UI rows"
+            f"Scanned {len(assets)} script file(s) across {len(archives)} .pfs archive(s), but extracted 0 dialogue/UI rows"
         )
 
     out_corpus.parent.mkdir(parents=True, exist_ok=True)
@@ -111,22 +113,30 @@ def extract_game_to_jsonl(game_dir: Path, out_corpus: Path) -> Dict[str, int]:
                 pass
 
     archive_font_map: Dict[str, str] = {}
+    archive_bitmap_font_map: Dict[str, str] = {}
     for arc in archives:
         for entry in arc.entries:
             low = entry.name.lower()
             if low.endswith((".ttf", ".otf", ".ttc")):
                 archive_font_map[low] = entry.name
+            elif low.endswith(".rft"):
+                archive_bitmap_font_map[low] = entry.name
     archive_fonts = [archive_font_map[k] for k in sorted(archive_font_map.keys())][:32]
+    archive_bitmap_fonts = [archive_bitmap_font_map[k] for k in sorted(archive_bitmap_font_map.keys())][:32]
 
+    script_dialect = "scenario_lua" if all(a.rel_path.lower().endswith(".lua") for a in assets) else "ast"
     result: Dict[str, object] = {
         "archives": len(archives),
         "ast_files": len(assets),
+        "script_dialect": script_dialect,
         "total": len(rows),
         "scenario": scenario_count,
         "ui": ui_count,
     }
     if archive_fonts:
         result["archive_fonts"] = archive_fonts
+    if archive_bitmap_fonts:
+        result["archive_bitmap_fonts"] = archive_bitmap_fonts
     return result
 
 

@@ -394,7 +394,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
           const topSkillInfo =
             adapterReport.matches.length > 0 ? resolveAdapterSkillInfo(ws, adapterReport.matches[0].match.name) : {};
           const skillReadDirective = topSkillInfo.skillPath
-            ? `请务必先用 read 读取该适配器手册 "${topSkillInfo.skillPath}"（内含封包读取、编码字体与开机直跳 scene-jump 现成方法；需读封包内脚本时直接复用目录 "${topSkillInfo.directory}" 内的编解码器，严禁自行手写解析封包头、偏移或推算 XOR 密钥），再`
+            ? `请务必先用 read 读取该适配器手册 "${topSkillInfo.skillPath}"（内含封包读取、编码字体与开机直跳 scene-jump 现成方法；需读封包内脚本/运行时配置时用 vn_run_script(runtime="python") 直接复用目录 "${topSkillInfo.directory}" 内的编解码器，严禁自行手写解析封包头、偏移或推算 XOR 密钥），再`
             : '可直接';
           const hint = /uncovered_custom_json/i.test(body)
             ? '[下一步指引] 检测到标准引擎存在未覆盖自定义文件：优先在 .papercup/adapters/<name>/ 编写轻量 extends 适配器补齐（参考 vn_adapter_run(action="schema")），保留已验证基础产出。'
@@ -851,7 +851,8 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
   const vnQaTool = defineTool({
     name: 'vn_qa',
     label: 'VN QA Verification',
-    description: 'Run deterministic QA on translations via JSONL `pairs` path OR inline `source` + `target`.',
+    description:
+      'Run deterministic QA on translations via JSONL `pairs` path OR inline `source` + `target` (zh targets treat paired inline ruby `[ruby]`/`[txruby]` omission as non-blocking warning while strictly enforcing functional controls and balanced tags).',
     parameters: Type.Object({
       pairs: Type.Optional(Type.String({ description: 'Path to {source, target} JSONL' })),
       source: Type.Optional(Type.String({ description: 'Inline source line (with target)' })),
@@ -2422,6 +2423,24 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               '检测到 fontWarnings（静态字体文件扫描提示）：请结合游戏实际字体加载链评估中文缺字风险，可按需采用 CSS/插件字体回退、子集替换或调用 vn_patch_font 补字；若选用 vn_patch_font，请确认 build_patch 按 .papercup/data/vn/fonts/manifest.json 中 data["entries"][].install_rel 与 patched_rel（相对 .papercup/data/vn/fonts/）打包后复验。'
             );
           }
+          const metaArchiveFonts = Array.isArray(staticRes.extractMeta?.archive_fonts)
+            ? staticRes.extractMeta.archive_fonts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : [];
+          const metaBitmapFonts = Array.isArray(staticRes.extractMeta?.archive_bitmap_fonts)
+            ? staticRes.extractMeta.archive_bitmap_fonts.filter(
+                (x): x is string => typeof x === 'string' && x.trim().length > 0
+              )
+            : [];
+          if (staticRes.ok && metaArchiveFonts.length > 0) {
+            hints.push(
+              `extractMeta 报告封包内置字体 ${metaArchiveFonts.length} 个（如 ${metaArchiveFonts.slice(0, 3).join(', ')}）：冒烟前请核查这些字体的简体字形覆盖，必要时先通过 vn_patch_font 补字或配置字体回退。`
+            );
+          }
+          if (staticRes.ok && metaBitmapFonts.length > 0) {
+            hints.push(
+              `extractMeta 报告封包内存在预渲染位图/点阵字体 ${metaBitmapFonts.length} 个（如 ${metaBitmapFonts.slice(0, 3).join(', ')}）：请先用 vn_run_script 复用适配器编解码器核查游戏运行时字体配置是否实际使用点阵渲染，避免仅修补 TTF/OTF 后被预渲染位图字体截胡缺字。`
+            );
+          }
           if (staticRes.ok && staticRes.patchWarnings && staticRes.patchWarnings.length > 0) {
             hints.push(staticRes.patchWarnings.join(' '));
           }
@@ -2442,7 +2461,7 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
               : '干净启动与标题画面（未启用 UI 汉化，无需进入 Config 或额外扩写 UI 适配器）';
             const verifySkillInfo = resolveAdapterSkillInfo(ws, adapter.name);
             const verifySkillNote = verifySkillInfo.skillPath
-              ? `（构造 scene-jump 前务必先 read 适配器手册 "${verifySkillInfo.skillPath}" 并直接复用 "${verifySkillInfo.directory}" 内现成编解码器，严禁自行手写解析封包或推算 XOR 密钥）`
+              ? `（构造 scene-jump 前务必先 read 适配器手册 "${verifySkillInfo.skillPath}" 并用 vn_run_script(runtime="python") 直接复用 "${verifySkillInfo.directory}" 内现成编解码器，严禁自行手写解析封包或推算 XOR 密钥）`
               : '';
             hints.push(
               verifyCaps.scriptOverlayMode !== 'loose_files'
@@ -2524,17 +2543,21 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
                 ? { name: active.name, engine: active.engine, tier: active.tier, kind: active.kind, verified: active.verified }
                 : null,
               ...(resolveError ? { resolveError } : {}),
-              adapters: adapters.map((a) => ({
-                name: a.name,
-                engine: a.engine,
-                tier: a.tier,
-                kind: a.kind,
-                verified: a.verified,
-                ...(a.verificationErrors?.length ? { verificationErrors: a.verificationErrors } : {}),
-                directory: a.directory,
-                description: a.manifest?.description,
-                match: a.manifest?.match,
-              })),
+              adapters: adapters.map((a) => {
+                const candidateSkill = a.directory ? path.join(a.directory, 'SKILL.md') : '';
+                return {
+                  name: a.name,
+                  engine: a.engine,
+                  tier: a.tier,
+                  kind: a.kind,
+                  verified: a.verified,
+                  ...(a.verificationErrors?.length ? { verificationErrors: a.verificationErrors } : {}),
+                  directory: a.directory,
+                  ...(candidateSkill && fs.existsSync(candidateSkill) ? { skillPath: candidateSkill } : {}),
+                  description: a.manifest?.description,
+                  match: a.manifest?.match,
+                };
+              }),
               invalidAdapters,
               ...(invalidAdapters.length > 0
                 ? {
@@ -2561,7 +2584,28 @@ export function createVnTools(cwdProvider: () => string, options?: VnToolOptions
             } catch {
               // Best-effort non-blocking readiness audit
             }
-            return { ok: true, ...extracted, ...(readinessAudit ? { readinessAudit } : {}) };
+            const extractHints: string[] = [];
+            const extBitmapFonts = Array.isArray(extracted.extractMeta?.archive_bitmap_fonts)
+              ? extracted.extractMeta.archive_bitmap_fonts.filter(
+                  (x): x is string => typeof x === 'string' && x.trim().length > 0
+                )
+              : [];
+            if (extBitmapFonts.length > 0) {
+              extractHints.push(
+                `检测到封包内存在预渲染位图/点阵字体 ${extBitmapFonts.length} 个（如 ${extBitmapFonts.slice(0, 3).join(', ')}），请确认正文渲染链路是否走点阵字库。`
+              );
+            }
+            extractHints.push(
+              readinessAudit && !readinessAudit.oracle1Verified
+                ? '双轨语料已落盘：若尚未通过 Oracle 1 与前置双轨冒烟，请先完成 vn_adapter_verify 与冒烟验收，再调 vn_extract_roster -> vn_request_character_confirmation。'
+                : '双轨语料已落盘：下一步调用 vn_extract_roster -> vn_request_character_confirmation 确认并锁定角色译名，再进入 vn_plan -> vn_translate_batches。'
+            );
+            return {
+              ok: true,
+              ...extracted,
+              ...(readinessAudit ? { readinessAudit } : {}),
+              nextStepHint: extractHints.join(' '),
+            };
           },
           signal
         );

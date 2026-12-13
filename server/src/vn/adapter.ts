@@ -222,6 +222,7 @@ export interface AdapterExtractResult {
   scenarioPath: string;
   uiPath: string;
   manifestPath: string;
+  extractMeta?: Record<string, unknown>;
 }
 
 export interface AdapterBuildPatchResult {
@@ -927,6 +928,10 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
         'Path to .papercup/data/vn/fonts/char_remap.json when slot remapping is active (read data["char_map"])',
       PAPERCUP_FONT_FAMILY:
         'Resolved private/custom font family name from .papercup/data/vn/fonts/manifest.json (private_family / family_name) when staged, so adapters can update engine font configs without hardcoding Microsoft YaHei',
+      PAPERCUP_UI_LOCALIZE_MANIFEST:
+        'Path to .papercup/data/vn/ui-localize/manifest.json (staged localized UI assets) for adapters with ui_asset_mode="adapter_packed"',
+      PAPERCUP_GAME_ROOT_REL:
+        'Relative POSIX path from workspace root to nested game root when applicable (empty/omitted for workspace root)',
       PAPERCUP_WORKSPACE: 'Workspace root directory',
       PAPERCUP_ADAPTER_DIR: 'Active adapter directory',
       PAPERCUP_TOOLS_DIR: 'Global Paper Cup tools cache directory',
@@ -968,9 +973,16 @@ export function getGameAdapterContractSpec(): Record<string, unknown> {
       compatible_artifact_fields: ['size_bytes'],
       optional_manifest_fields: [
         'container_patches',
+        'hook',
+        'ui_localize_handled',
+        'ui_localize_consumed',
+        'fonts_handled',
+        'fonts_consumed',
         'scene_jump_overlay_handled',
         'scene_jump_overlay_consumed',
       ],
+      extract_stdout_meta:
+        'Optional: extract may print a single-line JSON summary object to stdout (e.g. script_dialect, archive_fonts, archive_bitmap_fonts); Paper Cup surfaces it automatically as extractMeta in vn_adapter_verify and vn_adapter_run(action="extract").',
       container_patches_contract: {
         purpose:
           'Preferred zero-bloat mechanism for monolithic archives without native overlay loading (e.g. Electron resources/app.asar or large proprietary containers). Distributes only KB-level modified entries and patches the container in-place at install time while backing up ONLY original header + replaced entries (zero full-archive .bak disk doubling).',
@@ -1772,6 +1784,49 @@ function readBuildCorpusRowsFromDir(dirPath: string): AdapterCorpusRow[] {
   return rows;
 }
 
+const MAX_EXTRACT_META_BYTES = 32 * 1024;
+
+/**
+ * Parse an optional JSON summary object emitted to stdout by a v2 adapter's `extract` phase
+ * (e.g. `archive_fonts`, `archive_bitmap_fonts`, `script_dialect`). Engine-agnostic and bounded.
+ */
+export function parseAdapterExtractStdoutMeta(
+  stdout: string | undefined | null
+): Record<string, unknown> | undefined {
+  if (!stdout || typeof stdout !== 'string') return undefined;
+  const trimmed = stdout.trim();
+  if (!trimmed) return undefined;
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (!line.startsWith('{') || !line.endsWith('}') || Buffer.byteLength(line, 'utf8') > MAX_EXTRACT_META_BYTES) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore non-JSON log lines
+    }
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && Buffer.byteLength(trimmed, 'utf8') <= MAX_EXTRACT_META_BYTES) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // ignore non-JSON stdout
+    }
+  }
+  return undefined;
+}
+
 async function extractSingleBaseAdapterRows(params: {
   workspace: string;
   baseAdapter: ResolvedGameAdapter;
@@ -1781,11 +1836,11 @@ async function extractSingleBaseAdapterRows(params: {
   oracleHomeDir?: string;
   extraEnv?: Record<string, string>;
   signal?: AbortSignal;
-}): Promise<AdapterCorpusRow[]> {
+}): Promise<{ rows: AdapterCorpusRow[]; extractMeta?: Record<string, unknown> }> {
   const { workspace, baseAdapter, gameDir, outBaseCorpusPath, homeDir, oracleHomeDir, extraEnv, signal } = params;
 
   if (baseAdapter.kind === 'v2') {
-    await runAdapterCommand({
+    const cmdRes = await runAdapterCommand({
       workspace,
       adapter: baseAdapter,
       phase: 'extract',
@@ -1795,7 +1850,10 @@ async function extractSingleBaseAdapterRows(params: {
       extraEnv,
       signal,
     });
-    return parseAndValidateCorpusJsonl(outBaseCorpusPath);
+    return {
+      rows: parseAndValidateCorpusJsonl(outBaseCorpusPath),
+      extractMeta: parseAdapterExtractStdoutMeta(cmdRes.stdout),
+    };
   }
 
   if (baseAdapter.kind === 'builtin' && baseAdapter.builtinEngine?.archiveKind === RPGMAKER_ARCHIVE_KIND) {
@@ -1805,7 +1863,7 @@ async function extractSingleBaseAdapterRows(params: {
       track: r.track === 'scenario' || r.track === 'ui' ? r.track : r.kind === 'say' ? 'scenario' : 'ui',
     }));
     atomicWriteFile(outBaseCorpusPath, renderJsonl(rows), ADAPTER_WRITE_OPTS);
-    return rows;
+    return { rows };
   }
 
   // Other builtin archive engines (xp3/rpa/nsa/pe-zip/rgss): run in isolated temp work dir so gameDir is never mutated
@@ -1820,7 +1878,7 @@ async function extractSingleBaseAdapterRows(params: {
   });
   const rows = readBuildCorpusRowsFromDir(baseWorkDir);
   atomicWriteFile(outBaseCorpusPath, renderJsonl(rows), ADAPTER_WRITE_OPTS);
-  return rows;
+  return { rows };
 }
 
 export interface ComposedExtractRowsResult {
@@ -1829,6 +1887,7 @@ export interface ComposedExtractRowsResult {
   mergedRows: AdapterCorpusRow[];
   owners: Record<string, AdapterRowOwner>;
   excludedCount: number;
+  extractMeta?: Record<string, unknown>;
 }
 
 /**
@@ -1863,7 +1922,7 @@ export async function extractComposedCorpusRows(params: {
   const extCorpusPath = path.join(tmpDir, 'ext_corpus.jsonl');
 
   try {
-    const baseRows = await extractSingleBaseAdapterRows({
+    const baseExtracted = await extractSingleBaseAdapterRows({
       workspace: params.workspace,
       baseAdapter,
       gameDir: params.gameDir,
@@ -1873,8 +1932,9 @@ export async function extractComposedCorpusRows(params: {
       extraEnv: params.extraEnv,
       signal: params.signal,
     });
+    const baseRows = baseExtracted.rows;
 
-    await runAdapterCommand({
+    const extCmdRes = await runAdapterCommand({
       workspace: params.workspace,
       adapter: params.adapter,
       phase: 'extract',
@@ -1887,6 +1947,11 @@ export async function extractComposedCorpusRows(params: {
       },
       signal: params.signal,
     });
+    const extMeta = parseAdapterExtractStdoutMeta(extCmdRes.stdout);
+    const mergedExtractMeta =
+      baseExtracted.extractMeta || extMeta
+        ? { ...(baseExtracted.extractMeta ?? {}), ...(extMeta ?? {}) }
+        : undefined;
 
     const { rows: extRows, excludedIds, explicitOverrideIds } = parseExtensionOverlayJsonl(extCorpusPath);
     const baseById = new Map(baseRows.map((r) => [r.id, r]));
@@ -1945,6 +2010,7 @@ export async function extractComposedCorpusRows(params: {
       mergedRows,
       owners,
       excludedCount,
+      ...(mergedExtractMeta ? { extractMeta: mergedExtractMeta } : {}),
     };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2461,6 +2527,7 @@ export async function runAdapterExtractToWorkspace(
   const gameDir = options.gameDir ? path.resolve(ws, options.gameDir) : ws;
   let rows: AdapterCorpusRow[];
   let ownersManifest: AdapterOwnersManifest | null = null;
+  let extractMeta: Record<string, unknown> | undefined;
 
   if (adapter.manifest?.extends) {
     const composed = await extractComposedCorpusRows({
@@ -2473,6 +2540,7 @@ export async function runAdapterExtractToWorkspace(
       signal: options.signal,
     });
     rows = composed.mergedRows;
+    extractMeta = composed.extractMeta;
     ownersManifest = {
       schema: 1,
       adapter: adapter.name,
@@ -2483,7 +2551,7 @@ export async function runAdapterExtractToWorkspace(
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'papercup-adapter-extract-'));
     const corpusPath = path.join(tmpDir, 'corpus.jsonl');
     try {
-      await runAdapterCommand({
+      const cmdRes = await runAdapterCommand({
         workspace: ws,
         adapter,
         phase: 'extract',
@@ -2493,6 +2561,7 @@ export async function runAdapterExtractToWorkspace(
         extraEnv: effectiveExtraEnv,
         signal: options.signal,
       });
+      extractMeta = parseAdapterExtractStdoutMeta(cmdRes.stdout);
       rows = parseAndValidateCorpusJsonl(corpusPath);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -2549,6 +2618,7 @@ export async function runAdapterExtractToWorkspace(
     scenarioPath,
     uiPath,
     manifestPath,
+    ...(extractMeta ? { extractMeta } : {}),
   };
 }
 
